@@ -1,0 +1,17 @@
+class Box {
+    pub int v;
+    pub Box(int x) { this.v = x; }
+}
+
+fn check(bool c) => int {
+    *Box b = new Box(1);
+    if c {
+        delete b;
+    }
+    delete b;
+    return 0;
+}
+
+fn main() => int {
+    return check(true);
+}

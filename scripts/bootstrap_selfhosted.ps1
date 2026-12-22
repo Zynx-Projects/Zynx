@@ -70,7 +70,9 @@ try {
 
     $ExpectedHash = Get-LockValue -Key $Target
     $Stage0Version = Get-LockValue -Key "stage0_version"
-    if (-not $Stage0Version) { $Stage0Version = "0.1.0" }
+    if (-not $Stage0Version) {
+        throw "missing 'stage0_version' in $LockFile"
+    }
 
     $DefaultStage0 = Join-Path $RepoRoot "bootstrap/stage0/zynxc-$Target$ExeSuffix"
     $FallbackStage0 = Join-Path $RepoRoot "bootstrap/stage0/zynxc$ExeSuffix"
@@ -98,7 +100,7 @@ try {
     }
 
     if (-not (Test-Path $Stage0Exe)) {
-        throw "stage0 compiler not found: $Stage0Exe. Generate it with 'scripts/bootstrap_native.ps1 -WithRustSeed -PublishStage0' or pass -Stage0 <path>."
+        throw "stage0 compiler not found: $Stage0Exe. Download stage0-zynxc-$Target$ExeSuffix from release artifacts into bootstrap/stage0/, or pass -Stage0 <path> / set ZYNX_STAGE0 (for archived Rust seed comparison, use scripts/ddc_check.sh with Zynx-Seed)."
     }
 
     Write-Host "[0/5] Verifying stage0 ($Target, lock v$Stage0Version)..."

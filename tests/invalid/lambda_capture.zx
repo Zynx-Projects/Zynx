@@ -1,3 +1,4 @@
+// Capturing lambdas require `Fn(...) => R`, not bare function pointer `(int) => int`.
 fn main() => int {
     int outer = 5;
     (int) => int f = (int x) => int => x + outer;

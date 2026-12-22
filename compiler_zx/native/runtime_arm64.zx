@@ -497,6 +497,7 @@ fn art_emit(int init_lbl, int main_lbl, bool main_returns_int) => void {
     aa_b_cond(ACC_LE, sd_null);
     aa_str_64(AX29, -8, AX0);
     aa_call_got(AIMP_MALLOC);
+    aa_cbz(AX0, sd_null);
     aa_str_64(AX29, -16, AX0);
     aa_ldr_64(AX9, AX29, 16);
     aa_ldr_64(AX11, AX29, -8);

@@ -82,7 +82,7 @@ import "std/fs";
 | `remove_file(str) => bool` | 删除成功 | `false` |
 | `rename_file(str, str) => bool` | 重命名成功 | `false` |
 
-**已知歧义**：`read_file` 用空串表示失败，因此“空文件”与“读取失败”无法仅凭返回值区分。`try_read_file` 用 `file_size` 做常见场景的区分，但零长度文件的权限错误仍可能被当作成功。需要精确 errno 时应扩展原生原语，而不是猜测。
+**已知歧义**：`read_file` 用空串表示失败，因此“空文件”与“读取失败”无法仅凭返回值区分。请优先使用 `try_read_file` 或 `std/result` 中的 `fs_read_file`（返回 `Result<str, IoError>`）；`try_read_file` 用 `file_size` 做常见场景的区分，但零长度文件的权限错误仍可能被当作成功。需要精确 errno 时应扩展原生原语，而不是猜测。
 
 `file_exists` 的预期用途是常规文件；目录判断请显式使用 `std/dir` 中的 `is_dir` / `is_file` / `is_symlink`（三者均不跟随符号链接）。
 
@@ -122,7 +122,7 @@ import "std/mem";
 | `free(*u8)` | 释放 `alloc`/`realloc_bytes` 返回的指针；`free(null)` 安全 |
 | `str_free(str)` | 释放堆所有权字符串的底层指针 |
 
-**分配失败**：当前不承诺可恢复的 OOM 语义。Windows/macOS 可能返回空指针；**Linux x64 的 `mmap` 失败当前没有统一转换为空指针，可能返回无效地址**。标准库没有统一的“分配失败”错误码；对可靠性要求高的程序应避免依赖 OOM 恢复，后续版本再统一。
+**分配失败**：Windows（`HeapAlloc`）、macOS（`malloc`）与 Linux x64（`mmap` 错误码 `>= -4095`）在分配失败时均统一返回空指针 `null`（`v0.2.3` 修复 Linux `slab_refill`/`big_mmap` 未判错缺陷；`slice_dup` 与 `realloc_bytes` 失败时亦返回 `null` 且不释放原缓冲）。标准库仍不提供统一的 OOM 异常或自动恢复机制；对可靠性要求高的程序应主动对返回指针判空。
 
 **内容未指定**：Windows/Linux 的实现恰好返回零初始化内存，macOS 的 `malloc` 不保证；不要依赖 `alloc` 零初始化。
 
@@ -145,8 +145,8 @@ import "std/os";
 | `env_or(str, str) => str` | 缺失/空值时返回备用值（借用） |
 | `run_cmd(str) => int` | 执行命令并等待；返回子进程退出码 |
 | `exit_proc(int) => void` | 立即退出 |
-| `panic(str) => void` | 向 stderr 打印 `panic: ...` 并退出 1 |
-| `panicCode(str code, str msg) => void` | 向 stderr 打印 `error[CODE]: msg` 并退出 1（配合 `EUXXX` 约定） |
+| `panic(str) => void` | 向 stderr 打印 `panic: ...` 并退出 1（**不展开栈**，不执行 `defer`/`~Class()`） |
+| `panicCode(str code, str msg) => void` | 向 stderr 打印 `error[CODE]: msg` 并退出 1（配合 `EUXXX` 约定；**不展开栈**，不执行 `defer`/`~Class()`） |
 
 `run_cmd` 的平台差异：
 
@@ -179,7 +179,7 @@ import "std/os";
 
 ### `std/io`
 
-`import "std/io";` 仅聚合导入 `std/console` 与 `std/fs`，没有额外函数。
+`import "std/io";` 聚合导入 `std/console` 与 `std/fs`，并额外提供基于 RAII `String` 与 `Result<int, IoError>` 的 `readTextInto`/`writeText`/`appendText`（见下文 Phase A 封装说明）。
 
 ### `std/net`
 
@@ -212,7 +212,7 @@ import "std/os";
 
 | 模块 | 主要类型与函数 | 契约说明 |
 | --- | --- | --- |
-| `std/sync` | `sleep_ms`、`AtomicInt`（`atomic_new`/`atomic_load`/`atomic_fetch_add`/`atomic_compare_exchange`）、`Mutex`（`mutex_new`/`mutex_lock`/`mutex_unlock`）、`WaitGroup`（`wg_new`/`wg_add`/`wg_done`/`wg_wait`） | 基于原生原子指令（x64 `lock xadd`/`lock cmpxchg`、ARM64 `ldaxr`/`stlxr`）；`Mutex`/`WaitGroup` 是自旋等待结构，不是 RAII 锁 |
+| `std/sync` | `sleep_ms`、`AtomicInt`（`atomic_new`/`atomic_load`/`atomic_fetch_add`/`atomic_compare_exchange`）、`Mutex`（`mutex_new`/`mutex_lock`/`mutex_unlock`）、RAII `Lock` 守卫、`WaitGroup`（`wg_new`/`wg_add`/`wg_done`/`wg_wait`） | 基于原生原子指令（x64 `lock xadd`/`lock cmpxchg`、ARM64 `ldaxr`/`stlxr`）；`Mutex`/`WaitGroup` 本身是自旋等待原语，自动解锁需配合 `Lock` RAII 守卫 |
 | `std/thread` | `Thread`、`spawn_thread(entry, arg)`、`join_thread(t)` | 原生 OS 线程（macOS `pthread`、Linux `clone`+`futex`、Win64 `CreateThread`） |
 | `std/async` | `IntChannel`（`chan_new`/`chan_try_send`/`chan_send`/`chan_recv`/`chan_close`/`chan_free`）、`Executor`（`exec_new`/`exec_spawn`/`exec_run`/`exec_free`） | 线程安全有界通道与协作式轮询执行器 |
 | `std/option` | `Option<T>`（`Some(T)` / `None`）、`option_is_some`、`option_is_none`、`option_unwrap_or` | 编译期单态化泛型可选值 |

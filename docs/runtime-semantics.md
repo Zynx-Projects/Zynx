@@ -1,4 +1,4 @@
-# Zynx 运行时安全语义（v0.2.2）
+# Zynx 运行时安全语义（v0.2.3）
 
 本规范描述三个原生目标（`macos-arm64`、`linux-x64`、`windows-x64`）上的运行时行为。实现位于 `compiler_zx/native/codegen_x64.zx`、`codegen_arm64.zx` 及对应 runtime。
 
@@ -33,7 +33,8 @@
 - 标准库 `std/os::panic(str)`：写 `panic: <msg>\n` 到 stderr，立即以退出码 **`1`** 结束进程。
 - 标准库 `std/os::panicCode(str code, str msg)`：写 `error[<code>]: <msg>\n` 到 stderr，立即以退出码 **`1`** 结束进程。
 - 以上机制都**不进行栈展开**，不会执行 `defer` 块或 `~Class()` 析构函数。需要按 LIFO 清理的可恢复错误请使用 `Result<T, E>` + `try`（沿普通 `return` 路径执行 `defer`/RAII）。
-- 编译期 `delete` 保守检查（Phase G）：在同一控制流直线路径上对同一类指针重复 `delete` 报 `E0244`，`delete` 后继续解引用/访问字段报 `E0245`。该检查不跨分支做完整所有权/借用分析。
+- 编译期 `delete` 保守 `may-be-freed` 检查（Phase G，v0.2.3 扩展跨分支合并）：在直线路径及 `if`/`else`/`match` 可达分支合并后，对同一局部类指针符号重复 `delete` 报 `E0244`，`delete` 后继续解引用/访问字段/下标报 `E0245`。该检查不追踪指针别名，不是完整所有权/借用分析。
+- 逃逸 `this` 捕获告警（`W0202`，v0.2.3）：当闭包捕获 `this` 并逃逸出当前方法（返回、赋给字段/下标/全局/外层变量、存入复合字面量，或经局部闭包变量转出）时发出警告 `W0202`，提醒栈对象销毁后调用闭包属未定义行为（不影响退出码）。
 - 类构造函数与析构函数末尾的 `if`/`match` 尾表达式在 x64 与 ARM64 双后端均保证执行（回归测试见 `tests/cases/010_dtor_tail_if.zx`）。
 - 上述退出码与 `docs/design.md` 的 CLI 退出码（`0`/`1`/`2`/`3`）是不同层次的概念：`1` 是程序失败、`2` 是用法错误、`3` 是文件 I/O 失败、`101` 是运行时安全陷阱。
 

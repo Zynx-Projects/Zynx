@@ -70,7 +70,7 @@ fn parse_hex_or_dec(str s) => (bool, int) {
 }
 
 fn print_usage() => void {
-    print("zxdb 0.2.2 - Zynx Debugger\n\n");
+    print("zxdb 0.2.3 - Zynx Debugger\n\n");
     print("Usage:\n");
     print("  zxdb inspect <binary>               Inspect headers, DWARF types, functions, frames & lines\n");
     print("  zxdb symbols <binary>               List function symbols and address ranges\n");
@@ -383,7 +383,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxdb 0.2.2\n");
+        print("zxdb 0.2.3\n");
         return 0;
     }
     if cmd == "inspect" {

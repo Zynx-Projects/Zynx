@@ -1,0 +1,52 @@
+import "std/console";
+
+class Box {
+    pub int v;
+    pub Box(int x) { this.v = x; }
+}
+
+fn earlyReturn(bool drop) => int {
+    *Box b = new Box(10);
+    if drop {
+        delete b;
+        return 1;
+    }
+    int out = b.v;
+    delete b;
+    return out;
+}
+
+fn reassignAfterDelete() => int {
+    *Box b = new Box(3);
+    delete b;
+    b = new Box(42);
+    int out = b.v;
+    delete b;
+    return out;
+}
+
+fn reassignBothBranches(bool c) => int {
+    *Box b = new Box(5);
+    delete b;
+    if c {
+        b = new Box(20);
+    } else {
+        b = new Box(30);
+    }
+    int out = b.v;
+    delete b;
+    return out;
+}
+
+fn main() => int {
+    bool ok1 = earlyReturn(false) == 10 && earlyReturn(true) == 1;
+    bool ok2 = reassignAfterDelete() == 42;
+    bool ok3 = reassignBothBranches(true) == 20 && reassignBothBranches(false) == 30;
+    print_bool(ok1);
+    print(":");
+    print_bool(ok2);
+    print(":");
+    print_bool(ok3);
+    print("\n");
+    return 0;
+}

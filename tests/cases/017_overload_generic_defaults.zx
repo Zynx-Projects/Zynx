@@ -1,0 +1,57 @@
+import "std/console";
+import "std/result";
+
+fn pick(int x) => int => 10;
+fn pick<T>(T x) => int => 20;
+fn pick(any x) => int => 30;
+fn pick(...int xs) => int => 40;
+
+fn combine(int a, int b = 2, int c = 3) => int => a * 100 + b * 10 + c;
+
+class TraceGuard {
+    pub int id;
+    pub TraceGuard(int id) { this.id = id; }
+    pub ~TraceGuard() {
+        print("D");
+        print_int(this.id);
+    }
+}
+
+fn failStep(bool fail) => Result<int, str> {
+    if fail {
+        return Result<int, str>::Err("boom");
+    }
+    return Result<int, str>::Ok(7);
+}
+
+fn runTryOrder() => Result<int, str> {
+    TraceGuard g1 = TraceGuard(1);
+    defer print("f1");
+    TraceGuard g2 = TraceGuard(2);
+    int v = try failStep(true);
+    return Result<int, str>::Ok(v + g1.id + g2.id);
+}
+
+fn main() => int {
+    bool r1 = pick(5) == 10;
+    bool r2 = pick("hi") == 20;
+    bool r3 = pick(1, 2) == 40;
+    bool r4 = combine(1) == 123 && combine(c: 9, a: 4) == 429 && combine(2, c: 8) == 228;
+    print_bool(r1);
+    print(":");
+    print_bool(r2);
+    print(":");
+    print_bool(r3);
+    print(":");
+    print_bool(r4);
+    print(":");
+    Result<int, str> tr = runTryOrder();
+    bool r5 = match tr {
+        Ok(_) => false,
+        Err(e) => e == "boom",
+    };
+    print(":");
+    print_bool(r5);
+    print("\n");
+    return 0;
+}

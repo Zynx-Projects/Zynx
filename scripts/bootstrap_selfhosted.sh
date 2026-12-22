@@ -154,8 +154,9 @@ fi
 
 if [ ! -x "$STAGE0_EXE" ]; then
     echo "error: stage0 compiler not found or not executable: $STAGE0_EXE" >&2
-    echo "hint: generate it once with 'bash scripts/bootstrap_native.sh --with-rust-seed --publish-stage0'" >&2
+    echo "hint: download stage0-zynxc-$TARGET from release artifacts into bootstrap/stage0/" >&2
     echo "      or pass --stage0 <path> / set ZYNX_STAGE0=<path> / set ZYNX_STAGE0_BASE_URL=<url>" >&2
+    echo "      (for archived Rust seed comparison, use ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh)" >&2
     exit 1
 fi
 

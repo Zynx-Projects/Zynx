@@ -1120,7 +1120,7 @@ fn main() => int {
             do_fixed_point = true;
             i += 1;
         } else if arg == "-h" || arg == "--help" {
-            println("zxtest 0.2.2 - Pure Zynx native test runner");
+            println("zxtest 0.2.3 - Pure Zynx native test runner");
             println("");
             println("Usage:");
             println("  zxtest [--root <dir>] [--std-dir <dir>] [--zynxc <path>] [--fixed-point]");

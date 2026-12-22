@@ -1,4 +1,4 @@
-# Zynx 架构与设计（v0.2.2）
+# Zynx 架构与设计（v0.2.3）
 
 本文件描述当前主仓库（纯 Zynx 实现，`compiler_zx/` + `lib/` + `std/` + `tools/`）的编译管线、模块划分、原生后端、错误码和验证策略。
 
@@ -144,6 +144,7 @@ error[E0001]: unexpected character '$'
 | 码 | 含义 |
 | --- | --- |
 | `W0201` | `printf` 在未使用 `%` 格式说明符的前提下混用 `{name}` 与 `{}`（推荐统一使用 `{name}`） |
+| `W0202` | 逃逸闭包捕获 `this` 裸指针；若栈对象销毁后调用闭包将触发未定义行为 |
 
 ## 3. 前端
 
@@ -232,7 +233,7 @@ zynxc --help | --version
 - 生成物不写入当前时间、随机数、进程 id 或绝对路径；PE `TimeDateStamp = 0`，ELF/段布局固定，Mach-O 签名确定性生成。
 - 所有 AST/诊断/生成顺序按源码顺序或显式稳定排序；不得依赖哈希遍历顺序。
 - 自举由 `scripts/bootstrap_selfhosted.{sh,ps1}` 从 `bootstrap/stage0/` 锁定的信任锚开始：`stage0 → zynxc_1 → zynxc_2 → zynxc_3`，校验 `sha256(zynxc_2) == sha256(zynxc_3)`、`std_hash` 与全部工具验收后再发布 `target/bootstrap-native/`；失败不会覆盖上一版。脚本会清空编译器阶段的 `PATH`。
-- `bootstrap/bootstrap.lock` 固定 `stage0_version`（当前 `0.2.1`，`52dc0d0` 轮换，含 Linux `clone` `CLONE_SYSVSEM` `0x250F00` 修复）、`source_commit`、三平台 stage0 二进制哈希与 `std_hash`；三平台哈希均已从 Windows 与 macOS 端逐字节复现一致。信任边界见 [module-loader.md](./module-loader.md)。
+- `bootstrap/bootstrap.lock` 固定 `stage0_version`（当前 `0.2.2`）、`source_commit`、三平台 stage0 二进制哈希与 `std_hash`；若与本文不一致，以 `bootstrap/bootstrap.lock` 与 `bootstrap/README.md` 为准。信任边界见 [module-loader.md](./module-loader.md)。
 - 可选 DDC：`ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh` 用归档 Rust 种子作为独立链重编并对比 stage2 哈希。主仓库不是 Cargo workspace。
 - 历史 C99 后端/`bootstrap_native` 的 Rust 种子分支不再作为当前构建路径维护；旧文档中的 `E03xx`、`E0403` 等已退役或未实现码不再有效。
 
@@ -252,7 +253,7 @@ zynxc --help | --version
 ## 8. 非目标与已知限制
 
 - `std/net` 已在三平台提供可用 TCP/UDP 与最小 HTTP/1.1 请求行解析（线程每连接）：Windows x64 动态加载 `ws2_32.dll`、Linux x64 静态 ELF64 经 `linux_syscall6` 直连内核 syscall、macOS ARM64 动态解析 `libSystem`。`std/ffi::dl_open` 在 Linux 静态 ELF64 上仍返回 `null`。
-- Phase B–G 已落地：定宽整数 `i8`/`i16`/`i32`/`u16`/`u32`/`u64`、`f32`（以及 `i64`/`f64` 别名，语义层内建解析、不新增保留字）、`@repr(C)` 解析、行内 `@extern("c") link "lib" fn ...;`、默认/命名参数、`this` 扩展函数、`val (a, b) = ...;`、后缀 `!!`、`@error("EUXXX", "msg");`、类构造/析构 `tail_expr` 修复、`win_tramp` 栈对齐修复、`codegen` O(1) 脏列表重置优化、以及 `E0244`/`E0245` 保守 `delete` 诊断。
+- Phase B–G 已落地：定宽整数 `i8`/`i16`/`i32`/`u16`/`u32`/`u64`、`f32`（以及 `i64`/`f64` 别名，语义层内建解析、不新增保留字）、`@repr(C)` 解析、行内 `@extern("c") link "lib" fn ...;`、默认/命名参数、`this` 扩展函数、`val (a, b) = ...;`、后缀 `!!`、`@error("EUXXX", "msg");`、类构造/析构 `tail_expr` 修复、`win_tramp` 栈对齐修复、`codegen` O(1) 脏列表重置优化、以及 `E0244`/`E0245` 保守 `delete` 诊断（`v0.2.3` 起增强为跨 `if`/`else`/`match` 分支的 `may-be-freed` 合并检查，并补齐逃逸 `this` 捕获告警 `W0202` 与 Linux `mmap` OOM 统一返回 `null`）。
 - 限制保留：`compiler_zx/native/binfmt.zx` 直接 PE32+ 可执行文件生成仍仅硬编码导入 `kernel32.dll`（外部 DLL 通过 `std/ffi` 动态加载）；`layout.zx` 对所有结构体按自然对齐布局，但 `xl_is_aggregate` 仍将所有结构体按内存槽/`sret` 传递而非 Win64/SysV 小结构体寄存器传参。
 - 只有 Windows x64、Linux x64、macOS ARM64 有默认构建/运行支持；其它目标需要显式 `--target`，`run` 仅本机。
 - 无异常/栈展开：运行时陷阱与 `panic` 不执行 `defer`/析构；可恢复错误用 `Result<T, E>` + `try`。
@@ -263,5 +264,5 @@ zynxc --help | --version
 ## 9. 历史
 
 - 初始版本先有 Rust 宿主编译器（`bootstrap_rs/`，仅用标准库、禁用 unsafe）与 C99 后端；随后以 Zynx 重写为 `compiler_zx/` 并完成三阶段不动点。
-- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.2.2` 发布线不同。
+- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.2.3` 发布线不同。
 - 需要审计旧实现时请访问 `Zynx-Seed`；历史上跟踪的 C99 错误码/阶段编号不属于当前错误码表。

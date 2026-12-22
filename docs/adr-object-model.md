@@ -4,7 +4,7 @@
 - **Date**: 2026-12-13
 - **Scope**: `class`, `interface`, inheritance, `new`/`delete`, destructors (`~Class`), virtual dispatch, RTTI (`is`/`as`), generics
 
-> **阅读提示**：本 ADR 记录混合对象模型的设计目标。`class`/`interface`、单继承、`virtual`/`override`、`new`/`delete`、`~Class` 与 RAII LIFO、泛型 class、`is`/`as` 等核心已在 v0.1.0 实现并通过测试；下列条目属于**未实现或未验证的设计目标**，不要作为当前行为依据：debug 构建的 `delete` 毒化/占用检测、显式拷贝构造函数、escaping `this` 捕获告警。当前实现和能力边界以 [grammar.md](./grammar.md)、[design.md](./design.md) 与测试为准。
+> **阅读提示**：本 ADR 记录混合对象模型的设计目标。`class`/`interface`、单继承、`virtual`/`override`、`new`/`delete`、`~Class` 与 RAII LIFO、泛型 class、`is`/`as` 等核心已在 v0.1.0 实现并通过测试；下列条目属于**未实现的设计目标**，不要作为当前行为依据：debug 构建的运行时 `delete` 毒化/占用头检测、显式拷贝构造函数。逃逸 `this` 捕获告警已于 `v0.2.3` 作为 `W0202` 警告实现（仍无运行时借用检查）。当前实现和能力边界以 [grammar.md](./grammar.md)、[design.md](./design.md) 与测试为准。
 
 ## 1. Design Philosophy
 
@@ -72,7 +72,7 @@ Converting `*Concrete` -> `I` is $O(1)$ static table lookup at compile time; dyn
    - Polymorphism operates through pointers (`*Base b = &d;` or `*Base b = new Derived(...);`) or interface fat pointers (`I iface = &d;`).
 2. **Copy semantics**:
    - Classes without a custom destructor (`~Class`) and with trivially copyable fields are bitwise-copyable (`Copy`), resetting `__vptr` to the target static type if needed.
-   - Classes defining a custom destructor `~Class` are **non-copyable (move-only)** unless an explicit copy constructor `Class(const *Class other)` is defined, preventing accidental double-free of owned handles.
+   - Classes defining a custom destructor `~Class` should be treated as **non-copyable (move-only)** by callers: share them through pointers or library `Rc<T>`/`Arc<T>` rather than copying by value (to prevent double-free of owned handles). **Explicit copy constructors are not implemented yet** and are left as a future design goal.
 3. **Value-object virtual calls**:
    - Calling a `virtual` method on a value variable whose concrete type is statically known (`Derived d; d.speak();`) is **devirtualized** at compile time to a direct call (`Derived::speak(&d)`).
    - Calling via pointer (`*Base b; b.speak();`) dispatches through `b.__vptr[slot]`.
@@ -90,7 +90,7 @@ Converting `*Concrete` -> `I` is $O(1)$ static table lookup at compile time; dyn
 - `delete p`:
   - If `p == null`: **guaranteed safe no-op** (matches C++ `delete nullptr`).
   - If `p != null`: invokes virtual destructor `p.__vptr->dtor_fn(p)` (if polymorphic) or static `~T(p)`, then calls `free(p as *u8)`.
-  - **Double-delete & UAF diagnostics**: In debug builds (`-g`), `delete` poisons freed memory and checks a debug header/freed-tag if enabled; user code is advised to prefer stack RAII or null out pointers after `delete`.
+  - **Double-delete & UAF diagnostics**: Compile-time conservative `may-be-freed` checking (`E0244` double delete / `E0245` use-after-delete) runs across straight-line code and merged `if`/`else`/`match` branches (without pointer-alias tracking). **Runtime `-g` memory poisoning / freed-header checks are not implemented yet**; user code is advised to prefer stack RAII or null out pointers after `delete`.
 
 ### 4.3 Destruction vs `defer` / `goto` / `break` / `continue` / `return`
 
@@ -107,7 +107,7 @@ Local class instances with destructors follow **strict reverse-declaration LIFO 
 
 - Inside any instance method, `this` has type `*Self` (non-null pointer to the receiver).
 - Capturing `this` in a non-escaping closure is allowed directly.
-- Capturing `this` in an **escaping closure** emits a compiler warning/note (or requires heap/RC discipline) because `this` is a raw borrowed pointer; if the stack receiver is destroyed before the closure runs, dereferencing `this` is undefined behavior (same as C++ `[this]`).
+- Capturing `this` in an **escaping closure** (returned from a function/method, assigned to a field/index/global/outer variable, or stored in a composite literal, including forwarding via a local closure variable) emits compiler warning `W0202` because `this` is a raw borrowed pointer; if the stack receiver is destroyed before the closure runs, dereferencing `this` is undefined behavior (same as C++ `[this]`).
 
 ## 6. Visibility & Static Members
 

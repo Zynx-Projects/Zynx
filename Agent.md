@@ -15,7 +15,7 @@
 > | 版本号（SemVer 2.0.0）、五阶段发布与 `Zynx-Seed` 兼容 | [docs/release.md](docs/release.md) |
 > | 性能测量记录 | [docs/performance.md](docs/performance.md) |
 >
-> 最后更新：2026-12-22；当前版本：**Zynx v0.2.2**。
+> 最后更新：2026-12-22；当前版本：**Zynx v0.2.3**。
 
 ## 1. 项目概览
 
@@ -87,7 +87,7 @@ bash scripts/bootstrap_selfhosted.sh
 ```
 
 - `zxtest` 当前覆盖词法/语法扫描、正例、负例、差分用例、跨目标确定性、文档代码块编译；加 `--fixed-point` 额外跑三阶段字节不动点。
-- `zxtest` 会编译 `README.md` 与 `README.en.md` 中所有 ```` ```zynx ```` 代码块（若存在教程目录也会自动扫描）。**新增或修改这些代码块后必须重新运行 `zxtest`。**
+- `zxtest` 会编译 `README.md` 与 `README.en.md` 中所有 ```` ```zynx ```` 代码块。**新增或修改这些代码块后必须重新运行 `zxtest`。**
 - 归档 Rust 种子的 DDC 对照（可选，需要另行检出归档仓库）：
 
 ```bash

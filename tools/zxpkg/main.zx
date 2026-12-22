@@ -59,7 +59,7 @@ fn pkg_concat(str a, str b) => str {
 }
 
 fn print_usage() => void {
-    print("zxpkg 0.2.2 - Zynx Package Manager & Incremental Build Cache\n\n");
+    print("zxpkg 0.2.3 - Zynx Package Manager & Incremental Build Cache\n\n");
     print("Usage:\n");
     print("  zxpkg init <name> [--dir <dir>]                              Scaffold zynx.pkg.json + src/main.zx\n");
     print("  zxpkg build [--dir <dir>] [--zynxc <bin>] [--std-dir <dir>]  Incremental cached build + lock update\n");
@@ -342,7 +342,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxpkg 0.2.2\n");
+        print("zxpkg 0.2.3\n");
         return 0;
     }
 

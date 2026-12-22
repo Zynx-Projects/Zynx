@@ -502,6 +502,7 @@ fn xrt_emit(int target, int init_globals_label, int main_label, bool main_return
     } else {
         int big_mmap = xin_new_label();
         int slab_take = xin_new_label();
+        int alloc_oom = xin_new_label();
         xin_cmp_ri32(XR8, 65536);
         xin_jcc(XCC_G, big_mmap);
 
@@ -530,6 +531,9 @@ fn xrt_emit(int target, int init_globals_label, int main_label, bool main_return
         xin_mov_ri64(XR9, 0);
         xin_mov_ri64(XRAX, 9);
         xin_syscall();
+        // Linux mmap returns -errno in [-4095, -1] (unsigned >= -4095).
+        xin_cmp_ri32(XRAX, -4095);
+        xin_jcc(XCC_AE, alloc_oom);
         xin_mov_rm64(XRCX, XRBP, -8);
         xin_mov_rr(XRSP, XRBP);
         xin_mov_rr(XRDX, XRAX);
@@ -550,6 +554,8 @@ fn xrt_emit(int target, int init_globals_label, int main_label, bool main_return
         xin_bind_label(big_mmap);
         xin_mov_rr(XRSI, XR8);
         xin_add_ri32(XRSI, 4103);
+        xin_cmp_rr(XRSI, XR8);
+        xin_jcc(XCC_B, alloc_oom);
         xin_and_ri32(XRSI, -4096);
         xin_mov_ri64(XRDI, 0);
         xin_mov_ri64(XRDX, 3);
@@ -558,8 +564,16 @@ fn xrt_emit(int target, int init_globals_label, int main_label, bool main_return
         xin_mov_ri64(XR9, 0);
         xin_mov_ri64(XRAX, 9);
         xin_syscall();
+        xin_cmp_ri32(XRAX, -4095);
+        xin_jcc(XCC_AE, alloc_oom);
         xin_mov_mr64(XRAX, 0, XRSI);
         xin_add_ri32(XRAX, 8);
+        xin_pop(XRBP);
+        xin_ret();
+
+        xin_bind_label(alloc_oom);
+        xin_mov_rr(XRSP, XRBP);
+        xin_mov_ri64(XRAX, 0);
         xin_pop(XRBP);
         xin_ret();
     }
@@ -611,6 +625,8 @@ fn xrt_emit(int target, int init_globals_label, int main_label, bool main_return
     xin_mov_mr64(XRBP, -8, XRAX);
     xin_mov_mr64(XRSP, 0, XRAX);
     xin_call_label(xrt_alloc);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_E, dup_null);
     xin_mov_mr64(XRBP, -16, XRAX);
     xin_mov_rr(XRDI, XRAX);
     xin_mov_rm64(XRSI, XRBP, 16);
@@ -997,6 +1013,8 @@ fn xrt_emit_extended(int target) => void {
         xin_mov_mr64(XRBP, -16, XR8);
         xin_mov_mr64(XRSP, 0, XR9);
         xin_call_label(xrt_alloc);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, rb_done);
         xin_mov_mr64(XRBP, -24, XRAX);
         xin_mov_mr64(XRSP, 0, XRAX);
         xin_mov_rm64(XRCX, XRBP, -16);
