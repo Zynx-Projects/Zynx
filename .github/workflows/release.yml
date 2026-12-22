@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version label (e.g. v0.2.1)"
+        description: "Release version label (e.g. v0.2.2)"
         required: true
-        default: "v0.2.1"
+        default: "v0.2.2"
 
 permissions:
   contents: write
@@ -35,69 +35,80 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Determine version label
+      - name: Determine version label & verify version consistency
         id: ver
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+            TAG="${{ github.event.inputs.version }}"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          bash .agents/skills/zynx-versioning/scripts/check_version.sh
+          LOCK_VER="$(awk -F= '/^stage0_version/{gsub(/[ \t]+/,"",$2);print $2}' bootstrap/bootstrap.lock)"
+          echo "stage0_base_url=https://github.com/${{ github.repository }}/releases/download/stage0-v${LOCK_VER}" >> "$GITHUB_OUTPUT"
+          MANIFEST_VER="$(sed -nE 's/.*version "([^"]+)";.*/\1/p' compiler_zx/zynx.zm | head -n1)"
+          if [ "$TAG" != "v${MANIFEST_VER}" ]; then
+            echo "error: release tag '$TAG' does not match compiler_zx/zynx.zm version 'v${MANIFEST_VER}'" >&2
+            exit 1
           fi
 
-      - name: Bootstrap compiler (stage0 preferred, seed fallback)
+      - name: Bootstrap compiler & tools (Windows x64, Rust-free)
         if: matrix.is_windows
         shell: pwsh
+        env:
+          ZYNX_STAGE0_BASE_URL: ${{ steps.ver.outputs.stage0_base_url }}
         run: |
-          if ((Test-Path "bootstrap/stage0/zynxc-windows-x64.exe") -or $env:ZYNX_STAGE0_BASE_URL) {
-            pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap_selfhosted.ps1
-          } else {
-            cargo build --release -p zynxc-seed
-            pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap_native.ps1 -WithRustSeed -SkipCargoBuild -PublishStage0
-          }
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\.cargo' }) -join ';'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap_selfhosted.ps1
 
-      - name: Bootstrap compiler POSIX (stage0 preferred, seed fallback)
+      - name: Bootstrap compiler & tools (POSIX, Rust-free)
         if: ${{ !matrix.is_windows }}
         shell: bash
+        env:
+          ZYNX_STAGE0_BASE_URL: ${{ steps.ver.outputs.stage0_base_url }}
         run: |
-          if [ -x "bootstrap/stage0/zynxc-${{ matrix.label }}" ] || [ -n "${ZYNX_STAGE0_BASE_URL:-}" ]; then
-            bash scripts/bootstrap_selfhosted.sh
-          else
-            cargo build --release -p zynxc-seed
-            SKIP_CARGO_BUILD=1 bash scripts/bootstrap_native.sh --with-rust-seed --publish-stage0
-          fi
+          PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.cargo' | paste -sd ':' -)"
+          export PATH
+          if [ -d bootstrap/stage0 ]; then chmod +x bootstrap/stage0/*; fi
+          bash scripts/bootstrap_selfhosted.sh
 
       - name: Create Windows standalone archive
         if: matrix.is_windows
         shell: pwsh
         run: |
-          $name = "zynxc-${{ steps.ver.outputs.tag }}-${{ matrix.label }}"
+          $name = "zynx-${{ steps.ver.outputs.tag }}-${{ matrix.label }}"
           $pkg = "release/$name"
           New-Item -ItemType Directory -Force -Path "$pkg/std" | Out-Null
-          Copy-Item "target/bootstrap-native/zynxc.exe" "$pkg/zynxc.exe"
+          foreach ($tool in @("zynxc", "zxtest", "zxfmt", "zxdoc", "zxdb", "zxprof", "zxpkg")) {
+            Copy-Item "target/bootstrap-native/$tool.exe" "$pkg/$tool.exe"
+          }
           Copy-Item "target/bootstrap-native/zynxc.exe" "release/stage0-zynxc-${{ matrix.label }}.exe"
           Copy-Item "bootstrap/bootstrap.lock" "$pkg/bootstrap.lock"
           Copy-Item "std/*.zx" "$pkg/std/"
           Copy-Item "std/std.zm" "$pkg/std/"
           Copy-Item "README.md" "$pkg/README.md"
+          Copy-Item "README.en.md" "$pkg/README.en.md"
           Compress-Archive -Path "$pkg/*" -DestinationPath "release/$name.zip" -Force
 
       - name: Create POSIX standalone archive
         if: ${{ !matrix.is_windows }}
         shell: bash
         run: |
-          name="zynxc-${{ steps.ver.outputs.tag }}-${{ matrix.label }}"
+          name="zynx-${{ steps.ver.outputs.tag }}-${{ matrix.label }}"
           pkg="release/$name"
           mkdir -p "$pkg/std"
-          cp "target/bootstrap-native/zynxc" "$pkg/zynxc"
-          chmod +x "$pkg/zynxc"
+          for tool in zynxc zxtest zxfmt zxdoc zxdb zxprof zxpkg; do
+            cp "target/bootstrap-native/$tool" "$pkg/$tool"
+            chmod +x "$pkg/$tool"
+          done
           cp "target/bootstrap-native/zynxc" "release/stage0-zynxc-${{ matrix.label }}"
           chmod +x "release/stage0-zynxc-${{ matrix.label }}"
           cp "bootstrap/bootstrap.lock" "$pkg/bootstrap.lock"
           cp std/*.zx std/std.zm "$pkg/std/"
           cp "README.md" "$pkg/README.md"
+          cp "README.en.md" "$pkg/README.en.md"
           tar -C release -czf "release/$name.tar.gz" "$name"
 
       - name: Upload release archive

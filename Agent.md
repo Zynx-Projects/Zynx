@@ -155,7 +155,7 @@ entry (.zx/.zm)
 - 源码语言：主仓库只提交纯 Zynx 代码；不要重新引入 Rust/C 编译器、外部工具链或第三方依赖。
 - 命名与风格：新增代码遵循 [docs/style.md](docs/style.md)（变量/参数/字段/函数 `camelCase`，常量 `UPPER_SNAKE`，类型 `PascalCase`）。风格仅为约定与可选 lint，不得让编译器因命名或排版风格拒绝合法代码；保留裸指针、`goto`、隐式声明（非 `--strict`）、`--unchecked` 等 C 式写法自由。
 - 注释与语言：`std/` 与 `compiler_zx/` 内 `//!` / `///` 文档注释与小节标题统一用英文（详见 [docs/comments.md](docs/comments.md)）；用户文档以中文为主并同步 `README.en.md`。
-- **Stage0 纪律**：`compiler_zx/` 的源码必须始终能被 `bootstrap/bootstrap.lock` 锁定的 `stage0` 编译。当前 `stage0` 已于 `52dc0d0` 轮换至 **`0.2.1`**（含 `CLONE_SYSVSEM` Linux 线程修复，三平台哈希均已逐字节复现一致）。后续新增语法仍须先在编译器中实现，待下一次 `stage0` 轮换并更新锁文件后再在 `compiler_zx/` 自身源码中使用。
+- **Stage0 纪律**：`compiler_zx/` 的源码必须始终能被 `bootstrap/bootstrap.lock` 锁定的 `stage0` 编译。当前 `stage0` 已轮换至 **`0.2.2`**（三平台哈希与 `std_hash` 均已在三端原生 CI 逐字节复现一致，见 `bootstrap/README.md`）。后续新增语法仍须先在编译器中实现，待下一次 `stage0` 轮换并更新锁文件后再在 `compiler_zx/` 自身源码中使用。
 - **版本号与发布纪律**：遵循 [docs/release.md](docs/release.md) 与 SemVer 2.0.0；`0.y.z` 阶段破坏性变更与兼容新功能升 `MINOR`，缺陷修复/性能优化升 `PATCH`。开发完成后如满足升版条件须主动提醒建议版本；自定义版本号须经 `.agents/skills/zynx-versioning/scripts/check_version.{ps1,sh}` 校验。
 - **项目级 Skills**（`.agents/skills/`）：
   - `zynx-versioning`：SemVer 校验、主动升版提醒、自定义版本号审查与一致性检查脚本。

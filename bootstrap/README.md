@@ -24,17 +24,16 @@ bootstrap/stage0/zynxc-<target>
 3. **No source-ancestor search**: `compiler_zx/module.zx` does not walk parent directories of the input `.zx` source file, which would allow a `std/` in an untrusted directory to hijack compilation. The exact five-level lookup order (including up to four parent directories of the executable) is defined only in [docs/module-loader.md](../docs/module-loader.md).
 4. **Diverse Double-Compilation (DDC)**: if the archived Rust seed repository is checked out next to this repo, `ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh` recompiles `compiler_zx/` through both the pinned `stage0` chain and the archived seed chain and compares the resulting stage2 hashes. DDC is optional and is not part of the default bootstrap script. It only applies while `compiler_zx/` stays within the seed's language subset.
 
-## Current Stage0 Provenance (0.2.1)
+## Current Stage0 Provenance (0.2.2)
 
 Values below are copied from `bootstrap.lock`; if they differ, the lock file and the release commit are authoritative.
 
-- **Source commit**: `8a5de64` (plus `CLONE_SYSVSEM` fix in `compiler_zx/native/runtime_x64.zx`)
-- **Built from**: previous `stage0` (`0.1.0`, `macos-arm64`), zero external C compiler (`PATH=""`)
-- **Verified artifacts** (pinned in `bootstrap.lock`):
-  - `macos-arm64`: SHA-256 `b12298c047fc98ea32bc7dc76d85f793b99b77af84182d6c20e1310c036a8630` (`stage2 == stage3` verified natively on macOS ARM64)
-  - `linux-x64`: SHA-256 `1c0324c757003fd5f36bcb82a70e1f4beeecddfc001f6152c1ede9b02d3a8bce` (`stage0 == stage1 == stage2 == stage3` verified under `qemu-x86_64 10.0.13`, plus native Debian 13 VM `60/60 --fixed-point` and cross-reproduced bit-for-bit from Windows x64)
-  - `windows-x64`: SHA-256 `9489a63e7241141b0cee8350441f575316068f5c9f42c26799c440469ea9843c` (`stage2 == stage3` verified natively on Windows x64 and cross-compiled on macOS ARM64)
-  - `std_hash`: `66789489a5cb7560e4084b510d62bd854c0fd953cf9290b4e4b84d1886ef9501`
+- **Source commit**: `ad3f9bf`
+- **Verified artifacts** (pinned in `bootstrap.lock`, verified `stage2 == stage3` natively on all 3 OS runners in CI run `50980489813`):
+  - `macos-arm64`: SHA-256 `c9bafc24863a33271e0dbb870649ab1cdc951771a757d020fbcf2983c00ab769`
+  - `linux-x64`: SHA-256 `610e4606a56cb2226508bab141d6eeb60fc15cecc87762b915db76ba3298429b`
+  - `windows-x64`: SHA-256 `a0dce65d75d4e57f0d250aa047093d24c92ac808f20f4c3e26f490ff6e42e525`
+  - `std_hash`: `591d5a8bb0a8c6e63cdc4a966e1f91e96f913659b7a8a90249952a017dbb8f86`
 
 Earlier stage0 snapshots and their checksums live in git history; only the current lock values are maintained here.
 
