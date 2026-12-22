@@ -4,12 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version label (e.g. v0.2.2)"
-        required: true
-        default: "v0.2.2"
 
 permissions:
   contents: write
@@ -34,15 +28,18 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Determine version label & verify version consistency
+      - name: Verify tag is on main & matches manifest version
         id: ver
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.version }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
+          TAG="${GITHUB_REF_NAME}"
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "error: release tag '$TAG' ($GITHUB_SHA) is not on main; releases may only be tagged from main" >&2
+            exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           bash .agents/skills/zynx-versioning/scripts/check_version.sh
@@ -62,6 +59,10 @@ jobs:
         run: |
           $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\.cargo' }) -join ';'
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap_selfhosted.ps1
+          & "target/bootstrap-native/zynxc.exe" build --std-dir std --target windows-x64 tools/zxprof/zxprof.zm -o target/bootstrap-native/zxprof.exe
+          if ($LASTEXITCODE -ne 0) { throw "failed to build zxprof.exe" }
+          & "target/bootstrap-native/zynxc.exe" build --std-dir std --target windows-x64 tools/zxpkg/zxpkg.zm -o target/bootstrap-native/zxpkg.exe
+          if ($LASTEXITCODE -ne 0) { throw "failed to build zxpkg.exe" }
 
       - name: Bootstrap compiler & tools (POSIX, Rust-free)
         if: ${{ !matrix.is_windows }}
