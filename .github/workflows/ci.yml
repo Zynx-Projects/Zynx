@@ -31,6 +31,8 @@ jobs:
     name: Rust-Free Self-Hosted Bootstrap (${{ matrix.label }})
     needs: lint
     runs-on: ${{ matrix.os }}
+    env:
+      ZYNX_STAGE0_BASE_URL: https://github.com/Zynx-Projects/Zynx/releases/download/stage0-v0.2.2
     strategy:
       fail-fast: false
       matrix:
@@ -65,7 +67,7 @@ jobs:
         run: |
           PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.cargo' | paste -sd ':' -)"
           export PATH
-          chmod +x bootstrap/stage0/*
+          if [ -d bootstrap/stage0 ]; then chmod +x bootstrap/stage0/*; fi
           bash scripts/bootstrap_selfhosted.sh
           target/bootstrap-native/zxtest --help
           target/bootstrap-native/zynxc build tests/hello.zx -o "$RUNNER_TEMP/hello_norust"
