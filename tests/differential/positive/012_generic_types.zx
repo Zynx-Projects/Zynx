@@ -1,0 +1,50 @@
+import "std/io";
+import "std/option";
+import "std/vec";
+
+struct Pair<A, B> {
+    A first;
+    B second;
+}
+
+fn make_pair<A, B>(A a, B b) => Pair<A, B> {
+    return Pair<A, B> { first: a, second: b };
+}
+
+fn main() => int {
+    // 1. Generic struct (explicit + inferred via generic fn)
+    Pair<int, str> p1 = Pair<int, str> { first: 7, second: "zynx" };
+    Pair<int, str> p2 = Pair { first: 9, second: "ok" };
+    Pair<str, int> p3 = make_pair("age", 42);
+    printf("pair={}:{} {}:{} {}={}\n", p1.first, p1.second, p2.first, p2.second, p3.first, p3.second);
+
+    // 2. Generic enum Option<T> + nested Option<Option<int>> (tests `>>` splitting)
+    Option<int> o1 = Option<int>::Some(100);
+    Option<int> o2 = Option::None;
+    Option<Option<int>> nested = Option<Option<int>>::Some(Option<int>::Some(77));
+    int v1 = option_unwrap_or(o1, -1);
+    int v2 = option_unwrap_or(o2, -1);
+    int v3 = match nested {
+        Some(inner) => option_unwrap_or(inner, 0),
+        None => -2,
+    };
+    printf("opt={},{},{} some={} none={}\n", v1, v2, v3, option_is_some(o1), option_is_none(o2));
+
+    // 3. Generic RAII class Vec<T> with multiple instantiations
+    Vec<int> vi = Vec<int>();
+    vi.push(10);
+    vi.push(20);
+    vi.push(30);
+    int popped = option_unwrap_or(vi.pop(), -1);
+    int first_i = option_unwrap_or(vi.get(0), -1);
+    int oob_i = option_unwrap_or(vi.get(99), -1);
+    printf("vec_int len={} first={} pop={} oob={}\n", vi.len(), first_i, popped, oob_i);
+
+    Vec<str> vs = Vec<str>();
+    vs.push("alpha");
+    vs.push("beta");
+    str s0 = option_unwrap_or(vs.get(0), "");
+    str s1 = option_unwrap_or(vs.get(1), "");
+    printf("vec_str len={} items={},{}\n", vs.len(), s0, s1);
+    return 0;
+}

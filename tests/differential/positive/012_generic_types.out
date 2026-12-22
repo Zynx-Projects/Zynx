@@ -1,0 +1,4 @@
+pair=7:zynx 9:ok age=42
+opt=100,-1,77 some=true none=true
+vec_int len=2 first=10 pop=30 oob=-1
+vec_str len=2 items=alpha,beta

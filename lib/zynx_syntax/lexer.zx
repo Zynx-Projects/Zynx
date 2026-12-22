@@ -1,0 +1,795 @@
+// Shared Zynx Lexer with lossless trivia support (`lib/zynx_syntax/lexer.zx`).
+// Shared by both `compiler_zx` (`zynxc`) and `tools/zxfmt` so there is a single
+// canonical lexical specification across the toolchain.
+
+import "std/mem";
+
+val int TK_EOF = 0;
+val int TK_IDENT = 1;
+val int TK_INT = 2;
+val int TK_FLOAT = 3;
+val int TK_STR = 4;
+
+// Keywords (28)
+val int TK_FN = 10;
+val int TK_STRUCT = 11;
+val int TK_ENUM = 12;
+val int TK_MATCH = 13;
+val int TK_DEFER = 14;
+val int TK_RETURN = 15;
+val int TK_IF = 16;
+val int TK_ELSE = 17;
+val int TK_WHILE = 18;
+val int TK_BREAK = 19;
+val int TK_CONTINUE = 20;
+val int TK_VAL = 21;
+val int TK_TRUE = 22;
+val int TK_FALSE = 23;
+val int TK_NULL = 24;
+val int TK_AS = 25;
+val int TK_SIZEOF = 26;
+val int TK_INT_TY = 27;
+val int TK_U8_TY = 28;
+val int TK_FLOAT_TY = 29;
+val int TK_BOOL_TY = 30;
+val int TK_STR_TY = 31;
+val int TK_VOID_TY = 32;
+val int TK_IMPORT = 33;
+val int TK_LOOP = 34;
+val int TK_FOR = 35;
+val int TK_GOTO = 36;
+val int TK_ANY_TY = 37;
+
+// Symbols
+val int TK_LPAREN = 40;
+val int TK_RPAREN = 41;
+val int TK_LBRACE = 42;
+val int TK_RBRACE = 43;
+val int TK_LBRACKET = 44;
+val int TK_RBRACKET = 45;
+val int TK_COMMA = 46;
+val int TK_SEMI = 47;
+val int TK_DOT = 48;
+val int TK_COLON = 49;
+val int TK_COLONCOLON = 50;
+val int TK_FATARROW = 51;
+val int TK_AT = 52;
+val int TK_PLUS = 53;
+val int TK_MINUS = 54;
+val int TK_STAR = 55;
+val int TK_SLASH = 56;
+val int TK_PERCENT = 57;
+val int TK_EQ = 58;
+val int TK_EQEQ = 59;
+val int TK_NOTEQ = 60;
+val int TK_LT = 61;
+val int TK_LTEQ = 62;
+val int TK_GT = 63;
+val int TK_GTEQ = 64;
+val int TK_AMP = 65;
+val int TK_AMPAMP = 66;
+val int TK_PIPEPIPE = 67;
+val int TK_BANG = 68;
+val int TK_PLUSEQ = 69;
+val int TK_MINUSEQ = 70;
+val int TK_STAREQ = 71;
+val int TK_SLASHEQ = 72;
+val int TK_PLUSPLUS = 73;
+val int TK_MINUSMINUS = 74;
+val int TK_ELLIPSIS = 75;
+val int UN_POST_INC = 75;
+val int UN_POST_DEC = 76;
+val int TK_TILDE = 80;
+val int TK_PIPE = 81;
+val int TK_CARET = 82;
+val int TK_LTLT = 83;
+val int TK_GTGT = 84;
+val int TK_PERCENTEQ = 85;
+val int TK_AMPEQ = 86;
+val int TK_PIPEEQ = 87;
+val int TK_CARETEQ = 88;
+val int TK_LTLTEQ = 89;
+val int TK_GTGTEQ = 90;
+
+// OOP / visibility / link keywords (14)
+val int TK_CLASS = 95;
+val int TK_INTERFACE = 96;
+val int TK_PUB = 97;
+val int TK_PRIVATE = 98;
+val int TK_PROTECTED = 99;
+val int TK_VIRTUAL = 100;
+val int TK_OVERRIDE = 101;
+val int TK_STATIC = 102;
+val int TK_THIS = 103;
+val int TK_SUPER = 104;
+val int TK_NEW = 105;
+val int TK_DELETE = 106;
+val int TK_IS = 107;
+val int TK_LINK = 108;
+val int TK_TRY = 109;
+
+// Trivia kinds (for lossless CST / zxfmt)
+val int TRIVIA_SPACE = 1;
+val int TRIVIA_NEWLINE = 2;
+val int TRIVIA_LINE_COMMENT = 3;
+val int TRIVIA_BLOCK_COMMENT = 4;
+
+struct SynTrivia {
+    int kind;
+    str text;
+    int line;
+    int col;
+}
+
+struct SynToken {
+    int kind;
+    str raw;
+    str text;
+    int ival;
+    int line;
+    int col;
+    int byte_start;
+    int byte_end;
+    int lead_start;
+    int lead_len;
+    int trail_start;
+    int trail_len;
+}
+
+*SynToken g_syn_toks = null;
+int g_syn_tok_len = 0;
+int g_syn_tok_cap = 0;
+
+*SynTrivia g_syn_trivia = null;
+int g_syn_trivia_len = 0;
+int g_syn_trivia_cap = 0;
+
+int g_syn_has_err = 0;
+str g_syn_err_code = "";
+str g_syn_err_msg = "";
+int g_syn_err_line = 0;
+int g_syn_err_col = 0;
+
+fn syn_set_err(str code, str msg, int line, int col) => void {
+    g_syn_has_err = 1;
+    g_syn_err_code = code;
+    g_syn_err_msg = msg;
+    g_syn_err_line = line;
+    g_syn_err_col = col;
+}
+
+fn syn_slice(str src, int start, int end) => str {
+    if end <= start {
+        return "";
+    }
+    return str_from_parts(&src.ptr[start], end - start);
+}
+
+fn syn_is_alpha(u8 c) => bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn syn_is_digit(u8 c) => bool {
+    return c >= 48 && c <= 57;
+}
+
+fn syn_is_hex(u8 c) => bool {
+    return syn_is_digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+fn syn_hex_val(u8 c) => int {
+    if c >= 48 && c <= 57 { return (c - 48) as int; }
+    if c >= 65 && c <= 70 { return (c - 55) as int; }
+    return (c - 87) as int;
+}
+
+fn syn_keyword_kind(str s) => int {
+    if s == "import" { return TK_IMPORT; }
+    if s == "fn" { return TK_FN; }
+    if s == "struct" { return TK_STRUCT; }
+    if s == "enum" { return TK_ENUM; }
+    if s == "match" { return TK_MATCH; }
+    if s == "defer" { return TK_DEFER; }
+    if s == "return" { return TK_RETURN; }
+    if s == "if" { return TK_IF; }
+    if s == "else" { return TK_ELSE; }
+    if s == "loop" { return TK_LOOP; }
+    if s == "while" { return TK_WHILE; }
+    if s == "for" { return TK_FOR; }
+    if s == "goto" { return TK_GOTO; }
+    if s == "break" { return TK_BREAK; }
+    if s == "continue" { return TK_CONTINUE; }
+    if s == "val" { return TK_VAL; }
+    if s == "true" { return TK_TRUE; }
+    if s == "false" { return TK_FALSE; }
+    if s == "null" { return TK_NULL; }
+    if s == "as" { return TK_AS; }
+    if s == "sizeof" { return TK_SIZEOF; }
+    if s == "int" { return TK_INT_TY; }
+    if s == "u8" { return TK_U8_TY; }
+    if s == "float" { return TK_FLOAT_TY; }
+    if s == "bool" { return TK_BOOL_TY; }
+    if s == "str" { return TK_STR_TY; }
+    if s == "void" { return TK_VOID_TY; }
+    if s == "any" { return TK_ANY_TY; }
+    if s == "class" { return TK_CLASS; }
+    if s == "interface" { return TK_INTERFACE; }
+    if s == "pub" { return TK_PUB; }
+    if s == "private" { return TK_PRIVATE; }
+    if s == "protected" { return TK_PROTECTED; }
+    if s == "virtual" { return TK_VIRTUAL; }
+    if s == "override" { return TK_OVERRIDE; }
+    if s == "static" { return TK_STATIC; }
+    if s == "this" { return TK_THIS; }
+    if s == "super" { return TK_SUPER; }
+    if s == "new" { return TK_NEW; }
+    if s == "delete" { return TK_DELETE; }
+    if s == "is" { return TK_IS; }
+    if s == "link" { return TK_LINK; }
+    if s == "try" { return TK_TRY; }
+    return TK_IDENT;
+}
+
+fn syn_tok_kind_name(int k) => str {
+    if k == TK_EOF { return "eof"; }
+    if k == TK_IDENT { return "ident"; }
+    if k == TK_INT { return "int_lit"; }
+    if k == TK_FLOAT { return "float_lit"; }
+    if k == TK_STR { return "str_lit"; }
+    if k == TK_IMPORT { return "import"; }
+    if k == TK_FN { return "fn"; }
+    if k == TK_STRUCT { return "struct"; }
+    if k == TK_ENUM { return "enum"; }
+    if k == TK_MATCH { return "match"; }
+    if k == TK_DEFER { return "defer"; }
+    if k == TK_RETURN { return "return"; }
+    if k == TK_IF { return "if"; }
+    if k == TK_ELSE { return "else"; }
+    if k == TK_LOOP { return "loop"; }
+    if k == TK_WHILE { return "while"; }
+    if k == TK_FOR { return "for"; }
+    if k == TK_GOTO { return "goto"; }
+    if k == TK_BREAK { return "break"; }
+    if k == TK_CONTINUE { return "continue"; }
+    if k == TK_VAL { return "val"; }
+    if k == TK_TRUE { return "true"; }
+    if k == TK_FALSE { return "false"; }
+    if k == TK_NULL { return "null"; }
+    if k == TK_AS { return "as"; }
+    if k == TK_SIZEOF { return "sizeof"; }
+    if k == TK_INT_TY { return "int"; }
+    if k == TK_U8_TY { return "u8"; }
+    if k == TK_FLOAT_TY { return "float"; }
+    if k == TK_BOOL_TY { return "bool"; }
+    if k == TK_STR_TY { return "str"; }
+    if k == TK_VOID_TY { return "void"; }
+    if k == TK_ANY_TY { return "any"; }
+    if k == TK_CLASS { return "class"; }
+    if k == TK_INTERFACE { return "interface"; }
+    if k == TK_PUB { return "pub"; }
+    if k == TK_PRIVATE { return "private"; }
+    if k == TK_PROTECTED { return "protected"; }
+    if k == TK_VIRTUAL { return "virtual"; }
+    if k == TK_OVERRIDE { return "override"; }
+    if k == TK_STATIC { return "static"; }
+    if k == TK_THIS { return "this"; }
+    if k == TK_SUPER { return "super"; }
+    if k == TK_NEW { return "new"; }
+    if k == TK_DELETE { return "delete"; }
+    if k == TK_IS { return "is"; }
+    if k == TK_LINK { return "link"; }
+    if k == TK_TRY { return "try"; }
+    if k == TK_LPAREN { return "("; }
+    if k == TK_RPAREN { return ")"; }
+    if k == TK_LBRACE { return "{"; }
+    if k == TK_RBRACE { return "}"; }
+    if k == TK_LBRACKET { return "["; }
+    if k == TK_RBRACKET { return "]"; }
+    if k == TK_COMMA { return ","; }
+    if k == TK_SEMI { return ";"; }
+    if k == TK_DOT { return "."; }
+    if k == TK_ELLIPSIS { return "..."; }
+    if k == TK_COLON { return ":"; }
+    if k == TK_COLONCOLON { return "::"; }
+    if k == TK_FATARROW { return "=>"; }
+    if k == TK_AT { return "@"; }
+    if k == TK_PLUS { return "+"; }
+    if k == TK_MINUS { return "-"; }
+    if k == TK_STAR { return "*"; }
+    if k == TK_SLASH { return "/"; }
+    if k == TK_PERCENT { return "%"; }
+    if k == TK_EQ { return "="; }
+    if k == TK_EQEQ { return "=="; }
+    if k == TK_NOTEQ { return "!="; }
+    if k == TK_LT { return "<"; }
+    if k == TK_LTEQ { return "<="; }
+    if k == TK_GT { return ">"; }
+    if k == TK_GTEQ { return ">="; }
+    if k == TK_AMP { return "&"; }
+    if k == TK_AMPAMP { return "&&"; }
+    if k == TK_PIPEPIPE { return "||"; }
+    if k == TK_BANG { return "!"; }
+    if k == TK_PLUSEQ { return "+="; }
+    if k == TK_MINUSEQ { return "-="; }
+    if k == TK_STAREQ { return "*="; }
+    if k == TK_SLASHEQ { return "/="; }
+    if k == TK_PLUSPLUS { return "++"; }
+    if k == TK_MINUSMINUS { return "--"; }
+    if k == TK_TILDE { return "~"; }
+    if k == TK_PIPE { return "|"; }
+    if k == TK_CARET { return "^"; }
+    if k == TK_LTLT { return "<<"; }
+    if k == TK_GTGT { return ">>"; }
+    if k == TK_PERCENTEQ { return "%="; }
+    if k == TK_AMPEQ { return "&="; }
+    if k == TK_PIPEEQ { return "|="; }
+    if k == TK_CARETEQ { return "^="; }
+    if k == TK_LTLTEQ { return "<<="; }
+    if k == TK_GTGTEQ { return ">>="; }
+    return "?";
+}
+
+fn syn_trivia_push(int kind, str text, int line, int col) => void {
+    if g_syn_trivia_len >= g_syn_trivia_cap {
+        int ncap = if g_syn_trivia_cap == 0 { 256 } else { g_syn_trivia_cap * 2 };
+        g_syn_trivia = realloc_bytes(g_syn_trivia as *u8, ncap * sizeof(SynTrivia)) as *SynTrivia;
+        g_syn_trivia_cap = ncap;
+    }
+    g_syn_trivia[g_syn_trivia_len] = SynTrivia {
+        kind: kind,
+        text: text,
+        line: line,
+        col: col,
+    };
+    g_syn_trivia_len += 1;
+}
+
+fn syn_tok_push(int kind, str raw, str text, int ival, int line, int col, int bstart, int bend, int lstart, int llen) => void {
+    if g_syn_tok_len >= g_syn_tok_cap {
+        int ncap = if g_syn_tok_cap == 0 { 256 } else { g_syn_tok_cap * 2 };
+        g_syn_toks = realloc_bytes(g_syn_toks as *u8, ncap * sizeof(SynToken)) as *SynToken;
+        g_syn_tok_cap = ncap;
+    }
+    g_syn_toks[g_syn_tok_len] = SynToken {
+        kind: kind,
+        raw: raw,
+        text: text,
+        ival: ival,
+        line: line,
+        col: col,
+        byte_start: bstart,
+        byte_end: bend,
+        lead_start: lstart,
+        lead_len: llen,
+        trail_start: 0,
+        trail_len: 0,
+    };
+    g_syn_tok_len += 1;
+}
+
+// Re-assigns same-line trivia immediately following a token (up to and including
+// its terminating newline) from the next token's leading trivia to the previous
+// token's trailing trivia. Preserves exact contiguous order.
+fn syn_split_trailing_trivia() => void {
+    int i = 1;
+    while i < g_syn_tok_len {
+        int ls = g_syn_toks[i].lead_start;
+        int ll = g_syn_toks[i].lead_len;
+        if ll > 0 {
+            int split = 0;
+            bool saw_nl = false;
+            while split < ll {
+                int tk = g_syn_trivia[ls + split].kind;
+                split += 1;
+                if tk == TRIVIA_NEWLINE {
+                    saw_nl = true;
+                    break;
+                }
+            }
+            // If no newline intervened (same-line trivia), attach space/inline
+            // comments before any following token ONLY if it was a newline or
+            // attach up to newline to previous token.
+            if saw_nl {
+                g_syn_toks[i - 1].trail_start = ls;
+                g_syn_toks[i - 1].trail_len = split;
+                g_syn_toks[i].lead_start = ls + split;
+                g_syn_toks[i].lead_len = ll - split;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn syn_lex(str src, bool keep_trivia) => bool {
+    g_syn_tok_len = 0;
+    g_syn_trivia_len = 0;
+    g_syn_has_err = 0;
+    g_syn_err_code = "";
+    g_syn_err_msg = "";
+    g_syn_err_line = 0;
+    g_syn_err_col = 0;
+
+    int pos = 0;
+    int n = src.len;
+    if n >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
+        pos = 3;
+    }
+    int line = 1;
+    int col = 1;
+    int lead_start = 0;
+
+    while pos < n {
+        u8 c = src[pos];
+
+        // Horizontal whitespace (' ' or '\t')
+        if c == 32 || c == 9 {
+            int start = pos;
+            int scol = col;
+            while pos < n && (src[pos] == 32 || src[pos] == 9) {
+                pos += 1;
+                col += 1;
+            }
+            if keep_trivia {
+                syn_trivia_push(TRIVIA_SPACE, syn_slice(src, start, pos), line, scol);
+            }
+            continue;
+        }
+
+        // Newline ('\r\n', '\n', or bare '\r')
+        if c == 13 || c == 10 {
+            int start = pos;
+            int sline = line;
+            int scol = col;
+            if c == 13 {
+                pos += 1;
+                if pos < n && src[pos] == 10 {
+                    pos += 1;
+                    line += 1;
+                    col = 1;
+                    if keep_trivia {
+                        syn_trivia_push(TRIVIA_NEWLINE, syn_slice(src, start, pos), sline, scol);
+                    }
+                } else {
+                    col += 1;
+                    if keep_trivia {
+                        syn_trivia_push(TRIVIA_SPACE, syn_slice(src, start, pos), sline, scol);
+                    }
+                }
+            } else {
+                pos += 1;
+                line += 1;
+                col = 1;
+                if keep_trivia {
+                    syn_trivia_push(TRIVIA_NEWLINE, syn_slice(src, start, pos), sline, scol);
+                }
+            }
+            continue;
+        }
+
+        // Line comment //
+        if c == 47 && pos + 1 < n && src[pos + 1] == 47 {
+            int start = pos;
+            int sline = line;
+            int scol = col;
+            pos += 2;
+            col += 2;
+            while pos < n && src[pos] != 10 && src[pos] != 13 {
+                pos += 1;
+                col += 1;
+            }
+            if keep_trivia {
+                syn_trivia_push(TRIVIA_LINE_COMMENT, syn_slice(src, start, pos), sline, scol);
+            }
+            continue;
+        }
+
+        // Nested block comment /* ... */
+        if c == 47 && pos + 1 < n && src[pos + 1] == 42 {
+            int start = pos;
+            int sline = line;
+            int scol = col;
+            pos += 2;
+            col += 2;
+            int depth = 1;
+            while pos < n && depth > 0 {
+                if src[pos] == 47 && pos + 1 < n && src[pos + 1] == 42 {
+                    depth += 1;
+                    pos += 2;
+                    col += 2;
+                } else if src[pos] == 42 && pos + 1 < n && src[pos + 1] == 47 {
+                    depth -= 1;
+                    pos += 2;
+                    col += 2;
+                } else if src[pos] == 10 {
+                    pos += 1;
+                    line += 1;
+                    col = 1;
+                } else {
+                    pos += 1;
+                    col += 1;
+                }
+            }
+            if depth > 0 {
+                syn_set_err("E0002", "unterminated block comment", sline, scol);
+                return false;
+            }
+            if keep_trivia {
+                syn_trivia_push(TRIVIA_BLOCK_COMMENT, syn_slice(src, start, pos), sline, scol);
+            }
+            continue;
+        }
+
+        int sline = line;
+        int scol = col;
+        int bstart = pos;
+        int llen = if keep_trivia { g_syn_trivia_len - lead_start } else { 0 };
+
+        // Identifier or keyword
+        if syn_is_alpha(c) {
+            while pos < n && (syn_is_alpha(src[pos]) || syn_is_digit(src[pos])) {
+                pos += 1;
+                col += 1;
+            }
+            str word = syn_slice(src, bstart, pos);
+            int k = syn_keyword_kind(word);
+            syn_tok_push(k, word, word, 0, sline, scol, bstart, pos, lead_start, llen);
+            lead_start = g_syn_trivia_len;
+            continue;
+        }
+
+        // Number literal
+        if syn_is_digit(c) {
+            if c == 48 && pos + 1 < n && (src[pos + 1] == 120 || src[pos + 1] == 88) {
+                pos += 2;
+                col += 2;
+                int val_acc = 0;
+                int digits = 0;
+                while pos < n && (syn_is_hex(src[pos]) || src[pos] == 95) {
+                    if src[pos] != 95 {
+                        val_acc = val_acc * 16 + syn_hex_val(src[pos]);
+                        digits += 1;
+                    }
+                    pos += 1;
+                    col += 1;
+                }
+                if digits == 0 {
+                    syn_set_err("E0005", "invalid hex integer literal", sline, scol);
+                    return false;
+                }
+                str raw = syn_slice(src, bstart, pos);
+                syn_tok_push(TK_INT, raw, raw, val_acc, sline, scol, bstart, pos, lead_start, llen);
+                lead_start = g_syn_trivia_len;
+                continue;
+            }
+
+            int val_acc = 0;
+            while pos < n && (syn_is_digit(src[pos]) || src[pos] == 95) {
+                if src[pos] != 95 {
+                    val_acc = val_acc * 10 + (src[pos] - 48) as int;
+                }
+                pos += 1;
+                col += 1;
+            }
+
+            bool is_float = false;
+            if pos + 1 < n && src[pos] == 46 && syn_is_digit(src[pos + 1]) {
+                is_float = true;
+                pos += 1;
+                col += 1;
+                while pos < n && (syn_is_digit(src[pos]) || src[pos] == 95) {
+                    pos += 1;
+                    col += 1;
+                }
+            }
+            if pos < n && (src[pos] == 101 || src[pos] == 69) {
+                is_float = true;
+                pos += 1;
+                col += 1;
+                if pos < n && (src[pos] == 43 || src[pos] == 45) {
+                    pos += 1;
+                    col += 1;
+                }
+                while pos < n && (syn_is_digit(src[pos]) || src[pos] == 95) {
+                    pos += 1;
+                    col += 1;
+                }
+            }
+
+            str raw = syn_slice(src, bstart, pos);
+            if is_float {
+                syn_tok_push(TK_FLOAT, raw, raw, 0, sline, scol, bstart, pos, lead_start, llen);
+            } else {
+                syn_tok_push(TK_INT, raw, raw, val_acc, sline, scol, bstart, pos, lead_start, llen);
+            }
+            lead_start = g_syn_trivia_len;
+            continue;
+        }
+
+        // String literal
+        if c == 34 {
+            pos += 1;
+            col += 1;
+            int cap = 32;
+            *u8 dbuf = alloc(cap);
+            int dlen = 0;
+            bool closed = false;
+            while pos < n {
+                u8 sc = src[pos];
+                if sc == 34 {
+                    pos += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if sc == 10 || sc == 13 {
+                    free(dbuf);
+                    syn_set_err("E0003", "unterminated string literal", sline, scol);
+                    return false;
+                }
+                if dlen + 4 >= cap {
+                    cap = cap * 2;
+                    dbuf = realloc_bytes(dbuf, cap);
+                }
+                if sc == 92 {
+                    pos += 1;
+                    col += 1;
+                    if pos >= n {
+                        free(dbuf);
+                        syn_set_err("E0003", "unterminated escape in string", sline, scol);
+                        return false;
+                    }
+                    u8 esc = src[pos];
+                    pos += 1;
+                    col += 1;
+                    if esc == 110 { dbuf[dlen] = 10; dlen += 1; }
+                    else if esc == 114 { dbuf[dlen] = 13; dlen += 1; }
+                    else if esc == 116 { dbuf[dlen] = 9; dlen += 1; }
+                    else if esc == 48 { dbuf[dlen] = 0; dlen += 1; }
+                    else if esc == 92 { dbuf[dlen] = 92; dlen += 1; }
+                    else if esc == 34 { dbuf[dlen] = 34; dlen += 1; }
+                    else if esc == 39 { dbuf[dlen] = 39; dlen += 1; }
+                    else if esc == 120 {
+                        if pos + 1 >= n || !syn_is_hex(src[pos]) || !syn_is_hex(src[pos + 1]) {
+                            free(dbuf);
+                            syn_set_err("E0004", "invalid \\x escape", sline, scol);
+                            return false;
+                        }
+                        int code = syn_hex_val(src[pos]) * 16 + syn_hex_val(src[pos + 1]);
+                        pos += 2;
+                        col += 2;
+                        if code < 128 {
+                            dbuf[dlen] = code as u8;
+                            dlen += 1;
+                        } else {
+                            dbuf[dlen] = (192 + (code / 64)) as u8;
+                            dbuf[dlen + 1] = (128 + (code % 64)) as u8;
+                            dlen += 2;
+                        }
+                    } else {
+                        free(dbuf);
+                        syn_set_err("E0004", "invalid string escape", sline, scol);
+                        return false;
+                    }
+                } else {
+                    dbuf[dlen] = sc;
+                    dlen += 1;
+                    pos += 1;
+                    col += 1;
+                }
+            }
+            if !closed {
+                free(dbuf);
+                syn_set_err("E0003", "unterminated string literal", sline, scol);
+                return false;
+            }
+            dbuf[dlen] = 0;
+            str decoded = str_from_parts(dbuf, dlen);
+            str raw = syn_slice(src, bstart, pos);
+            syn_tok_push(TK_STR, raw, decoded, 0, sline, scol, bstart, pos, lead_start, llen);
+            lead_start = g_syn_trivia_len;
+            continue;
+        }
+
+        // Three-character ellipsis `...`
+        if c == 46 && pos + 2 < n && src[pos + 1] == 46 && src[pos + 2] == 46 {
+            syn_tok_push(TK_ELLIPSIS, "...", "...", 0, sline, scol, bstart, bstart + 3, lead_start, llen);
+            pos += 3;
+            col += 3;
+            lead_start = g_syn_trivia_len;
+            continue;
+        }
+        if c == 60 && pos + 2 < n && src[pos + 1] == 60 && src[pos + 2] == 61 {
+            syn_tok_push(TK_LTLTEQ, "<<=", "<<=", 0, sline, scol, bstart, bstart + 3, lead_start, llen);
+            pos += 3;
+            col += 3;
+            lead_start = g_syn_trivia_len;
+            continue;
+        }
+        if c == 62 && pos + 2 < n && src[pos + 1] == 62 && src[pos + 2] == 61 {
+            syn_tok_push(TK_GTGTEQ, ">>=", ">>=", 0, sline, scol, bstart, bstart + 3, lead_start, llen);
+            pos += 3;
+            col += 3;
+            lead_start = g_syn_trivia_len;
+            continue;
+        }
+
+        // Two-character operators
+        if pos + 1 < n {
+            u8 c2 = src[pos + 1];
+            int tk2 = -1;
+            str s2 = "";
+            if c == 61 && c2 == 62 { tk2 = TK_FATARROW; s2 = "=>"; }
+            else if c == 61 && c2 == 61 { tk2 = TK_EQEQ; s2 = "=="; }
+            else if c == 33 && c2 == 61 { tk2 = TK_NOTEQ; s2 = "!="; }
+            else if c == 60 && c2 == 61 { tk2 = TK_LTEQ; s2 = "<="; }
+            else if c == 60 && c2 == 60 { tk2 = TK_LTLT; s2 = "<<"; }
+            else if c == 62 && c2 == 61 { tk2 = TK_GTEQ; s2 = ">="; }
+            else if c == 62 && c2 == 62 { tk2 = TK_GTGT; s2 = ">>"; }
+            else if c == 38 && c2 == 38 { tk2 = TK_AMPAMP; s2 = "&&"; }
+            else if c == 38 && c2 == 61 { tk2 = TK_AMPEQ; s2 = "&="; }
+            else if c == 124 && c2 == 124 { tk2 = TK_PIPEPIPE; s2 = "||"; }
+            else if c == 124 && c2 == 61 { tk2 = TK_PIPEEQ; s2 = "|="; }
+            else if c == 94 && c2 == 61 { tk2 = TK_CARETEQ; s2 = "^="; }
+            else if c == 58 && c2 == 58 { tk2 = TK_COLONCOLON; s2 = "::"; }
+            else if c == 43 && c2 == 61 { tk2 = TK_PLUSEQ; s2 = "+="; }
+            else if c == 43 && c2 == 43 { tk2 = TK_PLUSPLUS; s2 = "++"; }
+            else if c == 45 && c2 == 61 { tk2 = TK_MINUSEQ; s2 = "-="; }
+            else if c == 45 && c2 == 45 { tk2 = TK_MINUSMINUS; s2 = "--"; }
+            else if c == 42 && c2 == 61 { tk2 = TK_STAREQ; s2 = "*="; }
+            else if c == 47 && c2 == 61 { tk2 = TK_SLASHEQ; s2 = "/="; }
+            else if c == 37 && c2 == 61 { tk2 = TK_PERCENTEQ; s2 = "%="; }
+            if tk2 >= 0 {
+                syn_tok_push(tk2, s2, s2, 0, sline, scol, bstart, bstart + 2, lead_start, llen);
+                pos += 2;
+                col += 2;
+                lead_start = g_syn_trivia_len;
+                continue;
+            }
+        }
+
+        // Single-character symbols
+        int tk1 = -1;
+        str s1 = "";
+        if c == 40 { tk1 = TK_LPAREN; s1 = "("; }
+        else if c == 41 { tk1 = TK_RPAREN; s1 = ")"; }
+        else if c == 123 { tk1 = TK_LBRACE; s1 = "{"; }
+        else if c == 125 { tk1 = TK_RBRACE; s1 = "}"; }
+        else if c == 91 { tk1 = TK_LBRACKET; s1 = "["; }
+        else if c == 93 { tk1 = TK_RBRACKET; s1 = "]"; }
+        else if c == 44 { tk1 = TK_COMMA; s1 = ","; }
+        else if c == 59 { tk1 = TK_SEMI; s1 = ";"; }
+        else if c == 46 { tk1 = TK_DOT; s1 = "."; }
+        else if c == 58 { tk1 = TK_COLON; s1 = ":"; }
+        else if c == 64 { tk1 = TK_AT; s1 = "@"; }
+        else if c == 43 { tk1 = TK_PLUS; s1 = "+"; }
+        else if c == 45 { tk1 = TK_MINUS; s1 = "-"; }
+        else if c == 42 { tk1 = TK_STAR; s1 = "*"; }
+        else if c == 47 { tk1 = TK_SLASH; s1 = "/"; }
+        else if c == 37 { tk1 = TK_PERCENT; s1 = "%"; }
+        else if c == 61 { tk1 = TK_EQ; s1 = "="; }
+        else if c == 60 { tk1 = TK_LT; s1 = "<"; }
+        else if c == 62 { tk1 = TK_GT; s1 = ">"; }
+        else if c == 38 { tk1 = TK_AMP; s1 = "&"; }
+        else if c == 124 { tk1 = TK_PIPE; s1 = "|"; }
+        else if c == 94 { tk1 = TK_CARET; s1 = "^"; }
+        else if c == 126 { tk1 = TK_TILDE; s1 = "~"; }
+        else if c == 33 { tk1 = TK_BANG; s1 = "!"; }
+        if tk1 >= 0 {
+            syn_tok_push(tk1, s1, s1, 0, sline, scol, bstart, bstart + 1, lead_start, llen);
+            pos += 1;
+            col += 1;
+            lead_start = g_syn_trivia_len;
+            continue;
+        }
+
+        syn_set_err("E0001", "unexpected character", sline, scol);
+        return false;
+    }
+
+    int eof_llen = if keep_trivia { g_syn_trivia_len - lead_start } else { 0 };
+    syn_tok_push(TK_EOF, "", "", 0, line, col, n, n, lead_start, eof_llen);
+    if keep_trivia {
+        syn_split_trailing_trivia();
+    }
+    return true;
+}

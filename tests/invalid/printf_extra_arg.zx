@@ -1,0 +1,8 @@
+import "std/console";
+
+fn main() => int {
+    str name = "Ada";
+    int x = 1;
+    printf("hi {name}\n", x);
+    return 0;
+}

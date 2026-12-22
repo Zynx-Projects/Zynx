@@ -1,0 +1,6 @@
+import "std/console";
+
+fn main() => int {
+    printf("bad=%q\n", 1);
+    return 0;
+}

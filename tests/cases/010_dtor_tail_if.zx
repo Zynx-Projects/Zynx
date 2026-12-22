@@ -1,0 +1,32 @@
+import "std/console";
+import "std/mem";
+
+// Regression test: class constructors and destructors whose body ends with a
+// void `if` expression (stored as `tail_expr`) must execute that tail branch.
+class Guard {
+    *int flag;
+
+    pub Guard(*int p, bool init) {
+        this.flag = p;
+        if init {
+            *this.flag = 1;
+        }
+    }
+
+    ~Guard() {
+        if this.flag != null {
+            *this.flag = *this.flag + 10;
+            this.flag = null;
+        }
+    }
+}
+
+fn main() => int {
+    int state = 0;
+    {
+        Guard g = Guard(&state, true);
+    }
+    print_int(state);
+    print("\n");
+    return 0;
+}

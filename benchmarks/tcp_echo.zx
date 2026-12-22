@@ -1,0 +1,77 @@
+//! Benchmark: loopback TCP echo throughput (1000 sequential round-trips) via `std/net`.
+
+import "std/console";
+import "std/mem";
+import "std/net";
+import "std/os";
+import "std/result";
+import "std/sync";
+import "std/thread";
+import "std/time";
+
+struct EchoCfg {
+    int port;
+    int count;
+    int ready;
+    int boundOk;
+}
+
+fn serverMain(*u8 arg) => void {
+    *EchoCfg cfg = arg as *EchoCfg;
+    TcpListener ln = TcpListener();
+    if !result_is_ok(ln.bindAndListen(127, 0, 0, 1, cfg.port, 4)) {
+        atomic_add(&cfg.ready, 1);
+        return;
+    }
+    cfg.boundOk = 1;
+    atomic_add(&cfg.ready, 1);
+    int cfd = ln.acceptFd();
+    if cfd >= 0 {
+        TcpStream conn = TcpStream(cfd);
+        *u8 buf = allocZeroed<u8>(64);
+        int i = 0;
+        while i < cfg.count {
+            int n = conn.recv(buf, 64);
+            if n <= 0 { break; }
+            conn.send(str_from_parts(buf, n));
+            i += 1;
+        }
+        free(buf);
+    }
+}
+
+fn main() => int {
+    int rounds = 1000;
+    EchoCfg cfg = EchoCfg { port: 49180, count: rounds, ready: 0, boundOk: 0 };
+    Thread t = spawn_thread(serverMain, (&cfg) as *u8);
+    int spins = 0;
+    while atomic_add(&cfg.ready, 0) == 0 && spins < 500 {
+        sleep_ms(1);
+        spins += 1;
+    }
+    int t0 = clock_monotonic_ns();
+    int okCount = 0;
+    if cfg.boundOk == 1 {
+        Result<int, IoError> cr = tcpConnectFd(127, 0, 0, 1, cfg.port);
+        match cr {
+            Ok(cfd) => {
+                TcpStream cli = TcpStream(cfd);
+                *u8 buf = allocZeroed<u8>(64);
+                int i = 0;
+                while i < rounds {
+                    if cli.send("ping") == 4 && cli.recv(buf, 64) == 4 {
+                        okCount += 1;
+                    }
+                    i += 1;
+                }
+                free(buf);
+            },
+            Err(e) => {},
+        };
+    }
+    int t1 = clock_monotonic_ns();
+    join_thread(t);
+    int ms = (t1 - t0) / 1000000;
+    printf("tcp_echo ok={}/{} elapsed_ms={}\n", okCount, rounds, ms);
+    return if okCount == rounds { 0 } else { 1 };
+}

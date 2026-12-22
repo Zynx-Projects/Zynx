@@ -1,0 +1,53 @@
+import "std/console";
+
+@repr(C)
+struct SockAddrLite {
+    u16 family;
+    u16 port;
+    u32 addr;
+    i32 tag;
+    i16 delta;
+    i8 sign;
+    u8 flags;
+}
+
+fn main() => int {
+    i8 a = -12;
+    i16 b = -1234;
+    i32 c = -100000;
+    u16 d = 50000;
+    u32 e = 3000000000;
+    u64 f = 4000000000;
+    f32 x = 1.5;
+    f32 y = 2.25;
+    f32 z = x + y;
+    float w = z as float;
+
+    SockAddrLite s = SockAddrLite {
+        family: 2,
+        port: 8080,
+        addr: 0x0100007F,
+        tag: -42,
+        delta: -300,
+        sign: -5,
+        flags: 255,
+    };
+
+    bool szOk = sizeof(i8) == 1 && sizeof(i16) == 2 && sizeof(u16) == 2
+        && sizeof(i32) == 4 && sizeof(u32) == 4 && sizeof(f32) == 4
+        && sizeof(u64) == 8 && sizeof(SockAddrLite) == 16;
+    bool valOk = (a as int) == -12 && (b as int) == -1234 && (c as int) == -100000
+        && (d as int) == 50000 && (e as int) == 3000000000 && (f as int) == 4000000000
+        && w == 3.75;
+    bool structOk = (s.family as int) == 2 && (s.port as int) == 8080
+        && (s.addr as int) == 0x0100007F && (s.tag as int) == -42
+        && (s.delta as int) == -300 && (s.sign as int) == -5 && (s.flags as int) == 255;
+
+    print_bool(szOk);
+    print(":");
+    print_bool(valOk);
+    print(":");
+    print_bool(structOk);
+    print("\n");
+    return 0;
+}

@@ -1,0 +1,384 @@
+//! Native backend ABI v1 type layout engine shared by x86-64 and ARM64 codegen.
+//! Computes deterministic byte sizes, natural alignments, and field/payload offsets:
+//! - Scalars: `u8`/`bool` 1B, `int`/`float`/pointers/bare `fn` 8B.
+//! - Built-in aggregates: `str`/`Fn`/`interface` 16B, `[]T`/`any` 24B.
+//! - Polymorphic classes reserve offset `0..8` for the static vtable pointer `__vptr`.
+//!
+//! All `struct`/`enum`/`tuple`/`class` types use natural C field alignment in memory;
+//! see `xl_is_aggregate` for calling-convention slot rules.
+
+import "../sema";
+import "./x64_asm";
+
+// =========================================================================
+// Section 7c: Native backend - ABI layout engine
+// =========================================================================
+
+/// Computes `(byte_size, alignment)` for type index `ty`.
+///
+/// # Parameters
+/// - `ty`: index into `g_types`; negative values yield `(0, 1)`.
+///
+/// # Returns
+/// - Tuple of `(size_bytes, align_bytes)` with zero-sized marker types returning `(0, 1)`.
+fn xlt_size(int ty) => (int, int) {
+    if ty < 0 {
+        return (0, 1);
+    }
+    int k = g_types[ty].kind;
+    if k == TY_VOID || k == TY_NEVER || k == TY_ERROR || k == TY_INFER || k == TY_TYPE_PARAM {
+        return (0, 1);
+    }
+    if k == TY_ANY {
+        return (24, 8);
+    }
+    if k == TY_U8 || k == TY_I8 || k == TY_BOOL {
+        return (1, 1);
+    }
+    if k == TY_U16 || k == TY_I16 {
+        return (2, 2);
+    }
+    if k == TY_U32 || k == TY_I32 || k == TY_F32 {
+        return (4, 4);
+    }
+    if k == TY_STR || k == TY_CLOSURE || k == TY_INTERFACE {
+        return (16, 8);
+    }
+    if k == TY_SLICE {
+        return (24, 8);
+    }
+    if k == TY_STRUCT {
+        int item = g_types[ty].inner;
+        return (xl_struct_size(item), xl_struct_align(item));
+    }
+    if k == TY_ENUM {
+        int item = g_types[ty].inner;
+        return (xl_enum_size(item), xl_enum_align(item));
+    }
+    if k == TY_TUPLE {
+        return (xl_tuple_size(ty), xl_tuple_align(ty));
+    }
+    if k == TY_CLASS {
+        int cid = g_types[ty].inner;
+        return (xl_class_size(cid), xl_class_align(cid));
+    }
+    return (8, 8);
+}
+
+fn xlt_align(int ty) => int {
+    s, a = xlt_size(ty);
+    return a;
+}
+
+fn xlt_byte_size(int ty) => int {
+    s, a = xlt_size(ty);
+    return s;
+}
+
+fn xl_struct_align(int item) => int {
+    int maxa = 1;
+    int n = g_items[item].list_len;
+    int i = 0;
+    while i < n {
+        int fid = g_ints[g_items[item].list_start + i];
+        int a = xlt_align(g_fields[fid].ty);
+        if a > maxa {
+            maxa = a;
+        }
+        i += 1;
+    }
+    return maxa;
+}
+
+/// Returns total size in bytes of struct `item`, including tail padding.
+/// Ensures non-zero size (`>= 1`) so distinct fields/allocations never alias at size 0.
+fn xl_struct_size(int item) => int {
+    int off = 0;
+    int maxa = 1;
+    int n = g_items[item].list_len;
+    int i = 0;
+    while i < n {
+        int fid = g_ints[g_items[item].list_start + i];
+        s, a = xlt_size(g_fields[fid].ty);
+        if a < 1 {
+            a = 1;
+        }
+        if a > maxa {
+            maxa = a;
+        }
+        off = x_align_up(off, a) + s;
+        i += 1;
+    }
+    int sz = x_align_up(off, maxa);
+    if sz < 1 {
+        sz = 1;
+    }
+    return sz;
+}
+
+fn xl_struct_field_offset(int item, int index) => int {
+    int off = 0;
+    int i = 0;
+    while i < index {
+        int fid = g_ints[g_items[item].list_start + i];
+        s, a = xlt_size(g_fields[fid].ty);
+        if a < 1 {
+            a = 1;
+        }
+        off = x_align_up(off, a) + s;
+        i += 1;
+    }
+    int fid = g_ints[g_items[item].list_start + index];
+    s, a = xlt_size(g_fields[fid].ty);
+    if a < 1 {
+        a = 1;
+    }
+    return x_align_up(off, a);
+}
+
+fn xl_enum_payload_align(int item) => int {
+    int maxa = 1;
+    int n = g_items[item].list_len;
+    int i = 0;
+    while i < n {
+        int vid = g_ints[g_items[item].list_start + i];
+        int pty = g_variants[vid].payload_ty;
+        if pty >= 0 {
+            int a = xlt_align(pty);
+            if a < 1 {
+                a = 1;
+            }
+            if a > maxa {
+                maxa = a;
+            }
+        }
+        i += 1;
+    }
+    return maxa;
+}
+
+fn xl_enum_payload_size(int item) => int {
+    int maxs = 0;
+    int n = g_items[item].list_len;
+    int i = 0;
+    while i < n {
+        int vid = g_ints[g_items[item].list_start + i];
+        int pty = g_variants[vid].payload_ty;
+        if pty >= 0 {
+            s, a = xlt_size(pty);
+            if s > maxs {
+                maxs = s;
+            }
+        }
+        i += 1;
+    }
+    return maxs;
+}
+
+fn xl_enum_align(int item) => int {
+    int a = xl_enum_payload_align(item);
+    if a < 4 {
+        a = 4;
+    }
+    return a;
+}
+
+fn xl_enum_payload_offset(int item) => int {
+    int ps = xl_enum_payload_size(item);
+    if ps == 0 {
+        return 4;
+    }
+    return x_align_up(4, xl_enum_payload_align(item));
+}
+
+/// Returns total size of tagged enum `item`: 4-byte discriminant followed by
+/// an aligned payload union (or 4 bytes total if no variant carries a payload).
+fn xl_enum_size(int item) => int {
+    int ps = xl_enum_payload_size(item);
+    if ps == 0 {
+        return 4;
+    }
+    int off = x_align_up(4, xl_enum_payload_align(item));
+    return x_align_up(off + ps, xl_enum_align(item));
+}
+
+fn xl_tuple_align(int ty) => int {
+    int maxa = 1;
+    int n = g_types[ty].list_len;
+    int i = 0;
+    while i < n {
+        int ety = g_ints[g_types[ty].list_start + i];
+        int a = xlt_align(ety);
+        if a < 1 {
+            a = 1;
+        }
+        if a > maxa {
+            maxa = a;
+        }
+        i += 1;
+    }
+    return maxa;
+}
+
+fn xl_tuple_size(int ty) => int {
+    int off = 0;
+    int maxa = 1;
+    int n = g_types[ty].list_len;
+    int i = 0;
+    while i < n {
+        int ety = g_ints[g_types[ty].list_start + i];
+        s, a = xlt_size(ety);
+        if a < 1 {
+            a = 1;
+        }
+        if a > maxa {
+            maxa = a;
+        }
+        off = x_align_up(off, a) + s;
+        i += 1;
+    }
+    int sz = x_align_up(off, maxa);
+    if sz < 1 {
+        sz = 1;
+    }
+    return sz;
+}
+
+fn xl_tuple_elem_offset(int ty, int index) => int {
+    int off = 0;
+    int i = 0;
+    while i < index {
+        int ety = g_ints[g_types[ty].list_start + i];
+        s, a = xlt_size(ety);
+        if a < 1 {
+            a = 1;
+        }
+        off = x_align_up(off, a) + s;
+        i += 1;
+    }
+    int ety = g_ints[g_types[ty].list_start + index];
+    s, a = xlt_size(ety);
+    if a < 1 {
+        a = 1;
+    }
+    return x_align_up(off, a);
+}
+
+/// Returns the 8-byte-aligned stack argument slot size for `ty` (`0` for void/zero-sized).
+fn xl_arg_slot(int ty) => int {
+    s, a = xlt_size(ty);
+    if s == 0 {
+        return 0;
+    }
+    return x_align_up(s, 8);
+}
+
+/// Computes the heap allocation size for a capturing closure environment.
+/// Layout: `{ int rc @ 0, *void drop_fn @ 8, captured fields... }`, aligned to 8 bytes.
+fn xl_closure_env_size(int fn_id) => int {
+    int cap_start = g_fns[fn_id].cap_start;
+    int cap_len = g_fns[fn_id].cap_len;
+    int off = 16;
+    int i = 0;
+    while i < cap_len {
+        int csym = g_ints[cap_start + i];
+        int sz = 8;
+        int al = 8;
+        if g_syms[csym].is_boxed == 0 {
+            s, a = xlt_size(g_syms[csym].ty);
+            sz = s;
+            al = if a < 1 { 1 } else { a };
+        }
+        off = x_align_up(off, al) + sz;
+        i += 1;
+    }
+    return x_align_up(off, 8);
+}
+
+fn xl_closure_cap_offset(int fn_id, int index) => int {
+    int cap_start = g_fns[fn_id].cap_start;
+    int off = 16;
+    int i = 0;
+    while i < index {
+        int csym = g_ints[cap_start + i];
+        int sz = 8;
+        int al = 8;
+        if g_syms[csym].is_boxed == 0 {
+            s, a = xlt_size(g_syms[csym].ty);
+            sz = s;
+            al = if a < 1 { 1 } else { a };
+        }
+        off = x_align_up(off, al) + sz;
+        i += 1;
+    }
+    int csym = g_ints[cap_start + index];
+    int al = 8;
+    if g_syms[csym].is_boxed == 0 {
+        s, a = xlt_size(g_syms[csym].ty);
+        al = if a < 1 { 1 } else { a };
+    }
+    return x_align_up(off, al);
+}
+
+// Class layout: polymorphic classes reserve offset 0..8 for `__vptr`.
+fn xl_class_align(int cid) => int {
+    ClassInfo c = g_classes[cid];
+    int maxa = if c.is_polymorphic != 0 { 8 } else { 1 };
+    int i = 0;
+    while i < c.fields_len {
+        int a = xlt_align(g_sem_cfields[c.fields_start + i].ty);
+        if a > maxa { maxa = a; }
+        i += 1;
+    }
+    return maxa;
+}
+
+/// Computes total byte size of class `cid`, reserving offset `0..8` for `__vptr`
+/// when `c.is_polymorphic != 0`.
+fn xl_class_size(int cid) => int {
+    ClassInfo c = g_classes[cid];
+    int off = if c.is_polymorphic != 0 { 8 } else { 0 };
+    int maxa = if c.is_polymorphic != 0 { 8 } else { 1 };
+    int i = 0;
+    while i < c.fields_len {
+        s, a = xlt_size(g_sem_cfields[c.fields_start + i].ty);
+        if a < 1 { a = 1; }
+        if a > maxa { maxa = a; }
+        off = x_align_up(off, a) + s;
+        i += 1;
+    }
+    int sz = x_align_up(off, maxa);
+    if sz < 1 { sz = 1; }
+    return sz;
+}
+
+fn xl_class_field_offset(int cid, int index) => int {
+    ClassInfo c = g_classes[cid];
+    int off = if c.is_polymorphic != 0 { 8 } else { 0 };
+    int i = 0;
+    while i < index {
+        s, a = xlt_size(g_sem_cfields[c.fields_start + i].ty);
+        if a < 1 { a = 1; }
+        off = x_align_up(off, a) + s;
+        i += 1;
+    }
+    s, a = xlt_size(g_sem_cfields[c.fields_start + index].ty);
+    if a < 1 { a = 1; }
+    return x_align_up(off, a);
+}
+
+/// Reports whether `ty` is passed and returned via memory slots / hidden `sret`.
+/// Note: currently treats all structs/enums/tuples/classes as aggregates regardless
+/// of byte size, so C ABI small-struct register passing is not yet matched.
+fn xl_is_aggregate(int ty) => bool {
+    if ty < 0 {
+        return false;
+    }
+    int k = g_types[ty].kind;
+    if k == TY_STR || k == TY_SLICE || k == TY_STRUCT || k == TY_ENUM || k == TY_TUPLE || k == TY_ANY || k == TY_CLOSURE || k == TY_CLASS || k == TY_INTERFACE {
+        return true;
+    }
+    s, a = xlt_size(ty);
+    return s > 8;
+}
+

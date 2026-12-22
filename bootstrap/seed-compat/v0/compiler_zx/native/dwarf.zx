@@ -1,0 +1,1096 @@
+import "./layout";
+
+// =========================================================================
+// Pure-Zynx Deterministic DWARF v4 Encoder (`.debug_info`, `.debug_abbrev`,
+// `.debug_line`, `.debug_str`).
+// Shared across ELF64 (Linux), DWARF-in-PE (Windows), and Mach-O (macOS).
+// =========================================================================
+
+bool g_dwarf_enabled = false;
+
+struct XByteBuf {
+    *u8 data;
+    int len;
+    int cap;
+}
+
+fn xb_new() => XByteBuf {
+    return XByteBuf { data: null, len: 0, cap: 0 };
+}
+
+fn xb_reserve(*XByteBuf b, int extra) => void {
+    int need = b.len + extra;
+    if need <= b.cap {
+        return;
+    }
+    int ncap = if b.cap == 0 { 256 } else { b.cap * 2 };
+    while ncap < need {
+        ncap = ncap * 2;
+    }
+    b.data = realloc_bytes(b.data, ncap);
+    b.cap = ncap;
+}
+
+fn xb_push(*XByteBuf b, u8 v) => void {
+    xb_reserve(b, 1);
+    b.data[b.len] = v;
+    b.len += 1;
+}
+
+fn xb_zeros(*XByteBuf b, int count) => void {
+    xb_reserve(b, count);
+    int i = 0;
+    while i < count {
+        b.data[b.len + i] = 0;
+        i += 1;
+    }
+    b.len += count;
+}
+
+fn xb_append(*XByteBuf b, *u8 src, int n) => void {
+    if n <= 0 {
+        return;
+    }
+    xb_reserve(b, n);
+    copy_bytes(&b.data[b.len], src, n);
+    b.len += n;
+}
+
+fn xb_append_str(*XByteBuf b, str s) => void {
+    if s.len <= 0 {
+        return;
+    }
+    xb_reserve(b, s.len);
+    copy_bytes(&b.data[b.len], s.ptr, s.len);
+    b.len += s.len;
+}
+
+fn xb_append_cstr(*XByteBuf b, str s) => void {
+    xb_append_str(b, s);
+    xb_push(b, 0);
+}
+
+fn xb_put_u16(*XByteBuf b, int off, int v) => void {
+    b.data[off] = (v & 255) as u8;
+    b.data[off + 1] = ((v >> 8) & 255) as u8;
+}
+
+fn xb_put_u32(*XByteBuf b, int off, int v) => void {
+    b.data[off] = (v & 255) as u8;
+    b.data[off + 1] = ((v >> 8) & 255) as u8;
+    b.data[off + 2] = ((v >> 16) & 255) as u8;
+    b.data[off + 3] = ((v >> 24) & 255) as u8;
+}
+
+fn xb_put_u64(*XByteBuf b, int off, int v) => void {
+    b.data[off] = (v & 255) as u8;
+    b.data[off + 1] = ((v >> 8) & 255) as u8;
+    b.data[off + 2] = ((v >> 16) & 255) as u8;
+    b.data[off + 3] = ((v >> 24) & 255) as u8;
+    b.data[off + 4] = ((v >> 32) & 255) as u8;
+    b.data[off + 5] = ((v >> 40) & 255) as u8;
+    b.data[off + 6] = ((v >> 48) & 255) as u8;
+    b.data[off + 7] = ((v >> 56) & 255) as u8;
+}
+
+fn xb_push_u16(*XByteBuf b, int v) => void {
+    xb_reserve(b, 2);
+    int off = b.len;
+    b.len += 2;
+    xb_put_u16(b, off, v);
+}
+
+fn xb_push_u32(*XByteBuf b, int v) => void {
+    xb_reserve(b, 4);
+    int off = b.len;
+    b.len += 4;
+    xb_put_u32(b, off, v);
+}
+
+fn xb_push_u64(*XByteBuf b, int v) => void {
+    xb_reserve(b, 8);
+    int off = b.len;
+    b.len += 8;
+    xb_put_u64(b, off, v);
+}
+
+fn xb_pad_to(*XByteBuf b, int align) => void {
+    int rem = b.len % align;
+    if rem != 0 {
+        xb_zeros(b, align - rem);
+    }
+}
+
+fn sb_free_xb(*XByteBuf b) => void {
+    if b.data != null {
+        free(b.data);
+        b.data = null;
+    }
+    b.len = 0;
+    b.cap = 0;
+}
+
+// -------------------------------------------------------------------------
+// DWARF Metadata Tables
+// -------------------------------------------------------------------------
+
+struct DbgLine {
+    int code_off;
+    int file_idx;
+    int line;
+    int col;
+}
+
+struct DbgLocal {
+    str name;
+    int ty_idx;
+    int is_param;
+    int fp_off;
+}
+
+struct DbgFunc {
+    str name;
+    int code_start;
+    int code_end;
+    int file_idx;
+    int line;
+    int ret_ty_idx;
+    int loc_start;
+    int loc_len;
+}
+
+val int DTY_BASE = 1;
+val int DTY_PTR = 2;
+val int DTY_STRUCT = 3;
+
+struct DbgField {
+    str name;
+    int ty_idx;
+    int byte_off;
+}
+
+struct DbgType {
+    int kind;
+    str name;
+    int enc;        // DW_ATE_* for DTY_BASE
+    int byte_size;
+    int target_ty;  // for DTY_PTR
+    int fld_start;
+    int fld_len;
+}
+
+*str g_dw_files = null;
+int g_dw_files_len = 0;
+int g_dw_files_cap = 0;
+
+*DbgLine g_dw_lines = null;
+int g_dw_lines_len = 0;
+int g_dw_lines_cap = 0;
+
+*DbgLocal g_dw_locs = null;
+int g_dw_locs_len = 0;
+int g_dw_locs_cap = 0;
+
+*DbgFunc g_dw_funcs = null;
+int g_dw_funcs_len = 0;
+int g_dw_funcs_cap = 0;
+
+*DbgField g_dw_flds = null;
+int g_dw_flds_len = 0;
+int g_dw_flds_cap = 0;
+
+*DbgType g_dw_types = null;
+int g_dw_types_len = 0;
+int g_dw_types_cap = 0;
+
+// Type deduplication caches
+int g_dw_ty_int = -1;
+int g_dw_ty_u8 = -1;
+int g_dw_ty_float = -1;
+int g_dw_ty_bool = -1;
+int g_dw_ty_str = -1;
+int g_dw_ty_any = -1;
+
+*int g_dw_ptr_k = null;
+*int g_dw_ptr_v = null;
+int g_dw_ptr_len = 0;
+int g_dw_ptr_cap = 0;
+
+*int g_dw_sl_k = null;
+*int g_dw_sl_v = null;
+int g_dw_sl_len = 0;
+int g_dw_sl_cap = 0;
+
+*int g_dw_st_k = null;
+*int g_dw_st_v = null;
+int g_dw_st_len = 0;
+int g_dw_st_cap = 0;
+
+*int g_dw_en_k = null;
+*int g_dw_en_v = null;
+int g_dw_en_len = 0;
+int g_dw_en_cap = 0;
+
+*int g_dw_cl_k = null;
+*int g_dw_cl_v = null;
+int g_dw_cl_len = 0;
+int g_dw_cl_cap = 0;
+
+// Generated DWARF v4 section buffers (populated by `dw_encode`)
+XByteBuf g_dw_sec_info = XByteBuf { data: null, len: 0, cap: 0 };
+XByteBuf g_dw_sec_abbrev = XByteBuf { data: null, len: 0, cap: 0 };
+XByteBuf g_dw_sec_line = XByteBuf { data: null, len: 0, cap: 0 };
+XByteBuf g_dw_sec_str = XByteBuf { data: null, len: 0, cap: 0 };
+
+fn dw_reset() => void {
+    g_dw_files_len = 0;
+    g_dw_lines_len = 0;
+    g_dw_locs_len = 0;
+    g_dw_funcs_len = 0;
+    g_dw_flds_len = 0;
+    g_dw_types_len = 0;
+    g_dw_ty_int = -1;
+    g_dw_ty_u8 = -1;
+    g_dw_ty_float = -1;
+    g_dw_ty_bool = -1;
+    g_dw_ty_str = -1;
+    g_dw_ty_any = -1;
+    g_dw_ptr_len = 0;
+    g_dw_sl_len = 0;
+    g_dw_st_len = 0;
+    g_dw_en_len = 0;
+    g_dw_cl_len = 0;
+    sb_free_xb(&g_dw_sec_info);
+    sb_free_xb(&g_dw_sec_abbrev);
+    sb_free_xb(&g_dw_sec_line);
+    sb_free_xb(&g_dw_sec_str);
+}
+
+fn dw_intern_file(str name) => int {
+    str norm = if name.len == 0 { "main.zx" } else { name };
+    int i = 0;
+    while i < g_dw_files_len {
+        if g_dw_files[i] == norm {
+            return i + 1;
+        }
+        i += 1;
+    }
+    if g_dw_files_len >= g_dw_files_cap {
+        int ncap = if g_dw_files_cap == 0 { 16 } else { g_dw_files_cap * 2 };
+        g_dw_files = realloc_bytes(g_dw_files as *u8, ncap * sizeof(str)) as *str;
+        g_dw_files_cap = ncap;
+    }
+    g_dw_files[g_dw_files_len] = norm;
+    g_dw_files_len += 1;
+    return g_dw_files_len;
+}
+
+fn dw_add_line(int code_off, int file_idx, int line, int col) => void {
+    if !g_dwarf_enabled || line <= 0 {
+        return;
+    }
+    if g_dw_lines_len > 0 {
+        int last = g_dw_lines_len - 1;
+        if g_dw_lines[last].code_off == code_off {
+            g_dw_lines[last].file_idx = file_idx;
+            g_dw_lines[last].line = line;
+            g_dw_lines[last].col = col;
+            return;
+        }
+        if g_dw_lines[last].file_idx == file_idx && g_dw_lines[last].line == line && g_dw_lines[last].col == col {
+            return;
+        }
+    }
+    if g_dw_lines_len >= g_dw_lines_cap {
+        int ncap = if g_dw_lines_cap == 0 { 256 } else { g_dw_lines_cap * 2 };
+        g_dw_lines = realloc_bytes(g_dw_lines as *u8, ncap * sizeof(DbgLine)) as *DbgLine;
+        g_dw_lines_cap = ncap;
+    }
+    g_dw_lines[g_dw_lines_len] = DbgLine {
+        code_off: code_off,
+        file_idx: file_idx,
+        line: line,
+        col: col,
+    };
+    g_dw_lines_len += 1;
+}
+
+fn dw_push_type(DbgType t) => int {
+    if g_dw_types_len >= g_dw_types_cap {
+        int ncap = if g_dw_types_cap == 0 { 64 } else { g_dw_types_cap * 2 };
+        g_dw_types = realloc_bytes(g_dw_types as *u8, ncap * sizeof(DbgType)) as *DbgType;
+        g_dw_types_cap = ncap;
+    }
+    int id = g_dw_types_len;
+    g_dw_types[id] = t;
+    g_dw_types_len += 1;
+    return id;
+}
+
+fn dw_push_field(str name, int ty_idx, int byte_off) => void {
+    if g_dw_flds_len >= g_dw_flds_cap {
+        int ncap = if g_dw_flds_cap == 0 { 128 } else { g_dw_flds_cap * 2 };
+        g_dw_flds = realloc_bytes(g_dw_flds as *u8, ncap * sizeof(DbgField)) as *DbgField;
+        g_dw_flds_cap = ncap;
+    }
+    g_dw_flds[g_dw_flds_len] = DbgField {
+        name: name,
+        ty_idx: ty_idx,
+        byte_off: byte_off,
+    };
+    g_dw_flds_len += 1;
+}
+
+fn dw_push_local(str name, int ty_idx, int is_param, int fp_off) => void {
+    if g_dw_locs_len >= g_dw_locs_cap {
+        int ncap = if g_dw_locs_cap == 0 { 256 } else { g_dw_locs_cap * 2 };
+        g_dw_locs = realloc_bytes(g_dw_locs as *u8, ncap * sizeof(DbgLocal)) as *DbgLocal;
+        g_dw_locs_cap = ncap;
+    }
+    g_dw_locs[g_dw_locs_len] = DbgLocal {
+        name: name,
+        ty_idx: ty_idx,
+        is_param: is_param,
+        fp_off: fp_off,
+    };
+    g_dw_locs_len += 1;
+}
+
+fn dw_push_func(DbgFunc f) => void {
+    if g_dw_funcs_len >= g_dw_funcs_cap {
+        int ncap = if g_dw_funcs_cap == 0 { 64 } else { g_dw_funcs_cap * 2 };
+        g_dw_funcs = realloc_bytes(g_dw_funcs as *u8, ncap * sizeof(DbgFunc)) as *DbgFunc;
+        g_dw_funcs_cap = ncap;
+    }
+    g_dw_funcs[g_dw_funcs_len] = f;
+    g_dw_funcs_len += 1;
+}
+
+fn dw_ty_int() => int {
+    if g_dw_ty_int >= 0 { return g_dw_ty_int; }
+    g_dw_ty_int = dw_push_type(DbgType { kind: DTY_BASE, name: "int", enc: 0x05, byte_size: 8, target_ty: -1, fld_start: 0, fld_len: 0 });
+    return g_dw_ty_int;
+}
+
+fn dw_ty_u8() => int {
+    if g_dw_ty_u8 >= 0 { return g_dw_ty_u8; }
+    g_dw_ty_u8 = dw_push_type(DbgType { kind: DTY_BASE, name: "u8", enc: 0x07, byte_size: 1, target_ty: -1, fld_start: 0, fld_len: 0 });
+    return g_dw_ty_u8;
+}
+
+fn dw_ty_float() => int {
+    if g_dw_ty_float >= 0 { return g_dw_ty_float; }
+    g_dw_ty_float = dw_push_type(DbgType { kind: DTY_BASE, name: "float", enc: 0x04, byte_size: 8, target_ty: -1, fld_start: 0, fld_len: 0 });
+    return g_dw_ty_float;
+}
+
+fn dw_ty_bool() => int {
+    if g_dw_ty_bool >= 0 { return g_dw_ty_bool; }
+    g_dw_ty_bool = dw_push_type(DbgType { kind: DTY_BASE, name: "bool", enc: 0x02, byte_size: 1, target_ty: -1, fld_start: 0, fld_len: 0 });
+    return g_dw_ty_bool;
+}
+
+fn dw_ty_ptr(int target_ty) => int {
+    int i = 0;
+    while i < g_dw_ptr_len {
+        if g_dw_ptr_k[i] == target_ty {
+            return g_dw_ptr_v[i];
+        }
+        i += 1;
+    }
+    int id = dw_push_type(DbgType { kind: DTY_PTR, name: "", enc: 0, byte_size: 8, target_ty: target_ty, fld_start: 0, fld_len: 0 });
+    if g_dw_ptr_len >= g_dw_ptr_cap {
+        int ncap = if g_dw_ptr_cap == 0 { 32 } else { g_dw_ptr_cap * 2 };
+        g_dw_ptr_k = realloc_bytes(g_dw_ptr_k as *u8, ncap * 8) as *int;
+        g_dw_ptr_v = realloc_bytes(g_dw_ptr_v as *u8, ncap * 8) as *int;
+        g_dw_ptr_cap = ncap;
+    }
+    g_dw_ptr_k[g_dw_ptr_len] = target_ty;
+    g_dw_ptr_v[g_dw_ptr_len] = id;
+    g_dw_ptr_len += 1;
+    return id;
+}
+
+fn dw_ty_str() => int {
+    if g_dw_ty_str >= 0 { return g_dw_ty_str; }
+    int p = dw_ty_ptr(dw_ty_u8());
+    int it = dw_ty_int();
+    int fs = g_dw_flds_len;
+    dw_push_field("ptr", p, 0);
+    dw_push_field("len", it, 8);
+    g_dw_ty_str = dw_push_type(DbgType { kind: DTY_STRUCT, name: "str", enc: 0, byte_size: 16, target_ty: -1, fld_start: fs, fld_len: 2 });
+    return g_dw_ty_str;
+}
+
+fn dw_ty_any() => int {
+    if g_dw_ty_any >= 0 { return g_dw_ty_any; }
+    int it = dw_ty_int();
+    int fs = g_dw_flds_len;
+    dw_push_field("tag", it, 0);
+    dw_push_field("v0", it, 8);
+    dw_push_field("v1", it, 16);
+    g_dw_ty_any = dw_push_type(DbgType { kind: DTY_STRUCT, name: "any", enc: 0, byte_size: 24, target_ty: -1, fld_start: fs, fld_len: 3 });
+    return g_dw_ty_any;
+}
+
+fn dw_intern_ty(int ty_id) => int {
+    if ty_id < 0 { return -1; }
+    TypeNode tn = g_types[ty_id];
+    int k = tn.kind;
+    if k == TY_VOID || k == TY_NEVER || k == TY_ERROR || k == TY_INFER { return -1; }
+    if k == TY_INT { return dw_ty_int(); }
+    if k == TY_U8 { return dw_ty_u8(); }
+    if k == TY_FLOAT { return dw_ty_float(); }
+    if k == TY_BOOL { return dw_ty_bool(); }
+    if k == TY_STR { return dw_ty_str(); }
+    if k == TY_ANY { return dw_ty_any(); }
+    if k == TY_CLOSURE {
+        int vp = dw_ty_ptr(-1);
+        int fs = g_dw_flds_len;
+        dw_push_field("fn_ptr", vp, 0);
+        dw_push_field("env_ptr", vp, 8);
+        return dw_push_type(DbgType { kind: DTY_STRUCT, name: "Fn", enc: 0, byte_size: 16, target_ty: -1, fld_start: fs, fld_len: 2 });
+    }
+    if k == TY_INTERFACE {
+        int iid = tn.inner;
+        int vp = dw_ty_ptr(-1);
+        int fs = g_dw_flds_len;
+        dw_push_field("data_ptr", vp, 0);
+        dw_push_field("itable_ptr", vp, 8);
+        return dw_push_type(DbgType { kind: DTY_STRUCT, name: g_ifaces[iid].name, enc: 0, byte_size: 16, target_ty: -1, fld_start: fs, fld_len: 2 });
+    }
+    if k == TY_CLASS {
+        int cid = tn.inner;
+        int i = 0;
+        while i < g_dw_cl_len {
+            if g_dw_cl_k[i] == cid { return g_dw_cl_v[i]; }
+            i += 1;
+        }
+        ClassInfo c = g_classes[cid];
+        int csz = xl_class_size(cid);
+        int id = dw_push_type(DbgType { kind: DTY_STRUCT, name: c.name, enc: 0, byte_size: csz, target_ty: -1, fld_start: 0, fld_len: 0 });
+        if g_dw_cl_len >= g_dw_cl_cap {
+            int ncap = if g_dw_cl_cap == 0 { 16 } else { g_dw_cl_cap * 2 };
+            g_dw_cl_k = realloc_bytes(g_dw_cl_k as *u8, ncap * 8) as *int;
+            g_dw_cl_v = realloc_bytes(g_dw_cl_v as *u8, ncap * 8) as *int;
+            g_dw_cl_cap = ncap;
+        }
+        g_dw_cl_k[g_dw_cl_len] = cid;
+        g_dw_cl_v[g_dw_cl_len] = id;
+        g_dw_cl_len += 1;
+
+        int vp = if c.is_polymorphic != 0 { dw_ty_ptr(-1) } else { -1 };
+        *int ftys = null;
+        if c.fields_len > 0 {
+            ftys = alloc(c.fields_len * 8) as *int;
+            int fi = 0;
+            while fi < c.fields_len {
+                ftys[fi] = dw_intern_ty(g_sem_cfields[c.fields_start + fi].ty);
+                fi += 1;
+            }
+        }
+        int fs = g_dw_flds_len;
+        int cnt = 0;
+        if c.is_polymorphic != 0 {
+            dw_push_field("__vptr", vp, 0);
+            cnt += 1;
+        }
+        int fi = 0;
+        while fi < c.fields_len {
+            int foff = xl_class_field_offset(cid, fi);
+            dw_push_field(g_sem_cfields[c.fields_start + fi].name, ftys[fi], foff);
+            cnt += 1;
+            fi += 1;
+        }
+        if ftys != null { free(ftys as *u8); }
+        g_dw_types[id].fld_start = fs;
+        g_dw_types[id].fld_len = cnt;
+        return id;
+    }
+    if k == TY_NULL || k == TY_FN || k == TY_TYPE_PARAM { return dw_ty_ptr(-1); }
+    if k == TY_PTR {
+        return dw_ty_ptr(dw_intern_ty(tn.inner));
+    }
+    if k == TY_SLICE {
+        int elem = dw_intern_ty(tn.inner);
+        int i = 0;
+        while i < g_dw_sl_len {
+            if g_dw_sl_k[i] == elem { return g_dw_sl_v[i]; }
+            i += 1;
+        }
+        int p = dw_ty_ptr(elem);
+        int it = dw_ty_int();
+        int fs = g_dw_flds_len;
+        dw_push_field("ptr", p, 0);
+        dw_push_field("len", it, 8);
+        dw_push_field("cap", it, 16);
+        int id = dw_push_type(DbgType { kind: DTY_STRUCT, name: "slice", enc: 0, byte_size: 24, target_ty: -1, fld_start: fs, fld_len: 3 });
+        if g_dw_sl_len >= g_dw_sl_cap {
+            int ncap = if g_dw_sl_cap == 0 { 16 } else { g_dw_sl_cap * 2 };
+            g_dw_sl_k = realloc_bytes(g_dw_sl_k as *u8, ncap * 8) as *int;
+            g_dw_sl_v = realloc_bytes(g_dw_sl_v as *u8, ncap * 8) as *int;
+            g_dw_sl_cap = ncap;
+        }
+        g_dw_sl_k[g_dw_sl_len] = elem;
+        g_dw_sl_v[g_dw_sl_len] = id;
+        g_dw_sl_len += 1;
+        return id;
+    }
+    if k == TY_STRUCT {
+        int s_item = tn.inner;
+        int i = 0;
+        while i < g_dw_st_len {
+            if g_dw_st_k[i] == s_item { return g_dw_st_v[i]; }
+            i += 1;
+        }
+        int ssz = xl_struct_size(s_item);
+        int id = dw_push_type(DbgType { kind: DTY_STRUCT, name: g_items[s_item].name, enc: 0, byte_size: ssz, target_ty: -1, fld_start: 0, fld_len: 0 });
+        if g_dw_st_len >= g_dw_st_cap {
+            int ncap = if g_dw_st_cap == 0 { 32 } else { g_dw_st_cap * 2 };
+            g_dw_st_k = realloc_bytes(g_dw_st_k as *u8, ncap * 8) as *int;
+            g_dw_st_v = realloc_bytes(g_dw_st_v as *u8, ncap * 8) as *int;
+            g_dw_st_cap = ncap;
+        }
+        g_dw_st_k[g_dw_st_len] = s_item;
+        g_dw_st_v[g_dw_st_len] = id;
+        g_dw_st_len += 1;
+
+        int f_start = g_items[s_item].list_start;
+        int f_len = g_items[s_item].list_len;
+        // Pre-resolve field types first so recursive dw_intern_ty doesn't interleave g_dw_flds.
+        *int ftys = null;
+        if f_len > 0 {
+            ftys = alloc(f_len * 8) as *int;
+            int fi = 0;
+            while fi < f_len {
+                int fid = g_ints[f_start + fi];
+                ftys[fi] = dw_intern_ty(g_fields[fid].ty);
+                fi += 1;
+            }
+        }
+        int fs = g_dw_flds_len;
+        int fi = 0;
+        while fi < f_len {
+            int fid = g_ints[f_start + fi];
+            int foff = xl_struct_field_offset(s_item, fi);
+            dw_push_field(g_fields[fid].name, ftys[fi], foff);
+            fi += 1;
+        }
+        if ftys != null { free(ftys as *u8); }
+        g_dw_types[id].fld_start = fs;
+        g_dw_types[id].fld_len = f_len;
+        return id;
+    }
+    if k == TY_ENUM {
+        int e_item = tn.inner;
+        int i = 0;
+        while i < g_dw_en_len {
+            if g_dw_en_k[i] == e_item { return g_dw_en_v[i]; }
+            i += 1;
+        }
+        int esz = xl_enum_size(e_item);
+        int epay = xl_enum_payload_offset(e_item);
+        int it = dw_ty_int();
+        int fs = g_dw_flds_len;
+        dw_push_field("tag", it, 0);
+        int flen = 1;
+        if esz > epay {
+            dw_push_field("payload", it, epay);
+            flen = 2;
+        }
+        int id = dw_push_type(DbgType { kind: DTY_STRUCT, name: g_items[e_item].name, enc: 0, byte_size: esz, target_ty: -1, fld_start: fs, fld_len: flen });
+        if g_dw_en_len >= g_dw_en_cap {
+            int ncap = if g_dw_en_cap == 0 { 16 } else { g_dw_en_cap * 2 };
+            g_dw_en_k = realloc_bytes(g_dw_en_k as *u8, ncap * 8) as *int;
+            g_dw_en_v = realloc_bytes(g_dw_en_v as *u8, ncap * 8) as *int;
+            g_dw_en_cap = ncap;
+        }
+        g_dw_en_k[g_dw_en_len] = e_item;
+        g_dw_en_v[g_dw_en_len] = id;
+        g_dw_en_len += 1;
+        return id;
+    }
+    if k == TY_TUPLE {
+        tsz, tal = xlt_size(ty_id);
+        int n = tn.list_len;
+        *int etys = null;
+        if n > 0 {
+            etys = alloc(n * 8) as *int;
+            int i = 0;
+            while i < n {
+                etys[i] = dw_intern_ty(g_ints[tn.list_start + i]);
+                i += 1;
+            }
+        }
+        int fs = g_dw_flds_len;
+        int i = 0;
+        while i < n {
+            int eoff = xl_tuple_elem_offset(ty_id, i);
+            StrBuf nb = sb_new();
+            sb_push(&nb, "_");
+            sb_push_int(&nb, i);
+            str fnm = sb_clone_str(&nb);
+            sb_free(&nb);
+            dw_push_field(fnm, etys[i], eoff);
+            i += 1;
+        }
+        if etys != null { free(etys as *u8); }
+        return dw_push_type(DbgType { kind: DTY_STRUCT, name: "tuple", enc: 0, byte_size: tsz, target_ty: -1, fld_start: fs, fld_len: n });
+    }
+    return dw_ty_ptr(-1);
+}
+
+// -------------------------------------------------------------------------
+// LEB128 & DWARF v4 Section Encoding
+// -------------------------------------------------------------------------
+
+fn dw_push_uleb(*XByteBuf b, int num) => void {
+    int v = num;
+    loop {
+        int byte = v & 0x7F;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        xb_push(b, byte as u8);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn dw_push_sleb(*XByteBuf b, int num) => void {
+    int v = num;
+    loop {
+        int byte = v & 0x7F;
+        v >>= 7;
+        bool sign_set = (byte & 0x40) != 0;
+        bool done = (v == 0 && !sign_set) || (v == -1 && sign_set);
+        if !done {
+            byte |= 0x80;
+        }
+        xb_push(b, byte as u8);
+        if done {
+            break;
+        }
+    }
+}
+
+*str g_dw_st_names = null;
+*int g_dw_st_offs = null;
+int g_dw_st_cnt = 0;
+int g_dw_st_ccap = 0;
+
+fn dw_strtab_reset() => void {
+    g_dw_st_cnt = 0;
+    sb_free_xb(&g_dw_sec_str);
+    g_dw_sec_str = xb_new();
+    xb_push(&g_dw_sec_str, 0);
+}
+
+fn dw_strtab_intern(str s) => int {
+    if s.len == 0 { return 0; }
+    int i = 0;
+    while i < g_dw_st_cnt {
+        if g_dw_st_names[i] == s {
+            return g_dw_st_offs[i];
+        }
+        i += 1;
+    }
+    int off = g_dw_sec_str.len;
+    xb_append_cstr(&g_dw_sec_str, s);
+    if g_dw_st_cnt >= g_dw_st_ccap {
+        int ncap = if g_dw_st_ccap == 0 { 128 } else { g_dw_st_ccap * 2 };
+        g_dw_st_names = realloc_bytes(g_dw_st_names as *u8, ncap * sizeof(str)) as *str;
+        g_dw_st_offs = realloc_bytes(g_dw_st_offs as *u8, ncap * 8) as *int;
+        g_dw_st_ccap = ncap;
+    }
+    g_dw_st_names[g_dw_st_cnt] = s;
+    g_dw_st_offs[g_dw_st_cnt] = off;
+    g_dw_st_cnt += 1;
+    return off;
+}
+
+fn dw_ab_start(*XByteBuf b, int code, int tag, int has_children) => void {
+    dw_push_uleb(b, code);
+    dw_push_uleb(b, tag);
+    xb_push(b, has_children as u8);
+}
+
+fn dw_ab_attr(*XByteBuf b, int attr, int form) => void {
+    dw_push_uleb(b, attr);
+    dw_push_uleb(b, form);
+}
+
+fn dw_ab_end(*XByteBuf b) => void {
+    xb_push(b, 0);
+    xb_push(b, 0);
+}
+
+fn dw_build_abbrev() => void {
+    sb_free_xb(&g_dw_sec_abbrev);
+    g_dw_sec_abbrev = xb_new();
+    // 1: DW_TAG_compile_unit (0x11)
+    dw_ab_start(&g_dw_sec_abbrev, 1, 0x11, 1);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x25, 0x0e); // producer: strp
+    dw_ab_attr(&g_dw_sec_abbrev, 0x13, 0x05); // language: data2
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e); // name: strp
+    dw_ab_attr(&g_dw_sec_abbrev, 0x1b, 0x0e); // comp_dir: strp
+    dw_ab_attr(&g_dw_sec_abbrev, 0x11, 0x01); // low_pc: addr
+    dw_ab_attr(&g_dw_sec_abbrev, 0x12, 0x06); // high_pc: data4
+    dw_ab_attr(&g_dw_sec_abbrev, 0x10, 0x17); // stmt_list: sec_offset
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 2: DW_TAG_base_type (0x24)
+    dw_ab_start(&g_dw_sec_abbrev, 2, 0x24, 0);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x3e, 0x0b);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x0b, 0x0b);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 3: DW_TAG_pointer_type typed (0x0f)
+    dw_ab_start(&g_dw_sec_abbrev, 3, 0x0f, 0);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x0b, 0x0b);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x49, 0x13);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 4: DW_TAG_pointer_type void*
+    dw_ab_start(&g_dw_sec_abbrev, 4, 0x0f, 0);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x0b, 0x0b);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 5: DW_TAG_structure_type with children (0x13)
+    dw_ab_start(&g_dw_sec_abbrev, 5, 0x13, 1);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x0b, 0x0f);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 6: DW_TAG_member (0x0d)
+    dw_ab_start(&g_dw_sec_abbrev, 6, 0x0d, 0);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x49, 0x13);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x38, 0x0f);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 7: DW_TAG_subprogram typed with children (0x2e)
+    dw_ab_start(&g_dw_sec_abbrev, 7, 0x2e, 1);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x3a, 0x0f);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x3b, 0x0f);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x49, 0x13);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x11, 0x01);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x12, 0x06);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x40, 0x18);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 8: DW_TAG_subprogram void with children
+    dw_ab_start(&g_dw_sec_abbrev, 8, 0x2e, 1);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x3a, 0x0f);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x3b, 0x0f);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x11, 0x01);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x12, 0x06);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x40, 0x18);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 9: DW_TAG_formal_parameter (0x05)
+    dw_ab_start(&g_dw_sec_abbrev, 9, 0x05, 0);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x49, 0x13);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x02, 0x18);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 10: DW_TAG_variable (0x34)
+    dw_ab_start(&g_dw_sec_abbrev, 10, 0x34, 0);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x49, 0x13);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x02, 0x18);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 11: DW_TAG_structure_type no children
+    dw_ab_start(&g_dw_sec_abbrev, 11, 0x13, 0);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x0b, 0x0f);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 12: DW_TAG_subprogram typed no children
+    dw_ab_start(&g_dw_sec_abbrev, 12, 0x2e, 0);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x3a, 0x0f);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x3b, 0x0f);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x49, 0x13);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x11, 0x01);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x12, 0x06);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x40, 0x18);
+    dw_ab_end(&g_dw_sec_abbrev);
+    // 13: DW_TAG_subprogram void no children
+    dw_ab_start(&g_dw_sec_abbrev, 13, 0x2e, 0);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x03, 0x0e);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x3a, 0x0f);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x3b, 0x0f);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x11, 0x01);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x12, 0x06);
+    dw_ab_attr(&g_dw_sec_abbrev, 0x40, 0x18);
+    dw_ab_end(&g_dw_sec_abbrev);
+    xb_push(&g_dw_sec_abbrev, 0);
+}
+
+fn dw_encode(int text_vaddr, int code_len, bool is_arm64) => void {
+    dw_strtab_reset();
+    dw_build_abbrev();
+
+    // --- .debug_info ---
+    sb_free_xb(&g_dw_sec_info);
+    g_dw_sec_info = xb_new();
+    xb_push_u32(&g_dw_sec_info, 0); // unit_length patched at end
+    xb_push_u16(&g_dw_sec_info, 4); // DWARF v4
+    xb_push_u32(&g_dw_sec_info, 0); // abbrev_offset
+    xb_push(&g_dw_sec_info, 8);     // address_size
+
+    int prod = dw_strtab_intern("zynxc 0.2.2");
+    str cu_fname = if g_dw_files_len > 0 { g_dw_files[0] } else { "main.zx" };
+    int cu_name = dw_strtab_intern(cu_fname);
+    int comp_dir = dw_strtab_intern(".");
+    dw_push_uleb(&g_dw_sec_info, 1);
+    xb_push_u32(&g_dw_sec_info, prod);
+    xb_push_u16(&g_dw_sec_info, 0x000c); // DW_LANG_C99
+    xb_push_u32(&g_dw_sec_info, cu_name);
+    xb_push_u32(&g_dw_sec_info, comp_dir);
+    xb_push_u64(&g_dw_sec_info, text_vaddr);
+    xb_push_u32(&g_dw_sec_info, if code_len < 1 { 1 } else { code_len });
+    xb_push_u32(&g_dw_sec_info, 0); // stmt_list
+
+    *int die_offs = null;
+    if g_dw_types_len > 0 {
+        die_offs = alloc(g_dw_types_len * 8) as *int;
+    }
+    IntBuf patch_pos = ib_new();
+    IntBuf patch_ty = ib_new();
+
+    int ti = 0;
+    while ti < g_dw_types_len {
+        die_offs[ti] = g_dw_sec_info.len;
+        DbgType dt = g_dw_types[ti];
+        if dt.kind == DTY_BASE {
+            int nm = dw_strtab_intern(dt.name);
+            dw_push_uleb(&g_dw_sec_info, 2);
+            xb_push_u32(&g_dw_sec_info, nm);
+            xb_push(&g_dw_sec_info, dt.enc as u8);
+            xb_push(&g_dw_sec_info, dt.byte_size as u8);
+        } else if dt.kind == DTY_PTR {
+            if dt.target_ty >= 0 && dt.target_ty < g_dw_types_len {
+                dw_push_uleb(&g_dw_sec_info, 3);
+                xb_push(&g_dw_sec_info, 8);
+                ib_push(&patch_pos, g_dw_sec_info.len);
+                ib_push(&patch_ty, dt.target_ty);
+                xb_push_u32(&g_dw_sec_info, 0);
+            } else {
+                dw_push_uleb(&g_dw_sec_info, 4);
+                xb_push(&g_dw_sec_info, 8);
+            }
+        } else {
+            int nm = dw_strtab_intern(dt.name);
+            bool has_ch = false;
+            int fi = 0;
+            while fi < dt.fld_len {
+                int ft = g_dw_flds[dt.fld_start + fi].ty_idx;
+                if ft >= 0 && ft < g_dw_types_len { has_ch = true; break; }
+                fi += 1;
+            }
+            dw_push_uleb(&g_dw_sec_info, if has_ch { 5 } else { 11 });
+            xb_push_u32(&g_dw_sec_info, nm);
+            dw_push_uleb(&g_dw_sec_info, dt.byte_size);
+            if has_ch {
+                fi = 0;
+                while fi < dt.fld_len {
+                    DbgField df = g_dw_flds[dt.fld_start + fi];
+                    if df.ty_idx >= 0 && df.ty_idx < g_dw_types_len {
+                        int fnm = dw_strtab_intern(df.name);
+                        dw_push_uleb(&g_dw_sec_info, 6);
+                        xb_push_u32(&g_dw_sec_info, fnm);
+                        ib_push(&patch_pos, g_dw_sec_info.len);
+                        ib_push(&patch_ty, df.ty_idx);
+                        xb_push_u32(&g_dw_sec_info, 0);
+                        dw_push_uleb(&g_dw_sec_info, df.byte_off);
+                    }
+                    fi += 1;
+                }
+                xb_push(&g_dw_sec_info, 0);
+            }
+        }
+        ti += 1;
+    }
+
+    u8 fp_op = if is_arm64 { 0x6d } else { 0x56 };
+    int fi = 0;
+    while fi < g_dw_funcs_len {
+        DbgFunc fn_i = g_dw_funcs[fi];
+        int fnm = dw_strtab_intern(fn_i.name);
+        int low_pc = text_vaddr + fn_i.code_start;
+        int fsz = fn_i.code_end - fn_i.code_start;
+        if fsz < 1 { fsz = 1; }
+        bool has_ret = fn_i.ret_ty_idx >= 0 && fn_i.ret_ty_idx < g_dw_types_len;
+        bool has_ch = false;
+        int li = 0;
+        while li < fn_i.loc_len {
+            int lt = g_dw_locs[fn_i.loc_start + li].ty_idx;
+            if lt >= 0 && lt < g_dw_types_len { has_ch = true; break; }
+            li += 1;
+        }
+        int fidx = if fn_i.file_idx < 1 { 1 } else { fn_i.file_idx };
+        int fline = if fn_i.line < 1 { 1 } else { fn_i.line };
+        if has_ret {
+            dw_push_uleb(&g_dw_sec_info, if has_ch { 7 } else { 12 });
+            xb_push_u32(&g_dw_sec_info, fnm);
+            dw_push_uleb(&g_dw_sec_info, fidx);
+            dw_push_uleb(&g_dw_sec_info, fline);
+            ib_push(&patch_pos, g_dw_sec_info.len);
+            ib_push(&patch_ty, fn_i.ret_ty_idx);
+            xb_push_u32(&g_dw_sec_info, 0);
+        } else {
+            dw_push_uleb(&g_dw_sec_info, if has_ch { 8 } else { 13 });
+            xb_push_u32(&g_dw_sec_info, fnm);
+            dw_push_uleb(&g_dw_sec_info, fidx);
+            dw_push_uleb(&g_dw_sec_info, fline);
+        }
+        xb_push_u64(&g_dw_sec_info, low_pc);
+        xb_push_u32(&g_dw_sec_info, fsz);
+        dw_push_uleb(&g_dw_sec_info, 1);
+        xb_push(&g_dw_sec_info, fp_op);
+        if has_ch {
+            li = 0;
+            while li < fn_i.loc_len {
+                DbgLocal loc = g_dw_locs[fn_i.loc_start + li];
+                if loc.ty_idx >= 0 && loc.ty_idx < g_dw_types_len {
+                    int lnm = dw_strtab_intern(loc.name);
+                    dw_push_uleb(&g_dw_sec_info, if loc.is_param == 1 { 9 } else { 10 });
+                    xb_push_u32(&g_dw_sec_info, lnm);
+                    ib_push(&patch_pos, g_dw_sec_info.len);
+                    ib_push(&patch_ty, loc.ty_idx);
+                    xb_push_u32(&g_dw_sec_info, 0);
+                    XByteBuf ex = xb_new();
+                    xb_push(&ex, 0x91); // DW_OP_fbreg
+                    dw_push_sleb(&ex, loc.fp_off);
+                    dw_push_uleb(&g_dw_sec_info, ex.len);
+                    xb_append(&g_dw_sec_info, ex.data, ex.len);
+                    sb_free_xb(&ex);
+                }
+                li += 1;
+            }
+            xb_push(&g_dw_sec_info, 0);
+        }
+        fi += 1;
+    }
+    xb_push(&g_dw_sec_info, 0); // end CU
+
+    int pi = 0;
+    while pi < patch_pos.len {
+        int poff = patch_pos.data[pi];
+        int pty = patch_ty.data[pi];
+        xb_put_u32(&g_dw_sec_info, poff, die_offs[pty]);
+        pi += 1;
+    }
+    ib_free(&patch_pos);
+    ib_free(&patch_ty);
+    if die_offs != null { free(die_offs as *u8); }
+    xb_put_u32(&g_dw_sec_info, 0, g_dw_sec_info.len - 4);
+
+    // --- .debug_line ---
+    sb_free_xb(&g_dw_sec_line);
+    g_dw_sec_line = xb_new();
+    int min_insn = if is_arm64 { 4 } else { 1 };
+    xb_push_u32(&g_dw_sec_line, 0); // unit_length patched at end
+    xb_push_u16(&g_dw_sec_line, 4); // version 4
+    int hdr_len_pos = g_dw_sec_line.len;
+    xb_push_u32(&g_dw_sec_line, 0); // header_length
+    int hdr_start = g_dw_sec_line.len;
+
+    xb_push(&g_dw_sec_line, min_insn as u8);
+    xb_push(&g_dw_sec_line, 1);   // max_ops_per_insn
+    xb_push(&g_dw_sec_line, 1);   // default_is_stmt
+    xb_push(&g_dw_sec_line, 251); // line_base = -5
+    xb_push(&g_dw_sec_line, 14);  // line_range
+    xb_push(&g_dw_sec_line, 13);  // opcode_base
+    // standard_opcode_lengths: 0,1,1,1,1,0,0,0,1,0,0,1
+    xb_push(&g_dw_sec_line, 0); xb_push(&g_dw_sec_line, 1); xb_push(&g_dw_sec_line, 1);
+    xb_push(&g_dw_sec_line, 1); xb_push(&g_dw_sec_line, 1); xb_push(&g_dw_sec_line, 0);
+    xb_push(&g_dw_sec_line, 0); xb_push(&g_dw_sec_line, 0); xb_push(&g_dw_sec_line, 1);
+    xb_push(&g_dw_sec_line, 0); xb_push(&g_dw_sec_line, 0); xb_push(&g_dw_sec_line, 1);
+
+    xb_push(&g_dw_sec_line, 0); // empty include_directories
+    if g_dw_files_len == 0 {
+        xb_append_cstr(&g_dw_sec_line, "main.zx");
+        xb_push(&g_dw_sec_line, 0); xb_push(&g_dw_sec_line, 0); xb_push(&g_dw_sec_line, 0);
+    } else {
+        int i = 0;
+        while i < g_dw_files_len {
+            xb_append_cstr(&g_dw_sec_line, g_dw_files[i]);
+            xb_push(&g_dw_sec_line, 0); xb_push(&g_dw_sec_line, 0); xb_push(&g_dw_sec_line, 0);
+            i += 1;
+        }
+    }
+    xb_push(&g_dw_sec_line, 0); // end file_names
+    xb_put_u32(&g_dw_sec_line, hdr_len_pos, g_dw_sec_line.len - hdr_start);
+
+    if g_dw_lines_len > 0 {
+        // Insertion sort by code_off (already nearly/fully sorted)
+        int si = 1;
+        while si < g_dw_lines_len {
+            DbgLine key = g_dw_lines[si];
+            int sj = si - 1;
+            while sj >= 0 && g_dw_lines[sj].code_off > key.code_off {
+                g_dw_lines[sj + 1] = g_dw_lines[sj];
+                sj -= 1;
+            }
+            g_dw_lines[sj + 1] = key;
+            si += 1;
+        }
+
+        int cur_addr = text_vaddr + g_dw_lines[0].code_off;
+        int cur_file = 1;
+        int cur_line = 1;
+        int cur_col = 0;
+
+        // DW_LNE_set_address
+        xb_push(&g_dw_sec_line, 0);
+        dw_push_uleb(&g_dw_sec_line, 9);
+        xb_push(&g_dw_sec_line, 2);
+        xb_push_u64(&g_dw_sec_line, cur_addr);
+
+        int li = 0;
+        while li < g_dw_lines_len {
+            DbgLine ent = g_dw_lines[li];
+            int target_addr = text_vaddr + ent.code_off;
+            int fidx = if ent.file_idx < 1 { 1 } else { ent.file_idx };
+            if fidx != cur_file {
+                xb_push(&g_dw_sec_line, 4); // DW_LNS_set_file
+                dw_push_uleb(&g_dw_sec_line, fidx);
+                cur_file = fidx;
+            }
+            if ent.col != cur_col {
+                xb_push(&g_dw_sec_line, 5); // DW_LNS_set_column
+                dw_push_uleb(&g_dw_sec_line, ent.col);
+                cur_col = ent.col;
+            }
+            if target_addr > cur_addr {
+                int delta = (target_addr - cur_addr) / min_insn;
+                if delta > 0 {
+                    xb_push(&g_dw_sec_line, 2); // DW_LNS_advance_pc
+                    dw_push_uleb(&g_dw_sec_line, delta);
+                    cur_addr = cur_addr + delta * min_insn;
+                }
+            }
+            int dline = ent.line - cur_line;
+            if dline != 0 {
+                xb_push(&g_dw_sec_line, 3); // DW_LNS_advance_line
+                dw_push_sleb(&g_dw_sec_line, dline);
+                cur_line = ent.line;
+            }
+            xb_push(&g_dw_sec_line, 1); // DW_LNS_copy
+            li += 1;
+        }
+        int end_code = if code_len < min_insn { min_insn } else { code_len };
+        int end_addr = text_vaddr + end_code;
+        if end_addr > cur_addr {
+            int delta = (end_addr - cur_addr) / min_insn;
+            if delta > 0 {
+                xb_push(&g_dw_sec_line, 2);
+                dw_push_uleb(&g_dw_sec_line, delta);
+            }
+        }
+        // DW_LNE_end_sequence
+        xb_push(&g_dw_sec_line, 0);
+        xb_push(&g_dw_sec_line, 1);
+        xb_push(&g_dw_sec_line, 1);
+    }
+    xb_put_u32(&g_dw_sec_line, 0, g_dw_sec_line.len - 4);
+}

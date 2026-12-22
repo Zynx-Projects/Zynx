@@ -1,0 +1,171 @@
+import "std/console";
+import "std/math";
+import "std/mem";
+
+fn testMatmulDims(int m, int k, int n) => bool {
+    Matrix a = Matrix(m, k);
+    Matrix b = Matrix(k, n);
+    Matrix c = Matrix(m, n);
+    int r = 0;
+    while r < m {
+        int col = 0;
+        while col < k {
+            a.set(r, col, ((r * 3 + col * 5 + 1) % 7) as float);
+            col += 1;
+        }
+        r += 1;
+    }
+    r = 0;
+    while r < k {
+        int col = 0;
+        while col < n {
+            b.set(r, col, ((r * 2 + col * 4 + 3) % 5) as float);
+            col += 1;
+        }
+        r += 1;
+    }
+    if !c.mulInto(&a, &b) {
+        return false;
+    }
+    r = 0;
+    while r < m {
+        int col = 0;
+        while col < n {
+            float want = 0.0;
+            int t = 0;
+            while t < k {
+                want = want + a.get(r, t) * b.get(t, col);
+                t += 1;
+            }
+            if absFloat(c.get(r, col) - want) > 1e-9 {
+                return false;
+            }
+            col += 1;
+        }
+        r += 1;
+    }
+    return true;
+}
+
+fn testZeroIterAndOps() => bool {
+    // 0-iteration loop must not corrupt outer locals.
+    int keep = 123;
+    int i = 10;
+    while i < 5 {
+        keep += 1;
+        i += 1;
+    }
+    if keep != 123 || i != 10 {
+        return false;
+    }
+
+    // Countdown int loop with compound bitwise/arith updates.
+    int j = 5;
+    int sum = 0;
+    int mask = 0;
+    while j >= 0 {
+        sum = sum + j;
+        mask |= (1 << 0);
+        j -= 1;
+    }
+    if sum != 15 || j != -1 || mask != 1 {
+        return false;
+    }
+
+    // Promoted `acc = acc + 1` and `acc = 1 + acc` forms.
+    int a1 = 0;
+    int a2 = 0;
+    int t = 0;
+    while t < 100 {
+        a1 = a1 + 1;
+        a2 = 1 + a2;
+        t += 1;
+    }
+    if a1 != 100 || a2 != 100 {
+        return false;
+    }
+
+    // Promoted *int indexing loop.
+    *int ibuf = allocZeroed<int>(8);
+    int idx = 0;
+    while idx < 8 {
+        ibuf[idx] = idx * 3;
+        ibuf[idx] += 1;
+        idx += 1;
+    }
+    bool intOk = ibuf[0] == 1 && ibuf[7] == 22;
+    free(ibuf as *u8);
+    if !intOk {
+        return false;
+    }
+
+    // Promoted *float loop with inner ST_LET, aliasing (dst == src), and compound ops.
+    *float fa = allocZeroed<float>(6);
+    *float fb = allocZeroed<float>(6);
+    int f = 0;
+    while f < 6 {
+        fa[f] = 2.0;
+        fb[f] = 3.0;
+        f += 1;
+    }
+    float k0 = 4.0;
+    f = 0;
+    while f < 6 {
+        float tmp = fb[f];
+        fa[f] = fa[f] + k0 * tmp;
+        f += 1;
+    }
+    // Aliasing case: fa[f] = fa[f] + k0 * fa[f] (14 + 4*14 = 70)
+    f = 0;
+    while f < 6 {
+        float tmp = fa[f];
+        fa[f] = fa[f] + k0 * tmp;
+        f += 1;
+    }
+    bool fltOk = absFloat(fa[0] - 70.0) < 1e-9 && absFloat(fa[5] - 70.0) < 1e-9;
+    free(fa as *u8);
+    free(fb as *u8);
+    if !fltOk {
+        return false;
+    }
+
+    // Overflowing the 9-GPR pool must fall back cleanly to normal codegen.
+    int g0 = 0;
+    int g1 = 1;
+    int g2 = 2;
+    int g3 = 3;
+    int g4 = 4;
+    int g5 = 5;
+    int g6 = 6;
+    int g7 = 7;
+    int g8 = 8;
+    int g9 = 9;
+    int c = 0;
+    while c < 5 {
+        g0 += 1;
+        g1 += 1;
+        g2 += 1;
+        g3 += 1;
+        g4 += 1;
+        g5 += 1;
+        g6 += 1;
+        g7 += 1;
+        g8 += 1;
+        g9 += 1;
+        c += 1;
+    }
+    return g0 == 5 && g9 == 14 && c == 5;
+}
+
+fn main() => int {
+    bool mOk = testMatmulDims(1, 1, 1)
+        && testMatmulDims(3, 5, 7)
+        && testMatmulDims(5, 2, 3)
+        && testMatmulDims(13, 9, 11);
+    bool lOk = testZeroIterAndOps();
+    print_bool(mOk);
+    print(":");
+    print_bool(lOk);
+    print("\n");
+    return 0;
+}

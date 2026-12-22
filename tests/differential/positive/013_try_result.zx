@@ -1,0 +1,48 @@
+import "std/io";
+import "std/result";
+
+fn parse_positive(int x) => Result<int, IoError> {
+    if x <= 0 {
+        return Result::Err(IoError::Other("non-positive"));
+    }
+    return Result::Ok(x * 10);
+}
+
+fn compute_sum(int a, int b) => Result<int, IoError> {
+    int va = try parse_positive(a);
+    int vb = try parse_positive(b);
+    return Result::Ok(va + vb);
+}
+
+fn read_missing() => Result<str, IoError> {
+    str s = try fs_read_file("/tmp/zynx_definitely_missing_file_12345.txt");
+    return Result::Ok(s);
+}
+
+fn main() => Result<int, IoError> {
+    int s = try compute_sum(3, 4);
+    printf("sum={}\n", s);
+
+    Result<int, IoError> bad = compute_sum(3, -1);
+    str bad_msg = match bad {
+        Ok(v) => "unexpected-ok",
+        Err(e) => match e {
+            NotFound => "not-found",
+            PermissionDenied => "denied",
+            Other(m) => m,
+        },
+    };
+    printf("bad={} is_err={}\n", bad_msg, result_is_err(bad));
+
+    Result<str, IoError> mf = read_missing();
+    str mf_tag = match mf {
+        Ok(c) => "ok",
+        Err(e) => match e {
+            NotFound => "not-found",
+            PermissionDenied => "denied",
+            Other(m) => m,
+        },
+    };
+    printf("missing={}\n", mf_tag);
+    return Result::Ok(0);
+}

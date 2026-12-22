@@ -1,0 +1,10 @@
+class Box {
+    pub int v;
+    pub Box(int x) { this.v = x; }
+}
+
+fn main() => int {
+    *Box b = new Box(1);
+    delete b;
+    return b.v;
+}

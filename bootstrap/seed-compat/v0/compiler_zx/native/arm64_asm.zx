@@ -1,0 +1,797 @@
+import "../core";
+import "./layout";
+
+// =========================================================================
+// Hand-written AArch64 (ARM64) machine code encoder & relocation collector
+// =========================================================================
+
+// 64-bit register indices (AXZR=32 maps to enc 31 in GP contexts; ASP=31).
+val int AX0 = 0;
+val int AX1 = 1;
+val int AX2 = 2;
+val int AX3 = 3;
+val int AX4 = 4;
+val int AX5 = 5;
+val int AX6 = 6;
+val int AX7 = 7;
+val int AX8 = 8;
+val int AX9 = 9;
+val int AX10 = 10;
+val int AX11 = 11;
+val int AX12 = 12;
+val int AX13 = 13;
+val int AX14 = 14;
+val int AX15 = 15;
+val int AX16 = 16;
+val int AX17 = 17;
+val int AX29 = 29;
+val int AX30 = 30;
+val int ASP = 31;
+val int AXZR = 32;
+
+// 64-bit FP registers (D0..D3).
+val int AD0 = 0;
+val int AD1 = 1;
+val int AD2 = 2;
+val int AD3 = 3;
+
+// AArch64 condition codes.
+val int ACC_EQ = 0;
+val int ACC_NE = 1;
+val int ACC_CS = 2;
+val int ACC_CC = 3;
+val int ACC_MI = 4;
+val int ACC_HI = 8;
+val int ACC_LS = 9;
+val int ACC_GE = 10;
+val int ACC_LT = 11;
+val int ACC_GT = 12;
+val int ACC_LE = 13;
+
+// Relocation targets & kinds.
+val int AREL_CODE = 0;
+val int AREL_RODATA = 1;
+val int AREL_DATA = 2;
+val int AREL_GOT = 3;
+
+val int ARK_ADRP = 0;
+val int ARK_ADD12 = 1;
+val int ARK_LDR12_8 = 2;
+
+// Branch fixup kinds.
+val int ABR_B26 = 0;
+val int ABR_BL26 = 1;
+val int ABR_BCOND19 = 2;
+val int ABR_CBZ19 = 3;
+val int ABR_CBNZ19 = 4;
+
+// Assembler buffers & tables.
+*u8 aa_code = null;
+int aa_code_len = 0;
+int aa_code_cap = 0;
+
+*u8 aa_rodata = null;
+int aa_rodata_len = 0;
+int aa_rodata_cap = 0;
+
+int aa_data_size = 0;
+
+*int aa_labels = null;
+int aa_labels_len = 0;
+int aa_labels_cap = 0;
+
+// Stride 4 ints per fixup: [code_off, label, kind, cond_or_reg]
+*int aa_fixups = null;
+int aa_fixups_len = 0;
+int aa_fixups_cap = 0;
+
+// Stride 3 ints per reloc: [code_off, target_kind, target_off_or_idx] + reloc_kind packed
+// Actually stride 4 ints: [code_off, target_kind, target_off, reloc_kind]
+*int aa_relocs = null;
+int aa_relocs_len = 0;
+int aa_relocs_cap = 0;
+
+// Stride 3 ints per pending code reloc: [code_off, label, reloc_kind]
+*int aa_code_relocs = null;
+int aa_code_relocs_len = 0;
+int aa_code_relocs_cap = 0;
+
+int aa_unbound = 0;
+int aa_range_err = 0;
+int aa_entry_off = 0;
+
+fn aa_mask(int v, int m) => int {
+    int r = v % m;
+    if r < 0 {
+        r += m;
+    }
+    return r;
+}
+
+// B/BL: signed 26-bit word offset (±128 MiB); cond/cbz/cbnz: signed 19-bit
+// word offset (±1 MiB). Returns false rather than silently truncating.
+fn aa_branch_in_range(int kind, int words) => bool {
+    if kind == ABR_B26 || kind == ABR_BL26 {
+        if words < -33554432 { return false; }
+        if words > 33554431 { return false; }
+        return true;
+    }
+    if words < -262144 { return false; }
+    if words > 262143 { return false; }
+    return true;
+}
+
+fn aa_enc(int r) => int {
+    if r == AXZR {
+        return 31;
+    }
+    return r;
+}
+
+fn aa_is_sp(int r) => bool {
+    return r == ASP;
+}
+
+fn aa_inv_cond(int cond) => int {
+    if (cond % 2) == 0 {
+        return cond + 1;
+    }
+    return cond - 1;
+}
+
+fn aa_reset() => void {
+    aa_code_len = 0;
+    aa_rodata_len = 0;
+    aa_data_size = 0;
+    aa_labels_len = 0;
+    aa_fixups_len = 0;
+    aa_relocs_len = 0;
+    aa_code_relocs_len = 0;
+    aa_unbound = 0;
+    aa_range_err = 0;
+    aa_entry_off = 0;
+}
+
+fn aa_reserve_code(int extra) => void {
+    int need = aa_code_len + extra;
+    if need <= aa_code_cap {
+        return;
+    }
+    int ncap = if aa_code_cap == 0 { 65536 } else { aa_code_cap };
+    while ncap < need {
+        ncap = ncap * 2;
+    }
+    aa_code = realloc_bytes(aa_code, ncap);
+    aa_code_cap = ncap;
+}
+
+fn aa_emit_u32(int insn) => void {
+    aa_reserve_code(4);
+    int x = aa_mask(insn, 0x100000000);
+    int i = 0;
+    while i < 4 {
+        int b = x % 256;
+        aa_code[aa_code_len + i] = b as u8;
+        x = (x - b) / 256;
+        i += 1;
+    }
+    aa_code_len += 4;
+}
+
+fn aa_patch_u32(int off, int insn) => void {
+    int x = aa_mask(insn, 0x100000000);
+    int i = 0;
+    while i < 4 {
+        int b = x % 256;
+        aa_code[off + i] = b as u8;
+        x = (x - b) / 256;
+        i += 1;
+    }
+}
+
+fn aa_new_label() => int {
+    if aa_labels_len >= aa_labels_cap {
+        int ncap = if aa_labels_cap == 0 { 256 } else { aa_labels_cap * 2 };
+        aa_labels = realloc_bytes(aa_labels as *u8, ncap * 8) as *int;
+        aa_labels_cap = ncap;
+    }
+    int id = aa_labels_len;
+    aa_labels[id] = -1;
+    aa_labels_len += 1;
+    return id;
+}
+
+fn aa_bind_label(int label) => void {
+    aa_labels[label] = aa_code_len;
+}
+
+fn aa_add_fixup(int code_off, int label, int kind, int cond_or_reg) => void {
+    if aa_fixups_len + 4 > aa_fixups_cap {
+        int ncap = if aa_fixups_cap == 0 { 1024 } else { aa_fixups_cap * 2 };
+        aa_fixups = realloc_bytes(aa_fixups as *u8, ncap * 8) as *int;
+        aa_fixups_cap = ncap;
+    }
+    aa_fixups[aa_fixups_len] = code_off;
+    aa_fixups[aa_fixups_len + 1] = label;
+    aa_fixups[aa_fixups_len + 2] = kind;
+    aa_fixups[aa_fixups_len + 3] = cond_or_reg;
+    aa_fixups_len += 4;
+}
+
+fn aa_add_reloc(int code_off, int tkind, int toff, int rkind) => void {
+    if aa_relocs_len + 4 > aa_relocs_cap {
+        int ncap = if aa_relocs_cap == 0 { 1024 } else { aa_relocs_cap * 2 };
+        aa_relocs = realloc_bytes(aa_relocs as *u8, ncap * 8) as *int;
+        aa_relocs_cap = ncap;
+    }
+    aa_relocs[aa_relocs_len] = code_off;
+    aa_relocs[aa_relocs_len + 1] = tkind;
+    aa_relocs[aa_relocs_len + 2] = toff;
+    aa_relocs[aa_relocs_len + 3] = rkind;
+    aa_relocs_len += 4;
+}
+
+fn aa_add_code_reloc(int code_off, int label, int rkind) => void {
+    if aa_code_relocs_len + 3 > aa_code_relocs_cap {
+        int ncap = if aa_code_relocs_cap == 0 { 512 } else { aa_code_relocs_cap * 2 };
+        aa_code_relocs = realloc_bytes(aa_code_relocs as *u8, ncap * 8) as *int;
+        aa_code_relocs_cap = ncap;
+    }
+    aa_code_relocs[aa_code_relocs_len] = code_off;
+    aa_code_relocs[aa_code_relocs_len + 1] = label;
+    aa_code_relocs[aa_code_relocs_len + 2] = rkind;
+    aa_code_relocs_len += 3;
+}
+
+fn aa_reserve_rodata(int extra) => void {
+    int need = aa_rodata_len + extra;
+    if need <= aa_rodata_cap {
+        return;
+    }
+    int ncap = if aa_rodata_cap == 0 { 8192 } else { aa_rodata_cap };
+    while ncap < need {
+        ncap = ncap * 2;
+    }
+    aa_rodata = realloc_bytes(aa_rodata, ncap);
+    aa_rodata_cap = ncap;
+}
+
+fn aa_add_rodata_cstr(str s) => int {
+    int off = aa_rodata_len;
+    aa_reserve_rodata(s.len + 1);
+    int i = 0;
+    while i < s.len {
+        aa_rodata[aa_rodata_len + i] = s[i];
+        i += 1;
+    }
+    aa_rodata[aa_rodata_len + s.len] = 0;
+    aa_rodata_len += s.len + 1;
+    return off;
+}
+
+fn aa_alloc_data(int size, int align) => int {
+    int off = x_align_up(aa_data_size, align);
+    aa_data_size = off + size;
+    return off;
+}
+
+// -------------------------------------------------------------------------
+// Addressing, GOT calls & branches
+// -------------------------------------------------------------------------
+
+fn aa_load_addr(int dst, int tkind, int toff) => void {
+    int rd = aa_enc(dst);
+    int adrp_off = aa_code_len;
+    aa_emit_u32(0x90000000 + rd);
+    int add_off = aa_code_len;
+    aa_emit_u32(0x91000000 + rd * 32 + rd);
+    aa_add_reloc(adrp_off, tkind, toff, ARK_ADRP);
+    aa_add_reloc(add_off, tkind, toff, ARK_ADD12);
+}
+
+fn aa_adr_label(int dst, int label) => void {
+    int rd = aa_enc(dst);
+    int adrp_off = aa_code_len;
+    aa_emit_u32(0x90000000 + rd);
+    int add_off = aa_code_len;
+    aa_emit_u32(0x91000000 + rd * 32 + rd);
+    aa_add_code_reloc(adrp_off, label, ARK_ADRP);
+    aa_add_code_reloc(add_off, label, ARK_ADD12);
+}
+
+fn aa_blr(int rn) => void {
+    aa_emit_u32(0xD63F0000 + aa_enc(rn) * 32);
+}
+
+fn aa_call_got(int got_idx) => void {
+    int r = AX16;
+    int adrp_off = aa_code_len;
+    aa_emit_u32(0x90000000 + r);
+    int ldr_off = aa_code_len;
+    aa_emit_u32(0xF9400000 + r * 32 + r);
+    aa_add_reloc(adrp_off, AREL_GOT, got_idx, ARK_ADRP);
+    aa_add_reloc(ldr_off, AREL_GOT, got_idx, ARK_LDR12_8);
+    aa_blr(AX16);
+}
+
+fn aa_b(int label) => void {
+    int off = aa_code_len;
+    aa_emit_u32(0x14000000);
+    aa_add_fixup(off, label, ABR_B26, 0);
+}
+
+fn aa_bl(int label) => void {
+    int off = aa_code_len;
+    aa_emit_u32(0x94000000);
+    aa_add_fixup(off, label, ABR_BL26, 0);
+}
+
+fn aa_b_cond(int cond, int label) => void {
+    int off = aa_code_len;
+    aa_emit_u32(0x54000000 + cond);
+    aa_add_fixup(off, label, ABR_BCOND19, cond);
+}
+
+fn aa_cbz(int rt, int label) => void {
+    int off = aa_code_len;
+    int r = aa_enc(rt);
+    aa_emit_u32(0xB4000000 + r);
+    aa_add_fixup(off, label, ABR_CBZ19, r);
+}
+
+fn aa_cbnz(int rt, int label) => void {
+    int off = aa_code_len;
+    int r = aa_enc(rt);
+    aa_emit_u32(0xB5000000 + r);
+    aa_add_fixup(off, label, ABR_CBNZ19, r);
+}
+
+fn aa_ret() => void {
+    aa_emit_u32(0xD65F03C0);
+}
+
+// -------------------------------------------------------------------------
+// Moves & 64-bit constants
+// -------------------------------------------------------------------------
+
+fn aa_mov_rr(int dst, int src) => void {
+    if aa_is_sp(dst) || aa_is_sp(src) {
+        aa_emit_u32(0x91000000 + aa_enc(src) * 32 + aa_enc(dst));
+    } else {
+        aa_emit_u32(0xAA0003E0 + aa_enc(src) * 65536 + aa_enc(dst));
+    }
+}
+
+fn aa_movz(int dst, int imm16, int hw) => void {
+    aa_emit_u32(0xD2800000 + hw * 2097152 + imm16 * 32 + aa_enc(dst));
+}
+
+fn aa_movk(int dst, int imm16, int hw) => void {
+    aa_emit_u32(0xF2800000 + hw * 2097152 + imm16 * 32 + aa_enc(dst));
+}
+
+fn aa_movn(int dst, int imm16, int hw) => void {
+    aa_emit_u32(0x92800000 + hw * 2097152 + imm16 * 32 + aa_enc(dst));
+}
+
+fn aa_mov_ri64(int dst, int imm_val) => void {
+    if imm_val >= 0 && imm_val <= 65535 {
+        aa_movz(dst, imm_val, 0);
+        return;
+    }
+    if imm_val < 0 && imm_val >= -65536 {
+        int inv = (-1) - imm_val;
+        aa_movn(dst, inv, 0);
+        return;
+    }
+    int lo32 = aa_mask(imm_val, 0x100000000);
+    int hi_val = (imm_val - (imm_val % 0x100000000)) / 0x100000000;
+    if imm_val < 0 && (imm_val % 0x100000000) != 0 {
+        // Floor-divide negative values so lo32 + hi32 * 2^32 == imm_val.
+        int r = imm_val % 0x100000000;
+        if r < 0 {
+            hi_val = ((imm_val - r) / 0x100000000) - 1;
+        }
+    }
+    int hi32 = aa_mask(hi_val, 0x100000000);
+
+    int h0 = lo32 % 65536;
+    int h1 = (lo32 - h0) / 65536;
+    int h2 = hi32 % 65536;
+    int h3 = (hi32 - h2) / 65536;
+
+    bool emitted = false;
+    if h0 != 0 || (h1 == 0 && h2 == 0 && h3 == 0) {
+        aa_movz(dst, h0, 0);
+        emitted = true;
+    }
+    if h1 != 0 {
+        if !emitted { aa_movz(dst, h1, 1); emitted = true; } else { aa_movk(dst, h1, 1); }
+    }
+    if h2 != 0 {
+        if !emitted { aa_movz(dst, h2, 2); emitted = true; } else { aa_movk(dst, h2, 2); }
+    }
+    if h3 != 0 {
+        if !emitted { aa_movz(dst, h3, 3); } else { aa_movk(dst, h3, 3); }
+    }
+}
+
+fn aa_sub_sp_patchable() => int {
+    int off = aa_code_len;
+    aa_movz(AX16, 0, 0);
+    aa_movk(AX16, 0, 1);
+    aa_emit_u32(0xCB2063FF + AX16 * 65536);
+    return off;
+}
+
+fn aa_patch_sub_sp(int patch_off, int frame_size) => void {
+    int lo = frame_size % 65536;
+    int hi = ((frame_size - lo) / 65536) % 65536;
+    aa_patch_u32(patch_off, 0xD2800000 + lo * 32 + AX16);
+    aa_patch_u32(patch_off + 4, 0xF2800000 + 2097152 + hi * 32 + AX16);
+}
+
+// -------------------------------------------------------------------------
+// Arithmetic & Logic
+// -------------------------------------------------------------------------
+
+fn aa_add_rr(int dst, int lhs, int rhs) => void {
+    if aa_is_sp(dst) || aa_is_sp(lhs) {
+        aa_emit_u32(0x8B206000 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+    } else {
+        aa_emit_u32(0x8B000000 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+    }
+}
+
+fn aa_sub_rr(int dst, int lhs, int rhs) => void {
+    if aa_is_sp(dst) || aa_is_sp(lhs) {
+        aa_emit_u32(0xCB206000 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+    } else {
+        aa_emit_u32(0xCB000000 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+    }
+}
+
+fn aa_add_ri64(int dst, int base, int imm) => void {
+    if imm >= 0 && imm <= 4095 {
+        aa_emit_u32(0x91000000 + imm * 1024 + aa_enc(base) * 32 + aa_enc(dst));
+    } else if imm < 0 && imm >= -4095 {
+        int n = -imm;
+        aa_emit_u32(0xD1000000 + n * 1024 + aa_enc(base) * 32 + aa_enc(dst));
+    } else {
+        aa_mov_ri64(AX17, imm);
+        aa_add_rr(dst, base, AX17);
+    }
+}
+
+fn aa_mul_rr(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0x9B007C00 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+}
+
+fn aa_sdiv_rr(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0x9AC00C00 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+}
+
+fn aa_msub_rrrr(int dst, int m1, int m2, int subend) => void {
+    aa_emit_u32(0x9B008000 + aa_enc(m2) * 65536 + aa_enc(subend) * 1024 + aa_enc(m1) * 32 + aa_enc(dst));
+}
+
+fn aa_neg_r(int dst, int src) => void {
+    aa_emit_u32(0xCB0003E0 + aa_enc(src) * 65536 + aa_enc(dst));
+}
+
+fn aa_and_rr(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0x8A000000 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+}
+
+fn aa_orr_rr(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0xAA000000 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+}
+
+fn aa_eor_rr(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0xCA000000 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+}
+
+fn aa_mvn_r(int dst, int src) => void {
+    aa_emit_u32(0xAA2003E0 + aa_enc(src) * 65536 + aa_enc(dst));
+}
+
+fn aa_lslv_rr(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0x9AC02000 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+}
+
+fn aa_lsrv_rr(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0x9AC02400 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+}
+
+fn aa_asrv_rr(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0x9AC02800 + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32 + aa_enc(dst));
+}
+
+fn aa_asr_ri(int dst, int src, int shift) => void {
+    aa_emit_u32(0x9340FC00 + shift * 65536 + aa_enc(src) * 32 + aa_enc(dst));
+}
+
+fn aa_lsr_ri(int dst, int src, int shift) => void {
+    aa_emit_u32(0xD340FC00 + shift * 65536 + aa_enc(src) * 32 + aa_enc(dst));
+}
+
+fn aa_lsl_ri(int dst, int src, int shift) => void {
+    aa_emit_u32(0xD3400000 + (64 - shift) * 65536 + (63 - shift) * 1024 + aa_enc(src) * 32 + aa_enc(dst));
+}
+
+fn aa_uxtb(int dst, int src) => void {
+    aa_emit_u32(0xD3401C00 + aa_enc(src) * 32 + aa_enc(dst));
+}
+
+fn aa_sxtw(int dst, int src) => void {
+    aa_emit_u32(0x93407C00 + aa_enc(src) * 32 + aa_enc(dst));
+}
+
+fn aa_cmp_rr(int lhs, int rhs) => void {
+    aa_emit_u32(0xEB00001F + aa_enc(rhs) * 65536 + aa_enc(lhs) * 32);
+}
+
+fn aa_cmp_ri(int lhs, int imm) => void {
+    if imm >= 0 && imm <= 4095 {
+        aa_emit_u32(0xF100001F + imm * 1024 + aa_enc(lhs) * 32);
+    } else if imm < 0 && imm >= -4095 {
+        aa_emit_u32(0xB100001F + (-imm) * 1024 + aa_enc(lhs) * 32);
+    } else {
+        aa_mov_ri64(AX17, imm);
+        aa_cmp_rr(lhs, AX17);
+    }
+}
+
+fn aa_cset(int dst, int cond) => void {
+    aa_emit_u32(0x9A9F07E0 + aa_inv_cond(cond) * 4096 + aa_enc(dst));
+}
+
+// -------------------------------------------------------------------------
+// Memory loads & stores (handles arbitrary signed offsets cleanly via X17)
+// -------------------------------------------------------------------------
+
+fn aa_stp_fp_lr_pre() => void {
+    aa_emit_u32(0xA9BF7BFD);
+}
+
+fn aa_ldp_fp_lr_post() => void {
+    aa_emit_u32(0xA8C17BFD);
+}
+
+fn aa_ldr_64(int dst, int base, int off) => void {
+    if off >= 0 && (off % 8) == 0 && (off / 8) < 4096 {
+        int imm12 = off / 8;
+        aa_emit_u32(0xF9400000 + imm12 * 1024 + aa_enc(base) * 32 + aa_enc(dst));
+    } else if off >= -256 && off <= 255 && !aa_is_sp(base) {
+        int imm9 = aa_mask(off, 512);
+        aa_emit_u32(0xF8400000 + imm9 * 4096 + aa_enc(base) * 32 + aa_enc(dst));
+    } else if aa_is_sp(base) {
+        aa_add_ri64(AX17, base, off);
+        aa_emit_u32(0xF9400000 + AX17 * 32 + aa_enc(dst));
+    } else {
+        aa_mov_ri64(AX17, off);
+        aa_emit_u32(0xF8606800 + AX17 * 65536 + aa_enc(base) * 32 + aa_enc(dst));
+    }
+}
+
+fn aa_str_64(int base, int off, int src) => void {
+    if off >= 0 && (off % 8) == 0 && (off / 8) < 4096 {
+        int imm12 = off / 8;
+        aa_emit_u32(0xF9000000 + imm12 * 1024 + aa_enc(base) * 32 + aa_enc(src));
+    } else if off >= -256 && off <= 255 && !aa_is_sp(base) {
+        int imm9 = aa_mask(off, 512);
+        aa_emit_u32(0xF8000000 + imm9 * 4096 + aa_enc(base) * 32 + aa_enc(src));
+    } else if aa_is_sp(base) {
+        aa_add_ri64(AX17, base, off);
+        aa_emit_u32(0xF9000000 + AX17 * 32 + aa_enc(src));
+    } else {
+        aa_mov_ri64(AX17, off);
+        aa_emit_u32(0xF8206800 + AX17 * 65536 + aa_enc(base) * 32 + aa_enc(src));
+    }
+}
+
+fn aa_ldrs_32(int dst, int base, int off) => void {
+    if off >= 0 && (off % 4) == 0 && (off / 4) < 4096 {
+        int imm12 = off / 4;
+        aa_emit_u32(0xB9800000 + imm12 * 1024 + aa_enc(base) * 32 + aa_enc(dst));
+    } else if off >= -256 && off <= 255 && !aa_is_sp(base) {
+        int imm9 = aa_mask(off, 512);
+        aa_emit_u32(0xB8800000 + imm9 * 4096 + aa_enc(base) * 32 + aa_enc(dst));
+    } else if aa_is_sp(base) {
+        aa_add_ri64(AX17, base, off);
+        aa_emit_u32(0xB9800000 + AX17 * 32 + aa_enc(dst));
+    } else {
+        aa_mov_ri64(AX17, off);
+        aa_emit_u32(0xB8A06800 + AX17 * 65536 + aa_enc(base) * 32 + aa_enc(dst));
+    }
+}
+
+fn aa_str_32(int base, int off, int src) => void {
+    if off >= 0 && (off % 4) == 0 && (off / 4) < 4096 {
+        int imm12 = off / 4;
+        aa_emit_u32(0xB9000000 + imm12 * 1024 + aa_enc(base) * 32 + aa_enc(src));
+    } else if off >= -256 && off <= 255 && !aa_is_sp(base) {
+        int imm9 = aa_mask(off, 512);
+        aa_emit_u32(0xB8000000 + imm9 * 4096 + aa_enc(base) * 32 + aa_enc(src));
+    } else if aa_is_sp(base) {
+        aa_add_ri64(AX17, base, off);
+        aa_emit_u32(0xB9000000 + AX17 * 32 + aa_enc(src));
+    } else {
+        aa_mov_ri64(AX17, off);
+        aa_emit_u32(0xB8206800 + AX17 * 65536 + aa_enc(base) * 32 + aa_enc(src));
+    }
+}
+
+fn aa_ldrb(int dst, int base, int off) => void {
+    if off >= 0 && off < 4096 {
+        aa_emit_u32(0x39400000 + off * 1024 + aa_enc(base) * 32 + aa_enc(dst));
+    } else if off >= -256 && off <= 255 && !aa_is_sp(base) {
+        int imm9 = aa_mask(off, 512);
+        aa_emit_u32(0x38400000 + imm9 * 4096 + aa_enc(base) * 32 + aa_enc(dst));
+    } else if aa_is_sp(base) {
+        aa_add_ri64(AX17, base, off);
+        aa_emit_u32(0x39400000 + AX17 * 32 + aa_enc(dst));
+    } else {
+        aa_mov_ri64(AX17, off);
+        aa_emit_u32(0x38606800 + AX17 * 65536 + aa_enc(base) * 32 + aa_enc(dst));
+    }
+}
+
+fn aa_strb(int base, int off, int src) => void {
+    if off >= 0 && off < 4096 {
+        aa_emit_u32(0x39000000 + off * 1024 + aa_enc(base) * 32 + aa_enc(src));
+    } else if off >= -256 && off <= 255 && !aa_is_sp(base) {
+        int imm9 = aa_mask(off, 512);
+        aa_emit_u32(0x38000000 + imm9 * 4096 + aa_enc(base) * 32 + aa_enc(src));
+    } else if aa_is_sp(base) {
+        aa_add_ri64(AX17, base, off);
+        aa_emit_u32(0x39000000 + AX17 * 32 + aa_enc(src));
+    } else {
+        aa_mov_ri64(AX17, off);
+        aa_emit_u32(0x38206800 + AX17 * 65536 + aa_enc(base) * 32 + aa_enc(src));
+    }
+}
+
+fn aa_ldrsb(int dst, int base, int off) => void {
+    aa_add_ri64(AX17, base, off);
+    aa_emit_u32(0x39800000 + AX17 * 32 + aa_enc(dst));
+}
+
+fn aa_ldrh(int dst, int base, int off) => void {
+    aa_add_ri64(AX17, base, off);
+    aa_emit_u32(0x79400000 + AX17 * 32 + aa_enc(dst));
+}
+
+fn aa_ldrsh(int dst, int base, int off) => void {
+    aa_add_ri64(AX17, base, off);
+    aa_emit_u32(0x79800000 + AX17 * 32 + aa_enc(dst));
+}
+
+fn aa_strh(int base, int off, int src) => void {
+    aa_add_ri64(AX17, base, off);
+    aa_emit_u32(0x79000000 + AX17 * 32 + aa_enc(src));
+}
+
+fn aa_ldr_32(int dst, int base, int off) => void {
+    aa_add_ri64(AX17, base, off);
+    aa_emit_u32(0xB9400000 + AX17 * 32 + aa_enc(dst));
+}
+
+// -------------------------------------------------------------------------
+// IEEE-754 64-bit FP instructions
+// -------------------------------------------------------------------------
+
+fn aa_fmov_gp_to_d(int dst, int src) => void {
+    aa_emit_u32(0x9E670000 + aa_enc(src) * 32 + dst);
+}
+
+fn aa_fmov_d_to_gp(int dst, int src) => void {
+    aa_emit_u32(0x9E660000 + src * 32 + aa_enc(dst));
+}
+
+fn aa_fadd(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0x1E602800 + rhs * 65536 + lhs * 32 + dst);
+}
+
+fn aa_fsub(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0x1E603800 + rhs * 65536 + lhs * 32 + dst);
+}
+
+fn aa_fmul(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0x1E600800 + rhs * 65536 + lhs * 32 + dst);
+}
+
+fn aa_fdiv(int dst, int lhs, int rhs) => void {
+    aa_emit_u32(0x1E601800 + rhs * 65536 + lhs * 32 + dst);
+}
+
+fn aa_fneg(int dst, int src) => void {
+    aa_emit_u32(0x1E614000 + src * 32 + dst);
+}
+
+fn aa_fcmp(int lhs, int rhs) => void {
+    aa_emit_u32(0x1E602000 + rhs * 65536 + lhs * 32);
+}
+
+fn aa_scvtf(int dst, int src) => void {
+    aa_emit_u32(0x9E620000 + aa_enc(src) * 32 + dst);
+}
+
+fn aa_fcvtzs(int dst, int src) => void {
+    aa_emit_u32(0x9E780000 + src * 32 + aa_enc(dst));
+}
+
+fn aa_fcvt_s_d(int dst, int src) => void {
+    aa_emit_u32(0x1E624000 + src * 32 + dst);
+}
+
+fn aa_fcvt_d_s(int dst, int src) => void {
+    aa_emit_u32(0x1E22C000 + src * 32 + dst);
+}
+
+fn aa_fmov_s_to_w(int dst, int src) => void {
+    aa_emit_u32(0x1E260000 + src * 32 + aa_enc(dst));
+}
+
+fn aa_fmov_w_to_s(int dst, int src) => void {
+    aa_emit_u32(0x1E270000 + aa_enc(src) * 32 + dst);
+}
+
+// -------------------------------------------------------------------------
+// Finalization
+// -------------------------------------------------------------------------
+
+fn aa_finalize(int entry_label) => void {
+    aa_unbound = 0;
+    aa_range_err = 0;
+    int eo = aa_labels[entry_label];
+    if eo < 0 {
+        aa_unbound += 1;
+        aa_entry_off = 0;
+    } else {
+        aa_entry_off = eo;
+    }
+
+    int i = 0;
+    while i < aa_fixups_len {
+        int code_off = aa_fixups[i];
+        int lbl = aa_fixups[i + 1];
+        int kind = aa_fixups[i + 2];
+        int cor = aa_fixups[i + 3];
+        int target = aa_labels[lbl];
+        if target < 0 {
+            aa_unbound += 1;
+        } else {
+            int disp = target - code_off;
+            int words = (disp - aa_mask(disp, 4)) / 4;
+            if !aa_branch_in_range(kind, words) {
+                aa_range_err += 1;
+            } else if kind == ABR_B26 {
+                aa_patch_u32(code_off, 0x14000000 + aa_mask(words, 0x04000000));
+            } else if kind == ABR_BL26 {
+                aa_patch_u32(code_off, 0x94000000 + aa_mask(words, 0x04000000));
+            } else if kind == ABR_BCOND19 {
+                aa_patch_u32(code_off, 0x54000000 + aa_mask(words, 0x80000) * 32 + cor);
+            } else if kind == ABR_CBZ19 {
+                aa_patch_u32(code_off, 0xB4000000 + aa_mask(words, 0x80000) * 32 + cor);
+            } else {
+                aa_patch_u32(code_off, 0xB5000000 + aa_mask(words, 0x80000) * 32 + cor);
+            }
+        }
+        i += 4;
+    }
+
+    i = 0;
+    while i < aa_code_relocs_len {
+        int code_off = aa_code_relocs[i];
+        int lbl = aa_code_relocs[i + 1];
+        int rkind = aa_code_relocs[i + 2];
+        int toff = aa_labels[lbl];
+        if toff < 0 {
+            aa_unbound += 1;
+        } else {
+            aa_add_reloc(code_off, AREL_CODE, toff, rkind);
+        }
+        i += 3;
+    }
+}

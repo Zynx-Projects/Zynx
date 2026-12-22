@@ -1,0 +1,52 @@
+import "./diag";
+import "../lib/zynx_syntax/lexer";
+
+// =========================================================================
+// Section 3: Lexer (delegates to shared `lib/zynx_syntax/lexer.zx`)
+// =========================================================================
+
+struct Token {
+    int kind;
+    str text;
+    int ival;
+    int line;
+    int col;
+}
+
+*Token g_toks = null;
+int g_tok_len = 0;
+int g_tok_cap = 0;
+
+fn tok_kind_name(int k) => str {
+    return syn_tok_kind_name(k);
+}
+
+fn lex_source(str src) => bool {
+    g_tok_len = 0;
+    if !syn_lex(src, false) {
+        diag_error(g_syn_err_code, g_syn_err_msg, g_syn_err_line, g_syn_err_col);
+        return false;
+    }
+    if g_tok_cap < g_syn_tok_len {
+        int ncap = if g_tok_cap == 0 { 256 } else { g_tok_cap * 2 };
+        while ncap < g_syn_tok_len {
+            ncap = ncap * 2;
+        }
+        g_toks = realloc_bytes(g_toks as *u8, ncap * sizeof(Token)) as *Token;
+        g_tok_cap = ncap;
+    }
+    int i = 0;
+    while i < g_syn_tok_len {
+        SynToken st = g_syn_toks[i];
+        g_toks[i] = Token {
+            kind: st.kind,
+            text: st.text,
+            ival: st.ival,
+            line: st.line,
+            col: st.col,
+        };
+        i += 1;
+    }
+    g_tok_len = g_syn_tok_len;
+    return true;
+}

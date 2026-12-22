@@ -1,0 +1,6 @@
+import "std/result";
+
+fn main() => Result<int, str> {
+    int v = try 42;
+    return Result::Ok(v);
+}

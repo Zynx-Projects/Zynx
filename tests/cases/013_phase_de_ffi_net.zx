@@ -1,0 +1,92 @@
+import "std/console";
+import "std/ffi";
+import "std/mem";
+import "std/net";
+import "std/os";
+import "std/result";
+import "std/sync";
+import "std/thread";
+
+struct ServerState {
+    int port;
+    int ready;
+    int echoed;
+    int boundOk;
+}
+
+fn echoServer(*u8 arg) => void {
+    *ServerState st = arg as *ServerState;
+    TcpListener listener = TcpListener();
+    Result<int, IoError> br = listener.bindAndListen(127, 0, 0, 1, st.port, 4);
+    if !result_is_ok(br) {
+        st.boundOk = 0;
+        atomic_add(&st.ready, 1);
+        return;
+    }
+    st.boundOk = 1;
+    atomic_add(&st.ready, 1);
+    int cfd = listener.acceptFd();
+    if cfd >= 0 {
+        TcpStream conn = TcpStream(cfd);
+        *u8 buf = allocZeroed<u8>(64);
+        int n = conn.recv(buf, 64);
+        if n > 0 {
+            conn.send(str_from_parts(buf, n));
+            st.echoed = n;
+        }
+        free(buf);
+    }
+}
+
+fn main() => int {
+    // HTTP request line parser check (cross-platform)
+    Result<HttpRequestLine, IoError> hr = parseHttpRequestLine("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    bool httpOk = match hr {
+        Ok(req) => req.method == "GET" && req.target == "/health",
+        Err(e) => false,
+    };
+
+    // Phase D: dynamic library loading & Win64 C ABI call (Windows only; Linux static ELF64 has no dl_open)
+    bool ffiOk = true;
+    if os_id() == OS_WINDOWS {
+        *u8 k32 = openLib("kernel32.dll");
+        *u8 getPid = loadSym(k32, "GetCurrentProcessId");
+        int pid = ffiCall0(getPid);
+        ffiOk = k32 != null && getPid != null && pid > 0;
+        closeLib(k32);
+    }
+
+    // Phase E: real loopback TCP echo across Windows (`ws2_32.dll`), Linux (direct syscalls), and macOS (`libSystem`)
+    ServerState st = ServerState { port: 49173, ready: 0, echoed: 0, boundOk: 0 };
+    Thread srv = spawn_thread(echoServer, (&st) as *u8);
+    int spins = 0;
+    while atomic_add(&st.ready, 0) == 0 && spins < 500 {
+        sleep_ms(1);
+        spins += 1;
+    }
+    bool netOk = false;
+    if st.boundOk == 1 {
+        Result<int, IoError> cr = tcpConnectFd(127, 0, 0, 1, st.port);
+        match cr {
+            Ok(cfd) => {
+                TcpStream cli = TcpStream(cfd);
+                int sent = cli.send("zynx!");
+                *u8 rbuf = allocZeroed<u8>(32);
+                int recvd = cli.recv(rbuf, 32);
+                netOk = sent == 5 && recvd == 5 && str_from_parts(rbuf, recvd) == "zynx!";
+                free(rbuf);
+            },
+            Err(e) => {},
+        };
+    }
+    join_thread(srv);
+    netOk = netOk && st.echoed == 5;
+
+    print_bool(httpOk);
+    print(":");
+    print_bool(ffiOk);
+    print(":");
+    print_bool(netOk);
+    print("\n");
+    return 0;
+}

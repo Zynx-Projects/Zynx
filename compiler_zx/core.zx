@@ -1,0 +1,237 @@
+// =========================================================================
+// Section 1: Standard Library Imports & Core Containers
+// =========================================================================
+
+import "std/console";
+import "std/fs";
+import "std/mem";
+import "std/os";
+
+bool g_cli_unchecked = false;
+bool g_cli_strict = false;
+
+struct StrBuf {
+    *u8 data;
+    int len;
+    int cap;
+}
+
+fn sb_new() => StrBuf {
+    return StrBuf { data: null, len: 0, cap: 0 };
+}
+
+fn sb_reserve(*StrBuf b, int extra) => void {
+    int need = b.len + extra + 1;
+    if need <= b.cap {
+        return;
+    }
+    int ncap = if b.cap == 0 { 64 } else { b.cap };
+    while ncap < need {
+        ncap = ncap * 2;
+    }
+    b.data = realloc_bytes(b.data, ncap);
+    b.cap = ncap;
+}
+
+fn sb_push_byte(*StrBuf b, u8 ch) => void {
+    sb_reserve(b, 1);
+    b.data[b.len] = ch;
+    b.len += 1;
+    b.data[b.len] = 0;
+}
+
+fn sb_push(*StrBuf b, str s) => void {
+    if s.len <= 0 {
+        return;
+    }
+    sb_reserve(b, s.len);
+    int i = 0;
+    while i < s.len {
+        b.data[b.len + i] = s[i];
+        i += 1;
+    }
+    b.len += s.len;
+    b.data[b.len] = 0;
+}
+
+fn sb_push_ln(*StrBuf b, str s) => void {
+    sb_push(b, s);
+    sb_push_byte(b, 10);
+}
+
+fn sb_push_int(*StrBuf b, int v) => void {
+    if v == 0 {
+        sb_push_byte(b, 48);
+        return;
+    }
+    int n = v;
+    if n < 0 {
+        sb_push_byte(b, 45);
+        n = -n;
+    }
+    *u8 digits = alloc(32);
+    int count = 0;
+    while n > 0 {
+        digits[count] = (48 + (n % 10)) as u8;
+        n = n / 10;
+        count += 1;
+    }
+    int i = count - 1;
+    while i >= 0 {
+        sb_push_byte(b, digits[i]);
+        i -= 1;
+    }
+    free(digits);
+}
+
+fn sb_push_indent(*StrBuf b, int indent) => void {
+    int i = 0;
+    while i < indent {
+        sb_push(b, "    ");
+        i += 1;
+    }
+}
+
+fn sb_as_str(*StrBuf b) => str {
+    if b.len <= 0 || b.data == null {
+        return "";
+    }
+    return str_from_parts(b.data, b.len);
+}
+
+fn sb_clone_str(*StrBuf b) => str {
+    if b.len <= 0 || b.data == null {
+        return "";
+    }
+    *u8 buf = alloc(b.len + 1);
+    copy_bytes(buf, b.data, b.len);
+    buf[b.len] = 0;
+    return str_from_parts(buf, b.len);
+}
+
+fn sb_free(*StrBuf b) => void {
+    if b.data != null {
+        free(b.data);
+        b.data = null;
+    }
+    b.len = 0;
+    b.cap = 0;
+}
+
+fn str_slice(str s, int start, int end) => str {
+    if end <= start {
+        return "";
+    }
+    int n = end - start;
+    *u8 buf = alloc(n + 1);
+    int i = 0;
+    while i < n {
+        buf[i] = s[start + i];
+        i += 1;
+    }
+    buf[n] = 0;
+    return str_from_parts(buf, n);
+}
+
+fn str_concat(str a, str b) => str {
+    StrBuf sb = sb_new();
+    sb_push(&sb, a);
+    sb_push(&sb, b);
+    str res = sb_clone_str(&sb);
+    sb_free(&sb);
+    return res;
+}
+
+fn str_concat3(str a, str b, str c) => str {
+    StrBuf sb = sb_new();
+    sb_push(&sb, a);
+    sb_push(&sb, b);
+    sb_push(&sb, c);
+    str res = sb_clone_str(&sb);
+    sb_free(&sb);
+    return res;
+}
+
+fn int_to_str(int v) => str {
+    StrBuf sb = sb_new();
+    sb_push_int(&sb, v);
+    str res = sb_clone_str(&sb);
+    sb_free(&sb);
+    return res;
+}
+
+fn path_basename(str path) => str {
+    int last = -1;
+    int i = 0;
+    while i < path.len {
+        u8 ch = path[i];
+        if ch == 47 || ch == 92 {
+            last = i;
+        }
+        i += 1;
+    }
+    return str_slice(path, last + 1, path.len);
+}
+
+fn path_dir(str path) => str {
+    int last = -1;
+    int i = 0;
+    while i < path.len {
+        u8 ch = path[i];
+        if ch == 47 || ch == 92 {
+            last = i;
+        }
+        i += 1;
+    }
+    if last < 0 {
+        return "";
+    }
+    if last == 0 {
+        return "/";
+    }
+    return str_slice(path, 0, last);
+}
+
+fn path_stem(str path) => str {
+    str base = path_basename(path);
+    int dot = base.len;
+    int i = base.len - 1;
+    while i >= 0 {
+        if base[i] == 46 {
+            dot = i;
+            break;
+        }
+        i -= 1;
+    }
+    return str_slice(base, 0, dot);
+}
+
+struct IntBuf {
+    *int data;
+    int len;
+    int cap;
+}
+
+fn ib_new() => IntBuf {
+    return IntBuf { data: null, len: 0, cap: 0 };
+}
+
+fn ib_push(*IntBuf b, int v) => void {
+    if b.len >= b.cap {
+        int ncap = if b.cap == 0 { 8 } else { b.cap * 2 };
+        b.data = realloc_bytes(b.data as *u8, ncap * sizeof(int)) as *int;
+        b.cap = ncap;
+    }
+    b.data[b.len] = v;
+    b.len += 1;
+}
+
+fn ib_free(*IntBuf b) => void {
+    if b.data != null {
+        free(b.data as *u8);
+        b.data = null;
+    }
+    b.len = 0;
+    b.cap = 0;
+}
+

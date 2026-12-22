@@ -1,0 +1,3 @@
+sum=70
+bad=non-positive is_err=true
+missing=not-found

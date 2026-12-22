@@ -1,0 +1,435 @@
+// Pure-Zynx Standalone Debugger (`tools/zxdb`) — v0 Offline Symbolizer.
+// Consumes standard ELF64 / PE32+ (DWARF-in-PE) / Mach-O 64 + DWARF v4 via
+// `lib/zynx_binfmt`. Completely decoupled from `compiler_zx/` internals.
+
+import "std/console";
+import "std/fs";
+import "std/mem";
+import "std/os";
+import "../../lib/zynx_binfmt/dwarf_reader";
+import "./dap";
+import "./cli_run";
+
+fn print_hex(int v) => void {
+    print("0x");
+    *u8 hex = alloc(17);
+    str digits = "0123456789abcdef";
+    int n = 0;
+    int x = v;
+    if x == 0 {
+        hex[0] = 48;
+        n = 1;
+    } else {
+        int i = 15;
+        bool started = false;
+        while i >= 0 {
+            int nib = (x >> (i * 4)) & 15;
+            if nib != 0 || started || i == 0 {
+                started = true;
+                hex[n] = digits[nib];
+                n += 1;
+            }
+            i -= 1;
+        }
+    }
+    hex[n] = 0;
+    print(str_from_parts(hex, n));
+    free(hex);
+}
+
+fn parse_hex_or_dec(str s) => (bool, int) {
+    if s.len == 0 {
+        return (false, 0);
+    }
+    int i = 0;
+    int base = 10;
+    if s.len >= 2 && s[0] == 48 && (s[1] == 120 || s[1] == 88) {
+        base = 16;
+        i = 2;
+    }
+    if i >= s.len {
+        return (false, 0);
+    }
+    int v = 0;
+    while i < s.len {
+        int b = s[i] as int;
+        int d = -1;
+        if b >= 48 && b <= 57 {
+            d = b - 48;
+        } else if base == 16 && b >= 97 && b <= 102 {
+            d = 10 + (b - 97);
+        } else if base == 16 && b >= 65 && b <= 70 {
+            d = 10 + (b - 65);
+        } else {
+            return (false, 0);
+        }
+        v = v * base + d;
+        i += 1;
+    }
+    return (true, v);
+}
+
+fn print_usage() => void {
+    print("zxdb 0.2.2 - Zynx Debugger\n\n");
+    print("Usage:\n");
+    print("  zxdb inspect <binary>               Inspect headers, DWARF types, functions, frames & lines\n");
+    print("  zxdb symbols <binary>               List function symbols and address ranges\n");
+    print("  zxdb addr2line <binary> <hex_addr>  Resolve code address to function and file:line:col\n");
+    print("  zxdb run <binary> [--break <sym>]   Launch binary with DWARF breakpoint resolution\n");
+    print("  zxdb dap                            Start Debug Adapter Protocol (DAP) server over stdio\n");
+    print("  zxdb --help | --version\n");
+}
+
+fn cmd_inspect(str path) => int {
+    bool ok_rd = false;
+    str bytes = str_from_parts(null, 0);
+    ok_rd, bytes = try_read_file(path);
+    if !ok_rd {
+        eprint("zxdb: failed to read '");
+        eprint(path);
+        eprint("'\n");
+        return 3;
+    }
+    bool ok_bf = false;
+    BinImage img = BinImage {
+        format: 0, arch: "", entry_vaddr: 0, text_vaddr: 0, text_size: 0,
+        raw: null, raw_len: 0, secs: null, secs_len: 0, secs_cap: 0,
+        syms: null, syms_len: 0, syms_cap: 0,
+        dw_info_off: -1, dw_info_len: 0, dw_abbrev_off: -1, dw_abbrev_len: 0,
+        dw_line_off: -1, dw_line_len: 0, dw_str_off: -1, dw_str_len: 0,
+    };
+    ok_bf, img = bf_parse(bytes);
+    if !ok_bf {
+        eprint("zxdb: unrecognized or corrupt executable format: ");
+        eprint(path);
+        eprint("\n");
+        str_free(bytes);
+        return 1;
+    }
+
+    print("Binary: ");
+    print(path);
+    print("\n  Format : ");
+    print(bf_format_name(img.format));
+    print(" (");
+    print(img.arch);
+    print(")\n  Entry  : ");
+    print_hex(img.entry_vaddr);
+    print("\n  Text   : ");
+    print_hex(img.text_vaddr);
+    print(" (");
+    print_int(img.text_size);
+    print(" bytes)\n  Sections (");
+    print_int(img.secs_len);
+    print("):\n");
+
+    int i = 0;
+    while i < img.secs_len {
+        BinSection s = img.secs[i];
+        print("    ");
+        print(s.name);
+        print("  vaddr=");
+        print_hex(s.vaddr);
+        print("  off=");
+        print_hex(s.file_off);
+        print("  size=");
+        print_int(s.size);
+        print("\n");
+        i += 1;
+    }
+
+    DwProgram dw = dw_parse(&img);
+    if dw.producer.len > 0 || dw.funcs_len > 0 || dw.lines_len > 0 {
+        print("  DWARF v4:\n");
+        if dw.producer.len > 0 {
+            print("    Producer : ");
+            print(dw.producer);
+            print("\n");
+        }
+        print("    Files    : ");
+        print_int(dw.files_len);
+        print("\n");
+        i = 0;
+        while i < dw.files_len {
+            print("      [");
+            print_int(i + 1);
+            print("] ");
+            print(dw.files[i]);
+            print("\n");
+            i += 1;
+        }
+
+        print("    Types (");
+        print_int(dw.types_len);
+        print("):\n");
+        i = 0;
+        while i < dw.types_len {
+            DwType t = dw.types[i];
+            if t.tag == 0x24 {
+                print("      base   ");
+                print(t.name);
+                print(" (");
+                print_int(t.byte_size);
+                print(" B)\n");
+            } else if t.tag == 0x13 {
+                print("      struct ");
+                print(t.name);
+                print(" (");
+                print_int(t.byte_size);
+                print(" B) {");
+                int mi = 0;
+                while mi < t.mem_len {
+                    DwMember m = dw.members[t.mem_start + mi];
+                    if mi > 0 { print(", "); } else { print(" "); }
+                    print(m.name);
+                    print(": ");
+                    print(dw_type_name_rec(&dw, m.type_die, 0));
+                    print(" @+");
+                    print_int(m.offset);
+                    mi += 1;
+                }
+                if t.mem_len > 0 { print(" "); }
+                print("}\n");
+            }
+            i += 1;
+        }
+
+        print("    Functions (");
+        print_int(dw.funcs_len);
+        print("):\n");
+        i = 0;
+        while i < dw.funcs_len {
+            DwFunc f = dw.funcs[i];
+            print("      ");
+            print(f.name);
+            print("  [");
+            print_hex(f.low_pc);
+            print("..");
+            print_hex(f.high_pc);
+            print(")  ret=");
+            print(dw_type_name_rec(&dw, f.ret_die, 0));
+            print("  decl=");
+            print(dw_file_name(&dw, f.decl_file));
+            print(":");
+            print_int(f.decl_line);
+            print("\n");
+            int vi = 0;
+            while vi < f.var_len {
+                DwVar v = dw.vars[f.var_start + vi];
+                print(if v.is_param == 1 { "        param " } else { "        local " });
+                print(v.name);
+                print(": ");
+                print(dw_type_name_rec(&dw, v.type_die, 0));
+                if v.has_fbreg == 1 {
+                    print("  @ fp");
+                    if v.fbreg_off >= 0 { print("+"); }
+                    print_int(v.fbreg_off);
+                }
+                print("\n");
+                vi += 1;
+            }
+            i += 1;
+        }
+        print("    Line entries: ");
+        print_int(dw.lines_len);
+        print("\n");
+    } else {
+        print("  DWARF v4: (none - rebuild with `zynxc build -g`)\n");
+    }
+
+    dw_prog_free(&dw);
+    bf_free(&img);
+    str_free(bytes);
+    return 0;
+}
+
+fn cmd_symbols(str path) => int {
+    bool ok_rd = false;
+    str bytes = str_from_parts(null, 0);
+    ok_rd, bytes = try_read_file(path);
+    if !ok_rd {
+        eprint("zxdb: failed to read '");
+        eprint(path);
+        eprint("'\n");
+        return 3;
+    }
+    bool ok_bf = false;
+    BinImage img = BinImage {
+        format: 0, arch: "", entry_vaddr: 0, text_vaddr: 0, text_size: 0,
+        raw: null, raw_len: 0, secs: null, secs_len: 0, secs_cap: 0,
+        syms: null, syms_len: 0, syms_cap: 0,
+        dw_info_off: -1, dw_info_len: 0, dw_abbrev_off: -1, dw_abbrev_len: 0,
+        dw_line_off: -1, dw_line_len: 0, dw_str_off: -1, dw_str_len: 0,
+    };
+    ok_bf, img = bf_parse(bytes);
+    if !ok_bf {
+        eprint("zxdb: unrecognized executable format\n");
+        str_free(bytes);
+        return 1;
+    }
+
+    DwProgram dw = dw_parse(&img);
+    if dw.funcs_len > 0 {
+        int i = 0;
+        while i < dw.funcs_len {
+            DwFunc f = dw.funcs[i];
+            print_hex(f.low_pc);
+            print(" ");
+            print_int(f.high_pc - f.low_pc);
+            print(" ");
+            print(f.name);
+            print("\n");
+            i += 1;
+        }
+    } else {
+        int i = 0;
+        while i < img.syms_len {
+            BinSymbol s = img.syms[i];
+            print_hex(s.addr);
+            print(" ");
+            print_int(s.size);
+            print(" ");
+            print(s.name);
+            print("\n");
+            i += 1;
+        }
+    }
+
+    dw_prog_free(&dw);
+    bf_free(&img);
+    str_free(bytes);
+    return 0;
+}
+
+fn cmd_addr2line(str path, str addr_str) => int {
+    bool ok_addr = false;
+    int addr = 0;
+    ok_addr, addr = parse_hex_or_dec(addr_str);
+    if !ok_addr {
+        eprint("zxdb: invalid address '");
+        eprint(addr_str);
+        eprint("'\n");
+        return 2;
+    }
+
+    bool ok_rd = false;
+    str bytes = str_from_parts(null, 0);
+    ok_rd, bytes = try_read_file(path);
+    if !ok_rd {
+        eprint("zxdb: failed to read '");
+        eprint(path);
+        eprint("'\n");
+        return 3;
+    }
+    bool ok_bf = false;
+    BinImage img = BinImage {
+        format: 0, arch: "", entry_vaddr: 0, text_vaddr: 0, text_size: 0,
+        raw: null, raw_len: 0, secs: null, secs_len: 0, secs_cap: 0,
+        syms: null, syms_len: 0, syms_cap: 0,
+        dw_info_off: -1, dw_info_len: 0, dw_abbrev_off: -1, dw_abbrev_len: 0,
+        dw_line_off: -1, dw_line_len: 0, dw_str_off: -1, dw_str_len: 0,
+    };
+    ok_bf, img = bf_parse(bytes);
+    if !ok_bf {
+        eprint("zxdb: unrecognized executable format\n");
+        str_free(bytes);
+        return 1;
+    }
+
+    DwProgram dw = dw_parse(&img);
+    int fi = dw_lookup_func(&dw, addr);
+    int li = dw_lookup_line(&dw, addr);
+    print_hex(addr);
+    print(" -> ");
+    if fi >= 0 {
+        print(dw.funcs[fi].name);
+    } else {
+        print("<unknown>");
+    }
+    print(" at ");
+    if li >= 0 {
+        DwLineRow lr = dw.lines[li];
+        print(dw_file_name(&dw, lr.file_idx));
+        print(":");
+        print_int(lr.line);
+        if lr.col > 0 {
+            print(":");
+            print_int(lr.col);
+        }
+    } else if fi >= 0 {
+        print(dw_file_name(&dw, dw.funcs[fi].decl_file));
+        print(":");
+        print_int(dw.funcs[fi].decl_line);
+    } else {
+        print("??:0");
+    }
+    print("\n");
+
+    dw_prog_free(&dw);
+    bf_free(&img);
+    str_free(bytes);
+    return 0;
+}
+
+fn main() => int {
+    int argc = arg_count();
+    if argc < 2 {
+        print_usage();
+        return 2;
+    }
+    str cmd = arg_get(1);
+    if cmd == "--help" || cmd == "-h" {
+        print_usage();
+        return 0;
+    }
+    if cmd == "--version" || cmd == "-V" {
+        print("zxdb 0.2.2\n");
+        return 0;
+    }
+    if cmd == "inspect" {
+        if argc != 3 {
+            eprint("zxdb: 'inspect' expects <binary>\n");
+            return 2;
+        }
+        return cmd_inspect(arg_get(2));
+    }
+    if cmd == "symbols" {
+        if argc != 3 {
+            eprint("zxdb: 'symbols' expects <binary>\n");
+            return 2;
+        }
+        return cmd_symbols(arg_get(2));
+    }
+    if cmd == "addr2line" {
+        if argc != 4 {
+            eprint("zxdb: 'addr2line' expects <binary> <hex_addr>\n");
+            return 2;
+        }
+        return cmd_addr2line(arg_get(2), arg_get(3));
+    }
+    if cmd == "run" {
+        if argc < 3 {
+            eprint("zxdb: 'run' expects <binary> [--break <sym>]\n");
+            return 2;
+        }
+        str bp = "";
+        int i = 3;
+        while i < argc {
+            if arg_get(i) == "--break" && i + 1 < argc {
+                bp = arg_get(i + 1);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return cmd_run(arg_get(2), bp);
+    }
+    if cmd == "dap" {
+        return cmd_dap();
+    }
+    eprint("zxdb: unknown command '");
+    eprint(cmd);
+    eprint("'\n");
+    print_usage();
+    return 2;
+}

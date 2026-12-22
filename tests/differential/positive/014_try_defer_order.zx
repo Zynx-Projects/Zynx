@@ -1,0 +1,39 @@
+import "std/io";
+import "std/result";
+
+class Guard {
+    private str label;
+
+    pub Guard(str l) {
+        this.label = l;
+        printf("acquire:{}\n", l);
+    }
+
+    ~Guard() {
+        printf("drop:{}\n", this.label);
+    }
+}
+
+fn fail_step() => Result<int, str> {
+    return Result::Err("boom");
+}
+
+fn run_with_cleanup() => Result<int, str> {
+    Guard g1 = Guard("g1");
+    defer printf("defer:1\n");
+    Guard g2 = Guard("g2");
+    defer printf("defer:2\n");
+    int v = try fail_step();
+    printf("unreachable:{}\n", v);
+    return Result::Ok(v);
+}
+
+fn main() => int {
+    Result<int, str> r = run_with_cleanup();
+    str out = match r {
+        Ok(v) => "ok",
+        Err(e) => e,
+    };
+    printf("result={}\n", out);
+    return 0;
+}

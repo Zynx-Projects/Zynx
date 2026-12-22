@@ -1,0 +1,166 @@
+import "../core";
+
+// =========================================================================
+// Pure-Zynx FIPS 180-4 SHA-256 using native 64-bit bitwise operations.
+// Used by `macho.zx` to compute ad-hoc LC_CODE_SIGNATURE CodeDirectory hashes.
+// =========================================================================
+
+val int XU32_MASK = 0xFFFFFFFF;
+
+fn xu32(int x) => int {
+    return x & 0xFFFFFFFF;
+}
+
+*int xsha_k = null;
+*int xsha_st_buf = null;
+*int xsha_w_buf = null;
+*u8 xsha_tail_buf = null;
+int xsha_inited = 0;
+
+fn xsha_init_tables() => void {
+    if xsha_inited == 1 {
+        return;
+    }
+    xsha_inited = 1;
+
+    xsha_st_buf = alloc(8 * 8) as *int;
+    xsha_w_buf = alloc(64 * 8) as *int;
+    xsha_tail_buf = alloc(128);
+
+    xsha_k = alloc(64 * 8) as *int;
+    xsha_k[0] = 0x428a2f98;  xsha_k[1] = 0x71374491;  xsha_k[2] = 0xb5c0fbcf;  xsha_k[3] = 0xe9b5dba5;
+    xsha_k[4] = 0x3956c25b;  xsha_k[5] = 0x59f111f1;  xsha_k[6] = 0x923f82a4;  xsha_k[7] = 0xab1c5ed5;
+    xsha_k[8] = 0xd807aa98;  xsha_k[9] = 0x12835b01;  xsha_k[10] = 0x243185be; xsha_k[11] = 0x550c7dc3;
+    xsha_k[12] = 0x72be5d74; xsha_k[13] = 0x80deb1fe; xsha_k[14] = 0x9bdc06a7; xsha_k[15] = 0xc19bf174;
+    xsha_k[16] = 0xe49b69c1; xsha_k[17] = 0xefbe4786; xsha_k[18] = 0x0fc19dc6; xsha_k[19] = 0x240ca1cc;
+    xsha_k[20] = 0x2de92c6f; xsha_k[21] = 0x4a7484aa; xsha_k[22] = 0x5cb0a9dc; xsha_k[23] = 0x76f988da;
+    xsha_k[24] = 0x983e5152; xsha_k[25] = 0xa831c66d; xsha_k[26] = 0xb00327c8; xsha_k[27] = 0xbf597fc7;
+    xsha_k[28] = 0xc6e00bf3; xsha_k[29] = 0xd5a79147; xsha_k[30] = 0x06ca6351; xsha_k[31] = 0x14292967;
+    xsha_k[32] = 0x27b70a85; xsha_k[33] = 0x2e1b2138; xsha_k[34] = 0x4d2c6dfc; xsha_k[35] = 0x53380d13;
+    xsha_k[36] = 0x650a7354; xsha_k[37] = 0x766a0abb; xsha_k[38] = 0x81c2c92e; xsha_k[39] = 0x92722c85;
+    xsha_k[40] = 0xa2bfe8a1; xsha_k[41] = 0xa81a664b; xsha_k[42] = 0xc24b8b70; xsha_k[43] = 0xc76c51a3;
+    xsha_k[44] = 0xd192e819; xsha_k[45] = 0xd6990624; xsha_k[46] = 0xf40e3585; xsha_k[47] = 0x106aa070;
+    xsha_k[48] = 0x19a4c116; xsha_k[49] = 0x1e376c08; xsha_k[50] = 0x2748774c; xsha_k[51] = 0x34b0bcb5;
+    xsha_k[52] = 0x391c0cb3; xsha_k[53] = 0x4ed8aa4a; xsha_k[54] = 0x5b9cca4f; xsha_k[55] = 0x682e6ff3;
+    xsha_k[56] = 0x748f82ee; xsha_k[57] = 0x78a5636f; xsha_k[58] = 0x84c87814; xsha_k[59] = 0x8cc70208;
+    xsha_k[60] = 0x90befffa; xsha_k[61] = 0xa4506ceb; xsha_k[62] = 0xbef9a3f7; xsha_k[63] = 0xc67178f2;
+}
+
+fn xsha_compress(*int st, *u8 blk, int blk_off, *int w) => void {
+    *int kt = xsha_k;
+    int m32 = XU32_MASK;
+
+    int i = 0;
+    while i < 16 {
+        int off = blk_off + (i << 2);
+        w[i] = ((blk[off] as int) << 24)
+            | ((blk[off + 1] as int) << 16)
+            | ((blk[off + 2] as int) << 8)
+            | (blk[off + 3] as int);
+        i += 1;
+    }
+
+    i = 16;
+    while i < 64 {
+        int w15 = w[i - 15];
+        int s0 = (((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3)) & m32;
+        int w2 = w[i - 2];
+        int s1 = (((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10)) & m32;
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & m32;
+        i += 1;
+    }
+
+    int a = st[0];
+    int b = st[1];
+    int c = st[2];
+    int d = st[3];
+    int e = st[4];
+    int f = st[5];
+    int g = st[6];
+    int h = st[7];
+
+    i = 0;
+    while i < 64 {
+        int s1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & m32;
+        int ch = (e & f) ^ ((~e) & g);
+        int temp1 = (h + s1 + ch + kt[i] + w[i]) & m32;
+        int s0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & m32;
+        int maj = (a & b) ^ (a & c) ^ (b & c);
+        int temp2 = (s0 + maj) & m32;
+
+        h = g;
+        g = f;
+        f = e;
+        e = (d + temp1) & m32;
+        d = c;
+        c = b;
+        b = a;
+        a = (temp1 + temp2) & m32;
+        i += 1;
+    }
+
+    st[0] = (st[0] + a) & m32;
+    st[1] = (st[1] + b) & m32;
+    st[2] = (st[2] + c) & m32;
+    st[3] = (st[3] + d) & m32;
+    st[4] = (st[4] + e) & m32;
+    st[5] = (st[5] + f) & m32;
+    st[6] = (st[6] + g) & m32;
+    st[7] = (st[7] + h) & m32;
+}
+
+fn xsha256_slice(*u8 data, int data_off, int len, *u8 out_buf, int out_off) => void {
+    xsha_init_tables();
+    *int st = xsha_st_buf;
+    *int w = xsha_w_buf;
+    *u8 tail = xsha_tail_buf;
+
+    st[0] = 0x6a09e667; st[1] = 0xbb67ae85; st[2] = 0x3c6ef372; st[3] = 0xa54ff53a;
+    st[4] = 0x510e527f; st[5] = 0x9b05688c; st[6] = 0x1f83d9ab; st[7] = 0x5be0cd19;
+
+    int full_blocks = len >> 6;
+    int blk = 0;
+    while blk < full_blocks {
+        xsha_compress(st, data, data_off + (blk << 6), w);
+        blk += 1;
+    }
+
+    int rem_start = data_off + (full_blocks << 6);
+    int rem_len = len & 63;
+    int i = 0;
+    while i < 128 {
+        tail[i] = 0;
+        i += 1;
+    }
+    if rem_len > 0 {
+        copy_bytes(tail, &data[rem_start], rem_len);
+    }
+    tail[rem_len] = 128;
+
+    int total_tail = if rem_len + 1 + 8 <= 64 { 64 } else { 128 };
+    int bit_len = len << 3;
+    int bpos = total_tail - 1;
+    int bl_rem = bit_len;
+    i = 0;
+    while i < 8 {
+        tail[bpos - i] = (bl_rem & 255) as u8;
+        bl_rem >>= 8;
+        i += 1;
+    }
+
+    xsha_compress(st, tail, 0, w);
+    if total_tail == 128 {
+        xsha_compress(st, tail, 64, w);
+    }
+
+    i = 0;
+    while i < 8 {
+        int word = st[i];
+        int p = out_off + (i << 2);
+        out_buf[p] = ((word >> 24) & 255) as u8;
+        out_buf[p + 1] = ((word >> 16) & 255) as u8;
+        out_buf[p + 2] = ((word >> 8) & 255) as u8;
+        out_buf[p + 3] = (word & 255) as u8;
+        i += 1;
+    }
+}

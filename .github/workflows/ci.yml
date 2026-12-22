@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lockfile & Script Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax-check POSIX bootstrap scripts & lockfile
+        run: |
+          bash -n scripts/bootstrap_selfhosted.sh
+          for key in stage0_version source_commit macos-arm64 linux-x64 windows-x64; do
+            grep -q "^${key} =" bootstrap/bootstrap.lock
+          done
+
+  bootstrap-no-rust:
+    name: Rust-Free Self-Hosted Bootstrap (${{ matrix.label }})
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            is_windows: true
+          - label: linux-x64
+            os: ubuntu-latest
+            is_windows: false
+          - label: macos-arm64
+            os: macos-latest
+            is_windows: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Rust-free self-hosted bootstrap (Windows x64)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\.cargo' }) -join ';'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap_selfhosted.ps1
+          & "target/bootstrap-native/zxtest.exe" --help
+          & "target/bootstrap-native/zynxc.exe" build "tests/hello.zx" -o "$env:RUNNER_TEMP/hello_norust.exe"
+          $out = (& "$env:RUNNER_TEMP/hello_norust.exe" | Out-String).Trim()
+          if ($out -ne "Hello, Zynx!") { throw "unexpected output: $out" }
+
+      - name: Run Rust-free self-hosted bootstrap (POSIX)
+        if: ${{ !matrix.is_windows }}
+        shell: bash
+        run: |
+          PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.cargo' | paste -sd ':' -)"
+          export PATH
+          chmod +x bootstrap/stage0/*
+          bash scripts/bootstrap_selfhosted.sh
+          target/bootstrap-native/zxtest --help
+          target/bootstrap-native/zynxc build tests/hello.zx -o "$RUNNER_TEMP/hello_norust"
+          out="$("$RUNNER_TEMP/hello_norust")"
+          if [ "$out" != "Hello, Zynx!" ]; then
+            echo "unexpected output: $out" >&2
+            exit 1
+          fi

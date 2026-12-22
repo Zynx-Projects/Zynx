@@ -1,0 +1,1218 @@
+// Pure-Zynx native test runner (`tools/zxtest`).
+// Replaces Rust test harness coverage for:
+//   1. Repository source lex/parse checks (`std/`, `compiler_zx/`, `tools/`, `tests/`)
+//   2. Positive native E2E & differential suite (`tests/cases/`, `tests/differential/positive/`, showcase)
+//   3. Negative diagnostic contract suite (`tests/invalid/`, `tests/differential/invalid/`)
+//   4. Cross-target deterministic codegen checks (`windows-x64`, `linux-x64`, `macos-arm64`)
+//   5. Optional 3-stage self-hosting fixed-point verification (`--fixed-point`)
+
+import "std/console";
+import "std/dir";
+import "std/fs";
+import "std/mem";
+import "std/os";
+import "std/process";
+
+struct StrVec {
+    *str data;
+    int len;
+    int cap;
+}
+
+fn sv_new() => StrVec {
+    return StrVec { data: null, len: 0, cap: 0 };
+}
+
+fn sv_push(*StrVec v, str item) => void {
+    if v.len >= v.cap {
+        int ncap = if v.cap == 0 { 16 } else { v.cap * 2 };
+        v.data = realloc_bytes(v.data as *u8, ncap * sizeof(str)) as *str;
+        v.cap = ncap;
+    }
+    v.data[v.len] = item;
+    v.len += 1;
+}
+
+fn sv_free(*StrVec v) => void {
+    int i = 0;
+    while i < v.len {
+        str_free(v.data[i]);
+        i += 1;
+    }
+    if v.data != null {
+        free(v.data as *u8);
+    }
+    v.data = null;
+    v.len = 0;
+    v.cap = 0;
+}
+
+fn empty_owned() => str {
+    return str_from_parts(null, 0);
+}
+
+fn s_dup(str s) => str {
+    if s.len <= 0 {
+        return empty_owned();
+    }
+    *u8 buf = alloc(s.len + 1);
+    copy_bytes(buf, s.ptr, s.len);
+    buf[s.len] = 0;
+    return str_from_parts(buf, s.len);
+}
+
+fn s_cat(str a, str b) => str {
+    int total = a.len + b.len;
+    if total <= 0 {
+        return empty_owned();
+    }
+    *u8 buf = alloc(total + 1);
+    if a.len > 0 {
+        copy_bytes(buf, a.ptr, a.len);
+    }
+    if b.len > 0 {
+        copy_bytes(&buf[a.len], b.ptr, b.len);
+    }
+    buf[total] = 0;
+    return str_from_parts(buf, total);
+}
+
+fn s_cat3(str a, str b, str c) => str {
+    str ab = s_cat(a, b);
+    str abc = s_cat(ab, c);
+    str_free(ab);
+    return abc;
+}
+
+fn s_cat5(str a, str b, str c, str d, str e) => str {
+    str t1 = s_cat3(a, b, c);
+    str t2 = s_cat(d, e);
+    str out = s_cat(t1, t2);
+    str_free(t1);
+    str_free(t2);
+    return out;
+}
+
+fn s_cmp(str a, str b) => int {
+    int n = if a.len < b.len { a.len } else { b.len };
+    int i = 0;
+    while i < n {
+        int av = a[i] as int;
+        int bv = b[i] as int;
+        if av < bv { return -1; }
+        if av > bv { return 1; }
+        i += 1;
+    }
+    if a.len < b.len { return -1; }
+    if a.len > b.len { return 1; }
+    return 0;
+}
+
+fn sv_sort(*StrVec v) => void {
+    int i = 1;
+    while i < v.len {
+        str key = v.data[i];
+        int j = i - 1;
+        while j >= 0 && s_cmp(v.data[j], key) > 0 {
+            v.data[j + 1] = v.data[j];
+            j -= 1;
+        }
+        v.data[j + 1] = key;
+        i += 1;
+    }
+}
+
+fn dir_entries_sort(*DirEntries entries) => void {
+    int i = 1;
+    while i < entries.len {
+        str key = entries.data[i];
+        int j = i - 1;
+        while j >= 0 && s_cmp(entries.data[j], key) > 0 {
+            entries.data[j + 1] = entries.data[j];
+            j -= 1;
+        }
+        entries.data[j + 1] = key;
+        i += 1;
+    }
+}
+
+fn s_has_suffix(str s, str suffix) => bool {
+    if s.len < suffix.len {
+        return false;
+    }
+    return str_from_parts(&s.ptr[s.len - suffix.len], suffix.len) == suffix;
+}
+
+fn s_contains(str hay, str needle) => bool {
+    if needle.len <= 0 {
+        return true;
+    }
+    if hay.len < needle.len {
+        return false;
+    }
+    int limit = hay.len - needle.len;
+    int i = 0;
+    while i <= limit {
+        if str_from_parts(&hay.ptr[i], needle.len) == needle {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn s_strip_ext(str s, int ext_len) => str {
+    if s.len <= ext_len {
+        return s_dup(s);
+    }
+    return s_dup(str_from_parts(s.ptr, s.len - ext_len));
+}
+
+fn s_basename(str path) => str {
+    int i = path.len - 1;
+    while i >= 0 {
+        int ch = path[i] as int;
+        if ch == 47 || ch == 92 {
+            return str_from_parts(&path.ptr[i + 1], path.len - (i + 1));
+        }
+        i -= 1;
+    }
+    return path;
+}
+
+// Removes '\r' and trims trailing '\n' so Windows CRLF and Unix LF compare identically.
+fn s_normalize_out(str s) => str {
+    if s.len <= 0 {
+        return empty_owned();
+    }
+    *u8 buf = alloc(s.len + 1);
+    int out_len = 0;
+    int i = 0;
+    while i < s.len {
+        int ch = s[i] as int;
+        if ch != 13 {
+            buf[out_len] = s[i];
+            out_len += 1;
+        }
+        i += 1;
+    }
+    while out_len > 0 && buf[out_len - 1] == 10 {
+        out_len -= 1;
+    }
+    buf[out_len] = 0;
+    return str_from_parts(buf, out_len);
+}
+
+fn s_trim(str s) => str {
+    int start = 0;
+    while start < s.len {
+        int ch = s[start] as int;
+        if ch != 32 && ch != 9 && ch != 10 && ch != 13 {
+            break;
+        }
+        start += 1;
+    }
+    int end = s.len;
+    while end > start {
+        int ch = s[end - 1] as int;
+        if ch != 32 && ch != 9 && ch != 10 && ch != 13 {
+            break;
+        }
+        end -= 1;
+    }
+    if end <= start {
+        return empty_owned();
+    }
+    return s_dup(str_from_parts(&s.ptr[start], end - start));
+}
+
+fn s_parse_int(str s) => (bool, int) {
+    str t = s_trim(s);
+    if t.len <= 0 {
+        str_free(t);
+        return (false, 0);
+    }
+    int i = 0;
+    bool neg = false;
+    if t[0] == 45 {
+        neg = true;
+        i = 1;
+    }
+    if i >= t.len {
+        str_free(t);
+        return (false, 0);
+    }
+    int acc = 0;
+    while i < t.len {
+        int d = (t[i] as int) - 48;
+        if d < 0 || d > 9 {
+            str_free(t);
+            return (false, 0);
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    str_free(t);
+    if neg {
+        acc = -acc;
+    }
+    return (true, acc);
+}
+
+fn is_sep(u8 ch) => bool {
+    return ch == 47 || ch == 92;
+}
+
+fn join_path(str base, str child) => str {
+    if base.len <= 0 {
+        return s_dup(child);
+    }
+    if base == "." {
+        return s_dup(child);
+    }
+    if is_sep(base[base.len - 1]) {
+        return s_cat(base, child);
+    }
+    return s_cat3(base, "/", child);
+}
+
+fn quote_arg(str arg) => str {
+    bool needs_quote = false;
+    int i = 0;
+    while i < arg.len {
+        int ch = arg[i] as int;
+        if ch == 32 || ch == 9 {
+            needs_quote = true;
+            break;
+        }
+        i += 1;
+    }
+    if !needs_quote {
+        return s_dup(arg);
+    }
+    return s_cat3("\"", arg, "\"");
+}
+
+fn exe_suffix() => str {
+    if os_id() == 2 {
+        return ".exe";
+    }
+    return "";
+}
+
+fn host_target_name() => str {
+    int oid = os_id();
+    int aid = arch_id();
+    if oid == 1 && aid == 1 { return "linux-x64"; }
+    if oid == 2 && aid == 1 { return "windows-x64"; }
+    if oid == 3 && aid == 2 { return "macos-arm64"; }
+    return "";
+}
+
+fn collect_zx_recursive(str dir, *StrVec out) => void {
+    if !is_dir(dir) {
+        return;
+    }
+    ok, entries = read_dir(dir);
+    if !ok {
+        return;
+    }
+    dir_entries_sort(&entries);
+    int i = 0;
+    while i < entries.len {
+        str name = entries.data[i];
+        str full = join_path(dir, name);
+        if is_dir(full) {
+            if name != "target" && name != ".git" {
+                collect_zx_recursive(full, out);
+            }
+            str_free(full);
+        } else if s_has_suffix(name, ".zx") {
+            sv_push(out, full);
+        } else {
+            str_free(full);
+        }
+        i += 1;
+    }
+    dir_entries_free(&entries);
+}
+
+fn collect_direct_zx(str dir, *StrVec out) => void {
+    if !is_dir(dir) {
+        return;
+    }
+    ok, entries = read_dir(dir);
+    if !ok {
+        return;
+    }
+    dir_entries_sort(&entries);
+    int i = 0;
+    while i < entries.len {
+        str name = entries.data[i];
+        if s_has_suffix(name, ".zx") {
+            sv_push(out, join_path(dir, name));
+        }
+        i += 1;
+    }
+    dir_entries_free(&entries);
+}
+
+fn collect_md_direct(str dir, *StrVec out) => void {
+    if !is_dir(dir) {
+        return;
+    }
+    ok, entries = read_dir(dir);
+    if !ok {
+        return;
+    }
+    dir_entries_sort(&entries);
+    int i = 0;
+    while i < entries.len {
+        str name = entries.data[i];
+        if s_has_suffix(name, ".md") {
+            sv_push(out, join_path(dir, name));
+        }
+        i += 1;
+    }
+    dir_entries_free(&entries);
+}
+
+struct SuiteStats {
+    int passed;
+    int failed;
+}
+
+fn record_pass(*SuiteStats stats, str label) => void {
+    stats.passed += 1;
+    print("  [PASS] ");
+    println(label);
+}
+
+fn record_fail(*SuiteStats stats, str label, str detail) => void {
+    stats.failed += 1;
+    print("  [FAIL] ");
+    print(label);
+    if detail.len > 0 {
+        print(" (");
+        print(detail);
+        print(")");
+    }
+    println("");
+}
+
+fn build_with_zynxc(str zynxc, str std_dir, str target, str src, str out_exe) => (int, str, str) {
+    str q_bin = quote_arg(zynxc);
+    str q_std = quote_arg(std_dir);
+    str q_src = quote_arg(src);
+    str q_out = quote_arg(out_exe);
+    str t1 = s_cat5(q_bin, " build --std-dir ", q_std, " --target ", target);
+    str t2 = s_cat5(t1, " ", q_src, " -o ", q_out);
+    rc, out, err = run_capture_clean(t2);
+    str_free(t1);
+    str_free(t2);
+    str_free(q_bin);
+    str_free(q_std);
+    str_free(q_src);
+    str_free(q_out);
+    return (rc, out, err);
+}
+
+fn run_subcmd_clean(str zynxc, str subcmd, str file_path) => (int, str, str) {
+    str q_bin = quote_arg(zynxc);
+    str q_file = quote_arg(file_path);
+    str cmd = s_cat5(q_bin, " ", subcmd, " ", q_file);
+    rc, out, err = run_capture_clean(cmd);
+    str_free(cmd);
+    str_free(q_bin);
+    str_free(q_file);
+    return (rc, out, err);
+}
+
+fn run_lex_parse_suite(str zynxc, str root, *SuiteStats stats) => void {
+    println("[1/5] Repository source lex & parse checks...");
+    StrVec files = sv_new();
+    str d_std = join_path(root, "std");
+    str d_lib = join_path(root, "lib");
+    str d_comp = join_path(root, "compiler_zx");
+    str d_tools = join_path(root, "tools");
+    str d_tests = join_path(root, "tests");
+    collect_zx_recursive(d_std, &files);
+    collect_zx_recursive(d_lib, &files);
+    collect_zx_recursive(d_comp, &files);
+    collect_zx_recursive(d_tools, &files);
+    collect_zx_recursive(d_tests, &files);
+    str_free(d_std);
+    str_free(d_lib);
+    str_free(d_comp);
+    str_free(d_tools);
+    str_free(d_tests);
+    sv_sort(&files);
+
+    int lex_ok = 0;
+    int parse_ok = 0;
+    int i = 0;
+    while i < files.len {
+        str f = files.data[i];
+        rc_l, out_l, err_l = run_subcmd_clean(zynxc, "lex", f);
+        str_free(out_l);
+        if rc_l == 0 {
+            lex_ok += 1;
+        } else {
+            record_fail(stats, f, "lex failed");
+            if err_l.len > 0 { eprintln(err_l); }
+        }
+        str_free(err_l);
+
+        rc_p, out_p, err_p = run_subcmd_clean(zynxc, "parse", f);
+        str_free(out_p);
+        if rc_p == 0 {
+            parse_ok += 1;
+        } else {
+            record_fail(stats, f, "parse failed");
+            if err_p.len > 0 { eprintln(err_p); }
+        }
+        str_free(err_p);
+        i += 1;
+    }
+
+    if lex_ok == files.len {
+        stats.passed += 1;
+        print("  [PASS] all ");
+        print_int(files.len);
+        println(" sources lex cleanly");
+    }
+    if parse_ok == files.len {
+        stats.passed += 1;
+        print("  [PASS] all ");
+        print_int(files.len);
+        println(" sources parse cleanly");
+    }
+    sv_free(&files);
+}
+
+fn check_positive_fixture(str zynxc, str std_dir, str target, str work_dir, str src_path, str prefix_label, int idx, *SuiteStats stats) => void {
+    str base = s_basename(src_path);
+    str stem_name = s_strip_ext(base, 3);
+    str full_stem = s_strip_ext(src_path, 3);
+    str label = s_cat(prefix_label, stem_name);
+
+    str exe_name = s_cat3("pos_", stem_name, exe_suffix());
+    str out_exe = join_path(work_dir, exe_name);
+    str_free(exe_name);
+
+    rc_b, b_out, b_err = build_with_zynxc(zynxc, std_dir, target, src_path, out_exe);
+    str_free(b_out);
+    if rc_b != 0 {
+        record_fail(stats, label, "build failed");
+        if b_err.len > 0 { eprintln(b_err); }
+        str_free(b_err);
+        str_free(out_exe);
+        str_free(label);
+        str_free(full_stem);
+        str_free(stem_name);
+        return;
+    }
+    str_free(b_err);
+
+    str q_exe = quote_arg(out_exe);
+    rc_r, r_out, r_err = run_capture(q_exe);
+    str_free(q_exe);
+
+    str out_file = s_cat(full_stem, ".out");
+    str exit_file = s_cat(full_stem, ".exit");
+    int expected_exit = 0;
+    if file_exists(exit_file) {
+        ok_x, raw_x = try_read_file(exit_file);
+        if ok_x {
+            ok_pi, val_pi = s_parse_int(raw_x);
+            if ok_pi { expected_exit = val_pi; }
+            str_free(raw_x);
+        }
+    }
+
+    bool ok_out = true;
+    if file_exists(out_file) {
+        ok_o, raw_o = try_read_file(out_file);
+        if !ok_o {
+            ok_out = false;
+        } else {
+            str combined = s_cat(r_out, r_err);
+            str norm_actual = s_normalize_out(combined);
+            str norm_exp = s_normalize_out(raw_o);
+            ok_out = norm_actual == norm_exp;
+            str_free(combined);
+            str_free(norm_actual);
+            str_free(norm_exp);
+            str_free(raw_o);
+        }
+    }
+
+    if rc_r == expected_exit && ok_out {
+        record_pass(stats, label);
+    } else {
+        record_fail(stats, label, "output or exit mismatch");
+    }
+
+    str_free(r_out);
+    str_free(r_err);
+    str_free(out_file);
+    str_free(exit_file);
+    str_free(out_exe);
+    str_free(label);
+    str_free(full_stem);
+    str_free(stem_name);
+}
+
+fn run_positive_suite(str zynxc, str std_dir, str target, str root, str work_dir, *SuiteStats stats) => void {
+    println("[2/5] Positive E2E & differential runtime suite...");
+    StrVec cases = sv_new();
+    str d_cases = join_path(root, "tests/cases");
+    collect_direct_zx(d_cases, &cases);
+    str_free(d_cases);
+    int i = 0;
+    while i < cases.len {
+        check_positive_fixture(zynxc, std_dir, target, work_dir, cases.data[i], "cases/", i, stats);
+        i += 1;
+    }
+    sv_free(&cases);
+
+    StrVec diff_pos = sv_new();
+    str d_diff = join_path(root, "tests/differential/positive");
+    collect_direct_zx(d_diff, &diff_pos);
+    str_free(d_diff);
+    i = 0;
+    while i < diff_pos.len {
+        check_positive_fixture(zynxc, std_dir, target, work_dir, diff_pos.data[i], "differential/", i, stats);
+        i += 1;
+    }
+    sv_free(&diff_pos);
+
+    // parser_showcase.zx (expects exit 9 and banner)
+    str ps_src = join_path(root, "tests/parser_showcase.zx");
+    str ps_exe_name = s_cat("parser_showcase", exe_suffix());
+    str ps_exe = join_path(work_dir, ps_exe_name);
+    str_free(ps_exe_name);
+    rc_psb, psb_out, psb_err = build_with_zynxc(zynxc, std_dir, target, ps_src, ps_exe);
+    str_free(psb_out);
+    if rc_psb == 0 {
+        str q_ps = quote_arg(ps_exe);
+        rc_psr, psr_out, psr_err = run_capture(q_ps);
+        str_free(q_ps);
+        if rc_psr == 9 && s_contains(psr_out, "Zynx parser showcase") {
+            record_pass(stats, "parser_showcase.zx (exit 9)");
+        } else {
+            record_fail(stats, "parser_showcase.zx", "unexpected exit/output");
+        }
+        str_free(psr_out);
+        str_free(psr_err);
+    } else {
+        record_fail(stats, "parser_showcase.zx", "build failed");
+    }
+    str_free(psb_err);
+    str_free(ps_src);
+    str_free(ps_exe);
+
+    // zynxc run tests/hello.zx
+    str hello_src = join_path(root, "tests/hello.zx");
+    str q_bin = quote_arg(zynxc);
+    str q_std = quote_arg(std_dir);
+    str q_hello = quote_arg(hello_src);
+    str t_run = s_cat5(q_bin, " run --std-dir ", q_std, " --target ", target);
+    str cmd_run = s_cat3(t_run, " ", q_hello);
+    rc_hr, hr_out, hr_err = run_capture_clean(cmd_run);
+    str norm_hr = s_normalize_out(hr_out);
+    if rc_hr == 0 && norm_hr == "Hello, Zynx!" {
+        record_pass(stats, "zynxc run tests/hello.zx");
+    } else {
+        record_fail(stats, "zynxc run tests/hello.zx", "unexpected output/exit");
+    }
+    str_free(norm_hr);
+    str_free(hr_out);
+    str_free(hr_err);
+    str_free(cmd_run);
+    str_free(t_run);
+    str_free(q_bin);
+    str_free(q_std);
+    str_free(q_hello);
+    str_free(hello_src);
+
+    // Compile-only check for interactive tests/console_demo.zx
+    str cd_src = join_path(root, "tests/console_demo.zx");
+    str cd_exe_name = s_cat("console_demo", exe_suffix());
+    str cd_exe = join_path(work_dir, cd_exe_name);
+    str_free(cd_exe_name);
+    rc_cdb, cdb_out, cdb_err = build_with_zynxc(zynxc, std_dir, target, cd_src, cd_exe);
+    if rc_cdb == 0 {
+        record_pass(stats, "compile tests/console_demo.zx");
+    } else {
+        record_fail(stats, "compile tests/console_demo.zx", "build failed");
+    }
+    str_free(cdb_out);
+    str_free(cdb_err);
+    str_free(cd_src);
+    str_free(cd_exe);
+}
+
+fn check_invalid_dir(str zynxc, str std_dir, str target, str work_dir, str dir, str label_prefix, *SuiteStats stats) => void {
+    StrVec files = sv_new();
+    collect_direct_zx(dir, &files);
+    int i = 0;
+    while i < files.len {
+        str src = files.data[i];
+        str base = s_basename(src);
+        str stem = s_strip_ext(base, 3);
+        str full_stem = s_strip_ext(src, 3);
+        str err_file = s_cat(full_stem, ".err");
+        str exe_name = s_cat3("inv_", stem, exe_suffix());
+        str out_exe = join_path(work_dir, exe_name);
+        str_free(exe_name);
+
+        ok_e, raw_e = try_read_file(err_file);
+        str expected_code = if ok_e { s_trim(raw_e) } else { empty_owned() };
+        if ok_e { str_free(raw_e); }
+
+        rc, b_out, b_err = build_with_zynxc(zynxc, std_dir, target, src, out_exe);
+        str combined = s_cat(b_out, b_err);
+        str label = s_cat5(label_prefix, stem, " -> ", expected_code, "");
+        if rc != 0 && expected_code.len > 0 && s_contains(combined, expected_code) {
+            record_pass(stats, label);
+        } else {
+            record_fail(stats, label, "missing diagnostic code or unexpected exit 0");
+        }
+
+        str_free(label);
+        str_free(combined);
+        str_free(b_out);
+        str_free(b_err);
+        str_free(expected_code);
+        str_free(out_exe);
+        str_free(err_file);
+        str_free(full_stem);
+        str_free(stem);
+        i += 1;
+    }
+    sv_free(&files);
+}
+
+fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir, *SuiteStats stats) => void {
+    println("[3/5] Invalid & differential diagnostic contracts...");
+    str d_inv = join_path(root, "tests/invalid");
+    check_invalid_dir(zynxc, std_dir, target, work_dir, d_inv, "invalid/", stats);
+    str_free(d_inv);
+
+    str d_dinv = join_path(root, "tests/differential/invalid");
+    check_invalid_dir(zynxc, std_dir, target, work_dir, d_dinv, "differential/", stats);
+    str_free(d_dinv);
+
+    // Verify --strict rejects implicit declarations with E0243 and typo suggestion
+    str strict_src = join_path(work_dir, "strict_typo.zx");
+    write_file(strict_src, "fn main() => int {\n    int count = 1;\n    conut = 2;\n    return count;\n}\n");
+    str strict_out = join_path(work_dir, "strict_typo.bin");
+    str strict_cmd = s_cat3(quote_arg(zynxc), " build --strict --std-dir ", quote_arg(std_dir));
+    str strict_cmd1 = s_cat3(strict_cmd, " ", quote_arg(strict_src));
+    str strict_cmd2 = s_cat3(strict_cmd1, " -o ", quote_arg(strict_out));
+    str_free(strict_cmd);
+    str_free(strict_cmd1);
+    str_free(strict_out);
+    src_rc, src_out, src_err = run_capture(strict_cmd2);
+    str_free(strict_cmd2);
+    str_free(strict_src);
+    if src_rc != 0 && s_contains(src_err, "E0243") && s_contains(src_err, "did you mean 'count'") {
+        stats.passed += 1;
+        println("  [PASS] --strict implicit_decl -> E0243 (with typo suggestion)");
+    } else {
+        stats.failed += 1;
+        println("  [FAIL] --strict implicit_decl -> expected E0243 with suggestion");
+        println(src_err);
+    }
+    str_free(src_out);
+    str_free(src_err);
+}
+
+fn run_cross_target_determinism(str zynxc, str std_dir, str root, str work_dir, *SuiteStats stats) => void {
+    println("[4/5] Cross-target deterministic codegen checks...");
+    str src = join_path(root, "tests/hello.zx");
+    int i = 0;
+    while i < 3 {
+        str tgt = if i == 0 { "windows-x64" } else if i == 1 { "linux-x64" } else { "macos-arm64" };
+        str pa_name = s_cat3("det_", tgt, "_a.bin");
+        str pb_name = s_cat3("det_", tgt, "_b.bin");
+        str pa = join_path(work_dir, pa_name);
+        str pb = join_path(work_dir, pb_name);
+        str_free(pa_name);
+        str_free(pb_name);
+
+        rc_a, oa, ea = build_with_zynxc(zynxc, std_dir, tgt, src, pa);
+        rc_b, ob, eb = build_with_zynxc(zynxc, std_dir, tgt, src, pb);
+        str_free(oa); str_free(ea); str_free(ob); str_free(eb);
+
+        bool is_eq = false;
+        if rc_a == 0 && rc_b == 0 {
+            ok_a, ba = try_read_file(pa);
+            ok_b, bb = try_read_file(pb);
+            if ok_a && ok_b && ba.len > 256 && ba == bb {
+                is_eq = true;
+            }
+            if ok_a { str_free(ba); }
+            if ok_b { str_free(bb); }
+        }
+        str lbl = s_cat("determinism/", tgt);
+        if is_eq {
+            record_pass(stats, lbl);
+        } else {
+            record_fail(stats, lbl, "mismatch or build error");
+        }
+        str_free(lbl);
+        str_free(pa);
+        str_free(pb);
+        i += 1;
+    }
+    str_free(src);
+}
+
+fn run_fixed_point_suite(str zynxc, str std_dir, str target, str root, str work_dir, *SuiteStats stats) => void {
+    println("[5/5] 3-stage self-hosting fixed-point verification...");
+    str comp_src = join_path(root, "compiler_zx/zynx.zm");
+    str s1_name = s_cat("fp_stage1", exe_suffix());
+    str s2_name = s_cat("fp_stage2", exe_suffix());
+    str s3_name = s_cat("fp_stage3", exe_suffix());
+    str s1 = join_path(work_dir, s1_name);
+    str s2 = join_path(work_dir, s2_name);
+    str s3 = join_path(work_dir, s3_name);
+    str_free(s1_name); str_free(s2_name); str_free(s3_name);
+
+    rc1, o1, e1 = build_with_zynxc(zynxc, std_dir, target, comp_src, s1);
+    str_free(o1);
+    if rc1 != 0 {
+        record_fail(stats, "fixed_point stage0->stage1", "build failed");
+        eprintln(e1);
+        str_free(e1); str_free(comp_src); str_free(s1); str_free(s2); str_free(s3);
+        return;
+    }
+    str_free(e1);
+
+    rc2, o2, e2 = build_with_zynxc(s1, std_dir, target, comp_src, s2);
+    str_free(o2);
+    if rc2 != 0 {
+        record_fail(stats, "fixed_point stage1->stage2", "build failed");
+        eprintln(e2);
+        str_free(e2); str_free(comp_src); str_free(s1); str_free(s2); str_free(s3);
+        return;
+    }
+    str_free(e2);
+
+    rc3, o3, e3 = build_with_zynxc(s2, std_dir, target, comp_src, s3);
+    str_free(o3);
+    if rc3 != 0 {
+        record_fail(stats, "fixed_point stage2->stage3", "build failed");
+        eprintln(e3);
+        str_free(e3); str_free(comp_src); str_free(s1); str_free(s2); str_free(s3);
+        return;
+    }
+    str_free(e3);
+
+    ok2, b2 = try_read_file(s2);
+    ok3, b3 = try_read_file(s3);
+    if ok2 && ok3 && b2.len > 1024 && b2 == b3 {
+        record_pass(stats, "stage2 == stage3 byte-for-byte fixed point");
+    } else {
+        record_fail(stats, "stage2 == stage3 byte-for-byte fixed point", "hash/byte mismatch");
+    }
+    if ok2 { str_free(b2); }
+    if ok3 { str_free(b3); }
+    str_free(comp_src); str_free(s1); str_free(s2); str_free(s3);
+}
+
+fn s_int(int n0) => str {
+    int n = n0;
+    if n == 0 {
+        return s_dup("0");
+    }
+    *u8 tmp = alloc(32);
+    int k = 0;
+    bool neg = false;
+    if n < 0 {
+        neg = true;
+        n = 0 - n;
+    }
+    while n > 0 {
+        tmp[k] = (48 + (n % 10)) as u8;
+        n = n / 10;
+        k += 1;
+    }
+    int total = k + (if neg { 1 } else { 0 });
+    *u8 out = alloc(total + 1);
+    int pos = 0;
+    if neg {
+        out[0] = 45;
+        pos = 1;
+    }
+    int i = k - 1;
+    while i >= 0 {
+        out[pos] = tmp[i];
+        pos += 1;
+        i -= 1;
+    }
+    out[total] = 0;
+    free(tmp);
+    return str_from_parts(out, total);
+}
+
+fn check_doc_file(str zynxc, str std_dir, str target, str md_path, str work_dir, *int total_checked, *SuiteStats stats) => void {
+    ok_rd, content = try_read_file(md_path);
+    if !ok_rd {
+        return;
+    }
+    int pos = 0;
+    int block_idx = 0;
+    while pos < content.len {
+        int line_start = pos;
+        while pos < content.len && content[pos] != 10 {
+            pos += 1;
+        }
+        int line_end = pos;
+        if pos < content.len && content[pos] == 10 {
+            pos += 1;
+        }
+        if line_end > line_start && content[line_end - 1] == 13 {
+            line_end -= 1;
+        }
+        str line = str_from_parts(&content.ptr[line_start], line_end - line_start);
+        if line == "```zynx" {
+            int code_start = pos;
+            int code_end = pos;
+            while pos < content.len {
+                int ls = pos;
+                while pos < content.len && content[pos] != 10 {
+                    pos += 1;
+                }
+                int le = pos;
+                if pos < content.len && content[pos] == 10 {
+                    pos += 1;
+                }
+                int le_trim = le;
+                if le_trim > ls && content[le_trim - 1] == 13 {
+                    le_trim -= 1;
+                }
+                str cl = str_from_parts(&content.ptr[ls], le_trim - ls);
+                if cl == "```" {
+                    code_end = ls;
+                    break;
+                }
+            }
+            block_idx += 1;
+            if code_end > code_start {
+                str code = str_from_parts(&content.ptr[code_start], code_end - code_start);
+                if s_contains(code, "fn main(") && s_contains(code, "}") && !s_contains(code, "// no-compile") && !s_contains(code, "import \"./") {
+                    str src_path = join_path(work_dir, "doc_check.zx");
+                    str out_path = join_path(work_dir, s_cat("doc_check_bin", exe_suffix()));
+                    write_file(src_path, code);
+                    rc, bout, berr = build_with_zynxc(zynxc, std_dir, target, src_path, out_path);
+                    str_free(bout);
+                    if rc != 0 {
+                        str lbl = s_cat3(md_path, " block#", s_int(block_idx));
+                        record_fail(stats, lbl, berr);
+                        str_free(lbl);
+                    } else {
+                        *total_checked += 1;
+                    }
+                    str_free(berr);
+                    remove_file(src_path);
+                    remove_file(out_path);
+                    str_free(src_path);
+                    str_free(out_path);
+                }
+            }
+        }
+    }
+    str_free(content);
+}
+
+fn strip_doc_line_prefix(str raw) => (bool, str) {
+    int a = 0;
+    while a < raw.len && (raw[a] == 32 || raw[a] == 9) {
+        a += 1;
+    }
+    if raw.len - a < 3 {
+        return (false, "");
+    }
+    if raw[a] != 47 || raw[a + 1] != 47 || raw[a + 2] != 47 {
+        return (false, "");
+    }
+    if raw.len - a >= 4 && raw[a + 3] == 47 {
+        return (false, "");
+    }
+    int off = a + 3;
+    if off < raw.len && raw[off] == 32 {
+        off += 1;
+    }
+    return (true, str_from_parts(&raw.ptr[off], raw.len - off));
+}
+
+fn check_std_doctest_file(str zynxc, str std_dir, str target, str zx_path, str work_dir, *int total_checked, *SuiteStats stats) => void {
+    ok_rd, content = try_read_file(zx_path);
+    if !ok_rd {
+        return;
+    }
+    str base = s_basename(zx_path);
+    str stem = s_strip_ext(base, 3);
+    str mod_imp = s_cat3("import \"std/", stem, "\";\n");
+
+    int pos = 0;
+    int block_idx = 0;
+    bool in_fence = false;
+    int fence_mode = 0; // 0=run/build, 1=ignore, 2=no_run, 3=compile_fail
+    int cap = 512;
+    *u8 buf = alloc(cap);
+    int blen = 0;
+
+    while pos < content.len {
+        int line_start = pos;
+        while pos < content.len && content[pos] != 10 {
+            pos += 1;
+        }
+        int line_end = pos;
+        if pos < content.len && content[pos] == 10 {
+            pos += 1;
+        }
+        if line_end > line_start && content[line_end - 1] == 13 {
+            line_end -= 1;
+        }
+        str raw = str_from_parts(&content.ptr[line_start], line_end - line_start);
+        is_doc, dline = strip_doc_line_prefix(raw);
+        if !in_fence {
+            if is_doc {
+                if dline == "```zynx" || dline == "```zynx,no_run" || dline == "```zynx,compile_fail" || dline == "```zynx,ignore" {
+                    in_fence = true;
+                    blen = 0;
+                    fence_mode = if dline == "```zynx,ignore" { 1 }
+                        else if dline == "```zynx,no_run" { 2 }
+                        else if dline == "```zynx,compile_fail" { 3 }
+                        else { 0 };
+                }
+            }
+        } else {
+            if !is_doc || dline == "```" {
+                in_fence = false;
+                block_idx += 1;
+                if fence_mode != 1 && blen > 0 {
+                    str snippet = str_from_parts(buf, blen);
+                    str program = if s_contains(snippet, "fn main(") {
+                        s_dup(snippet)
+                    } else {
+                        s_cat3(mod_imp, "fn main() => int {\n", s_cat(snippet, "return 0;\n}\n"))
+                    };
+                    str src_path = join_path(work_dir, "std_doctest.zx");
+                    str out_path = join_path(work_dir, s_cat("std_doctest_bin", exe_suffix()));
+                    write_file(src_path, program);
+                    rc, bout, berr = build_with_zynxc(zynxc, std_dir, target, src_path, out_path);
+                    str_free(bout);
+                    bool ok_case = if fence_mode == 3 { rc != 0 } else { rc == 0 };
+                    if ok_case {
+                        *total_checked += 1;
+                    } else {
+                        str lbl = s_cat3(zx_path, " doctest#", s_int(block_idx));
+                        record_fail(stats, lbl, if fence_mode == 3 { "expected compile_fail" } else { berr });
+                        str_free(lbl);
+                    }
+                    str_free(berr);
+                    remove_file(src_path);
+                    remove_file(out_path);
+                    str_free(src_path);
+                    str_free(out_path);
+                    str_free(program);
+                }
+            } else {
+                while blen + dline.len + 2 > cap {
+                    cap = cap * 2;
+                    buf = realloc_bytes(buf, cap);
+                }
+                if dline.len > 0 {
+                    copy_bytes(&buf[blen], dline.ptr, dline.len);
+                    blen += dline.len;
+                }
+                buf[blen] = 10;
+                blen += 1;
+            }
+        }
+    }
+    free(buf);
+    str_free(mod_imp);
+    str_free(stem);
+    str_free(content);
+}
+
+fn run_doc_suite(str zynxc, str std_dir, str target, str root, str work_dir, *SuiteStats stats) => void {
+    println("[doc] Compiling ```zynx examples in README, tutorials & std/...");
+    int checked = 0;
+    str f1 = join_path(root, "README.md");
+    str f2 = join_path(root, "README.en.md");
+    str f3 = join_path(root, "docs/tutorial.zh-CN.md");
+    str f4 = join_path(root, "docs/tutorial.en.md");
+    check_doc_file(zynxc, std_dir, target, f1, work_dir, &checked, stats);
+    check_doc_file(zynxc, std_dir, target, f2, work_dir, &checked, stats);
+    check_doc_file(zynxc, std_dir, target, f3, work_dir, &checked, stats);
+    check_doc_file(zynxc, std_dir, target, f4, work_dir, &checked, stats);
+    str_free(f1); str_free(f2); str_free(f3); str_free(f4);
+
+    StrVec doc_files = sv_new();
+    str d_zh = join_path(root, "docs/tutorial/zh-CN");
+    str d_en = join_path(root, "docs/tutorial/en");
+    collect_md_direct(d_zh, &doc_files);
+    collect_md_direct(d_en, &doc_files);
+    str_free(d_zh); str_free(d_en);
+    int di = 0;
+    while di < doc_files.len {
+        check_doc_file(zynxc, std_dir, target, doc_files.data[di], work_dir, &checked, stats);
+        di += 1;
+    }
+    sv_free(&doc_files);
+
+    int std_checked = 0;
+    StrVec std_files = sv_new();
+    collect_direct_zx(std_dir, &std_files);
+    int si = 0;
+    while si < std_files.len {
+        check_std_doctest_file(zynxc, std_dir, target, std_files.data[si], work_dir, &std_checked, stats);
+        si += 1;
+    }
+    sv_free(&std_files);
+
+    if checked > 0 {
+        str msg = s_cat3("all ", s_int(checked), " documented ```zynx programs compile cleanly");
+        record_pass(stats, msg);
+        str_free(msg);
+    }
+    if std_checked > 0 {
+        str msg2 = s_cat3("all ", s_int(std_checked), " std/ /// doctest blocks compile cleanly");
+        record_pass(stats, msg2);
+        str_free(msg2);
+    }
+}
+
+fn main() => int {
+    str root = s_dup(".");
+    str std_dir = empty_owned();
+    str zynxc = empty_owned();
+    bool do_fixed_point = false;
+    bool docs_only = false;
+
+    int argc = arg_count();
+    int i = 1;
+    while i < argc {
+        str arg = arg_get(i);
+        if arg == "doc" || arg == "--docs-only" {
+            docs_only = true;
+            i += 1;
+        } else if arg == "--root" && i + 1 < argc {
+            str_free(root);
+            root = s_dup(arg_get(i + 1));
+            i += 2;
+        } else if arg == "--std-dir" && i + 1 < argc {
+            str_free(std_dir);
+            std_dir = s_dup(arg_get(i + 1));
+            i += 2;
+        } else if arg == "--zynxc" && i + 1 < argc {
+            str_free(zynxc);
+            zynxc = s_dup(arg_get(i + 1));
+            i += 2;
+        } else if arg == "--fixed-point" {
+            do_fixed_point = true;
+            i += 1;
+        } else if arg == "-h" || arg == "--help" {
+            println("zxtest 0.2.2 - Pure Zynx native test runner");
+            println("");
+            println("Usage:");
+            println("  zxtest [--root <dir>] [--std-dir <dir>] [--zynxc <path>] [--fixed-point]");
+            str_free(root); str_free(std_dir); str_free(zynxc);
+            return 0;
+        } else {
+            eprint("error: unknown argument '");
+            eprint(arg);
+            eprintln("'");
+            str_free(root); str_free(std_dir); str_free(zynxc);
+            return 2;
+        }
+    }
+
+    if std_dir.len <= 0 {
+        std_dir = join_path(root, "std");
+    }
+    str target = host_target_name();
+    if target.len <= 0 {
+        eprintln("error: unsupported host target for zxtest");
+        str_free(root); str_free(std_dir); str_free(zynxc);
+        return 1;
+    }
+
+    if zynxc.len <= 0 {
+        str rel = s_cat("target/bootstrap-native/zynxc", exe_suffix());
+        str cand = join_path(root, rel);
+        str_free(rel);
+        if file_exists(cand) {
+            zynxc = cand;
+        } else {
+            str_free(cand);
+            str st0_rel = s_cat3("bootstrap/stage0/zynxc-", target, exe_suffix());
+            zynxc = join_path(root, st0_rel);
+            str_free(st0_rel);
+        }
+    }
+
+    if !file_exists(zynxc) {
+        eprint("error: zynxc binary not found at '");
+        eprint(zynxc);
+        eprintln("'");
+        str_free(root); str_free(std_dir); str_free(zynxc);
+        return 3;
+    }
+
+    str work_dir = join_path(root, "target/bootstrap-native/zxtest_tmp");
+    remove_dir_all(work_dir);
+    if !mkdir_all(work_dir) {
+        eprint("error: failed to create zxtest workspace '");
+        eprint(work_dir);
+        eprintln("'");
+        str_free(work_dir); str_free(root); str_free(std_dir); str_free(zynxc);
+        return 3;
+    }
+
+    print("zxtest: compiler=");
+    print(zynxc);
+    print(" target=");
+    println(target);
+
+    SuiteStats stats = SuiteStats { passed: 0, failed: 0 };
+    if docs_only {
+        run_doc_suite(zynxc, std_dir, target, root, work_dir, &stats);
+    } else {
+        run_lex_parse_suite(zynxc, root, &stats);
+        run_positive_suite(zynxc, std_dir, target, root, work_dir, &stats);
+        run_invalid_suite(zynxc, std_dir, target, root, work_dir, &stats);
+        run_cross_target_determinism(zynxc, std_dir, root, work_dir, &stats);
+        run_doc_suite(zynxc, std_dir, target, root, work_dir, &stats);
+        if do_fixed_point {
+            run_fixed_point_suite(zynxc, std_dir, target, root, work_dir, &stats);
+        } else {
+            println("[5/5] 3-stage fixed point skipped (pass --fixed-point to enable)");
+        }
+    }
+
+    remove_dir_all(work_dir);
+    str_free(work_dir);
+    str_free(root);
+    str_free(std_dir);
+    str_free(zynxc);
+
+    println("");
+    print("zxtest summary: ");
+    print_int(stats.passed);
+    print(" passed, ");
+    print_int(stats.failed);
+    println(" failed");
+
+    if stats.failed > 0 {
+        return 1;
+    }
+    return 0;
+}

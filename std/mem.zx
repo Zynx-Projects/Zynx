@@ -1,0 +1,166 @@
+// Zynx Standard Library: Low-level Memory Primitives (`import "std/mem";`).
+// Cross-platform native runtime bindings (Windows x64 / Linux x64 / macOS ARM64).
+
+@extern("native") fn alloc(int bytes) => *u8;
+@extern("native") fn realloc_bytes(*u8 ptr, int bytes) => *u8;
+@extern("native") fn copy_bytes(*u8 dst, *u8 src, int len) => void;
+@extern("native") fn str_from_parts(*u8 ptr, int len) => str;
+@extern("native") fn free(*u8 ptr) => void;
+// Frees the heap buffer of an owned `str` returned by `read_file`, `read_line`,
+// etc. Never pass string literals, `arg_get`/`env_get` results (borrowed), or an
+// already-freed pointer.
+@extern("native") fn str_free(str s) => void;
+
+// --- L2 typed and aligned memory helpers (Phase A) ---
+
+/// Zero-initializes `len` consecutive bytes starting at `dst`.
+///
+/// # Parameters
+/// - `dst`: destination buffer pointer (no-op if `null` or `len <= 0`).
+/// - `len`: number of bytes to set to `0`.
+///
+/// # Safety
+/// - Callers must ensure `dst` points to at least `len` writable bytes.
+pub fn zeroBytes(*u8 dst, int len) => void {
+    if dst == null || len <= 0 {
+        return;
+    }
+    int i = 0;
+    while i < len {
+        dst[i] = 0;
+        i += 1;
+    }
+}
+
+/// Allocates contiguous uninitialized heap storage for `count` values of type `T`.
+///
+/// # Parameters
+/// - `count`: number of elements (must be `>= 0`; `0` returns `null`).
+///
+/// # Ownership
+/// - Caller owns the returned buffer; release non-null pointers with `free(ptr as *u8)`.
+///
+/// # Safety
+/// - Contents are unspecified on macOS; initialize elements before reading.
+/// - Pointer indexing (`ptr[i]`) is unchecked at runtime.
+pub fn allocArray<T>(int count) => *T {
+    if count <= 0 {
+        return null;
+    }
+    return alloc(count * sizeof(T)) as *T;
+}
+
+/// Allocates zero-initialized heap storage for `count` values of type `T`.
+///
+/// # Parameters
+/// - `count`: number of elements (must be `>= 0`; `0` returns `null`).
+///
+/// # Ownership
+/// - Caller owns the returned buffer; release non-null pointers with `free(ptr as *u8)`.
+///
+/// # Safety
+/// - Assumes all-zero bit patterns are valid for `T`.
+pub fn allocZeroed<T>(int count) => *T {
+    if count <= 0 {
+        return null;
+    }
+    int bytes = count * sizeof(T);
+    *u8 raw = alloc(bytes);
+    if raw == null {
+        return null;
+    }
+    zeroBytes(raw, bytes);
+    return raw as *T;
+}
+
+/// Resizes an allocation created by `allocArray<T>` or `allocZeroed<T>` to hold `newCount` items.
+///
+/// # Parameters
+/// - `ptr`: previous buffer pointer (may be `null`).
+/// - `newCount`: desired element count (if `<= 0`, frees `ptr` and returns `null`).
+///
+/// # Ownership
+/// - Transfers ownership of `ptr` to the returned buffer; release non-null result with `free`.
+///
+/// # Safety
+/// - Newly expanded elements are uninitialized.
+pub fn reallocArray<T>(*T ptr, int newCount) => *T {
+    if newCount <= 0 {
+        if ptr != null {
+            free(ptr as *u8);
+        }
+        return null;
+    }
+    return realloc_bytes(ptr as *u8, newCount * sizeof(T)) as *T;
+}
+
+/// Allocates at least `size` bytes aligned up to `align` bytes (power of two, `>= 8`).
+/// Stores the original heap pointer directly before the returned address so `freeAligned`
+/// can safely release it.
+///
+/// # Parameters
+/// - `size`: requested byte count (`<= 0` returns `null`).
+/// - `align`: required alignment; values `< 8` are raised to `8`.
+///
+/// # Ownership
+/// - Caller must release non-null pointers with `freeAligned`, NOT `free`.
+///
+/// # Safety
+/// - Passing a pointer returned by `allocBytesAligned` to `free` is undefined behavior.
+pub fn allocBytesAligned(int size, int align) => *u8 {
+    if size <= 0 {
+        return null;
+    }
+    int effAlign = if align < 8 { 8 } else { align };
+    int total = size + effAlign + 8;
+    *u8 raw = alloc(total);
+    if raw == null {
+        return null;
+    }
+    int base = (raw as int) + 8;
+    int mask = effAlign - 1;
+    int aligned = (base + mask) & (~mask);
+    *int backSlot = (aligned - 8) as *int;
+    *backSlot = raw as int;
+    return aligned as *u8;
+}
+
+/// Releases a buffer allocated by `allocBytesAligned`. Passing `null` is a safe no-op.
+///
+/// # Safety
+/// - `ptr` must have been returned by `allocBytesAligned` and must not already be freed.
+pub fn freeAligned(*u8 ptr) => void {
+    if ptr == null {
+        return;
+    }
+    *int backSlot = ((ptr as int) - 8) as *int;
+    *u8 raw = (*backSlot) as *u8;
+    free(raw);
+}
+
+struct RawSliceParts {
+    *u8 ptr;
+    int len;
+    int cap;
+}
+
+/// Wraps a contiguous pointer and element count into a Zynx slice `[]T` without copying.
+///
+/// # Parameters
+/// - `ptr`: pointer to the first element.
+/// - `count`: number of valid elements (`<= 0` yields an empty slice).
+///
+/// # Ownership
+/// - Borrows `ptr`; does not allocate or free memory.
+///
+/// # Safety
+/// - `ptr` must remain valid and properly aligned for `count` values of `T` while the
+///   returned slice is used.
+pub fn sliceFromParts<T>(*T ptr, int count) => []T {
+    if ptr == null || count <= 0 {
+        RawSliceParts empty = RawSliceParts { ptr: null, len: 0, cap: 0 };
+        return *(&empty as *[]T);
+    }
+    RawSliceParts parts = RawSliceParts { ptr: ptr as *u8, len: count, cap: count };
+    return *(&parts as *[]T);
+}

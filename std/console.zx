@@ -1,0 +1,574 @@
+// Zynx Standard Library: Optional Console I/O (`import "std/console";`).
+// Minimal native OS stream primitives + pure-Zynx formatting, line input, and `printf`.
+
+import "std/mem";
+
+// Minimal native primitives (stdout/stderr raw bytes & stdin raw byte)
+@extern("native") fn print(str msg) => void;
+@extern("native") fn eprint(str msg) => void;
+@extern("native") fn read_byte() => int;
+
+fn _print_range(str s, int start, int end) => void {
+    int n = end - start;
+    if n <= 0 {
+        return;
+    }
+    *u8 buf = alloc(n);
+    int i = 0;
+    while i < n {
+        buf[i] = s[start + i];
+        i += 1;
+    }
+    print(str_from_parts(buf, n));
+    free(buf);
+}
+
+// Line & stderr helpers
+fn println(str msg) => void {
+    print(msg);
+    print("\n");
+}
+
+fn eprintln(str msg) => void {
+    eprint(msg);
+    eprint("\n");
+}
+
+// Native OS stdout/stderr writes are unbuffered; kept for API compatibility.
+fn flush_stdout() => void {
+    return;
+}
+
+fn flush_stderr() => void {
+    return;
+}
+
+// Formatted scalar output
+fn print_bool(bool value) => void {
+    if value {
+        print("true");
+    } else {
+        print("false");
+    }
+}
+
+fn print_int(int value) => void {
+    if value == 0 {
+        print("0");
+        return;
+    }
+    *u8 buf = alloc(32);
+    int count = 0;
+    int n = value;
+    bool neg = n < 0;
+    if !neg {
+        n = -n;
+    }
+    while n < 0 {
+        int digit = -(n % 10);
+        buf[count] = (48 + digit) as u8;
+        count += 1;
+        n = n / 10;
+    }
+    if neg {
+        buf[count] = 45;
+        count += 1;
+    }
+    int l = 0;
+    int r = count - 1;
+    while l < r {
+        u8 tmp = buf[l];
+        buf[l] = buf[r];
+        buf[r] = tmp;
+        l += 1;
+        r -= 1;
+    }
+    print(str_from_parts(buf, count));
+    free(buf);
+}
+
+fn print_float(float value) => void {
+    float v = value;
+    if v < 0.0 {
+        print("-");
+        v = -v;
+    }
+    int int_part = v as int;
+    print_int(int_part);
+    int frac = ((v - (int_part as float)) * 1000000.0) as int;
+    if frac <= 0 {
+        return;
+    }
+    print(".");
+    int thresh = 100000;
+    while frac < thresh {
+        print("0");
+        thresh = thresh / 10;
+    }
+    while frac % 10 == 0 {
+        frac = frac / 10;
+    }
+    print_int(frac);
+}
+
+// Console line input. `read_line_checked` distinguishes an immediate EOF
+// `(false, "")` from a blank line `(true, "")`; on success the returned string
+// is heap-owned and can be released with `str_free`.
+fn read_line_checked() => (bool, str) {
+    int cap = 64;
+    *u8 buf = alloc(cap);
+    int len = 0;
+    int eof = 0;
+    loop {
+        int ch = read_byte();
+        if ch < 0 {
+            eof = 1;
+            break;
+        }
+        if ch == 10 {
+            break;
+        }
+        if len + 2 > cap {
+            cap = cap * 2;
+            buf = realloc_bytes(buf, cap);
+        }
+        buf[len] = ch as u8;
+        len += 1;
+    }
+    bool read_any = len > 0;
+    if len > 0 && buf[len - 1] == 13 {
+        len -= 1;
+    }
+    if eof == 1 && !read_any {
+        free(buf);
+        return (false, "");
+    }
+    buf[len] = 0;
+    return (true, str_from_parts(buf, len));
+}
+
+fn read_line() => str {
+    ok, line = read_line_checked();
+    if !ok {
+        *u8 empty = alloc(1);
+        empty[0] = 0;
+        return str_from_parts(empty, 0);
+    }
+    return line;
+}
+
+fn input(str msg) => str {
+    print(msg);
+    return read_line();
+}
+
+fn _print_repeat(str ch, int count) => void {
+    int i = 0;
+    while i < count {
+        print(ch);
+        i += 1;
+    }
+}
+
+fn _fmt_uint_digits(int value, int base, bool upper, *u8 buf) => int {
+    str digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" };
+    if value == 0 {
+        buf[0] = 48;
+        return 1;
+    }
+    int n = value;
+    int count = 0;
+    // Handle negative 64-bit bit patterns as unsigned via one unsigned-like division step.
+    if n < 0 {
+        int q = (((n >> 1) & 0x7FFFFFFFFFFFFFFF) / base) * 2;
+        int rem = n - q * base;
+        if rem >= base {
+            rem -= base;
+            q += 1;
+        }
+        buf[count] = digits[rem];
+        count += 1;
+        n = q;
+    }
+    while n > 0 {
+        buf[count] = digits[n % base];
+        n = n / base;
+        count += 1;
+    }
+    int l = 0;
+    int r = count - 1;
+    while l < r {
+        u8 tmp = buf[l];
+        buf[l] = buf[r];
+        buf[r] = tmp;
+        l += 1;
+        r -= 1;
+    }
+    return count;
+}
+
+fn _fmt_signed_digits(int value, *u8 buf) => int {
+    if value == 0 {
+        buf[0] = 48;
+        return 1;
+    }
+    int n = value;
+    if n > 0 {
+        n = -n;
+    }
+    int count = 0;
+    while n < 0 {
+        int digit = -(n % 10);
+        buf[count] = (48 + digit) as u8;
+        count += 1;
+        n = n / 10;
+    }
+    int l = 0;
+    int r = count - 1;
+    while l < r {
+        u8 tmp = buf[l];
+        buf[l] = buf[r];
+        buf[r] = tmp;
+        l += 1;
+        r -= 1;
+    }
+    return count;
+}
+
+fn _emit_padded_num(str prefix, *u8 digits, int dlen, int width, bool left_align, bool zero_pad) => void {
+    int total = prefix.len + dlen;
+    int pad = width - total;
+    if pad < 0 {
+        pad = 0;
+    }
+    if left_align {
+        if prefix.len > 0 { print(prefix); }
+        if dlen > 0 { print(str_from_parts(digits, dlen)); }
+        _print_repeat(" ", pad);
+    } else if zero_pad {
+        if prefix.len > 0 { print(prefix); }
+        _print_repeat("0", pad);
+        if dlen > 0 { print(str_from_parts(digits, dlen)); }
+    } else {
+        _print_repeat(" ", pad);
+        if prefix.len > 0 { print(prefix); }
+        if dlen > 0 { print(str_from_parts(digits, dlen)); }
+    }
+}
+
+fn _fmt_float_buf(float value, int prec_in, bool trim_zeros, *bool is_neg_out, *u8 buf) => int {
+    int prec = prec_in;
+    if prec < 0 { prec = 0; }
+    if prec > 12 { prec = 12; }
+    float v = value;
+    bool neg = v < 0.0;
+    if neg {
+        v = -v;
+    }
+    *is_neg_out = neg;
+
+    float scale = 1.0;
+    int pi = 0;
+    while pi < prec {
+        scale = scale * 10.0;
+        pi += 1;
+    }
+    v = v + 0.5 / scale;
+
+    int int_part = v as int;
+    float frac_f = (v - (int_part as float)) * scale;
+    int frac_int = frac_f as int;
+    if frac_int < 0 {
+        frac_int = 0;
+    }
+    int max_frac = scale as int;
+    if prec > 0 && frac_int >= max_frac {
+        frac_int -= max_frac;
+        int_part += 1;
+    }
+
+    int len = _fmt_signed_digits(int_part, buf);
+    if prec == 0 {
+        return len;
+    }
+    buf[len] = 46; // '.'
+    len += 1;
+
+    *u8 ftmp = alloc(32);
+    int k = 0;
+    while k < prec {
+        ftmp[prec - 1 - k] = (48 + (frac_int % 10)) as u8;
+        frac_int = frac_int / 10;
+        k += 1;
+    }
+    int flen = prec;
+    if trim_zeros {
+        while flen > 0 && ftmp[flen - 1] == 48 {
+            flen -= 1;
+        }
+    }
+    if flen == 0 {
+        free(ftmp);
+        return len - 1; // drop trailing '.'
+    }
+    int j = 0;
+    while j < flen {
+        buf[len] = ftmp[j];
+        len += 1;
+        j += 1;
+    }
+    free(ftmp);
+    return len;
+}
+
+fn _any_to_int(any v) => int {
+    return match v {
+        int n => n,
+        u8 b => b as int,
+        float f => f as int,
+        bool ok => if ok { 1 } else { 0 },
+        str s => 0,
+    };
+}
+
+fn _any_to_float(any v) => float {
+    return match v {
+        float f => f,
+        int n => n as float,
+        u8 b => (b as int) as float,
+        bool ok => if ok { 1.0 } else { 0.0 },
+        str s => 0.0,
+    };
+}
+
+fn _print_formatted_spec(any v, str fmt, int start, int end) => void {
+    bool left_align = false;
+    bool plus_sign = false;
+    bool space_sign = false;
+    bool alt_form = false;
+    bool zero_pad = false;
+    int width = 0;
+    bool has_prec = false;
+    int prec = 0;
+
+    int i = start;
+    while i < end {
+        u8 c = fmt[i];
+        if c == 45 { left_align = true; }
+        else if c == 43 { plus_sign = true; }
+        else if c == 32 { space_sign = true; }
+        else if c == 35 { alt_form = true; }
+        else if c == 48 { zero_pad = true; }
+        else { break; }
+        i += 1;
+    }
+    while i < end && fmt[i] >= 48 && fmt[i] <= 57 {
+        width = width * 10 + ((fmt[i] as int) - 48);
+        i += 1;
+    }
+    if i < end && fmt[i] == 46 {
+        has_prec = true;
+        i += 1;
+        while i < end && fmt[i] >= 48 && fmt[i] <= 57 {
+            prec = prec * 10 + ((fmt[i] as int) - 48);
+            i += 1;
+        }
+    }
+    while i < end && (fmt[i] == 108 || fmt[i] == 104 || fmt[i] == 122) {
+        i += 1;
+    }
+    u8 conv = if i < end { fmt[i] } else { 102 }; // default 'f' when omitted (e.g. {%.2})
+
+    if conv == 100 || conv == 105 { // 'd' / 'i'
+        int n = _any_to_int(v);
+        *u8 buf = alloc(64);
+        int dlen = _fmt_signed_digits(n, buf);
+        str prefix = if n < 0 { "-" } else if plus_sign { "+" } else if space_sign { " " } else { "" };
+        _emit_padded_num(prefix, buf, dlen, width, left_align, zero_pad);
+        free(buf);
+        return;
+    }
+    if conv == 117 { // 'u'
+        int n = _any_to_int(v);
+        *u8 buf = alloc(64);
+        int dlen = _fmt_uint_digits(n, 10, false, buf);
+        _emit_padded_num("", buf, dlen, width, left_align, zero_pad);
+        free(buf);
+        return;
+    }
+    if conv == 120 || conv == 88 { // 'x' / 'X'
+        int n = _any_to_int(v);
+        bool upper = conv == 88;
+        *u8 buf = alloc(64);
+        int dlen = _fmt_uint_digits(n, 16, upper, buf);
+        str prefix = if alt_form && n != 0 {
+            if upper { "0X" } else { "0x" }
+        } else {
+            ""
+        };
+        _emit_padded_num(prefix, buf, dlen, width, left_align, zero_pad);
+        free(buf);
+        return;
+    }
+    if conv == 111 { // 'o'
+        int n = _any_to_int(v);
+        *u8 buf = alloc(64);
+        int dlen = _fmt_uint_digits(n, 8, false, buf);
+        str prefix = if alt_form && n != 0 { "0" } else { "" };
+        _emit_padded_num(prefix, buf, dlen, width, left_align, zero_pad);
+        free(buf);
+        return;
+    }
+    if conv == 112 { // 'p'
+        int n = _any_to_int(v);
+        *u8 buf = alloc(64);
+        int dlen = _fmt_uint_digits(n, 16, false, buf);
+        _emit_padded_num("0x", buf, dlen, width, left_align, zero_pad);
+        free(buf);
+        return;
+    }
+    if conv == 102 || conv == 70 || conv == 103 || conv == 71 { // 'f'/'F'/'g'/'G'
+        float fv = _any_to_float(v);
+        bool trim = conv == 103 || conv == 71;
+        int eff_prec = if has_prec { prec } else { 6 };
+        *u8 buf = alloc(96);
+        bool neg = false;
+        int dlen = _fmt_float_buf(fv, eff_prec, trim, &neg, buf);
+        str prefix = if neg { "-" } else if plus_sign { "+" } else if space_sign { " " } else { "" };
+        _emit_padded_num(prefix, buf, dlen, width, left_align, zero_pad);
+        free(buf);
+        return;
+    }
+    if conv == 99 { // 'c'
+        int n = _any_to_int(v);
+        *u8 buf = alloc(1);
+        buf[0] = (n & 255) as u8;
+        int pad = width - 1;
+        if pad < 0 { pad = 0; }
+        if left_align {
+            print(str_from_parts(buf, 1));
+            _print_repeat(" ", pad);
+        } else {
+            _print_repeat(" ", pad);
+            print(str_from_parts(buf, 1));
+        }
+        free(buf);
+        return;
+    }
+    if conv == 98 { // 'b'
+        bool ok = match v {
+            bool b => b,
+            int n => n != 0,
+            u8 by => by != 0,
+            float f => f != 0.0,
+            str s => s.len > 0,
+        };
+        str txt = if ok { "true" } else { "false" };
+        int pad = width - txt.len;
+        if pad < 0 { pad = 0; }
+        if left_align {
+            print(txt);
+            _print_repeat(" ", pad);
+        } else {
+            _print_repeat(" ", pad);
+            print(txt);
+        }
+        return;
+    }
+    // 's' or fallback
+    match v {
+        str s => {
+            int out_len = s.len;
+            if has_prec && prec < out_len {
+                out_len = prec;
+            }
+            int pad = width - out_len;
+            if pad < 0 { pad = 0; }
+            if left_align {
+                _print_range(s, 0, out_len);
+                _print_repeat(" ", pad);
+            } else {
+                _print_repeat(" ", pad);
+                _print_range(s, 0, out_len);
+            }
+        },
+        int n => print_int(n),
+        u8 b => print_int(b as int),
+        float f => print_float(f),
+        bool ok => print_bool(ok),
+    }
+}
+
+// Formatted output (`printf(x)`, `printf("{x}")`, `printf("{}", x...)`, `printf("%d %.2f", a, b)`)
+fn printf(any v) => void {
+    match v {
+        str s => print(s),
+        int n => print_int(n),
+        u8 b => print_int(b as int),
+        float f => print_float(f),
+        bool ok => print_bool(ok),
+    }
+}
+
+fn printf(str fmt, ...any args) => void {
+    int i = 0;
+    int arg_idx = 0;
+    int seg_start = 0;
+    while i < fmt.len {
+        u8 c = fmt[i];
+        if c == 37 { // '%'
+            if i + 1 < fmt.len && fmt[i + 1] == 37 {
+                _print_range(fmt, seg_start, i + 1);
+                i += 2;
+                seg_start = i;
+                continue;
+            }
+            i += 1;
+        } else if c == 123 { // '{'
+            if i + 1 < fmt.len && fmt[i + 1] == 123 {
+                _print_range(fmt, seg_start, i + 1);
+                i += 2;
+                seg_start = i;
+                continue;
+            }
+            if i + 1 < fmt.len && fmt[i + 1] == 125 {
+                _print_range(fmt, seg_start, i);
+                if arg_idx < args.len {
+                    printf(args[arg_idx]);
+                    arg_idx += 1;
+                }
+                i += 2;
+                seg_start = i;
+                continue;
+            }
+            if i + 1 < fmt.len && fmt[i + 1] == 37 {
+                int close = i + 2;
+                while close < fmt.len && fmt[close] != 125 {
+                    close += 1;
+                }
+                if close < fmt.len {
+                    _print_range(fmt, seg_start, i);
+                    if arg_idx < args.len {
+                        _print_formatted_spec(args[arg_idx], fmt, i + 2, close);
+                        arg_idx += 1;
+                    }
+                    i = close + 1;
+                    seg_start = i;
+                    continue;
+                }
+            }
+            i += 1;
+        } else if c == 125 { // '}'
+            if i + 1 < fmt.len && fmt[i + 1] == 125 {
+                _print_range(fmt, seg_start, i + 1);
+                i += 2;
+                seg_start = i;
+                continue;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    _print_range(fmt, seg_start, fmt.len);
+}

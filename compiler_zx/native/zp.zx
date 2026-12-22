@@ -1,0 +1,120 @@
+import "./sha256";
+import "./binfmt";
+
+// =========================================================================
+// `.zp` Zynx Native Package Format (`ZPX1`, ABI v1, SHA-256 verified)
+// =========================================================================
+
+val int ZP_ABI_VERSION = 1;
+
+fn zp_read_u32(*u8 b, int off) => int {
+    return (b[off] as int)
+        + (b[off + 1] as int) * 256
+        + (b[off + 2] as int) * 65536
+        + (b[off + 3] as int) * 16777216;
+}
+
+fn zp_emit(str pkg_name, int target_id, str source, *XByteBuf obj) => XByteBuf {
+    str comp_ver = "zynxc-0.4.0";
+
+    // interface_sha256 = sha256(abi_version || target_id || source)
+    XByteBuf iface_in = xb_new();
+    xb_push_u32(&iface_in, ZP_ABI_VERSION);
+    xb_push_u32(&iface_in, target_id);
+    int i = 0;
+    while i < source.len { xb_push(&iface_in, source[i]); i += 1; }
+    *u8 iface_hash = alloc(32);
+    xsha256_slice(iface_in.data, 0, iface_in.len, iface_hash, 0);
+    sb_free_xb(&iface_in);
+
+    // payload_sha256 = sha256(source || obj)
+    XByteBuf pay_in = xb_new();
+    i = 0;
+    while i < source.len { xb_push(&pay_in, source[i]); i += 1; }
+    i = 0;
+    while i < obj.len { xb_push(&pay_in, obj.data[i]); i += 1; }
+    *u8 pay_hash = alloc(32);
+    xsha256_slice(pay_in.data, 0, pay_in.len, pay_hash, 0);
+    sb_free_xb(&pay_in);
+
+    XByteBuf out = xb_new();
+    // Magic "ZPX1"
+    xb_push(&out, 90); xb_push(&out, 80); xb_push(&out, 88); xb_push(&out, 49);
+    xb_push_u32(&out, ZP_ABI_VERSION);
+    xb_push_u32(&out, target_id);
+    xb_push_u32(&out, pkg_name.len);
+    i = 0;
+    while i < pkg_name.len { xb_push(&out, pkg_name[i]); i += 1; }
+    xb_push_u32(&out, comp_ver.len);
+    i = 0;
+    while i < comp_ver.len { xb_push(&out, comp_ver[i]); i += 1; }
+    i = 0;
+    while i < 32 { xb_push(&out, iface_hash[i]); i += 1; }
+    xb_push_u32(&out, source.len);
+    i = 0;
+    while i < source.len { xb_push(&out, source[i]); i += 1; }
+    xb_push_u32(&out, obj.len);
+    i = 0;
+    while i < obj.len { xb_push(&out, obj.data[i]); i += 1; }
+    i = 0;
+    while i < 32 { xb_push(&out, pay_hash[i]); i += 1; }
+
+    free(iface_hash);
+    free(pay_hash);
+    return out;
+}
+
+fn zp_read_source(str raw, int iline, int icol) => (bool, str) {
+    *u8 b = raw.ptr;
+    int blen = raw.len;
+    if blen < 12 || b[0] != 90 || b[1] != 80 || b[2] != 88 || b[3] != 49 {
+        diag_error("E0108", "invalid .zp package: bad magic header", iline, icol);
+        return (false, "");
+    }
+    int abi = zp_read_u32(b, 4);
+    if abi != ZP_ABI_VERSION {
+        diag_error("E0108", "unsupported .zp ABI version", iline, icol);
+        return (false, "");
+    }
+    int pos = 12;
+    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, ""); }
+    int pkg_len = zp_read_u32(b, pos);
+    pos += 4 + pkg_len;
+    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, ""); }
+    int ver_len = zp_read_u32(b, pos);
+    pos += 4 + ver_len + 32; // skip compiler_ver + interface_sha256
+    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, ""); }
+    int src_len = zp_read_u32(b, pos);
+    pos += 4;
+    int src_off = pos;
+    if src_off + src_len + 4 > blen { diag_error("E0108", "truncated .zp source", iline, icol); return (false, ""); }
+    pos = src_off + src_len;
+    int obj_len = zp_read_u32(b, pos);
+    pos += 4;
+    int obj_off = pos;
+    if obj_off + obj_len + 32 > blen { diag_error("E0108", "truncated .zp payload", iline, icol); return (false, ""); }
+    int hash_off = obj_off + obj_len;
+
+    // Verify SHA-256(source || obj)
+    XByteBuf pay = xb_new();
+    int i = 0;
+    while i < src_len { xb_push(&pay, b[src_off + i]); i += 1; }
+    i = 0;
+    while i < obj_len { xb_push(&pay, b[obj_off + i]); i += 1; }
+    *u8 actual = alloc(32);
+    xsha256_slice(pay.data, 0, pay.len, actual, 0);
+    sb_free_xb(&pay);
+
+    bool match_ok = true;
+    i = 0;
+    while i < 32 {
+        if actual[i] != b[hash_off + i] { match_ok = false; break; }
+        i += 1;
+    }
+    free(actual);
+    if !match_ok {
+        diag_error("E0108", "corrupted .zp package: SHA-256 integrity check failed", iline, icol);
+        return (false, "");
+    }
+    return (true, str_from_parts(&b[src_off], src_len));
+}

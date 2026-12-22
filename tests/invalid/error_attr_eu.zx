@@ -1,0 +1,2 @@
+@error("EU0A3", "custom compile-time failure");
+fn main() => int => 0;

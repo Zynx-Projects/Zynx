@@ -1,0 +1,8 @@
+import "std/result";
+
+fn ok_val() => Result<int, str> => Result::Ok(1);
+
+fn main() => int {
+    int v = try ok_val();
+    return v;
+}

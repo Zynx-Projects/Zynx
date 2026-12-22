@@ -1,0 +1,196 @@
+//! Lossless Concrete Syntax Tree (CST) built atop `lib/zynx_syntax/lexer.zx`.
+//! Tracks balanced `{ ... }`, `( ... )`, and `[ ... ]` delimiter spans while
+//! retaining every token and leading/trailing trivia item (whitespace, newlines,
+//! line/doc comments, and nested block comments).
+//!
+//! Note: this layer intentionally stores only delimiter groups (`CstGroup`), not
+//! declaration-level nodes. Consumers such as `zxdoc` and a future LSP should
+//! layer a lightweight declaration scanner on top of `g_syn_toks`/`g_syn_trivia`.
+
+import "./lexer";
+
+val int CST_ROOT = 1;
+val int CST_BRACE = 2;
+val int CST_PAREN = 3;
+val int CST_BRACKET = 4;
+
+/// A balanced delimiter group spanning tokens `open_tok..=close_tok`.
+/// `has_newline` propagates upward to enclosing groups so formatters can decide
+/// between single-line and multi-line layouts in O(1).
+struct CstGroup {
+    int kind;
+    int open_tok;
+    int close_tok;
+    int parent;
+    int depth;
+    bool has_newline;
+}
+
+*CstGroup g_cst_groups = null;
+int g_cst_groups_len = 0;
+int g_cst_groups_cap = 0;
+
+// Maps token index -> enclosing CstGroup index (or open/close group index for delimiters).
+*int g_cst_tok_group = null;
+int g_cst_tok_group_cap = 0;
+
+fn cst_group_push(CstGroup g) => int {
+    if g_cst_groups_len >= g_cst_groups_cap {
+        int ncap = if g_cst_groups_cap == 0 { 128 } else { g_cst_groups_cap * 2 };
+        g_cst_groups = realloc_bytes(g_cst_groups as *u8, ncap * sizeof(CstGroup)) as *CstGroup;
+        g_cst_groups_cap = ncap;
+    }
+    int id = g_cst_groups_len;
+    g_cst_groups[id] = g;
+    g_cst_groups_len += 1;
+    return id;
+}
+
+fn cst_trivia_has_newline(int start, int len) => bool {
+    int i = 0;
+    while i < len {
+        if g_syn_trivia[start + i].kind == TRIVIA_NEWLINE {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Lexes `src` with full trivia and builds the global balanced delimiter CST.
+///
+/// # Parameters
+/// - `src`: UTF-8 source buffer to tokenize and group.
+///
+/// # Returns
+/// - `true` on success; `false` if `syn_lex` records a lexical error.
+///
+/// # Safety
+/// - Reuses and reallocates global arenas (`g_cst_groups`, `g_cst_tok_group`),
+///   invalidating indices obtained from any prior `cst_parse` call.
+/// - Unmatched closing delimiters are clamped to `CST_ROOT` rather than faulting.
+fn cst_parse(str src) => bool {
+    if !syn_lex(src, true) {
+        return false;
+    }
+    g_cst_groups_len = 0;
+    if g_cst_tok_group_cap < g_syn_tok_len {
+        int ncap = if g_cst_tok_group_cap == 0 { 256 } else { g_cst_tok_group_cap * 2 };
+        while ncap < g_syn_tok_len {
+            ncap = ncap * 2;
+        }
+        g_cst_tok_group = realloc_bytes(g_cst_tok_group as *u8, ncap * 8) as *int;
+        g_cst_tok_group_cap = ncap;
+    }
+
+    int root = cst_group_push(CstGroup {
+        kind: CST_ROOT,
+        open_tok: -1,
+        close_tok: g_syn_tok_len - 1,
+        parent: -1,
+        depth: 0,
+        has_newline: true,
+    });
+
+    int cur = root;
+    int i = 0;
+    while i < g_syn_tok_len {
+        SynToken tok = g_syn_toks[i];
+        int k = tok.kind;
+        if k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACKET {
+            int gk = if k == TK_LBRACE { CST_BRACE } else if k == TK_LPAREN { CST_PAREN } else { CST_BRACKET };
+            int gid = cst_group_push(CstGroup {
+                kind: gk,
+                open_tok: i,
+                close_tok: -1,
+                parent: cur,
+                depth: g_cst_groups[cur].depth + 1,
+                has_newline: cst_trivia_has_newline(tok.trail_start, tok.trail_len),
+            });
+            g_cst_tok_group[i] = gid;
+            cur = gid;
+        } else if k == TK_RBRACE || k == TK_RPAREN || k == TK_RBRACKET {
+            if cur != root {
+                if cst_trivia_has_newline(tok.lead_start, tok.lead_len) {
+                    g_cst_groups[cur].has_newline = true;
+                }
+                g_cst_groups[cur].close_tok = i;
+                g_cst_tok_group[i] = cur;
+                int parent_g = g_cst_groups[cur].parent;
+                if g_cst_groups[cur].has_newline && parent_g >= 0 {
+                    g_cst_groups[parent_g].has_newline = true;
+                }
+                cur = parent_g;
+            } else {
+                g_cst_tok_group[i] = root;
+            }
+        } else {
+            g_cst_tok_group[i] = cur;
+            if cst_trivia_has_newline(tok.lead_start, tok.lead_len) || cst_trivia_has_newline(tok.trail_start, tok.trail_len) {
+                g_cst_groups[cur].has_newline = true;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Reconstructs the original source byte-for-byte from `g_syn_toks` and trivia.
+///
+/// # Ownership
+/// - Returns a newly heap-allocated `str`; callers should release it with `str_free`.
+///
+/// # Safety
+/// - Relies on valid `lead_start`/`lead_len` and `trail_start`/`trail_len` slices
+///   populated by the most recent successful `cst_parse` call.
+fn cst_reconstruct() => str {
+    int cap = 1024;
+    *u8 buf = alloc(cap);
+    int len = 0;
+    int i = 0;
+    while i < g_syn_tok_len {
+        SynToken tok = g_syn_toks[i];
+        int j = 0;
+        while j < tok.lead_len {
+            str t = g_syn_trivia[tok.lead_start + j].text;
+            if len + t.len + 1 > cap {
+                while len + t.len + 1 > cap { cap = cap * 2; }
+                buf = realloc_bytes(buf, cap);
+            }
+            if t.len > 0 { copy_bytes(&buf[len], t.ptr, t.len); len += t.len; }
+            j += 1;
+        }
+        if len + tok.raw.len + 1 > cap {
+            while len + tok.raw.len + 1 > cap { cap = cap * 2; }
+            buf = realloc_bytes(buf, cap);
+        }
+        if tok.raw.len > 0 { copy_bytes(&buf[len], tok.raw.ptr, tok.raw.len); len += tok.raw.len; }
+        j = 0;
+        while j < tok.trail_len {
+            str t = g_syn_trivia[tok.trail_start + j].text;
+            if len + t.len + 1 > cap {
+                while len + t.len + 1 > cap { cap = cap * 2; }
+                buf = realloc_bytes(buf, cap);
+            }
+            if t.len > 0 { copy_bytes(&buf[len], t.ptr, t.len); len += t.len; }
+            j += 1;
+        }
+        i += 1;
+    }
+    buf[len] = 0;
+    return str_from_parts(buf, len);
+}
+
+/// Counts all line comments (`//`, `///`, `//!`) and block comments in trivia.
+fn cst_comment_count() => int {
+    int count = 0;
+    int i = 0;
+    while i < g_syn_trivia_len {
+        int k = g_syn_trivia[i].kind;
+        if k == TRIVIA_LINE_COMMENT || k == TRIVIA_BLOCK_COMMENT {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}

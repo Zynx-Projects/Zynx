@@ -1,0 +1,173 @@
+//! Library-level reference-counted smart pointers (`import "std/rc";`).
+//! Provides single-threaded `Rc<T>` and thread-safe atomic `Arc<T>` RAII wrappers
+//! without altering the language's default RAII memory model or ABI v1.
+//!
+//! Note: weak references and cycle collection are intentionally excluded; avoid
+//! reference cycles between `Rc`/`Arc` boxes.
+
+import "std/mem";
+import "std/sync";
+
+/// Shared heap control block backing `Rc<T>`.
+pub struct RcBox<T> {
+    int count;
+    T value;
+}
+
+/// Shared heap control block backing `Arc<T>`.
+pub struct ArcBox<T> {
+    int count;
+    T value;
+}
+
+/// Allocates a new `RcBox<T>` with strong reference count `1`.
+///
+/// # Ownership
+/// - Immediately wrap the returned pointer in `Rc<T>(box)` so `~Rc()` manages its lifetime.
+///
+/// # Safety
+/// - Failing to wrap the returned pointer leaks heap memory.
+pub fn rcNewBox<T>(T value) => *RcBox<T> {
+    *RcBox<T> box = alloc(sizeof(RcBox<T>)) as *RcBox<T>;
+    box.count = 1;
+    box.value = value;
+    return box;
+}
+
+/// Allocates a new `ArcBox<T>` with atomic strong reference count `1`.
+///
+/// # Ownership
+/// - Immediately wrap the returned pointer in `Arc<T>(box)` so `~Arc()` manages its lifetime.
+///
+/// # Safety
+/// - Failing to wrap the returned pointer leaks heap memory.
+pub fn arcNewBox<T>(T value) => *ArcBox<T> {
+    *ArcBox<T> box = alloc(sizeof(ArcBox<T>)) as *ArcBox<T>;
+    box.count = 1;
+    box.value = value;
+    return box;
+}
+
+/// Single-threaded RAII reference-counted handle over an `RcBox<T>`.
+/// Because Zynx generic classes cannot recursively mention `Rc<T>` in their own
+/// method signatures (`E0212`), clone handles via `Rc<T>(existing.share())`.
+///
+/// # Ownership
+/// - Decrements the strong count on scope exit and frees the box when it reaches `0`.
+///
+/// # Safety
+/// - Not thread-safe; use `Arc<T>` when sharing across OS threads.
+pub class Rc<T> {
+    private *RcBox<T> inner;
+
+    /// Takes ownership of one strong reference to `box`.
+    ///
+    /// # Safety
+    /// - `box` must originate from `rcNewBox<T>` or `Rc<T>::share`.
+    pub Rc(*RcBox<T> box) {
+        this.inner = box;
+    }
+
+    ~Rc() {
+        if this.inner != null {
+            this.inner.count -= 1;
+            if this.inner.count == 0 {
+                free(this.inner as *u8);
+            }
+            this.inner = null;
+        }
+    }
+
+    /// Increments the strong count and returns the raw box pointer for constructing
+    /// another `Rc<T>` handle (`Rc<T>(a.share())`).
+    ///
+    /// # Safety
+    /// - The returned pointer carries an owning reference that must be wrapped in `Rc<T>`.
+    pub fn share() => *RcBox<T> {
+        if this.inner != null {
+            this.inner.count += 1;
+        }
+        return this.inner;
+    }
+
+    /// Returns a borrowed pointer to the stored value (`null` if detached).
+    ///
+    /// # Safety
+    /// - Valid only while at least one `Rc<T>` handle remains alive.
+    pub fn get() => *T {
+        if this.inner == null {
+            return null;
+        }
+        return &this.inner.value;
+    }
+
+    /// Returns the current strong reference count (`0` if empty).
+    pub fn strongCount() => int {
+        if this.inner == null {
+            return 0;
+        }
+        return this.inner.count;
+    }
+}
+
+/// Thread-safe RAII atomically reference-counted handle over an `ArcBox<T>`.
+/// Clone handles via `Arc<T>(existing.share())`.
+///
+/// # Ownership
+/// - Atomically decrements the strong count on scope exit and frees the box when
+///   the previous count was `1`.
+///
+/// # Safety
+/// - Concurrent mutation of the inner `T` still requires a `Mutex` or `AtomicInt`.
+pub class Arc<T> {
+    private *ArcBox<T> inner;
+
+    /// Takes ownership of one strong reference to `box`.
+    ///
+    /// # Safety
+    /// - `box` must originate from `arcNewBox<T>` or `Arc<T>::share`.
+    pub Arc(*ArcBox<T> box) {
+        this.inner = box;
+    }
+
+    ~Arc() {
+        if this.inner != null {
+            int prev = atomic_add(&this.inner.count, -1);
+            if prev == 1 {
+                free(this.inner as *u8);
+            }
+            this.inner = null;
+        }
+    }
+
+    /// Atomically increments the strong count and returns the raw box pointer for
+    /// constructing another `Arc<T>` handle (`Arc<T>(a.share())`).
+    ///
+    /// # Safety
+    /// - The returned pointer carries an owning reference that must be wrapped in `Arc<T>`.
+    pub fn share() => *ArcBox<T> {
+        if this.inner != null {
+            atomic_add(&this.inner.count, 1);
+        }
+        return this.inner;
+    }
+
+    /// Returns a borrowed pointer to the stored value (`null` if detached).
+    ///
+    /// # Safety
+    /// - Valid only while at least one `Arc<T>` handle remains alive.
+    pub fn get() => *T {
+        if this.inner == null {
+            return null;
+        }
+        return &this.inner.value;
+    }
+
+    /// Returns a sequentially consistent snapshot of the strong reference count.
+    pub fn strongCount() => int {
+        if this.inner == null {
+            return 0;
+        }
+        return atomic_add(&this.inner.count, 0);
+    }
+}

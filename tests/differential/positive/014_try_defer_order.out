@@ -1,0 +1,7 @@
+acquire:g1
+acquire:g2
+defer:2
+drop:g2
+defer:1
+drop:g1
+result=boom

@@ -1,0 +1,884 @@
+//! Lightweight documentation and engineering-marker scanner built on `lib/zynx_syntax/lexer.zx`.
+//! Extracts module-level (`//!`) and outer (`///`) doc comments, attaches them to top-level and
+//! class/interface/struct declarations, validates fixed Markdown section headers, and collects
+//! `SAFETY:`, `BOOTSTRAP:`, `TODO`, and `FIXME` line-comment markers for `zxdoc` and future LSP use.
+
+import "./lexer";
+
+val int DOC_MODULE = 1;
+val int DOC_FN = 2;
+val int DOC_STRUCT = 3;
+val int DOC_ENUM = 4;
+val int DOC_CLASS = 5;
+val int DOC_INTERFACE = 6;
+val int DOC_CONST = 7;
+val int DOC_METHOD = 8;
+val int DOC_EXTERN_FN = 9;
+val int DOC_EXPORT_FN = 10;
+
+val int MARKER_SAFETY = 1;
+val int MARKER_BOOTSTRAP = 2;
+val int MARKER_TODO = 3;
+val int MARKER_FIXME = 4;
+
+/// Extracted documentation entry for a module or declaration.
+struct DocItem {
+    int kind;
+    str name;
+    str signature;
+    str doc;
+    str parentName;
+    int line;
+    int col;
+    bool isPub;
+    bool isExtern;
+    bool hasRawPtr;
+}
+
+/// Non-fatal or lint warning emitted during doc scanning and validation.
+struct DocWarning {
+    str code;
+    str message;
+    int line;
+    int col;
+}
+
+/// Engineering marker extracted from a regular `//` line comment.
+struct DocMarker {
+    int kind;
+    str tag;
+    str text;
+    int line;
+    int col;
+}
+
+/// Dynamically growable UTF-8 byte buffer internal to `docscan`.
+struct DocBuf {
+    *u8 data;
+    int len;
+    int cap;
+}
+
+*DocItem gDocItems = null;
+int gDocItemsLen = 0;
+int gDocItemsCap = 0;
+
+*DocWarning gDocWarnings = null;
+int gDocWarningsLen = 0;
+int gDocWarningsCap = 0;
+
+*DocMarker gDocMarkers = null;
+int gDocMarkersLen = 0;
+int gDocMarkersCap = 0;
+
+str gDocModuleText = "";
+
+fn dbNew() => DocBuf {
+    int cap = 256;
+    *u8 p = alloc(cap);
+    p[0] = 0;
+    return DocBuf { data: p, len: 0, cap: cap };
+}
+
+fn dbGrow(*DocBuf b, int extra) => void {
+    int need = b.len + extra + 1;
+    if need <= b.cap {
+        return;
+    }
+    int ncap = if b.cap == 0 { 256 } else { b.cap * 2 };
+    while ncap < need {
+        ncap = ncap * 2;
+    }
+    b.data = realloc_bytes(b.data, ncap);
+    b.cap = ncap;
+}
+
+fn dbPushByte(*DocBuf b, u8 ch) => void {
+    dbGrow(b, 1);
+    b.data[b.len] = ch;
+    b.len += 1;
+    b.data[b.len] = 0;
+}
+
+fn dbPushStr(*DocBuf b, str s) => void {
+    if s.len <= 0 {
+        return;
+    }
+    dbGrow(b, s.len);
+    copy_bytes(&b.data[b.len], s.ptr, s.len);
+    b.len += s.len;
+    b.data[b.len] = 0;
+}
+
+fn dbTake(*DocBuf b) => str {
+    if b.len == 0 {
+        return "";
+    }
+    *u8 out = alloc(b.len + 1);
+    copy_bytes(out, b.data, b.len);
+    out[b.len] = 0;
+    str s = str_from_parts(out, b.len);
+    b.len = 0;
+    b.data[0] = 0;
+    return s;
+}
+
+fn dbClear(*DocBuf b) => void {
+    b.len = 0;
+    if b.data != null {
+        b.data[0] = 0;
+    }
+}
+
+fn dbFree(*DocBuf b) => void {
+    if b.data != null {
+        free(b.data);
+    }
+    b.data = null;
+    b.len = 0;
+    b.cap = 0;
+}
+
+fn docDupStr(str s) => str {
+    if s.len <= 0 {
+        return "";
+    }
+    *u8 p = alloc(s.len + 1);
+    copy_bytes(p, s.ptr, s.len);
+    p[s.len] = 0;
+    return str_from_parts(p, s.len);
+}
+
+fn docPushItem(DocItem it) => void {
+    if gDocItemsLen >= gDocItemsCap {
+        int ncap = if gDocItemsCap == 0 { 64 } else { gDocItemsCap * 2 };
+        gDocItems = realloc_bytes(gDocItems as *u8, ncap * sizeof(DocItem)) as *DocItem;
+        gDocItemsCap = ncap;
+    }
+    gDocItems[gDocItemsLen] = it;
+    gDocItemsLen += 1;
+}
+
+fn docPushWarn(str code, str msg, int line, int col) => void {
+    if gDocWarningsLen >= gDocWarningsCap {
+        int ncap = if gDocWarningsCap == 0 { 64 } else { gDocWarningsCap * 2 };
+        gDocWarnings = realloc_bytes(gDocWarnings as *u8, ncap * sizeof(DocWarning)) as *DocWarning;
+        gDocWarningsCap = ncap;
+    }
+    gDocWarnings[gDocWarningsLen] = DocWarning {
+        code: code,
+        message: docDupStr(msg),
+        line: line,
+        col: col,
+    };
+    gDocWarningsLen += 1;
+}
+
+fn docPushMarker(int kind, str tag, str text, int line, int col) => void {
+    if gDocMarkersLen >= gDocMarkersCap {
+        int ncap = if gDocMarkersCap == 0 { 32 } else { gDocMarkersCap * 2 };
+        gDocMarkers = realloc_bytes(gDocMarkers as *u8, ncap * sizeof(DocMarker)) as *DocMarker;
+        gDocMarkersCap = ncap;
+    }
+    gDocMarkers[gDocMarkersLen] = DocMarker {
+        kind: kind,
+        tag: docDupStr(tag),
+        text: docDupStr(text),
+        line: line,
+        col: col,
+    };
+    gDocMarkersLen += 1;
+}
+
+/// Releases heap strings accumulated by the previous `docScan` call and resets counts.
+fn docReset() => void {
+    int i = 0;
+    while i < gDocItemsLen {
+        if gDocItems[i].name.len > 0 { str_free(gDocItems[i].name); }
+        if gDocItems[i].signature.len > 0 { str_free(gDocItems[i].signature); }
+        if gDocItems[i].doc.len > 0 { str_free(gDocItems[i].doc); }
+        if gDocItems[i].parentName.len > 0 { str_free(gDocItems[i].parentName); }
+        i += 1;
+    }
+    gDocItemsLen = 0;
+
+    i = 0;
+    while i < gDocWarningsLen {
+        if gDocWarnings[i].message.len > 0 { str_free(gDocWarnings[i].message); }
+        i += 1;
+    }
+    gDocWarningsLen = 0;
+
+    i = 0;
+    while i < gDocMarkersLen {
+        if gDocMarkers[i].tag.len > 0 { str_free(gDocMarkers[i].tag); }
+        if gDocMarkers[i].text.len > 0 { str_free(gDocMarkers[i].text); }
+        i += 1;
+    }
+    gDocMarkersLen = 0;
+
+    if gDocModuleText.len > 0 {
+        str_free(gDocModuleText);
+        gDocModuleText = "";
+    }
+}
+
+fn docIsOuterComment(str text) => bool {
+    if text.len < 3 || text[0] != 47 || text[1] != 47 || text[2] != 47 {
+        return false;
+    }
+    if text.len >= 4 && text[3] == 47 {
+        return false;
+    }
+    return true;
+}
+
+fn docIsModuleComment(str text) => bool {
+    return text.len >= 3 && text[0] == 47 && text[1] == 47 && text[2] == 33;
+}
+
+fn docIsBlockDocComment(str text) => bool {
+    if text.len < 5 || text[0] != 47 || text[1] != 42 || text[2] != 42 {
+        return false;
+    }
+    // Exclude banner separators such as `/*** ... ***/` and empty `/**/`
+    if text[3] == 42 {
+        return false;
+    }
+    return text[text.len - 2] == 42 && text[text.len - 1] == 47;
+}
+
+fn docTrimEndSpaces(str s) => str {
+    int b = s.len;
+    while b > 0 && (s[b - 1] == 32 || s[b - 1] == 9 || s[b - 1] == 13) {
+        b -= 1;
+    }
+    return str_from_parts(s.ptr, b);
+}
+
+fn docAppendBlockDoc(*DocBuf dst, str text) => void {
+    int innerStart = 3;
+    int innerEnd = text.len - 2;
+    if innerEnd <= innerStart {
+        return;
+    }
+    str inner = str_from_parts(&text.ptr[innerStart], innerEnd - innerStart);
+    int firstLine = -1;
+    int lastLine = -1;
+    int lineIdx = 0;
+    int pos = 0;
+    while pos <= inner.len {
+        int ls = pos;
+        while pos < inner.len && inner[pos] != 10 {
+            pos += 1;
+        }
+        str rawLn = docTrimEndSpaces(str_from_parts(&inner.ptr[ls], pos - ls));
+        int a = 0;
+        while a < rawLn.len && (rawLn[a] == 32 || rawLn[a] == 9) {
+            a += 1;
+        }
+        if a < rawLn.len && rawLn[a] == 42 {
+            a += 1;
+            if a < rawLn.len && rawLn[a] == 32 {
+                a += 1;
+            }
+        }
+        str cleaned = docTrimEndSpaces(str_from_parts(&rawLn.ptr[a], rawLn.len - a));
+        if cleaned.len > 0 {
+            if firstLine < 0 { firstLine = lineIdx; }
+            lastLine = lineIdx;
+        }
+        lineIdx += 1;
+        if pos >= inner.len { break; }
+        pos += 1;
+    }
+    if firstLine < 0 {
+        return;
+    }
+    lineIdx = 0;
+    pos = 0;
+    while pos <= inner.len {
+        int ls = pos;
+        while pos < inner.len && inner[pos] != 10 {
+            pos += 1;
+        }
+        if lineIdx >= firstLine && lineIdx <= lastLine {
+            str rawLn = docTrimEndSpaces(str_from_parts(&inner.ptr[ls], pos - ls));
+            int a = 0;
+            while a < rawLn.len && (rawLn[a] == 32 || rawLn[a] == 9) {
+                a += 1;
+            }
+            if a < rawLn.len && rawLn[a] == 42 {
+                a += 1;
+                if a < rawLn.len && rawLn[a] == 32 {
+                    a += 1;
+                }
+            }
+            str cleaned = docTrimEndSpaces(str_from_parts(&rawLn.ptr[a], rawLn.len - a));
+            if dst.len > 0 {
+                dbPushByte(dst, 10);
+            }
+            dbPushStr(dst, cleaned);
+        }
+        lineIdx += 1;
+        if pos >= inner.len { break; }
+        pos += 1;
+    }
+}
+
+fn docStripPrefix(str text) => str {
+    int off = 3;
+    if off < text.len && text[off] == 32 {
+        off += 1;
+    }
+    return str_from_parts(&text.ptr[off], text.len - off);
+}
+
+fn docIsIdentChar(u8 c) => bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45;
+}
+
+fn docMatchesAt(str s, int off, str word) => bool {
+    if off < 0 || off + word.len > s.len {
+        return false;
+    }
+    int i = 0;
+    while i < word.len {
+        if s[off + i] != word[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn docTrimBody(str s) => str {
+    int a = 0;
+    while a < s.len && (s[a] == 32 || s[a] == 9) {
+        a += 1;
+    }
+    int b = s.len;
+    while b > a && (s[b - 1] == 32 || s[b - 1] == 9) {
+        b -= 1;
+    }
+    return str_from_parts(&s.ptr[a], b - a);
+}
+
+fn docParseMarker(str text, int line, int col) => void {
+    if text.len < 2 || text[0] != 47 || text[1] != 47 {
+        return;
+    }
+    if docIsOuterComment(text) || docIsModuleComment(text) {
+        return;
+    }
+    if text.len >= 4 && text[2] == 47 && text[3] == 47 {
+        return;
+    }
+    str body = docTrimBody(str_from_parts(&text.ptr[2], text.len - 2));
+    if docMatchesAt(body, 0, "SAFETY:") {
+        docPushMarker(MARKER_SAFETY, "", docTrimBody(str_from_parts(&body.ptr[7], body.len - 7)), line, col);
+        return;
+    }
+    if docMatchesAt(body, 0, "BOOTSTRAP:") {
+        docPushMarker(MARKER_BOOTSTRAP, "", docTrimBody(str_from_parts(&body.ptr[10], body.len - 10)), line, col);
+        return;
+    }
+    int kind = 0;
+    int kwLen = 0;
+    if docMatchesAt(body, 0, "TODO") {
+        kind = MARKER_TODO;
+        kwLen = 4;
+    } else if docMatchesAt(body, 0, "FIXME") {
+        kind = MARKER_FIXME;
+        kwLen = 5;
+    }
+    if kind == 0 {
+        return;
+    }
+    // Ignore identifier prefixes such as `TODOLIST`.
+    if kwLen < body.len && docIsIdentChar(body[kwLen]) {
+        return;
+    }
+    if kwLen < body.len && body[kwLen] == 40 {
+        int close = kwLen + 1;
+        while close < body.len && body[close] != 41 {
+            close += 1;
+        }
+        if close < body.len && close > kwLen + 1 {
+            str tag = docTrimBody(str_from_parts(&body.ptr[kwLen + 1], close - (kwLen + 1)));
+            int msgOff = close + 1;
+            if msgOff < body.len && body[msgOff] == 58 {
+                msgOff += 1;
+            }
+            str msg = if msgOff < body.len { docTrimBody(str_from_parts(&body.ptr[msgOff], body.len - msgOff)) } else { "" };
+            docPushMarker(kind, tag, msg, line, col);
+            return;
+        }
+    }
+    int msgOff = kwLen;
+    if msgOff < body.len && body[msgOff] == 58 {
+        msgOff += 1;
+    }
+    str msg = if msgOff < body.len { docTrimBody(str_from_parts(&body.ptr[msgOff], body.len - msgOff)) } else { "" };
+    docPushMarker(kind, "", msg, line, col);
+}
+
+fn docIsSpaceNeeded(int pk, int ck) => bool {
+    if pk < 0 { return false; }
+    if pk == TK_DOT || ck == TK_DOT || pk == TK_COLONCOLON || ck == TK_COLONCOLON || pk == TK_AT {
+        return false;
+    }
+    if ck == TK_COMMA || ck == TK_SEMI || ck == TK_RPAREN || ck == TK_RBRACKET || ck == TK_COLON {
+        return false;
+    }
+    if pk == TK_LPAREN || pk == TK_LBRACKET || pk == TK_LT || ck == TK_GT {
+        return false;
+    }
+    if ck == TK_LPAREN && (pk == TK_IDENT || pk == TK_RPAREN) {
+        return false;
+    }
+    if pk == TK_STAR || ck == TK_LT {
+        return false;
+    }
+    if pk == TK_RBRACKET && ck != TK_EQ && ck != TK_FATARROW {
+        return false;
+    }
+    return true;
+}
+
+fn docBuildSignature(int startIdx, int stopAtBody) => (str, bool) {
+    DocBuf b = dbNew();
+    bool hasPtr = false;
+    int prevKind = -1;
+    int parenDepth = 0;
+    int angleDepth = 0;
+    int arrowCount = 0;
+    int i = startIdx;
+    while i < g_syn_tok_len {
+        SynToken t = g_syn_toks[i];
+        int k = t.kind;
+        if k == TK_EOF {
+            break;
+        }
+        if parenDepth == 0 && angleDepth == 0 {
+            if k == TK_LBRACE || k == TK_SEMI {
+                break;
+            }
+            if stopAtBody != 0 && k == TK_EQ {
+                break;
+            }
+            if k == TK_FATARROW {
+                arrowCount += 1;
+                if arrowCount >= 2 {
+                    break;
+                }
+            }
+        }
+        if k == TK_STAR {
+            hasPtr = true;
+        }
+        if k == TK_LPAREN { parenDepth += 1; }
+        else if k == TK_RPAREN && parenDepth > 0 { parenDepth -= 1; }
+        else if k == TK_LT && prevKind == TK_IDENT { angleDepth += 1; }
+        else if k == TK_GT && angleDepth > 0 { angleDepth -= 1; }
+        if docIsSpaceNeeded(prevKind, k) {
+            dbPushByte(&b, 32);
+        }
+        dbPushStr(&b, t.raw);
+        prevKind = k;
+        i += 1;
+    }
+    str sig = dbTake(&b);
+    dbFree(&b);
+    return (sig, hasPtr);
+}
+
+fn docIsValidSection(str name) => bool {
+    return name == "Parameters"
+        || name == "Returns"
+        || name == "Traps"
+        || name == "Safety"
+        || name == "Ownership"
+        || name == "ABI"
+        || name == "Example";
+}
+
+fn docHasSection(str doc, str target) => bool {
+    int i = 0;
+    while i < doc.len {
+        int lineStart = i;
+        while i < doc.len && doc[i] != 10 {
+            i += 1;
+        }
+        str line = docTrimBody(str_from_parts(&doc.ptr[lineStart], i - lineStart));
+        if line.len >= 2 && line[0] == 35 && line[1] == 32 {
+            str hdr = docTrimBody(str_from_parts(&line.ptr[2], line.len - 2));
+            if hdr == target {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn docCheckSections(str doc, str declName, int line, int col) => void {
+    bool inFence = false;
+    int i = 0;
+    while i < doc.len {
+        int lineStart = i;
+        while i < doc.len && doc[i] != 10 {
+            i += 1;
+        }
+        str ln = docTrimBody(str_from_parts(&doc.ptr[lineStart], i - lineStart));
+        if docMatchesAt(ln, 0, "```") {
+            inFence = !inFence;
+        } else if !inFence && ln.len >= 2 && ln[0] == 35 && ln[1] == 32 {
+            str hdr = docTrimBody(str_from_parts(&ln.ptr[2], ln.len - 2));
+            if !docIsValidSection(hdr) {
+                DocBuf mb = dbNew();
+                dbPushStr(&mb, "unknown doc section '# ");
+                dbPushStr(&mb, hdr);
+                dbPushStr(&mb, "' on '");
+                dbPushStr(&mb, declName);
+                dbPushStr(&mb, "'");
+                str msg = dbTake(&mb);
+                dbFree(&mb);
+                docPushWarn("unknown_section", msg, line, col);
+                str_free(msg);
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Lexes `src` with full trivia and populates `gDocItems`, `gDocWarnings`, `gDocMarkers`,
+/// and `gDocModuleText`.
+///
+/// # Parameters
+/// - `src`: UTF-8 Zynx source text.
+///
+/// # Returns
+/// - `true` if lexing succeeded; `false` otherwise (`g_syn_err_code`/`g_syn_err_msg` populated).
+///
+/// # Safety
+/// - Reuses and reallocates global scanner buffers, invalidating pointers from prior calls.
+fn docScan(str src) => bool {
+    docReset();
+    if !syn_lex(src, true) {
+        return false;
+    }
+
+    DocBuf modBuf = dbNew();
+    DocBuf docBuf = dbNew();
+    bool hasPendingDoc = false;
+    int pendingDocLine = 0;
+    int pendingDocCol = 0;
+    bool seenCodeTok = false;
+
+    int braceDepth = 0;
+    str curContainer = "";
+    int curContainerDepth = -1;
+
+    int i = 0;
+    while i < g_syn_tok_len {
+        SynToken tok = g_syn_toks[i];
+        int ls = tok.lead_start;
+        int ll = tok.lead_len;
+        int nlRun = 0;
+        bool hadCommentInRun = false;
+
+        int ti = 0;
+        while ti < ll {
+            SynTrivia tr = g_syn_trivia[ls + ti];
+            if tr.kind == TRIVIA_NEWLINE {
+                nlRun += 1;
+                int blankThresh = if hadCommentInRun { 2 } else { 1 };
+                if hasPendingDoc && nlRun >= blankThresh {
+                    docPushWarn("dangling_doc", "outer doc comment '///' is separated from a declaration by a blank line", pendingDocLine, pendingDocCol);
+                    dbClear(&docBuf);
+                    hasPendingDoc = false;
+                }
+            } else if tr.kind == TRIVIA_LINE_COMMENT {
+                if docIsModuleComment(tr.text) {
+                    if !seenCodeTok {
+                        if modBuf.len > 0 { dbPushByte(&modBuf, 10); }
+                        dbPushStr(&modBuf, docStripPrefix(tr.text));
+                    } else {
+                        docPushWarn("misplaced_module_doc", "module doc comment '//!' must appear before code declarations", tr.line, tr.col);
+                    }
+                } else if docIsOuterComment(tr.text) {
+                    if !hasPendingDoc {
+                        pendingDocLine = tr.line;
+                        pendingDocCol = tr.col;
+                        hasPendingDoc = true;
+                    } else {
+                        dbPushByte(&docBuf, 10);
+                    }
+                    dbPushStr(&docBuf, docStripPrefix(tr.text));
+                } else {
+                    docParseMarker(tr.text, tr.line, tr.col);
+                }
+                nlRun = 0;
+                hadCommentInRun = true;
+            } else if tr.kind == TRIVIA_BLOCK_COMMENT {
+                if docIsBlockDocComment(tr.text) {
+                    if !hasPendingDoc {
+                        pendingDocLine = tr.line;
+                        pendingDocCol = tr.col;
+                        hasPendingDoc = true;
+                    }
+                    docAppendBlockDoc(&docBuf, tr.text);
+                }
+                nlRun = 0;
+                hadCommentInRun = true;
+            }
+            ti += 1;
+        }
+
+        if tok.kind == TK_EOF {
+            if hasPendingDoc {
+                docPushWarn("dangling_doc", "outer doc comment '///' is not attached to any declaration", pendingDocLine, pendingDocCol);
+                dbClear(&docBuf);
+                hasPendingDoc = false;
+            }
+            break;
+        }
+
+        seenCodeTok = true;
+
+        // Track declarations at top-level (depth 0) and direct class/interface members (depth 1).
+        bool atTop = braceDepth == 0;
+        bool atMember = braceDepth == 1 && curContainer.len > 0;
+        bool isDeclStart = false;
+        int dKind = 0;
+        int dStart = i;
+        bool isPub = false;
+        bool isExtern = false;
+        int nameTokIdx = -1;
+        int stopAtEq = 0;
+
+        if atTop || atMember {
+            int p = i;
+            if atTop && g_syn_toks[p].kind == TK_AT {
+                if p + 4 < g_syn_tok_len && g_syn_toks[p + 1].kind == TK_IDENT {
+                    str attr = g_syn_toks[p + 1].raw;
+                    if attr == "extern" || attr == "export" {
+                        p += 2;
+                        if p < g_syn_tok_len && g_syn_toks[p].kind == TK_LPAREN {
+                            p += 1;
+                            if p < g_syn_tok_len && g_syn_toks[p].kind == TK_STR { p += 1; }
+                            if p < g_syn_tok_len && g_syn_toks[p].kind == TK_RPAREN { p += 1; }
+                        }
+                        if attr == "extern" {
+                            isExtern = true;
+                            isPub = true;
+                        }
+                        if p < g_syn_tok_len && g_syn_toks[p].kind == TK_PUB {
+                            isPub = true;
+                            p += 1;
+                        }
+                        if p < g_syn_tok_len && g_syn_toks[p].kind == TK_FN {
+                            isDeclStart = true;
+                            dKind = if attr == "extern" { DOC_EXTERN_FN } else { DOC_EXPORT_FN };
+                            if p + 1 < g_syn_tok_len && g_syn_toks[p + 1].kind == TK_IDENT {
+                                nameTokIdx = p + 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                while p < g_syn_tok_len {
+                    int mk = g_syn_toks[p].kind;
+                    if mk == TK_PUB {
+                        isPub = true;
+                        p += 1;
+                    } else if mk == TK_PRIVATE || mk == TK_PROTECTED || mk == TK_STATIC || mk == TK_VIRTUAL || mk == TK_OVERRIDE {
+                        p += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if p < g_syn_tok_len {
+                    int dk = g_syn_toks[p].kind;
+                    if dk == TK_FN && p + 1 < g_syn_tok_len && g_syn_toks[p + 1].kind == TK_IDENT {
+                        isDeclStart = true;
+                        dKind = if atTop { DOC_FN } else { DOC_METHOD };
+                        nameTokIdx = p + 1;
+                    } else if atTop && dk == TK_STRUCT && p + 1 < g_syn_tok_len && g_syn_toks[p + 1].kind == TK_IDENT {
+                        isDeclStart = true;
+                        dKind = DOC_STRUCT;
+                        nameTokIdx = p + 1;
+                    } else if atTop && dk == TK_ENUM && p + 1 < g_syn_tok_len && g_syn_toks[p + 1].kind == TK_IDENT {
+                        isDeclStart = true;
+                        dKind = DOC_ENUM;
+                        nameTokIdx = p + 1;
+                    } else if atTop && dk == TK_CLASS && p + 1 < g_syn_tok_len && g_syn_toks[p + 1].kind == TK_IDENT {
+                        isDeclStart = true;
+                        dKind = DOC_CLASS;
+                        nameTokIdx = p + 1;
+                    } else if atTop && dk == TK_INTERFACE && p + 1 < g_syn_tok_len && g_syn_toks[p + 1].kind == TK_IDENT {
+                        isDeclStart = true;
+                        dKind = DOC_INTERFACE;
+                        nameTokIdx = p + 1;
+                    } else if atMember && dk == TK_IDENT && g_syn_toks[p].raw == curContainer && p + 1 < g_syn_tok_len && g_syn_toks[p + 1].kind == TK_LPAREN {
+                        isDeclStart = true;
+                        dKind = DOC_METHOD;
+                        nameTokIdx = p;
+                    } else if atTop && dk == TK_VAL {
+                        int np = p + 1;
+                        if np + 1 < g_syn_tok_len && g_syn_toks[np + 1].kind == TK_IDENT {
+                            nameTokIdx = np + 1;
+                        } else if np < g_syn_tok_len && g_syn_toks[np].kind == TK_IDENT {
+                            nameTokIdx = np;
+                        }
+                        if nameTokIdx >= 0 {
+                            isDeclStart = true;
+                            dKind = DOC_CONST;
+                            stopAtEq = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if isDeclStart && nameTokIdx >= 0 {
+            str dName = g_syn_toks[nameTokIdx].raw;
+            sig, hasPtr = docBuildSignature(dStart, stopAtEq);
+            str dText = if hasPendingDoc { dbTake(&docBuf) } else { "" };
+            str parent = if atMember { docDupStr(curContainer) } else { "" };
+            docPushItem(DocItem {
+                kind: dKind,
+                name: docDupStr(dName),
+                signature: sig,
+                doc: dText,
+                parentName: parent,
+                line: tok.line,
+                col: tok.col,
+                isPub: isPub,
+                isExtern: isExtern,
+                hasRawPtr: hasPtr,
+            });
+            hasPendingDoc = false;
+
+            if dKind == DOC_CLASS || dKind == DOC_INTERFACE {
+                curContainer = dName;
+                curContainerDepth = braceDepth + 1;
+            }
+        } else if hasPendingDoc {
+            // Do not keep doc comments floating across non-declaration tokens such as `import`.
+            docPushWarn("dangling_doc", "outer doc comment '///' does not precede a supported declaration", pendingDocLine, pendingDocCol);
+            dbClear(&docBuf);
+            hasPendingDoc = false;
+        }
+
+        // Advance past the declaration header when we just consumed a top-level/member declaration
+        // so modifiers inside the header do not re-trigger declaration detection.
+        if isDeclStart && nameTokIdx >= 0 {
+            int j = i;
+            while j < g_syn_tok_len {
+                SynToken jt = g_syn_toks[j];
+                // Still inspect trailing comments on skipped header tokens for markers.
+                int tt = 0;
+                while tt < jt.trail_len {
+                    SynTrivia tr = g_syn_trivia[jt.trail_start + tt];
+                    if tr.kind == TRIVIA_LINE_COMMENT {
+                        docParseMarker(tr.text, tr.line, tr.col);
+                    }
+                    tt += 1;
+                }
+                if jt.kind == TK_LBRACE {
+                    braceDepth += 1;
+                    i = j + 1;
+                    break;
+                }
+                if jt.kind == TK_SEMI {
+                    i = j + 1;
+                    break;
+                }
+                if jt.kind == TK_EOF {
+                    i = j;
+                    break;
+                }
+                j += 1;
+            }
+            if j >= g_syn_tok_len {
+                i = g_syn_tok_len;
+            }
+            continue;
+        }
+
+        // Inspect trailing same-line comments for engineering markers.
+        ti = 0;
+        while ti < tok.trail_len {
+            SynTrivia tr = g_syn_trivia[tok.trail_start + ti];
+            if tr.kind == TRIVIA_LINE_COMMENT {
+                docParseMarker(tr.text, tr.line, tr.col);
+            }
+            ti += 1;
+        }
+
+        if tok.kind == TK_LBRACE {
+            braceDepth += 1;
+        } else if tok.kind == TK_RBRACE {
+            if braceDepth > 0 {
+                if curContainerDepth == braceDepth {
+                    curContainer = "";
+                    curContainerDepth = -1;
+                }
+                braceDepth -= 1;
+            }
+        }
+        i += 1;
+    }
+
+    if modBuf.len > 0 {
+        gDocModuleText = dbTake(&modBuf);
+    }
+    dbFree(&modBuf);
+    dbFree(&docBuf);
+    return true;
+}
+
+/// Validates extracted `gDocItems` against `docs/comments.md` rules, appending
+/// any warnings into `gDocWarnings`.
+fn docValidate(bool checkMissing) => void {
+    int i = 0;
+    while i < gDocItemsLen {
+        DocItem it = gDocItems[i];
+        if it.doc.len == 0 {
+            if checkMissing && it.isPub {
+                DocBuf mb = dbNew();
+                dbPushStr(&mb, "missing '///' doc comment on pub ");
+                dbPushStr(&mb, it.name);
+                str msg = dbTake(&mb);
+                dbFree(&mb);
+                docPushWarn("missing_doc", msg, it.line, it.col);
+                str_free(msg);
+            }
+        } else {
+            docCheckSections(it.doc, it.name, it.line, it.col);
+            if it.isExtern && !docHasSection(it.doc, "ABI") {
+                DocBuf mb = dbNew();
+                dbPushStr(&mb, "extern declaration '");
+                dbPushStr(&mb, it.name);
+                dbPushStr(&mb, "' is missing '# ABI' section");
+                str msg = dbTake(&mb);
+                dbFree(&mb);
+                docPushWarn("missing_abi", msg, it.line, it.col);
+                str_free(msg);
+            }
+            if it.isPub && it.hasRawPtr && !it.isExtern && !docHasSection(it.doc, "Safety") {
+                DocBuf mb = dbNew();
+                dbPushStr(&mb, "pub declaration '");
+                dbPushStr(&mb, it.name);
+                dbPushStr(&mb, "' uses raw pointer '*T' without '# Safety' section");
+                str msg = dbTake(&mb);
+                dbFree(&mb);
+                docPushWarn("missing_safety", msg, it.line, it.col);
+                str_free(msg);
+            }
+        }
+        i += 1;
+    }
+}

@@ -1,0 +1,50 @@
+import "./core";
+
+// =========================================================================
+// Section 2: Diagnostics & Error State
+// =========================================================================
+
+int g_had_error = 0;
+str g_cur_file = "";
+
+fn diag_error(str code, str msg, int line, int col) => void {
+    g_had_error = 1;
+    eprint("error[");
+    eprint(code);
+    eprint("]: ");
+    eprint(msg);
+    eprint("\n");
+    if line > 0 {
+        eprint("  --> ");
+        eprint(g_cur_file);
+        eprint(":");
+        StrBuf sb = sb_new();
+        sb_push_int(&sb, line);
+        sb_push(&sb, ":");
+        sb_push_int(&sb, col);
+        sb_push(&sb, "\n");
+        eprint(sb_as_str(&sb));
+        sb_free(&sb);
+    }
+}
+
+fn diag_warning(str code, str msg, int line, int col) => void {
+    eprint("warning[");
+    eprint(code);
+    eprint("]: ");
+    eprint(msg);
+    eprint("\n");
+    if line > 0 {
+        eprint("  --> ");
+        eprint(g_cur_file);
+        eprint(":");
+        StrBuf sb = sb_new();
+        sb_push_int(&sb, line);
+        sb_push(&sb, ":");
+        sb_push_int(&sb, col);
+        sb_push(&sb, "\n");
+        eprint(sb_as_str(&sb));
+        sb_free(&sb);
+    }
+}
+

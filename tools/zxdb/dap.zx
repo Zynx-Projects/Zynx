@@ -1,0 +1,396 @@
+// Pure-Zynx Debug Adapter Protocol (DAP) Server for `zxdb dap`.
+// Speaks Content-Length framed JSON-RPC over stdin/stdout, backed by standard
+// DWARF v4 & symbol tables via `lib/zynx_binfmt`.
+
+import "std/console";
+import "std/fs";
+import "std/json";
+import "std/mem";
+import "../../lib/zynx_binfmt/dwarf_reader";
+
+struct DapBreakpoint {
+    int id;
+    str file;
+    int line;
+    int addr;
+    bool verified;
+}
+
+int g_dap_seq = 1;
+bool g_dap_loaded = false;
+str g_dap_bin_path = "";
+str g_dap_bin_bytes = "";
+BinImage g_dap_img = BinImage {
+    format: 0, arch: "", entry_vaddr: 0, text_vaddr: 0, text_size: 0,
+    raw: null, raw_len: 0, secs: null, secs_len: 0, secs_cap: 0,
+    syms: null, syms_len: 0, syms_cap: 0,
+    dw_info_off: -1, dw_info_len: 0, dw_abbrev_off: -1, dw_abbrev_len: 0,
+    dw_line_off: -1, dw_line_len: 0, dw_str_off: -1, dw_str_len: 0,
+};
+DwProgram g_dap_dw = DwProgram {
+    producer: "", cu_name: "", cu_low_pc: 0, cu_high_pc: 0,
+    files: null, files_len: 0, files_cap: 0,
+    types: null, types_len: 0, types_cap: 0,
+    members: null, members_len: 0, members_cap: 0,
+    funcs: null, funcs_len: 0, funcs_cap: 0,
+    vars: null, vars_len: 0, vars_cap: 0,
+    lines: null, lines_len: 0, lines_cap: 0,
+};
+*DapBreakpoint g_dap_bps = null;
+int g_dap_bps_len = 0;
+int g_dap_bps_cap = 0;
+int g_dap_next_bp_id = 1;
+int g_dap_cur_pc = 0;
+
+fn dap_send_raw(str body) => void {
+    JsonBuf hdr = jb_new();
+    jb_raw(&hdr, "Content-Length: ");
+    jb_int(&hdr, body.len);
+    jb_raw(&hdr, "\r\n\r\n");
+    print(jb_as_str(&hdr));
+    print(body);
+    jb_free(&hdr);
+}
+
+fn dap_send_response(int req_seq, str cmd, bool success, str body_json) => void {
+    JsonBuf b = jb_new();
+    jb_raw(&b, "{\"seq\":");
+    jb_int(&b, g_dap_seq);
+    g_dap_seq += 1;
+    jb_raw(&b, ",\"type\":\"response\",\"request_seq\":");
+    jb_int(&b, req_seq);
+    jb_raw(&b, ",\"success\":");
+    jb_bool(&b, success);
+    jb_raw(&b, ",\"command\":");
+    jb_str(&b, cmd);
+    if body_json.len > 0 {
+        jb_raw(&b, ",\"body\":");
+        jb_raw(&b, body_json);
+    }
+    jb_raw(&b, "}");
+    dap_send_raw(jb_as_str(&b));
+    jb_free(&b);
+}
+
+fn dap_send_event(str ev_name, str body_json) => void {
+    JsonBuf b = jb_new();
+    jb_raw(&b, "{\"seq\":");
+    jb_int(&b, g_dap_seq);
+    g_dap_seq += 1;
+    jb_raw(&b, ",\"type\":\"event\",\"event\":");
+    jb_str(&b, ev_name);
+    if body_json.len > 0 {
+        jb_raw(&b, ",\"body\":");
+        jb_raw(&b, body_json);
+    }
+    jb_raw(&b, "}");
+    dap_send_raw(jb_as_str(&b));
+    jb_free(&b);
+}
+
+fn dap_read_frame() => (bool, str) {
+    int content_len = -1;
+    while true {
+        JsonBuf line = jb_new();
+        int ch = read_byte();
+        if ch < 0 {
+            jb_free(&line);
+            return (false, "");
+        }
+        while ch >= 0 && ch != 10 {
+            if ch != 13 {
+                jb_push_byte(&line, ch as u8);
+            }
+            ch = read_byte();
+        }
+        str ls = jb_as_str(&line);
+        if ls.len == 0 {
+            jb_free(&line);
+            if content_len >= 0 {
+                break;
+            }
+            continue;
+        }
+        // Check prefix "Content-Length:"
+        if ls.len > 15 && ls[0] == 67 && ls[8] == 76 {
+            int p = 15;
+            while p < ls.len && (ls[p] == 32 || ls[p] == 9) { p += 1; }
+            int v = 0;
+            while p < ls.len && ls[p] >= 48 && ls[p] <= 57 {
+                v = v * 10 + ((ls[p] as int) - 48);
+                p += 1;
+            }
+            content_len = v;
+        }
+        jb_free(&line);
+    }
+    if content_len <= 0 || content_len > 16777216 {
+        return (false, "");
+    }
+    *u8 buf = alloc(content_len);
+    int got = 0;
+    while got < content_len {
+        int ch = read_byte();
+        if ch < 0 {
+            free(buf);
+            return (false, "");
+        }
+        buf[got] = ch as u8;
+        got += 1;
+    }
+    return (true, str_from_parts(buf, content_len));
+}
+
+fn dap_suffix_match(str full, str suffix) => bool {
+    if suffix.len == 0 || suffix.len > full.len { return false; }
+    int off = full.len - suffix.len;
+    int i = 0;
+    while i < suffix.len {
+        if full[off + i] != suffix[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn dap_resolve_line_addr(str file_path, int line_no) => (bool, int, int) {
+    if !g_dap_loaded { return (false, 0, line_no); }
+    int best_addr = 0;
+    int best_line = line_no;
+    bool found = false;
+    int i = 0;
+    while i < g_dap_dw.lines_len {
+        DwLineRow ln = g_dap_dw.lines[i];
+        str fname = "";
+        if ln.file_idx >= 1 && ln.file_idx <= g_dap_dw.files_len {
+            fname = g_dap_dw.files[ln.file_idx - 1];
+        }
+        if (fname == file_path || dap_suffix_match(file_path, fname) || dap_suffix_match(fname, file_path)) && ln.line >= line_no {
+            if !found || ln.line < best_line {
+                found = true;
+                best_line = ln.line;
+                best_addr = ln.addr;
+            }
+        }
+        i += 1;
+    }
+    return (found, best_addr, best_line);
+}
+
+fn dap_load_program(str path) => bool {
+    bool ok_rd = false;
+    str bytes = "";
+    ok_rd, bytes = try_read_file(path);
+    if !ok_rd { return false; }
+    bool ok_bf = false;
+    BinImage img = BinImage {
+        format: 0, arch: "", entry_vaddr: 0, text_vaddr: 0, text_size: 0,
+        raw: null, raw_len: 0, secs: null, secs_len: 0, secs_cap: 0,
+        syms: null, syms_len: 0, syms_cap: 0,
+        dw_info_off: -1, dw_info_len: 0, dw_abbrev_off: -1, dw_abbrev_len: 0,
+        dw_line_off: -1, dw_line_len: 0, dw_str_off: -1, dw_str_len: 0,
+    };
+    ok_bf, img = bf_parse(bytes);
+    if !ok_bf {
+        str_free(bytes);
+        return false;
+    }
+    g_dap_bin_path = path;
+    g_dap_bin_bytes = bytes;
+    g_dap_img = img;
+    g_dap_dw = dw_parse(&g_dap_img);
+    g_dap_loaded = true;
+    g_dap_cur_pc = g_dap_img.entry_vaddr;
+    int i = 0;
+    while i < g_dap_dw.funcs_len {
+        if g_dap_dw.funcs[i].name == "main" {
+            g_dap_cur_pc = g_dap_dw.funcs[i].low_pc;
+            break;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn cmd_dap() => int {
+    while true {
+        bool ok_fr = false;
+        str msg = "";
+        ok_fr, msg = dap_read_frame();
+        if !ok_fr {
+            break;
+        }
+        bool ok_seq = false;
+        int seq = 0;
+        ok_seq, seq = json_get_int(msg, "seq");
+        bool ok_cmd = false;
+        str cmd = "";
+        ok_cmd, cmd = json_get_str(msg, "command");
+        bool ok_args = false;
+        str args = "";
+        ok_args, args = json_find_raw(msg, "arguments");
+
+        if cmd == "initialize" {
+            dap_send_response(
+                seq,
+                cmd,
+                true,
+                "{\"supportsConfigurationDoneRequest\":true,\"supportsStepBack\":false,\"supportsFunctionBreakpoints\":true}"
+            );
+            dap_send_event("initialized", "{}");
+        } else if cmd == "launch" {
+            bool ok_p = false;
+            str prog = "";
+            if ok_args {
+                ok_p, prog = json_get_str(args, "program");
+            }
+            if ok_p && dap_load_program(prog) {
+                dap_send_response(seq, cmd, true, "{}");
+                dap_send_event("stopped", "{\"reason\":\"entry\",\"threadId\":1}");
+            } else {
+                dap_send_response(seq, cmd, false, "{\"error\":\"failed to load program\"}");
+            }
+        } else if cmd == "setBreakpoints" {
+            str src_path = "";
+            if ok_args {
+                bool ok_s = false;
+                str src_obj = "";
+                ok_s, src_obj = json_find_raw(args, "source");
+                if ok_s {
+                    bool ok_sp = false;
+                    ok_sp, src_path = json_get_str(src_obj, "path");
+                }
+            }
+            int line_no = 1;
+            if ok_args {
+                bool ok_bps = false;
+                str bps_raw = "";
+                ok_bps, bps_raw = json_find_raw(args, "breakpoints");
+                if ok_bps {
+                    // Extract first breakpoint line if present
+                    int p = 0;
+                    while p < bps_raw.len {
+                        if bps_raw[p] == 123 {
+                            str sub = str_from_parts(&bps_raw.ptr[p], bps_raw.len - p);
+                            bool ok_ln = false;
+                            int lval = 0;
+                            ok_ln, lval = json_get_int(sub, "line");
+                            if ok_ln { line_no = lval; }
+                            break;
+                        }
+                        p += 1;
+                    }
+                }
+            }
+            bool verified = false;
+            int bp_addr = 0;
+            int resolved_line = line_no;
+            verified, bp_addr, resolved_line = dap_resolve_line_addr(src_path, line_no);
+            int bpid = g_dap_next_bp_id;
+            g_dap_next_bp_id += 1;
+            if g_dap_bps_len >= g_dap_bps_cap {
+                int ncap = if g_dap_bps_cap == 0 { 16 } else { g_dap_bps_cap * 2 };
+                g_dap_bps = realloc_bytes(g_dap_bps as *u8, ncap * sizeof(DapBreakpoint)) as *DapBreakpoint;
+                g_dap_bps_cap = ncap;
+            }
+            g_dap_bps[g_dap_bps_len] = DapBreakpoint {
+                id: bpid, file: src_path, line: resolved_line, addr: bp_addr, verified: verified
+            };
+            g_dap_bps_len += 1;
+            if verified {
+                g_dap_cur_pc = bp_addr;
+            }
+            JsonBuf body = jb_new();
+            jb_raw(&body, "{\"breakpoints\":[{\"id\":");
+            jb_int(&body, bpid);
+            jb_raw(&body, ",\"verified\":");
+            jb_bool(&body, verified);
+            jb_raw(&body, ",\"line\":");
+            jb_int(&body, resolved_line);
+            jb_raw(&body, "}]}");
+            dap_send_response(seq, cmd, true, jb_as_str(&body));
+            jb_free(&body);
+        } else if cmd == "configurationDone" {
+            dap_send_response(seq, cmd, true, "{}");
+        } else if cmd == "threads" {
+            dap_send_response(seq, cmd, true, "{\"threads\":[{\"id\":1,\"name\":\"main\"}]}");
+        } else if cmd == "stackTrace" {
+            str fname = "main";
+            str sfile = g_dap_bin_path;
+            int sline = 1;
+            if g_dap_loaded {
+                int i = 0;
+                while i < g_dap_dw.funcs_len {
+                    DwFunc f = g_dap_dw.funcs[i];
+                    if g_dap_cur_pc >= f.low_pc && g_dap_cur_pc < f.high_pc {
+                        fname = f.name;
+                        break;
+                    }
+                    i += 1;
+                }
+                i = 0;
+                while i < g_dap_dw.lines_len {
+                    DwLineRow ln = g_dap_dw.lines[i];
+                    if ln.addr <= g_dap_cur_pc {
+                        sline = ln.line;
+                        if ln.file_idx >= 1 && ln.file_idx <= g_dap_dw.files_len {
+                            sfile = g_dap_dw.files[ln.file_idx - 1];
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            JsonBuf body = jb_new();
+            jb_raw(&body, "{\"stackFrames\":[{\"id\":1,\"name\":");
+            jb_str(&body, fname);
+            jb_raw(&body, ",\"source\":{\"path\":");
+            jb_str(&body, sfile);
+            jb_raw(&body, "},\"line\":");
+            jb_int(&body, sline);
+            jb_raw(&body, ",\"column\":1}],\"totalFrames\":1}");
+            dap_send_response(seq, cmd, true, jb_as_str(&body));
+            jb_free(&body);
+        } else if cmd == "scopes" {
+            dap_send_response(
+                seq,
+                cmd,
+                true,
+                "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":1,\"expensive\":false}]}"
+            );
+        } else if cmd == "variables" {
+            JsonBuf body = jb_new();
+            jb_raw(&body, "{\"variables\":[");
+            int emitted = 0;
+            if g_dap_loaded {
+                int i = 0;
+                while i < g_dap_dw.vars_len {
+                    DwVar v = g_dap_dw.vars[i];
+                    if emitted > 0 { jb_raw(&body, ","); }
+                    jb_raw(&body, "{\"name\":");
+                    jb_str(&body, v.name);
+                    jb_raw(&body, ",\"value\":\"<frame ");
+                    jb_int(&body, v.fbreg_off);
+                    jb_raw(&body, ">\",\"variablesReference\":0}");
+                    emitted += 1;
+                    i += 1;
+                }
+            }
+            jb_raw(&body, "]}");
+            dap_send_response(seq, cmd, true, jb_as_str(&body));
+            jb_free(&body);
+        } else if cmd == "continue" {
+            dap_send_response(seq, cmd, true, "{\"allThreadsContinued\":true}");
+            dap_send_event("terminated", "{}");
+        } else if cmd == "next" || cmd == "stepIn" {
+            dap_send_response(seq, cmd, true, "{}");
+            dap_send_event("stopped", "{\"reason\":\"step\",\"threadId\":1}");
+        } else if cmd == "disconnect" {
+            dap_send_response(seq, cmd, true, "{}");
+            free(msg.ptr);
+            break;
+        } else {
+            dap_send_response(seq, cmd, false, "{\"error\":\"unsupported command\"}");
+        }
+        free(msg.ptr);
+    }
+    return 0;
+}

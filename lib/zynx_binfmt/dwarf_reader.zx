@@ -1,0 +1,787 @@
+// Standard DWARF v4 reader (`lib/zynx_binfmt/dwarf_reader.zx`).
+// Decodes `.debug_abbrev`, `.debug_info`, `.debug_line`, and `.debug_str`
+// directly from standard ELF64, PE32+ (DWARF-in-PE), and Mach-O 64 binaries.
+
+import "./reader";
+
+struct DwCursor {
+    *u8 data;
+    int pos;
+    int end;
+}
+
+fn dc_new(*u8 data, int off, int len) => DwCursor {
+    return DwCursor { data: data, pos: off, end: off + len };
+}
+
+fn dc_rem(*DwCursor c) => int {
+    return c.end - c.pos;
+}
+
+fn dc_u8(*DwCursor c) => int {
+    if c.pos >= c.end { return 0; }
+    int v = c.data[c.pos] as int;
+    c.pos += 1;
+    return v;
+}
+
+fn dc_u16(*DwCursor c) => int {
+    if c.pos + 2 > c.end { c.pos = c.end; return 0; }
+    int v = (c.data[c.pos] as int) | ((c.data[c.pos + 1] as int) << 8);
+    c.pos += 2;
+    return v;
+}
+
+fn dc_u32(*DwCursor c) => int {
+    if c.pos + 4 > c.end { c.pos = c.end; return 0; }
+    int v = (c.data[c.pos] as int)
+        | ((c.data[c.pos + 1] as int) << 8)
+        | ((c.data[c.pos + 2] as int) << 16)
+        | ((c.data[c.pos + 3] as int) << 24);
+    c.pos += 4;
+    return v;
+}
+
+fn dc_u64(*DwCursor c) => int {
+    if c.pos + 8 > c.end { c.pos = c.end; return 0; }
+    int lo = dc_u32(c);
+    int hi = dc_u32(c);
+    return lo | (hi << 32);
+}
+
+fn dc_uleb(*DwCursor c) => int {
+    int res = 0;
+    int shift = 0;
+    while c.pos < c.end && shift < 63 {
+        int b = c.data[c.pos] as int;
+        c.pos += 1;
+        res |= (b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    return res;
+}
+
+fn dc_sleb(*DwCursor c) => int {
+    int res = 0;
+    int shift = 0;
+    int b = 0;
+    while c.pos < c.end && shift < 63 {
+        b = c.data[c.pos] as int;
+        c.pos += 1;
+        res |= (b & 0x7F) << shift;
+        shift += 7;
+        if (b & 0x80) == 0 {
+            break;
+        }
+    }
+    if shift < 64 && (b & 0x40) != 0 {
+        res |= (~0) << shift;
+    }
+    return res;
+}
+
+fn dc_cstr(*DwCursor c) => str {
+    int start = c.pos;
+    while c.pos < c.end && c.data[c.pos] != 0 {
+        c.pos += 1;
+    }
+    int len = c.pos - start;
+    if c.pos < c.end {
+        c.pos += 1;
+    }
+    return bf_clone_slice(c.data, start, len);
+}
+
+fn dc_skip(*DwCursor c, int n) => void {
+    if n <= 0 { return; }
+    if c.pos + n > c.end {
+        c.pos = c.end;
+    } else {
+        c.pos += n;
+    }
+}
+
+struct DwAttrSpec {
+    int attr;
+    int form;
+}
+
+struct DwAbbrev {
+    int code;
+    int tag;
+    int has_children;
+    int attr_start;
+    int attr_len;
+}
+
+struct DwMember {
+    str name;
+    int type_die;
+    int offset;
+}
+
+struct DwType {
+    int die_off;
+    int tag;
+    str name;
+    int byte_size;
+    int encoding;
+    int target_die;
+    int mem_start;
+    int mem_len;
+}
+
+struct DwVar {
+    str name;
+    int is_param;
+    int type_die;
+    int has_fbreg;
+    int fbreg_off;
+}
+
+struct DwFunc {
+    str name;
+    int decl_file;
+    int decl_line;
+    int low_pc;
+    int high_pc;
+    int ret_die;
+    int var_start;
+    int var_len;
+}
+
+struct DwLineRow {
+    int addr;
+    int file_idx;
+    int line;
+    int col;
+}
+
+struct DwProgram {
+    str producer;
+    str cu_name;
+    int cu_low_pc;
+    int cu_high_pc;
+    *str files;
+    int files_len;
+    int files_cap;
+    *DwType types;
+    int types_len;
+    int types_cap;
+    *DwMember members;
+    int members_len;
+    int members_cap;
+    *DwFunc funcs;
+    int funcs_len;
+    int funcs_cap;
+    *DwVar vars;
+    int vars_len;
+    int vars_cap;
+    *DwLineRow lines;
+    int lines_len;
+    int lines_cap;
+}
+
+fn dw_prog_new() => DwProgram {
+    return DwProgram {
+        producer: bf_empty_str(),
+        cu_name: bf_empty_str(),
+        cu_low_pc: 0,
+        cu_high_pc: 0,
+        files: null, files_len: 0, files_cap: 0,
+        types: null, types_len: 0, types_cap: 0,
+        members: null, members_len: 0, members_cap: 0,
+        funcs: null, funcs_len: 0, funcs_cap: 0,
+        vars: null, vars_len: 0, vars_cap: 0,
+        lines: null, lines_len: 0, lines_cap: 0,
+    };
+}
+
+fn dw_prog_add_file(*DwProgram p, str name) => void {
+    if p.files_len >= p.files_cap {
+        int ncap = if p.files_cap == 0 { 16 } else { p.files_cap * 2 };
+        p.files = realloc_bytes(p.files as *u8, ncap * sizeof(str)) as *str;
+        p.files_cap = ncap;
+    }
+    p.files[p.files_len] = name;
+    p.files_len += 1;
+}
+
+fn dw_prog_add_type(*DwProgram p, DwType t) => int {
+    if p.types_len >= p.types_cap {
+        int ncap = if p.types_cap == 0 { 32 } else { p.types_cap * 2 };
+        p.types = realloc_bytes(p.types as *u8, ncap * sizeof(DwType)) as *DwType;
+        p.types_cap = ncap;
+    }
+    int idx = p.types_len;
+    p.types[idx] = t;
+    p.types_len += 1;
+    return idx;
+}
+
+fn dw_prog_add_member(*DwProgram p, DwMember m) => void {
+    if p.members_len >= p.members_cap {
+        int ncap = if p.members_cap == 0 { 64 } else { p.members_cap * 2 };
+        p.members = realloc_bytes(p.members as *u8, ncap * sizeof(DwMember)) as *DwMember;
+        p.members_cap = ncap;
+    }
+    p.members[p.members_len] = m;
+    p.members_len += 1;
+}
+
+fn dw_prog_add_func(*DwProgram p, DwFunc f) => int {
+    if p.funcs_len >= p.funcs_cap {
+        int ncap = if p.funcs_cap == 0 { 32 } else { p.funcs_cap * 2 };
+        p.funcs = realloc_bytes(p.funcs as *u8, ncap * sizeof(DwFunc)) as *DwFunc;
+        p.funcs_cap = ncap;
+    }
+    int idx = p.funcs_len;
+    p.funcs[idx] = f;
+    p.funcs_len += 1;
+    return idx;
+}
+
+fn dw_prog_add_var(*DwProgram p, DwVar v) => void {
+    if p.vars_len >= p.vars_cap {
+        int ncap = if p.vars_cap == 0 { 64 } else { p.vars_cap * 2 };
+        p.vars = realloc_bytes(p.vars as *u8, ncap * sizeof(DwVar)) as *DwVar;
+        p.vars_cap = ncap;
+    }
+    p.vars[p.vars_len] = v;
+    p.vars_len += 1;
+}
+
+fn dw_prog_add_line(*DwProgram p, int addr, int file_idx, int line, int col) => void {
+    if p.lines_len >= p.lines_cap {
+        int ncap = if p.lines_cap == 0 { 128 } else { p.lines_cap * 2 };
+        p.lines = realloc_bytes(p.lines as *u8, ncap * sizeof(DwLineRow)) as *DwLineRow;
+        p.lines_cap = ncap;
+    }
+    p.lines[p.lines_len] = DwLineRow {
+        addr: addr,
+        file_idx: file_idx,
+        line: line,
+        col: col,
+    };
+    p.lines_len += 1;
+}
+
+fn dw_read_strp(*BinImage img, int off) => str {
+    if img.dw_str_off < 0 || off < 0 || off >= img.dw_str_len {
+        return bf_empty_str();
+    }
+    return bf_read_cstr(img.raw, img.raw_len, img.dw_str_off + off, img.dw_str_len - off);
+}
+
+fn dw_parse_line_section(*BinImage img, *DwProgram prog) => void {
+    if img.dw_line_off < 0 || img.dw_line_len < 15 {
+        return;
+    }
+    DwCursor c = dc_new(img.raw, img.dw_line_off, img.dw_line_len);
+    int unit_len = dc_u32(&c);
+    int unit_end = c.pos + unit_len;
+    if unit_end > c.end {
+        unit_end = c.end;
+    }
+    int version = dc_u16(&c);
+    if version < 2 || version > 5 {
+        return;
+    }
+    int hdr_len = dc_u32(&c);
+    int prog_start = c.pos + hdr_len;
+    if prog_start > unit_end {
+        return;
+    }
+    int min_insn = dc_u8(&c);
+    if min_insn < 1 { min_insn = 1; }
+    int max_ops = if version >= 4 { dc_u8(&c) } else { 1 };
+    if max_ops < 1 { max_ops = 1; }
+    int default_is_stmt = dc_u8(&c);
+    int line_base_raw = dc_u8(&c);
+    int line_base = if line_base_raw >= 128 { line_base_raw - 256 } else { line_base_raw };
+    int line_range = dc_u8(&c);
+    if line_range < 1 { line_range = 1; }
+    int opcode_base = dc_u8(&c);
+
+    // Skip standard_opcode_lengths (opcode_base - 1 bytes)
+    *int std_lens = null;
+    if opcode_base > 1 {
+        std_lens = alloc((opcode_base - 1) * 8) as *int;
+        int i = 0;
+        while i < opcode_base - 1 {
+            std_lens[i] = dc_u8(&c);
+            i += 1;
+        }
+    }
+
+    // Include directories (skip until NUL byte)
+    while c.pos < prog_start && c.data[c.pos] != 0 {
+        str dir_s = dc_cstr(&c);
+        str_free(dir_s);
+    }
+    if c.pos < prog_start { c.pos += 1; }
+
+    // File names table
+    while c.pos < prog_start && c.data[c.pos] != 0 {
+        str fname = dc_cstr(&c);
+        int _dir = dc_uleb(&c);
+        int _mt = dc_uleb(&c);
+        int _sz = dc_uleb(&c);
+        dw_prog_add_file(prog, fname);
+    }
+    c.pos = prog_start;
+
+    int reg_addr = 0;
+    int reg_file = 1;
+    int reg_line = 1;
+    int reg_col = 0;
+
+    while c.pos < unit_end {
+        int op = dc_u8(&c);
+        if op == 0 {
+            // Extended opcode
+            int elen = dc_uleb(&c);
+            int next_pos = c.pos + elen;
+            if elen >= 1 && c.pos < unit_end {
+                int eop = dc_u8(&c);
+                if eop == 1 { // DW_LNE_end_sequence
+                    reg_addr = 0;
+                    reg_file = 1;
+                    reg_line = 1;
+                    reg_col = 0;
+                } else if eop == 2 { // DW_LNE_set_address
+                    if elen == 9 {
+                        reg_addr = dc_u64(&c);
+                    } else if elen == 5 {
+                        reg_addr = dc_u32(&c);
+                    }
+                }
+            }
+            c.pos = if next_pos <= unit_end { next_pos } else { unit_end };
+        } else if op >= opcode_base {
+            // Special opcode
+            int adj = op - opcode_base;
+            int addr_inc = (adj / line_range) * min_insn;
+            int line_inc = line_base + (adj % line_range);
+            reg_addr += addr_inc;
+            reg_line += line_inc;
+            dw_prog_add_line(prog, reg_addr, reg_file, reg_line, reg_col);
+        } else if op == 1 { // DW_LNS_copy
+            dw_prog_add_line(prog, reg_addr, reg_file, reg_line, reg_col);
+        } else if op == 2 { // DW_LNS_advance_pc
+            int adv = dc_uleb(&c);
+            reg_addr += adv * min_insn;
+        } else if op == 3 { // DW_LNS_advance_line
+            int d = dc_sleb(&c);
+            reg_line += d;
+        } else if op == 4 { // DW_LNS_set_file
+            reg_file = dc_uleb(&c);
+        } else if op == 5 { // DW_LNS_set_column
+            reg_col = dc_uleb(&c);
+        } else if op == 6 || op == 7 { // negate_stmt / set_basic_block
+            // no operand
+        } else if op == 8 { // DW_LNS_const_add_pc
+            int adj = 255 - opcode_base;
+            reg_addr += (adj / line_range) * min_insn;
+        } else if op == 9 { // DW_LNS_fixed_advance_pc
+            reg_addr += dc_u16(&c);
+        } else {
+            // Unknown standard opcode: skip declared number of ULEB128 args
+            int nargs = if std_lens != null && op - 1 < opcode_base - 1 { std_lens[op - 1] } else { 0 };
+            int ai = 0;
+            while ai < nargs {
+                dc_uleb(&c);
+                ai += 1;
+            }
+        }
+    }
+    if std_lens != null { free(std_lens as *u8); }
+}
+
+fn dw_parse_info_section(*BinImage img, *DwProgram prog) => void {
+    if img.dw_info_off < 0 || img.dw_info_len < 11 || img.dw_abbrev_off < 0 {
+        return;
+    }
+
+    // Parse .debug_abbrev table
+    *DwAbbrev abbrevs = null;
+    int abbrevs_len = 0;
+    int abbrevs_cap = 0;
+    *DwAttrSpec specs = null;
+    int specs_len = 0;
+    int specs_cap = 0;
+
+    DwCursor ac = dc_new(img.raw, img.dw_abbrev_off, img.dw_abbrev_len);
+    while ac.pos < ac.end {
+        int code = dc_uleb(&ac);
+        if code == 0 {
+            break;
+        }
+        int tag = dc_uleb(&ac);
+        int has_ch = dc_u8(&ac);
+        int astart = specs_len;
+        while ac.pos < ac.end {
+            int attr = dc_uleb(&ac);
+            int form = dc_uleb(&ac);
+            if attr == 0 && form == 0 {
+                break;
+            }
+            if specs_len >= specs_cap {
+                int ncap = if specs_cap == 0 { 64 } else { specs_cap * 2 };
+                specs = realloc_bytes(specs as *u8, ncap * sizeof(DwAttrSpec)) as *DwAttrSpec;
+                specs_cap = ncap;
+            }
+            specs[specs_len] = DwAttrSpec { attr: attr, form: form };
+            specs_len += 1;
+        }
+        if abbrevs_len >= abbrevs_cap {
+            int ncap = if abbrevs_cap == 0 { 32 } else { abbrevs_cap * 2 };
+            abbrevs = realloc_bytes(abbrevs as *u8, ncap * sizeof(DwAbbrev)) as *DwAbbrev;
+            abbrevs_cap = ncap;
+        }
+        abbrevs[abbrevs_len] = DwAbbrev {
+            code: code,
+            tag: tag,
+            has_children: has_ch,
+            attr_start: astart,
+            attr_len: specs_len - astart,
+        };
+        abbrevs_len += 1;
+    }
+
+    // Parse first CU in .debug_info
+    DwCursor c = dc_new(img.raw, img.dw_info_off, img.dw_info_len);
+    int cu_base = c.pos;
+    int unit_len = dc_u32(&c);
+    int unit_end = c.pos + unit_len;
+    if unit_end > c.end { unit_end = c.end; }
+    int version = dc_u16(&c);
+    int _ab_off = dc_u32(&c);
+    int addr_sz = dc_u8(&c);
+    if version < 2 || version > 5 || (addr_sz != 8 && addr_sz != 4) {
+        if abbrevs != null { free(abbrevs as *u8); }
+        if specs != null { free(specs as *u8); }
+        return;
+    }
+
+    int cur_struct_idx = -1;
+    int cur_func_idx = -1;
+    int depth = 0;
+
+    while c.pos < unit_end {
+        int die_off = c.pos - cu_base;
+        int code = dc_uleb(&c);
+        if code == 0 {
+            if depth > 0 { depth -= 1; }
+            if depth <= 1 {
+                cur_struct_idx = -1;
+                cur_func_idx = -1;
+            }
+            continue;
+        }
+        int ab_idx = -1;
+        int ai = 0;
+        while ai < abbrevs_len {
+            if abbrevs[ai].code == code {
+                ab_idx = ai;
+                break;
+            }
+            ai += 1;
+        }
+        if ab_idx < 0 {
+            break;
+        }
+        DwAbbrev ab = abbrevs[ab_idx];
+
+        str a_name = bf_empty_str();
+        str a_prod = bf_empty_str();
+        int a_low_pc = 0;
+        int a_high_pc = 0;
+        bool a_high_is_offset = false;
+        int a_byte_size = 0;
+        int a_encoding = 0;
+        int a_type_ref = -1;
+        int a_decl_file = 1;
+        int a_decl_line = 0;
+        int a_mem_loc = 0;
+        int a_has_fbreg = 0;
+        int a_fbreg_off = 0;
+
+        int si = 0;
+        while si < ab.attr_len {
+            DwAttrSpec sp = specs[ab.attr_start + si];
+            int attr = sp.attr;
+            int form = sp.form;
+            int ival = 0;
+            str sval = bf_empty_str();
+            bool has_s = false;
+
+            if form == 0x01 { // DW_FORM_addr
+                ival = if addr_sz == 8 { dc_u64(&c) } else { dc_u32(&c) };
+            } else if form == 0x0b { // DW_FORM_data1
+                ival = dc_u8(&c);
+            } else if form == 0x05 { // DW_FORM_data2
+                ival = dc_u16(&c);
+            } else if form == 0x06 { // DW_FORM_data4
+                ival = dc_u32(&c);
+            } else if form == 0x07 { // DW_FORM_data8
+                ival = dc_u64(&c);
+            } else if form == 0x0c { // DW_FORM_flag
+                ival = dc_u8(&c);
+            } else if form == 0x19 { // DW_FORM_flag_present
+                ival = 1;
+            } else if form == 0x0f { // DW_FORM_udata
+                ival = dc_uleb(&c);
+            } else if form == 0x0d { // DW_FORM_sdata
+                ival = dc_sleb(&c);
+            } else if form == 0x13 { // DW_FORM_ref4
+                ival = dc_u32(&c);
+            } else if form == 0x11 { // DW_FORM_ref1
+                ival = dc_u8(&c);
+            } else if form == 0x12 { // DW_FORM_ref2
+                ival = dc_u16(&c);
+            } else if form == 0x14 { // DW_FORM_ref8
+                ival = dc_u64(&c);
+            } else if form == 0x15 { // DW_FORM_ref_udata
+                ival = dc_uleb(&c);
+            } else if form == 0x17 { // DW_FORM_sec_offset
+                ival = dc_u32(&c);
+            } else if form == 0x0e { // DW_FORM_strp
+                int soff = dc_u32(&c);
+                sval = dw_read_strp(img, soff);
+                has_s = true;
+            } else if form == 0x08 { // DW_FORM_string
+                sval = dc_cstr(&c);
+                has_s = true;
+            } else if form == 0x18 { // DW_FORM_exprloc
+                int elen = dc_uleb(&c);
+                int eend = c.pos + elen;
+                if elen >= 2 && c.pos < c.end && attr == 0x02 { // DW_AT_location
+                    int op = dc_u8(&c);
+                    if op == 0x91 { // DW_OP_fbreg
+                        a_has_fbreg = 1;
+                        a_fbreg_off = dc_sleb(&c);
+                    }
+                }
+                c.pos = if eend <= unit_end { eend } else { unit_end };
+            } else if form == 0x0a { // block1
+                int bl = dc_u8(&c);
+                dc_skip(&c, bl);
+            } else if form == 0x03 { // block2
+                int bl = dc_u16(&c);
+                dc_skip(&c, bl);
+            } else if form == 0x04 { // block4
+                int bl = dc_u32(&c);
+                dc_skip(&c, bl);
+            } else if form == 0x09 { // block
+                int bl = dc_uleb(&c);
+                dc_skip(&c, bl);
+            }
+
+            if attr == 0x03 && has_s { // DW_AT_name
+                str_free(a_name);
+                a_name = sval;
+                has_s = false;
+            } else if attr == 0x25 && has_s { // DW_AT_producer
+                str_free(a_prod);
+                a_prod = sval;
+                has_s = false;
+            } else if attr == 0x11 { // DW_AT_low_pc
+                a_low_pc = ival;
+            } else if attr == 0x12 { // DW_AT_high_pc
+                a_high_pc = ival;
+                a_high_is_offset = (form != 0x01);
+            } else if attr == 0x0b { // DW_AT_byte_size
+                a_byte_size = ival;
+            } else if attr == 0x3e { // DW_AT_encoding
+                a_encoding = ival;
+            } else if attr == 0x49 { // DW_AT_type
+                a_type_ref = ival;
+            } else if attr == 0x3a { // DW_AT_decl_file
+                a_decl_file = ival;
+            } else if attr == 0x3b { // DW_AT_decl_line
+                a_decl_line = ival;
+            } else if attr == 0x38 { // DW_AT_data_member_location
+                a_mem_loc = ival;
+            }
+            if has_s {
+                str_free(sval);
+            }
+            si += 1;
+        }
+
+        int final_high = if a_high_is_offset { a_low_pc + a_high_pc } else { a_high_pc };
+
+        if ab.tag == 0x11 { // DW_TAG_compile_unit
+            str_free(prog.producer);
+            str_free(prog.cu_name);
+            prog.producer = a_prod;
+            prog.cu_name = a_name;
+            prog.cu_low_pc = a_low_pc;
+            prog.cu_high_pc = final_high;
+        } else if ab.tag == 0x24 || ab.tag == 0x0f || ab.tag == 0x13 {
+            // base_type / pointer_type / structure_type
+            str_free(a_prod);
+            int tidx = dw_prog_add_type(prog, DwType {
+                die_off: die_off,
+                tag: ab.tag,
+                name: a_name,
+                byte_size: a_byte_size,
+                encoding: a_encoding,
+                target_die: a_type_ref,
+                mem_start: prog.members_len,
+                mem_len: 0,
+            });
+            if ab.tag == 0x13 && ab.has_children == 1 {
+                cur_struct_idx = tidx;
+            }
+        } else if ab.tag == 0x0d && cur_struct_idx >= 0 { // DW_TAG_member
+            str_free(a_prod);
+            dw_prog_add_member(prog, DwMember {
+                name: a_name,
+                type_die: a_type_ref,
+                offset: a_mem_loc,
+            });
+            prog.types[cur_struct_idx].mem_len += 1;
+        } else if ab.tag == 0x2e { // DW_TAG_subprogram
+            str_free(a_prod);
+            int fidx = dw_prog_add_func(prog, DwFunc {
+                name: a_name,
+                decl_file: a_decl_file,
+                decl_line: a_decl_line,
+                low_pc: a_low_pc,
+                high_pc: final_high,
+                ret_die: a_type_ref,
+                var_start: prog.vars_len,
+                var_len: 0,
+            });
+            if ab.has_children == 1 {
+                cur_func_idx = fidx;
+            }
+        } else if (ab.tag == 0x05 || ab.tag == 0x34) && cur_func_idx >= 0 {
+            // formal_parameter / variable
+            str_free(a_prod);
+            dw_prog_add_var(prog, DwVar {
+                name: a_name,
+                is_param: if ab.tag == 0x05 { 1 } else { 0 },
+                type_die: a_type_ref,
+                has_fbreg: a_has_fbreg,
+                fbreg_off: a_fbreg_off,
+            });
+            prog.funcs[cur_func_idx].var_len += 1;
+        } else {
+            str_free(a_name);
+            str_free(a_prod);
+        }
+
+        if ab.has_children == 1 {
+            depth += 1;
+        }
+    }
+
+    if abbrevs != null { free(abbrevs as *u8); }
+    if specs != null { free(specs as *u8); }
+}
+
+fn dw_parse(*BinImage img) => DwProgram {
+    DwProgram prog = dw_prog_new();
+    dw_parse_line_section(img, &prog);
+    dw_parse_info_section(img, &prog);
+    return prog;
+}
+
+fn dw_find_type_idx(*DwProgram p, int die_off) => int {
+    int i = 0;
+    while i < p.types_len {
+        if p.types[i].die_off == die_off {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn dw_type_name_rec(*DwProgram p, int die_off, int depth) => str {
+    if die_off < 0 || depth > 8 {
+        return "void";
+    }
+    int idx = dw_find_type_idx(p, die_off);
+    if idx < 0 {
+        return "void";
+    }
+    DwType t = p.types[idx];
+    if t.tag == 0x0f { // pointer_type
+        if t.target_die < 0 {
+            return "*void";
+        }
+        str inner = dw_type_name_rec(p, t.target_die, depth + 1);
+        *u8 buf = alloc(inner.len + 2);
+        buf[0] = 42; // '*'
+        if inner.len > 0 {
+            copy_bytes(&buf[1], inner.ptr, inner.len);
+        }
+        buf[inner.len + 1] = 0;
+        return str_from_parts(buf, inner.len + 1);
+    }
+    if t.name.len > 0 {
+        return t.name;
+    }
+    return "anon";
+}
+
+fn dw_file_name(*DwProgram p, int file_idx) => str {
+    if file_idx >= 1 && file_idx <= p.files_len {
+        return p.files[file_idx - 1];
+    }
+    return "<unknown>";
+}
+
+fn dw_lookup_func(*DwProgram p, int addr) => int {
+    int i = 0;
+    while i < p.funcs_len {
+        DwFunc f = p.funcs[i];
+        if addr >= f.low_pc && addr < f.high_pc {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn dw_lookup_line(*DwProgram p, int addr) => int {
+    int best = -1;
+    int i = 0;
+    while i < p.lines_len {
+        if p.lines[i].addr <= addr {
+            if best < 0 || p.lines[i].addr >= p.lines[best].addr {
+                best = i;
+            }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+fn dw_prog_free(*DwProgram p) => void {
+    str_free(p.producer);
+    str_free(p.cu_name);
+    int i = 0;
+    while i < p.files_len { str_free(p.files[i]); i += 1; }
+    if p.files != null { free(p.files as *u8); }
+    i = 0;
+    while i < p.types_len { str_free(p.types[i].name); i += 1; }
+    if p.types != null { free(p.types as *u8); }
+    i = 0;
+    while i < p.members_len { str_free(p.members[i].name); i += 1; }
+    if p.members != null { free(p.members as *u8); }
+    i = 0;
+    while i < p.funcs_len { str_free(p.funcs[i].name); i += 1; }
+    if p.funcs != null { free(p.funcs as *u8); }
+    i = 0;
+    while i < p.vars_len { str_free(p.vars[i].name); i += 1; }
+    if p.vars != null { free(p.vars as *u8); }
+    if p.lines != null { free(p.lines as *u8); }
+}

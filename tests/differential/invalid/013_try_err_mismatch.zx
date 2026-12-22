@@ -1,0 +1,8 @@
+import "std/result";
+
+fn sub() => Result<int, IoError> => Result::Ok(1);
+
+fn main() => Result<int, str> {
+    int v = try sub();
+    return Result::Ok(v);
+}

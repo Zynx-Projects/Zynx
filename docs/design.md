@@ -1,0 +1,267 @@
+# Zynx 架构与设计（v0.2.2）
+
+本文件描述当前主仓库（纯 Zynx 实现，`compiler_zx/` + `lib/` + `std/` + `tools/`）的编译管线、模块划分、原生后端、错误码和验证策略。
+
+权威文档分工：
+
+| 主题 | 权威文档 |
+| --- | --- |
+| 语法、关键字、优先级 | [grammar.md](./grammar.md) |
+| `std/` 查找、`.zm` 清单、`std_hash` | [module-loader.md](./module-loader.md) |
+| 标准库 API、所有权、平台差异 | [stdlib.md](./stdlib.md) |
+| 运行时检查、陷阱与 `--unchecked` | [runtime-semantics.md](./runtime-semantics.md) |
+| 命名、原语封装与 C 式写法红线 | [style.md](./style.md) |
+| 注释规范与 `zxdoc` 规划 | [comments.md](./comments.md) |
+| ABI、对象模型、泛型布局 | [adr-abi-v1.md](./adr-abi-v1.md)、[adr-object-model.md](./adr-object-model.md)、[adr-generic-types.md](./adr-generic-types.md) |
+
+原 Rust 种子编译器（`bootstrap_rs/`）与 C99 后端（`codegen_c.rs`、`runtime/zynx_rt.h`）已移至独立归档仓库 `Zynx-Seed`。当前主仓库没有 Rust/C 实现，`scripts/bootstrap.sh` 与 `scripts/bootstrap.ps1` 是已退役的 C99 阶段遗留脚本。
+
+## 1. 编译管线
+
+```text
+zynxc (compiler_zx/main.zx)
+  ├─ CLI 参数解析、目标校验、输出路径
+  ├─ module.zx：入口 (.zx/.zm)、最近 zynx.zm、import 递归展开
+  │    └─ parser.zx → ast.zx，词法由 lib/zynx_syntax/lexer.zx 提供
+  ├─ sema.zx：类型检查、单态化、重载/变参/any、OOP、defer 清理计划
+  └─ native/*：
+       ├─ layout.zx                          类型大小/对齐/字段偏移
+       ├─ codegen_x64.zx + runtime_x64.zx    x86-64（windows-x64 / linux-x64）
+       ├─ codegen_arm64.zx + runtime_arm64.zx ARM64（macos-arm64）
+       ├─ binfmt.zx                          PE32+ / ELF64 封装
+       ├─ macho.zx + sha256.zx               Mach-O + ad-hoc 签名
+       ├─ obj_writer.zx / linker.zx / dynlib.zx  对象、静态/动态库、链接
+       ├─ dwarf.zx                           DWARF v4
+       └─ zp.zx                              ZPX1 原生包
+```
+
+模块 loader 先把所有 import 文件递归展开：每个 `.zx` 只解析一次并按依赖后序把声明追加进全局 AST arena；`import` 项不进入语义分析。随后 `sema_analyze()` 在全程序上运行，`main.zx` 再按目标分派到 x64 或 ARM64 代码生成与封装器。
+
+支持的默认目标固定为三个：`windows-x64`（PE32+）、`linux-x64`（静态 ELF64）、`macos-arm64`（Mach-O）。其它主机/目标组合必须显式传 `--target`；`run` 只运行本机目标。
+
+## 2. 源位置、诊断与错误码
+
+### 2.1 诊断格式
+
+```text
+error[E0001]: unexpected character '$'
+  --> tests/bad.zx:2:5
+```
+
+- 格式固定为 `error[E0xxx]: message`（可选 `--> file:line:col`）；无颜色、无时间戳、无绝对路径注入。
+- 诊断码是稳定契约；新增诊断必须选同分区未占用的码，并同步本表与负例测试。
+- 词法/语法错误在首个错误处停止；Sema 可报告多个错误。退出码约定见 §5。
+
+### 2.2 当前错误码表
+
+词法（`lib/zynx_syntax/lexer.zx`）：
+
+| 码 | 含义 |
+| --- | --- |
+| `E0001` | 非法字符 |
+| `E0002` | 未闭合块注释 |
+| `E0003` | 未闭合字符串 / 字符串内换行 |
+| `E0004` | 非法转义（含 `\xNN`） |
+| `E0005` | 非法整数字面量（如非法十六进制） |
+
+语法与模块（`compiler_zx/parser.zx`、`module.zx`、`native/zp.zx`）：
+
+| 码 | 含义 |
+| --- | --- |
+| `E0100` | 期望某个 token 或声明格式错误 |
+| `E0101` | 期望标识符 |
+| `E0102` | 期望类型 |
+| `E0103` | 期望表达式 |
+| `E0104` | 期望模式 |
+| `E0105` | 块 / 结构体 / 枚举 / 类 / 接口 / match 中意外 EOF |
+| `E0106` | 非法函数 / Lambda 体 |
+| `E0107` | 模块/清单：缺失或循环 import、未知清单指令、`.zm` 语法错误、找不到 `std/` 等 |
+| `E0108` | `.zp` 包损坏、截断、magic 错误或不支持的 ABI 版本 |
+
+语义（`compiler_zx/sema.zx`）：
+
+| 码 | 含义 |
+| --- | --- |
+| `E0200` | 未声明的变量、函数、类型；`printf` 未导入 `std/console` |
+| `E0201` | 同作用域重名声明、重复标签/本地变量 |
+| `E0202` | 类型不兼容、运算符/字面量非法、`printf` 格式串错误等 |
+| `E0203` | `null` 或 `[]` 缺少显式类型上下文 |
+| `E0204` | 向 `val` 赋值或 `++`/`--` |
+| `E0205` | `++`/`--` 需要可变左值；类外使用 `this` |
+| `E0206` | 非法调用、实参数量不匹配、`printf` 占位符缺参等 |
+| `E0207` | 未知字段 / 属性 / 非法的成员访问 |
+| `E0208` | 不可索引类型或非法下标 |
+| `E0210` | 结构体字面量非法（字段缺失/重复/未知） |
+| `E0211` | 枚举构造非法（变体未知、载荷数量错误） |
+| `E0212` | 非法类型位置、空结构体/枚举、按值递归环、继承环等 |
+| `E0213` | `match` 不穷尽或模式与 scrutinee 不匹配 |
+| `E0214` | 循环外 `break`/`continue`、非法 `goto` 目标 |
+| `E0215` | 多返回值解构非法 |
+| `E0216` | 不支持的 `@extern`/`@export` ABI 或签名（含泛型/变参） |
+| `E0217` | Lambda 捕获检查 / 闭包不能转换为裸函数指针 |
+| `E0218` | 非法 `defer` 位置或非调用表达式；`goto` 跨越 `defer` 注册点 |
+| `E0220` | 缺少 `fn main` 或 `main` 签名非法 |
+| `E0222` | 递归调用仍处于返回类型推断中的函数 |
+| `E0225` | `@export("c")` 函数含非 FFI-safe 类型 / 泛型 / 变参 |
+| `E0230` | 对象切片：派生类值赋给基类值变量 |
+| `E0231` | 泛型方法不能 `virtual`/`override` |
+| `E0232` | 访问不可见的 `private`/`protected` 成员 |
+| `E0233` | `override` 非虚方法或签名不匹配 |
+| `E0234` | 类未实现接口要求的方法 |
+| `E0240` | `try` 出现在非 `Result<_, E>` 返回函数中 |
+| `E0241` | `try` 操作数不是 `Result<T, E>` |
+| `E0242` | `try` 的错误类型与外层函数不匹配 |
+| `E0243` | `--strict` 下出现隐式变量声明（附拼写建议） |
+| `E0244` | 同一控制流直线路径内重复 `delete` 同一类指针（Phase G） |
+| `E0245` | 同一控制流直线路径内 `delete` 后解引用/访问字段（Phase G） |
+
+原生后端与链接（`compiler_zx/native/*`）：
+
+| 码 | 含义 |
+| --- | --- |
+| `E0400` | 输入对象文件格式非法（ELF64/COFF/Mach-O） |
+| `E0401` | 原生后端不支持的构造或外部符号、未解析符号、找不到库 |
+| `E0402` | 原生后端内部不变量（未绑定标签、ARM64 分支超范围等） |
+| `E0410` | 重复强符号 |
+
+> 当前编译器**不会**发出 `E0006`、`E0007`、`E0109`、`E0300`、`E0301`、`E0403` 等历史文档中出现过的码；C99 后端的 `E03xx` 属于归档仓库。若需要这些错误应新增实现并分配正式码，而不是把它写进文档。
+
+### 2.3 三段制错误码与警告码规划（`E0XXX` / `E1XXX` / `EUXXX` 与 `W0XXX` / `W1XXX` / `WUXXX`）
+
+| 前缀 | 进制 | 定位 | CLI 默认退出码 | 状态 |
+| --- | --- | --- | --- | --- |
+| `E0XXX` | 十进制 | `zynxc` 编译器诊断（词法/语法/语义/原生后端） | `1`（参数/不支持目标为 `2`） | 已实施；`E0001`–`E0410` 冻结不重编号，Phase G 新增 `E0244`/`E0245` |
+| `E1XXX` | 十进制 | 新增环境及系统引发诊断（找不到 `std/`、`std_hash` 不匹配、子进程启动失败、编译期 OOM、文件 I/O 等） | 文件 I/O 为 `3`，其余默认 `1` | 规划中；仅用于新增诊断，不迁移既有 `E0xxx` |
+| `EUXXX` | 十六进制（`EU` + 3 位大写十六进制） | 用户自定义诊断（如 `EU0A3`，可用 `0x000`–`0xFFF`） | 编译期 `1`；运行时由 `panicCode` 决定 | **已实施**：编译期 `@error("EU0A3", "message");` 与运行时 `std/os::panicCode` |
+| `W0XXX` | 十进制 | `zynxc` 编译器警告（与 `E0xxx` 分区一致，如 `W02xx` 语义警告） | 不影响退出码（`0`） | **已实施**：`W0201`（无 `%` 时混用 `{name}` 与 `{}`，推荐 `{name}`） |
+| `W1XXX` | 十进制 | 新增环境及系统引发警告 | 不影响退出码（`0`） | 规划中；仅用于新增警告 |
+| `WUXXX` | 十六进制（`WU` + 3 位大写十六进制） | 用户自定义警告（`WU000`–`WUFFF`） | 不影响退出码（`0`） | 规划中（对齐 `EUXXX` 规则） |
+
+`E2XXX`–`E9XXX` 与 `W2XXX`–`W9XXX` 保留不分配。所有诊断保持 `error[CODE]: message` / `warning[CODE]: message` 输出格式且编码不得复用。
+
+当前警告码表：
+
+| 码 | 含义 |
+| --- | --- |
+| `W0201` | `printf` 在未使用 `%` 格式说明符的前提下混用 `{name}` 与 `{}`（推荐统一使用 `{name}`） |
+
+## 3. 前端
+
+### 3.1 词法与 CST
+
+- `lib/zynx_syntax/lexer.zx` 是编译器与 `zxfmt` 共用的唯一词法器；`lib/zynx_syntax/cst.zx` 为其无损 CST/trivia 支持。
+- 43 个关键字（28 个基础 + 15 个 OOP/链接/错误传播），清单见 [grammar.md](./grammar.md)。
+- 字符串 UTF-8；`\xNN` 表示 Unicode 标量；嵌套块注释；不支持 raw string 和不支持二进制/八进制字面量。
+- CLI 在读取入口文件时剥离 UTF-8 BOM；库级 lexer 不处理 BOM。
+- `compiler_zx/lexer.zx` 只是共享 lexer 的编译器侧封装（转换为 `Token` 数组）。
+
+### 3.2 Parser 与 AST
+
+- 手写递归下降 + Pratt 表达式解析，不使用 parser generator。
+- AST 类型、表达式、语句存于全局 arena（`ast.zx`），用整数索引引用；Sema 把符号/类型/决议写回节点与侧表。
+- parser 不做语义决议：隐式声明仍是 `Assign`，Lambda 不提升，`ptr.field` 自动解引用留给 Sema。
+- 歧义策略（结构体字面量、Lambda vs 括号、返回类型 vs 体箭头、泛型 `>>` 拆分）详见 [grammar.md](./grammar.md#7-歧义消解)。
+- `parse_append_items()` 供模块 loader 追加多个文件；成功结果进入同一全局 AST。
+
+### 3.3 Sema
+
+- 负责：作用域/隐式声明、类型推断、`val` 不可变、空值规则、结构体/枚举/元组/切片、`match` 穷尽性、Lambda 捕获检查、泛型函数与泛型数据类型单态化、重载、变长参数、`any` 装箱、`printf` 插值、class/interface/vtable、`try` 与 `defer`/RAII 清理计划。
+- Sema 在 arena 节点（`ExprNode`、`StmtNode` 等）与平行的全局侧表上运行；例如类型、符号、字段访问、调用目标、单态化实例、清理计划等。
+- 名字查找使用开放寻址哈希索引（如 `g_item_ht`、`g_fn_ht`）时，索引只用于查找；**所有遍历仍按数组/注册顺序**，保证确定性。
+- 入口检查：可执行文件必须有唯一 `fn main() => int | void | Result<int, E>`；`--lib=*` / `--emit=obj` 时可无 `main`。
+- 修改语言语义前先更新 [grammar.md](./grammar.md)、[runtime-semantics.md](./runtime-semantics.md) 与相应测试。
+
+### 3.4 模块与清单
+
+标准库查找、`std` 指令、`dep` 别名、相对 import、`.zp` 包查找与循环检测的**唯一规范**是 [module-loader.md](./module-loader.md)。本文件不复述优先级，以免出现第二份会漂移的列表。
+
+## 4. 原生后端
+
+### 4.1 代码生成与调用约定
+
+- 两个后端共用 `layout.zx`：所有平台为 64 位，`int`/`float`/指针 8 字节、`u8`/`bool` 1 字节、`str` 16 字节、`[]T` 24 字节（ptr/len/cap）、`any` 24 字节、裸 `fn` 8 字节、捕获 `Fn` 16 字节。
+- `codegen_x64.zx`（Windows/Linux x86-64）与 `codegen_arm64.zx`（macOS ARM64）按「永久槽 + 临时槽」的栈槽模型生成机器码；聚合类型通过隐藏 `sret` 指针返回，调用点保持 16 字节栈对齐。`codegen_x64.zx` 另外包含面向无调用/无分支内层标量 `while` 循环的寄存器提升（mini-LSRA：GPR `RBX`/`R12`–`R15`/`R8`–`R11`、XMM `XMM4`–`XMM15`、SIB `[base + idx*8]` 与直连 SSE2 `movsd`，`-g` 调试模式自动回退以保证单步行号准确）。
+- `runtime_x64.zx` / `runtime_arm64.zx` 用机器码直接实现 `_start`/入口封装、内存、文件、目录、进程、时间、线程、原子与安全陷阱桩。当前有约 40 个 `@extern("native")` 原语（`print`/`eprint`/`read_byte`、`alloc`/`free`、文件/目录、`run_cmd`、`clock_monotonic_ns`、`thread_*`、`atomic_*` 等）；`println`/`printf`/`input`/`panic` 等高层函数全部在纯 Zynx `std/` 中。
+- 运行时检查（`--unchecked` 可关闭）：切片/字符串越界、除零/取余零、`INT_MIN / -1` 触发安全陷阱，写 stderr 并以 **101** 退出。`std/os::panic` 是库函数，以 1 退出。细节见 [runtime-semantics.md](./runtime-semantics.md)。
+- Windows 只通过 IAT 调用 `kernel32.dll`；Linux 直接用 `syscall`；macOS 通过 `libSystem.B.dylib` 绑定系统接口。**不调用外部 cc/as/ld/codesign**。
+
+### 4.2 二进制封装、对象与库
+
+- `binfmt.zx`：PE32+（`TimeDateStamp = 0`）与 ELF64 静态可执行封装；`macho.zx` + `sha256.zx`：16 KiB 页对齐 Mach-O、`LC_DYLD_CHAINED_FIXUPS` 与确定性 ad-hoc `LC_CODE_SIGNATURE`。
+- `obj_writer.zx`：生成 COFF/ELF64/Mach-O 目标文件；`linker.zx`：合并对象与静态库、解析符号、报 `E0400`/`E0401`/`E0410`；`dynlib.zx`：动态库封装。
+- `--lib=static` 产出 `.a`/`.lib` archive，`--lib=dynamic`（别名 `--lib=shared`）产出 `.so`/`.dylib`/`.dll`，`--emit=obj` 产出 `.o`/`.obj`。
+- `--lib=zp` / `--emit=zp` 通过 `zp.zx` 生成 `ZPX1` 包；`zxpkg pack` 同样调用该路径。`ZPX1` 包含 magic、ABI 版本、目标 id、包名、编译器版本串、接口摘要、源码、目标码与 SHA-256 校验。**当前 `import` 读取 `.zp` 时解析其中的源码载荷并重新编译**，不是直接链接目标码。`dynlib`/`linker` 当前未实现 COMDAT/弱符号去重，重复强符号会报 `E0410`。
+- 包查找顺序、依赖别名等见 [module-loader.md](./module-loader.md)。
+
+### 4.3 调试、分析与打包
+
+- `-g`/`--debug` 生成 DWARF v4（`dwarf.zx`）；`zxdb` 只依赖标准 DWARF 与 `lib/zynx_binfmt` 读取器。
+- `--profile <trace>` 写出 `ZPROF1` 追踪；`zxprof` 的 `chrome`/`flamegraph`/`summary` 消费该格式。
+- `zxpkg` 维护 `zynx.pkg.json` 与 `zynx.lock`（SHA-256），提供增量缓存与 `verify`。
+- `zxfmt` 使用共享 CST，提供 `--check`/`--write`/`--verify`（lossless、幂等、注释保留）。
+
+## 5. CLI 与退出码
+
+```text
+zynxc lex   <file.zx>
+zynxc parse <file.zx>
+zynxc build [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64]
+            [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked]
+            [--emit=obj|--lib=static|--lib=dynamic|--lib=zp]
+            [--emit-header <path.h>] [-L <dir>] [-l <lib>] <file.zx|file.zm> [-o <out>]
+zynxc run   [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64]
+            [-g|--debug] [--timings] [-L <dir>] [-l <lib>] <file.zx|file.zm>
+zynxc --help | --version
+```
+
+- 源码参数必须带 `.zx` 或 `.zm` 后缀；不带后缀且未知的词元报 `error: unknown command '<arg>'`，退出码 `2`。
+- `build` 的 `--strict` 禁止隐式变量声明（`E0243`）；`--unchecked` 关闭运行时安全检查。`run` 当前不接受这两个选项，始终使用默认启用检查的编译。
+- `run` 只执行本机目标；它把产物写到当前目录的临时文件（`_zynxc_run_tmp` / `.exe`）、运行后删除，**不转发用户程序参数**。需要 `argv` 时请先 `build` 再直接运行产物。
+- `--emit=obj`、`--lib=*` 构建允许没有 `main`；普通可执行构建必须有 `main`。
+- 退出码：
+
+| 码 | 含义 |
+| --- | --- |
+| `0` | 成功 |
+| `1` | 词法、语法、模块、语义或代码生成诊断错误 |
+| `2` | CLI 用法错误，或不支持的主机/目标组合 |
+| `3` | 输入读取或输出写入失败 |
+
+## 6. 确定性与自举
+
+- 生成物不写入当前时间、随机数、进程 id 或绝对路径；PE `TimeDateStamp = 0`，ELF/段布局固定，Mach-O 签名确定性生成。
+- 所有 AST/诊断/生成顺序按源码顺序或显式稳定排序；不得依赖哈希遍历顺序。
+- 自举由 `scripts/bootstrap_selfhosted.{sh,ps1}` 从 `bootstrap/stage0/` 锁定的信任锚开始：`stage0 → zynxc_1 → zynxc_2 → zynxc_3`，校验 `sha256(zynxc_2) == sha256(zynxc_3)`、`std_hash` 与全部工具验收后再发布 `target/bootstrap-native/`；失败不会覆盖上一版。脚本会清空编译器阶段的 `PATH`。
+- `bootstrap/bootstrap.lock` 固定 `stage0_version`（当前 `0.2.1`，`52dc0d0` 轮换，含 Linux `clone` `CLONE_SYSVSEM` `0x250F00` 修复）、`source_commit`、三平台 stage0 二进制哈希与 `std_hash`；三平台哈希均已从 Windows 与 macOS 端逐字节复现一致。信任边界见 [module-loader.md](./module-loader.md)。
+- 可选 DDC：`ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh` 用归档 Rust 种子作为独立链重编并对比 stage2 哈希。主仓库不是 Cargo workspace。
+- 历史 C99 后端/`bootstrap_native` 的 Rust 种子分支不再作为当前构建路径维护；旧文档中的 `E03xx`、`E0403` 等已退役或未实现码不再有效。
+
+## 7. 测试与质量门禁
+
+主验证入口是 `bash scripts/bootstrap_selfhosted.sh`，它构建并运行纯 Zynx 工具链：
+
+- `zxtest`（`tools/zxtest`）：扫描 `tests/cases/` 正例、`tests/invalid/` 与 `tests/differential/invalid/` 负例、`tests/differential/positive/` 差分正例；校验词法/语法扫描、跨目标确定性（PE/ELF/Mach-O 两次构建）、以及 `README.md`、`README.en.md` 中所有 `zynx` 代码块能否编译；`--fixed-point` 额外校验三阶段固定点。
+- `zxfmt --verify/--check`：验证 CST 无损、格式化幂等与注释保留。
+- `zxdb inspect/symbols/addr2line/run`：在 Mach-O、ELF64 与 DWARF-in-PE 上做端到端检查。
+- `zxprof chrome/flamegraph/summary`：从真实 `--profile` trace 生成三种输出。
+- `zxpkg init/build/verify`：初始化、增量缓存命中、lockfile 校验。
+- 归档种子的对照在 `Zynx-Seed` 进行；`scripts/ddc_check.sh` 提供跨链复核。
+
+`docs/performance.md` 中的性能数字是带日期的历史测量，不是 CI 阈值。
+
+## 8. 非目标与已知限制
+
+- `std/net` 已在三平台提供可用 TCP/UDP 与最小 HTTP/1.1 请求行解析（线程每连接）：Windows x64 动态加载 `ws2_32.dll`、Linux x64 静态 ELF64 经 `linux_syscall6` 直连内核 syscall、macOS ARM64 动态解析 `libSystem`。`std/ffi::dl_open` 在 Linux 静态 ELF64 上仍返回 `null`。
+- Phase B–G 已落地：定宽整数 `i8`/`i16`/`i32`/`u16`/`u32`/`u64`、`f32`（以及 `i64`/`f64` 别名，语义层内建解析、不新增保留字）、`@repr(C)` 解析、行内 `@extern("c") link "lib" fn ...;`、默认/命名参数、`this` 扩展函数、`val (a, b) = ...;`、后缀 `!!`、`@error("EUXXX", "msg");`、类构造/析构 `tail_expr` 修复、`win_tramp` 栈对齐修复、`codegen` O(1) 脏列表重置优化、以及 `E0244`/`E0245` 保守 `delete` 诊断。
+- 限制保留：`compiler_zx/native/binfmt.zx` 直接 PE32+ 可执行文件生成仍仅硬编码导入 `kernel32.dll`（外部 DLL 通过 `std/ffi` 动态加载）；`layout.zx` 对所有结构体按自然对齐布局，但 `xl_is_aggregate` 仍将所有结构体按内存槽/`sret` 传递而非 Win64/SysV 小结构体寄存器传参。
+- 只有 Windows x64、Linux x64、macOS ARM64 有默认构建/运行支持；其它目标需要显式 `--target`，`run` 仅本机。
+- 无异常/栈展开：运行时陷阱与 `panic` 不执行 `defer`/析构；可恢复错误用 `Result<T, E>` + `try`。
+- 尚无 IR/SSA 优化器、完整 C ABI FFI 与跨平台峰值内存基线；直接 `@extern("c")` 的边界细节见 ADR 与文法，改动前先确认实现。
+- 语法歧义按 [grammar.md](./grammar.md) 的规则消解；复杂表达式建议加括号或用块体。
+- 新增语言特性必须先改文法与设计文档、补测试，并遵守 [Agent.md](../Agent.md) 的 Stage0 纪律。
+
+## 9. 历史
+
+- 初始版本先有 Rust 宿主编译器（`bootstrap_rs/`，仅用标准库、禁用 unsafe）与 C99 后端；随后以 Zynx 重写为 `compiler_zx/` 并完成三阶段不动点。
+- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.2.2` 发布线不同。
+- 需要审计旧实现时请访问 `Zynx-Seed`；历史上跟踪的 C99 错误码/阶段编号不属于当前错误码表。

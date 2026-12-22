@@ -1,0 +1,893 @@
+//! `zxdoc` — Pure-Zynx documentation generator and comment/marker checker.
+//! Reuses `lib/zynx_syntax/docscan.zx` to emit deterministic API docs
+//! (with English outer headings) and validate `docs/comments.md` rules.
+
+import "std/console";
+import "std/dir";
+import "std/fs";
+import "std/mem";
+import "std/os";
+import "std/path";
+import "../../lib/zynx_syntax/docscan";
+
+struct StrList {
+    *str data;
+    int len;
+    int cap;
+}
+
+fn slNew() => StrList {
+    return StrList { data: null, len: 0, cap: 0 };
+}
+
+fn slPush(*StrList s, str v) => void {
+    if s.len >= s.cap {
+        int ncap = if s.cap == 0 { 16 } else { s.cap * 2 };
+        s.data = realloc_bytes(s.data as *u8, ncap * sizeof(str)) as *str;
+        s.cap = ncap;
+    }
+    s.data[s.len] = docDupStr(v);
+    s.len += 1;
+}
+
+fn slFree(*StrList s) => void {
+    int i = 0;
+    while i < s.len {
+        if s.data[i].len > 0 { str_free(s.data[i]); }
+        i += 1;
+    }
+    if s.data != null {
+        free(s.data as *u8);
+    }
+    s.data = null;
+    s.len = 0;
+    s.cap = 0;
+}
+
+fn strCmp(str a, str b) => int {
+    int n = if a.len < b.len { a.len } else { b.len };
+    int i = 0;
+    while i < n {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+        i += 1;
+    }
+    if a.len < b.len { return -1; }
+    if a.len > b.len { return 1; }
+    return 0;
+}
+
+fn slSort(*StrList s) => void {
+    int i = 1;
+    while i < s.len {
+        str key = s.data[i];
+        int j = i - 1;
+        while j >= 0 && strCmp(s.data[j], key) > 0 {
+            s.data[j + 1] = s.data[j];
+            j -= 1;
+        }
+        s.data[j + 1] = key;
+        i += 1;
+    }
+}
+
+fn endsWithZx(str p) => bool {
+    if p.len < 3 { return false; }
+    return p[p.len - 3] == 46 && p[p.len - 2] == 122 && p[p.len - 1] == 120;
+}
+
+fn collectZxFiles(str target, *StrList out) => bool {
+    if is_file(target) {
+        if endsWithZx(target) {
+            slPush(out, target);
+        }
+        return true;
+    }
+    if !is_dir(target) {
+        eprint("error: path does not exist: ");
+        eprintln(target);
+        return false;
+    }
+    ok, entries = read_dir(target);
+    if !ok {
+        eprint("error: failed to read directory: ");
+        eprintln(target);
+        return false;
+    }
+    StrList names = slNew();
+    int i = 0;
+    while i < entries.len {
+        slPush(&names, entries.data[i]);
+        i += 1;
+    }
+    dir_entries_free(&entries);
+    slSort(&names);
+
+    i = 0;
+    while i < names.len {
+        str name = names.data[i];
+        str full = path_join(target, name);
+        if is_dir(full) {
+            collectZxFiles(full, out);
+        } else if is_file(full) && endsWithZx(name) {
+            slPush(out, full);
+        }
+        str_free(full);
+        i += 1;
+    }
+    slFree(&names);
+    return true;
+}
+
+fn normalizeSlashes(str p) => str {
+    *u8 buf = alloc(p.len + 1);
+    int i = 0;
+    while i < p.len {
+        u8 c = p[i];
+        buf[i] = if c == 92 { 47 } else { c };
+        i += 1;
+    }
+    buf[p.len] = 0;
+    return str_from_parts(buf, p.len);
+}
+
+fn isKnownTag(str tag) => bool {
+    return tag == "phase-0"
+        || tag == "phase-A"
+        || tag == "phase-B"
+        || tag == "phase-C"
+        || tag == "phase-D"
+        || tag == "phase-E"
+        || tag == "phase-F"
+        || tag == "phase-G"
+        || tag == "Z1"
+        || tag == "Z2"
+        || tag == "Z3"
+        || tag == "Z4"
+        || tag == "Z5";
+}
+
+fn moduleStem(str filePath) => str {
+    str base = path_basename(filePath);
+    if base.len > 3 && endsWithZx(base) {
+        return str_from_parts(base.ptr, base.len - 3);
+    }
+    return base;
+}
+
+fn dbPushInt(*DocBuf b, int v) => void {
+    if v == 0 {
+        dbPushByte(b, 48);
+        return;
+    }
+    int n = v;
+    if n < 0 {
+        dbPushByte(b, 45);
+        n = 0 - n;
+    }
+    *u8 tmp = alloc(32);
+    int len = 0;
+    while n > 0 {
+        tmp[len] = (48 + (n % 10)) as u8;
+        len += 1;
+        n = n / 10;
+    }
+    int i = len - 1;
+    while i >= 0 {
+        dbPushByte(b, tmp[i]);
+        i -= 1;
+    }
+    free(tmp);
+}
+
+fn dbPushHtmlEscaped(*DocBuf b, str s) => void {
+    int i = 0;
+    while i < s.len {
+        u8 c = s[i];
+        if c == 38 { dbPushStr(b, "&amp;"); }
+        else if c == 60 { dbPushStr(b, "&lt;"); }
+        else if c == 62 { dbPushStr(b, "&gt;"); }
+        else if c == 34 { dbPushStr(b, "&quot;"); }
+        else { dbPushByte(b, c); }
+        i += 1;
+    }
+}
+
+fn dbPushHtmlDocBody(*DocBuf out, str doc) => void {
+    bool inFence = false;
+    bool inList = false;
+    int i = 0;
+    while i < doc.len {
+        int lineStart = i;
+        while i < doc.len && doc[i] != 10 {
+            i += 1;
+        }
+        int lineEnd = i;
+        if lineEnd > lineStart && doc[lineEnd - 1] == 13 {
+            lineEnd -= 1;
+        }
+        str ln = str_from_parts(&doc.ptr[lineStart], lineEnd - lineStart);
+        str tr = docTrimBody(ln);
+        if docMatchesAt(tr, 0, "```") {
+            if inList {
+                dbPushStr(out, "</ul>\n");
+                inList = false;
+            }
+            if !inFence {
+                dbPushStr(out, "<pre><code>");
+                inFence = true;
+            } else {
+                dbPushStr(out, "</code></pre>\n");
+                inFence = false;
+            }
+        } else if inFence {
+            dbPushHtmlEscaped(out, ln);
+            dbPushByte(out, 10);
+        } else if tr.len == 0 {
+            if inList {
+                dbPushStr(out, "</ul>\n");
+                inList = false;
+            }
+        } else if tr.len >= 2 && tr[0] == 35 && tr[1] == 32 {
+            if inList {
+                dbPushStr(out, "</ul>\n");
+                inList = false;
+            }
+            dbPushStr(out, "<h4>");
+            dbPushHtmlEscaped(out, docTrimBody(str_from_parts(&tr.ptr[2], tr.len - 2)));
+            dbPushStr(out, "</h4>\n");
+        } else if tr.len >= 2 && tr[0] == 45 && tr[1] == 32 {
+            if !inList {
+                dbPushStr(out, "<ul>\n");
+                inList = true;
+            }
+            dbPushStr(out, "<li>");
+            dbPushHtmlEscaped(out, docTrimBody(str_from_parts(&tr.ptr[2], tr.len - 2)));
+            dbPushStr(out, "</li>\n");
+        } else {
+            if inList {
+                dbPushStr(out, "</ul>\n");
+                inList = false;
+            }
+            dbPushStr(out, "<p>");
+            dbPushHtmlEscaped(out, tr);
+            dbPushStr(out, "</p>\n");
+        }
+        i += 1;
+    }
+    if inList {
+        dbPushStr(out, "</ul>\n");
+    }
+    if inFence {
+        dbPushStr(out, "</code></pre>\n");
+    }
+}
+
+fn dbPushHtmlHeader(*DocBuf out, str title) => void {
+    dbPushStr(out, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<title>");
+    dbPushHtmlEscaped(out, title);
+    dbPushStr(out, "</title>\n<style>body{font-family:system-ui,sans-serif;max-width:920px;margin:2rem auto;padding:0 1rem;line-height:1.6;color:#1f2937}pre{background:#f3f4f6;padding:.75rem 1rem;border-radius:6px;overflow-x:auto}code{font-family:ui-monospace,monospace}h2{border-bottom:1px solid #e5e7eb;padding-bottom:.25rem;margin-top:2rem}h3{margin-top:1.5rem}.meta{color:#6b7280;font-size:.9rem}</style>\n</head>\n<body>\n");
+}
+
+fn kindLabel(int kind) => str {
+    if kind == DOC_CONST { return "Constant"; }
+    if kind == DOC_STRUCT { return "Struct"; }
+    if kind == DOC_ENUM { return "Enum"; }
+    if kind == DOC_CLASS { return "Class"; }
+    if kind == DOC_INTERFACE { return "Interface"; }
+    if kind == DOC_EXTERN_FN || kind == DOC_EXPORT_FN { return "External Binding"; }
+    if kind == DOC_FN { return "Function"; }
+    if kind == DOC_METHOD { return "Method"; }
+    return "Declaration";
+}
+
+fn appendSectionItemsMd(*DocBuf out, str title, int kindFilter, int kindFilter2, bool includeAll) => void {
+    bool hasAny = false;
+    int i = 0;
+    while i < gDocItemsLen {
+        DocItem it = gDocItems[i];
+        if (includeAll || it.isPub) && (it.kind == kindFilter || it.kind == kindFilter2) {
+            if !hasAny {
+                dbPushStr(out, "\n## ");
+                dbPushStr(out, title);
+                dbPushStr(out, "\n\n");
+                hasAny = true;
+            }
+            dbPushStr(out, "### `");
+            if it.parentName.len > 0 {
+                dbPushStr(out, it.parentName);
+                dbPushStr(out, "::");
+            }
+            dbPushStr(out, it.name);
+            dbPushStr(out, "`\n\n```zynx\n");
+            dbPushStr(out, it.signature);
+            dbPushStr(out, "\n```\n\n");
+            if it.doc.len > 0 {
+                dbPushStr(out, it.doc);
+                dbPushStr(out, "\n");
+            } else {
+                dbPushStr(out, "_No doc comment_\n");
+            }
+        }
+        i += 1;
+    }
+}
+
+fn appendSectionItemsTxt(*DocBuf out, str title, int kindFilter, int kindFilter2, bool includeAll) => void {
+    bool hasAny = false;
+    int i = 0;
+    while i < gDocItemsLen {
+        DocItem it = gDocItems[i];
+        if (includeAll || it.isPub) && (it.kind == kindFilter || it.kind == kindFilter2) {
+            if !hasAny {
+                dbPushStr(out, "\n[");
+                dbPushStr(out, title);
+                dbPushStr(out, "]\n");
+                hasAny = true;
+            }
+            dbPushStr(out, "\n- ");
+            if it.parentName.len > 0 {
+                dbPushStr(out, it.parentName);
+                dbPushStr(out, "::");
+            }
+            dbPushStr(out, it.name);
+            dbPushStr(out, " (line ");
+            dbPushInt(out, it.line);
+            dbPushStr(out, ")\n  ");
+            dbPushStr(out, it.signature);
+            dbPushByte(out, 10);
+            if it.doc.len > 0 {
+                int k = 0;
+                while k < it.doc.len {
+                    int ls = k;
+                    while k < it.doc.len && it.doc[k] != 10 { k += 1; }
+                    dbPushStr(out, "    ");
+                    dbPushStr(out, str_from_parts(&it.doc.ptr[ls], k - ls));
+                    dbPushByte(out, 10);
+                    k += 1;
+                }
+            } else {
+                dbPushStr(out, "    (no doc comment)\n");
+            }
+        }
+        i += 1;
+    }
+}
+
+fn appendSectionItemsHtml(*DocBuf out, str title, int kindFilter, int kindFilter2, bool includeAll) => void {
+    bool hasAny = false;
+    int i = 0;
+    while i < gDocItemsLen {
+        DocItem it = gDocItems[i];
+        if (includeAll || it.isPub) && (it.kind == kindFilter || it.kind == kindFilter2) {
+            if !hasAny {
+                dbPushStr(out, "<h2>");
+                dbPushHtmlEscaped(out, title);
+                dbPushStr(out, "</h2>\n");
+                hasAny = true;
+            }
+            dbPushStr(out, "<section>\n<h3><code>");
+            if it.parentName.len > 0 {
+                dbPushHtmlEscaped(out, it.parentName);
+                dbPushStr(out, "::");
+            }
+            dbPushHtmlEscaped(out, it.name);
+            dbPushStr(out, "</code></h3>\n<pre><code>");
+            dbPushHtmlEscaped(out, it.signature);
+            dbPushStr(out, "</code></pre>\n");
+            if it.doc.len > 0 {
+                dbPushHtmlDocBody(out, it.doc);
+            } else {
+                dbPushStr(out, "<p class=\"meta\">No doc comment</p>\n");
+            }
+            dbPushStr(out, "</section>\n");
+        }
+        i += 1;
+    }
+}
+
+fn renderModuleDoc(str displayName, str format, bool includeAll) => str {
+    DocBuf out = dbNew();
+    if format == "txt" {
+        dbPushStr(&out, "=== Module ");
+        dbPushStr(&out, displayName);
+        dbPushStr(&out, " ===\n\n");
+        if gDocModuleText.len > 0 {
+            dbPushStr(&out, gDocModuleText);
+            dbPushByte(&out, 10);
+        } else {
+            dbPushStr(&out, "(no module doc comment //!)\n");
+        }
+        appendSectionItemsTxt(&out, "Constants", DOC_CONST, -1, includeAll);
+        appendSectionItemsTxt(&out, "Structs", DOC_STRUCT, -1, includeAll);
+        appendSectionItemsTxt(&out, "Enums", DOC_ENUM, -1, includeAll);
+        appendSectionItemsTxt(&out, "Classes", DOC_CLASS, -1, includeAll);
+        appendSectionItemsTxt(&out, "Interfaces", DOC_INTERFACE, -1, includeAll);
+        appendSectionItemsTxt(&out, "External Bindings", DOC_EXTERN_FN, DOC_EXPORT_FN, includeAll);
+        appendSectionItemsTxt(&out, "Functions", DOC_FN, -1, includeAll);
+        appendSectionItemsTxt(&out, "Methods", DOC_METHOD, -1, includeAll);
+    } else if format == "html" {
+        dbPushHtmlHeader(&out, displayName);
+        dbPushStr(&out, "<h1>Module <code>");
+        dbPushHtmlEscaped(&out, displayName);
+        dbPushStr(&out, "</code></h1>\n");
+        if gDocModuleText.len > 0 {
+            dbPushHtmlDocBody(&out, gDocModuleText);
+        } else {
+            dbPushStr(&out, "<p class=\"meta\">No module doc comment (<code>//!</code>)</p>\n");
+        }
+        appendSectionItemsHtml(&out, "Constants", DOC_CONST, -1, includeAll);
+        appendSectionItemsHtml(&out, "Structs", DOC_STRUCT, -1, includeAll);
+        appendSectionItemsHtml(&out, "Enums", DOC_ENUM, -1, includeAll);
+        appendSectionItemsHtml(&out, "Classes", DOC_CLASS, -1, includeAll);
+        appendSectionItemsHtml(&out, "Interfaces", DOC_INTERFACE, -1, includeAll);
+        appendSectionItemsHtml(&out, "External Bindings", DOC_EXTERN_FN, DOC_EXPORT_FN, includeAll);
+        appendSectionItemsHtml(&out, "Functions", DOC_FN, -1, includeAll);
+        appendSectionItemsHtml(&out, "Methods", DOC_METHOD, -1, includeAll);
+        dbPushStr(&out, "</body>\n</html>\n");
+    } else {
+        dbPushStr(&out, "# Module `");
+        dbPushStr(&out, displayName);
+        dbPushStr(&out, "`\n\n");
+        if gDocModuleText.len > 0 {
+            dbPushStr(&out, gDocModuleText);
+            dbPushStr(&out, "\n");
+        } else {
+            dbPushStr(&out, "_No module doc comment (`//!`)_\n");
+        }
+        appendSectionItemsMd(&out, "Constants", DOC_CONST, -1, includeAll);
+        appendSectionItemsMd(&out, "Structs", DOC_STRUCT, -1, includeAll);
+        appendSectionItemsMd(&out, "Enums", DOC_ENUM, -1, includeAll);
+        appendSectionItemsMd(&out, "Classes", DOC_CLASS, -1, includeAll);
+        appendSectionItemsMd(&out, "Interfaces", DOC_INTERFACE, -1, includeAll);
+        appendSectionItemsMd(&out, "External Bindings", DOC_EXTERN_FN, DOC_EXPORT_FN, includeAll);
+        appendSectionItemsMd(&out, "Functions", DOC_FN, -1, includeAll);
+        appendSectionItemsMd(&out, "Methods", DOC_METHOD, -1, includeAll);
+    }
+    str rendered = dbTake(&out);
+    dbFree(&out);
+    return rendered;
+}
+
+fn matchSymbol(DocItem it, str query) => bool {
+    if it.name == query {
+        return true;
+    }
+    if it.parentName.len > 0 {
+        DocBuf qb = dbNew();
+        dbPushStr(&qb, it.parentName);
+        dbPushStr(&qb, "::");
+        dbPushStr(&qb, it.name);
+        str q1 = dbTake(&qb);
+        if q1 == query {
+            str_free(q1);
+            dbFree(&qb);
+            return true;
+        }
+        str_free(q1);
+        dbPushStr(&qb, it.parentName);
+        dbPushByte(&qb, 46);
+        dbPushStr(&qb, it.name);
+        str q2 = dbTake(&qb);
+        dbFree(&qb);
+        bool hit = q2 == query;
+        str_free(q2);
+        return hit;
+    }
+    return false;
+}
+
+fn appendSymbolEntry(*DocBuf out, DocItem it, str fpath, str format) => void {
+    str norm = normalizeSlashes(fpath);
+    str kindTxt = kindLabel(it.kind);
+    if format == "md" {
+        dbPushStr(out, "### `");
+        if it.parentName.len > 0 {
+            dbPushStr(out, it.parentName);
+            dbPushStr(out, "::");
+        }
+        dbPushStr(out, it.name);
+        dbPushStr(out, "` (");
+        dbPushStr(out, kindTxt);
+        dbPushStr(out, ", `");
+        dbPushStr(out, norm);
+        dbPushByte(out, 58);
+        dbPushInt(out, it.line);
+        dbPushByte(out, 58);
+        dbPushInt(out, it.col);
+        dbPushStr(out, "`)\n\n```zynx\n");
+        dbPushStr(out, it.signature);
+        dbPushStr(out, "\n```\n\n");
+        if it.doc.len > 0 {
+            dbPushStr(out, it.doc);
+            dbPushByte(out, 10);
+        } else {
+            dbPushStr(out, "_No doc comment_\n");
+        }
+        dbPushByte(out, 10);
+    } else if format == "html" {
+        dbPushStr(out, "<section>\n<h3><code>");
+        if it.parentName.len > 0 {
+            dbPushHtmlEscaped(out, it.parentName);
+            dbPushStr(out, "::");
+        }
+        dbPushHtmlEscaped(out, it.name);
+        dbPushStr(out, "</code></h3>\n<p class=\"meta\">");
+        dbPushHtmlEscaped(out, kindTxt);
+        dbPushStr(out, " · ");
+        dbPushHtmlEscaped(out, norm);
+        dbPushByte(out, 58);
+        dbPushInt(out, it.line);
+        dbPushByte(out, 58);
+        dbPushInt(out, it.col);
+        dbPushStr(out, "</p>\n<pre><code>");
+        dbPushHtmlEscaped(out, it.signature);
+        dbPushStr(out, "</code></pre>\n");
+        if it.doc.len > 0 {
+            dbPushHtmlDocBody(out, it.doc);
+        } else {
+            dbPushStr(out, "<p class=\"meta\">No doc comment</p>\n");
+        }
+        dbPushStr(out, "</section>\n");
+    } else {
+        dbPushStr(out, "[");
+        dbPushStr(out, kindTxt);
+        dbPushStr(out, "] ");
+        if it.parentName.len > 0 {
+            dbPushStr(out, it.parentName);
+            dbPushStr(out, "::");
+        }
+        dbPushStr(out, it.name);
+        dbPushStr(out, "  (");
+        dbPushStr(out, norm);
+        dbPushByte(out, 58);
+        dbPushInt(out, it.line);
+        dbPushByte(out, 58);
+        dbPushInt(out, it.col);
+        dbPushStr(out, ")\n");
+        dbPushStr(out, it.signature);
+        dbPushByte(out, 10);
+        if it.doc.len > 0 {
+            dbPushByte(out, 10);
+            dbPushStr(out, it.doc);
+            dbPushByte(out, 10);
+        } else {
+            dbPushStr(out, "\n(no doc comment)\n");
+        }
+        dbPushByte(out, 10);
+    }
+    str_free(norm);
+}
+
+fn printIntErr(int v) => void {
+    if v == 0 {
+        eprint("0");
+        return;
+    }
+    *u8 buf = alloc(32);
+    int n = v;
+    int len = 0;
+    while n > 0 {
+        int d = n % 10;
+        buf[len] = (48 + d) as u8;
+        len += 1;
+        n = n / 10;
+    }
+    int i = len - 1;
+    while i >= 0 {
+        str ch = str_from_parts(&buf[i], 1);
+        eprint(ch);
+        i -= 1;
+    }
+    free(buf);
+}
+
+fn printLoc(str filePath, int line, int col) => void {
+    str norm = normalizeSlashes(filePath);
+    eprint(norm);
+    eprint(":");
+    printIntErr(line);
+    eprint(":");
+    printIntErr(col);
+    str_free(norm);
+}
+
+fn printUsage() => void {
+    println("zxdoc 0.2.2 - Pure Zynx documentation extractor & comment checker");
+    println("");
+    println("Usage:");
+    println("  zxdoc <file|dir> -o <out_dir> [--format md|txt|html] [--all]   Export deterministic API docs");
+    println("  zxdoc <file|dir> --symbol <name> [--format txt|md|html]        Print doc comment for a symbol/function");
+    println("  zxdoc --check <file|dir>                                       Check doc comments and required sections");
+    println("  zxdoc --deny-missing <file|dir>                                Same as --check, exit 1 on missing pub docs");
+    println("  zxdoc --check-markers <file|dir>                               Reject bare TODO/FIXME and unknown phase tags");
+}
+
+fn main() => int {
+    int argc = arg_count();
+    if argc < 2 {
+        printUsage();
+        return 2;
+    }
+
+    bool modeCheck = false;
+    bool denyMissing = false;
+    bool modeMarkers = false;
+    bool includeAll = false;
+    str format = "";
+    str symbolQuery = "";
+    str outDir = "";
+    str target = "";
+
+    int i = 1;
+    while i < argc {
+        str a = arg_get(i);
+        if a == "-h" || a == "--help" {
+            printUsage();
+            return 0;
+        } else if a == "--check" {
+            modeCheck = true;
+        } else if a == "--deny-missing" {
+            modeCheck = true;
+            denyMissing = true;
+        } else if a == "--check-markers" {
+            modeMarkers = true;
+        } else if a == "--all" {
+            includeAll = true;
+        } else if a == "--format" {
+            if i + 1 >= argc {
+                eprintln("error: missing format after --format (expected md, txt, or html)");
+                return 2;
+            }
+            i += 1;
+            format = arg_get(i);
+        } else if a == "--symbol" || a == "--fn" {
+            if i + 1 >= argc {
+                eprintln("error: missing symbol name after --symbol");
+                return 2;
+            }
+            i += 1;
+            symbolQuery = arg_get(i);
+        } else if a == "-o" || a == "--out" {
+            if i + 1 >= argc {
+                eprintln("error: missing output directory after -o");
+                return 2;
+            }
+            i += 1;
+            outDir = arg_get(i);
+        } else if target.len == 0 {
+            target = a;
+        } else {
+            eprint("error: unexpected argument '");
+            eprint(a);
+            eprintln("'");
+            return 2;
+        }
+        i += 1;
+    }
+
+    if target.len == 0 {
+        eprintln("error: missing input file or directory");
+        return 2;
+    }
+    if !modeCheck && !modeMarkers && outDir.len == 0 && symbolQuery.len == 0 {
+        eprintln("error: specify -o <out_dir>, --symbol <name>, --check, or --check-markers");
+        return 2;
+    }
+    if format.len == 0 {
+        format = if symbolQuery.len > 0 && outDir.len == 0 { "txt" } else { "md" };
+    }
+    if format != "md" && format != "txt" && format != "html" {
+        eprint("error: unsupported format '");
+        eprint(format);
+        eprintln("' (expected md, txt, or html)");
+        return 2;
+    }
+
+    StrList files = slNew();
+    if !collectZxFiles(target, &files) {
+        slFree(&files);
+        return 3;
+    }
+    slSort(&files);
+
+    if outDir.len > 0 && !mkdir_all(outDir) {
+        eprint("error: failed to create output directory: ");
+        eprintln(outDir);
+        slFree(&files);
+        return 3;
+    }
+
+    DocBuf indexBuf = dbNew();
+    DocBuf symBuf = dbNew();
+    int symMatches = 0;
+    str ext = if format == "html" { ".html" } else if format == "txt" { ".txt" } else { ".md" };
+    if format == "html" {
+        dbPushHtmlHeader(&indexBuf, "Zynx API Documentation Index");
+        dbPushStr(&indexBuf, "<h1>Zynx API Documentation Index</h1>\n<ul>\n");
+        if symbolQuery.len > 0 {
+            dbPushHtmlHeader(&symBuf, symbolQuery);
+        }
+    } else if format == "txt" {
+        dbPushStr(&indexBuf, "=== Zynx API Documentation Index ===\n\n");
+    } else {
+        dbPushStr(&indexBuf, "# Zynx API Documentation Index\n\n");
+    }
+
+    int warningCount = 0;
+    int errorCount = 0;
+    int fi = 0;
+    while fi < files.len {
+        str fpath = files.data[fi];
+        okRd, src = try_read_file(fpath);
+        if !okRd {
+            eprint("error: failed to read '");
+            eprint(fpath);
+            eprintln("'");
+            errorCount += 1;
+            fi += 1;
+            continue;
+        }
+        if !docScan(src) {
+            eprint("error[");
+            eprint(g_syn_err_code);
+            eprint("]: ");
+            eprintln(g_syn_err_msg);
+            str_free(src);
+            errorCount += 1;
+            fi += 1;
+            continue;
+        }
+        if modeCheck {
+            docValidate(true);
+            int wi = 0;
+            while wi < gDocWarningsLen {
+                DocWarning w = gDocWarnings[wi];
+                bool isErr = denyMissing && w.code == "missing_doc";
+                eprint(if isErr { "error[" } else { "warning[" });
+                eprint(w.code);
+                eprint("]: ");
+                eprint(w.message);
+                eprint(" (");
+                printLoc(fpath, w.line, w.col);
+                eprintln(")");
+                if isErr {
+                    errorCount += 1;
+                } else {
+                    warningCount += 1;
+                }
+                wi += 1;
+            }
+        }
+        if modeMarkers {
+            int mi = 0;
+            while mi < gDocMarkersLen {
+                DocMarker m = gDocMarkers[mi];
+                if m.kind == MARKER_TODO || m.kind == MARKER_FIXME {
+                    str kw = if m.kind == MARKER_TODO { "TODO" } else { "FIXME" };
+                    if m.tag.len == 0 {
+                        eprint("error[bare_");
+                        eprint(if m.kind == MARKER_TODO { "todo" } else { "fixme" });
+                        eprint("]: bare ");
+                        eprint(kw);
+                        eprint(" marker is forbidden; attach a phase tag like ");
+                        eprint(kw);
+                        eprint("(phase-B) (");
+                        printLoc(fpath, m.line, m.col);
+                        eprintln(")");
+                        errorCount += 1;
+                    } else if !isKnownTag(m.tag) {
+                        eprint("error[unknown_tag]: unknown marker tag '");
+                        eprint(m.tag);
+                        eprint("' in ");
+                        eprint(kw);
+                        eprint(" (");
+                        printLoc(fpath, m.line, m.col);
+                        eprintln(")");
+                        errorCount += 1;
+                    }
+                }
+                mi += 1;
+            }
+        }
+        if symbolQuery.len > 0 {
+            int si = 0;
+            while si < gDocItemsLen {
+                if matchSymbol(gDocItems[si], symbolQuery) {
+                    appendSymbolEntry(&symBuf, gDocItems[si], fpath, format);
+                    symMatches += 1;
+                }
+                si += 1;
+            }
+        }
+        if outDir.len > 0 {
+            str stem = moduleStem(fpath);
+            str rendered = renderModuleDoc(stem, format, includeAll);
+            DocBuf fnBuf = dbNew();
+            dbPushStr(&fnBuf, stem);
+            dbPushStr(&fnBuf, ext);
+            str outName = dbTake(&fnBuf);
+            dbFree(&fnBuf);
+            str outPath = path_join(outDir, outName);
+            if !write_file(outPath, rendered) {
+                eprint("error: failed to write '");
+                eprint(outPath);
+                eprintln("'");
+                errorCount += 1;
+            } else {
+                if format == "html" {
+                    dbPushStr(&indexBuf, "<li><a href=\"./");
+                    dbPushHtmlEscaped(&indexBuf, outName);
+                    dbPushStr(&indexBuf, "\">");
+                    dbPushHtmlEscaped(&indexBuf, stem);
+                    dbPushStr(&indexBuf, "</a></li>\n");
+                } else if format == "txt" {
+                    dbPushStr(&indexBuf, "- ");
+                    dbPushStr(&indexBuf, stem);
+                    dbPushStr(&indexBuf, " -> ");
+                    dbPushStr(&indexBuf, outName);
+                    dbPushByte(&indexBuf, 10);
+                } else {
+                    dbPushStr(&indexBuf, "- [");
+                    dbPushStr(&indexBuf, stem);
+                    dbPushStr(&indexBuf, "](./");
+                    dbPushStr(&indexBuf, outName);
+                    dbPushStr(&indexBuf, ")\n");
+                }
+            }
+            str_free(outPath);
+            str_free(outName);
+            str_free(rendered);
+        }
+        str_free(src);
+        fi += 1;
+    }
+
+    if symbolQuery.len > 0 {
+        if symMatches == 0 {
+            eprint("error: symbol '");
+            eprint(symbolQuery);
+            eprintln("' not found");
+            errorCount += 1;
+        } else {
+            if format == "html" {
+                dbPushStr(&symBuf, "</body>\n</html>\n");
+            }
+            str symOut = dbTake(&symBuf);
+            print(symOut);
+            str_free(symOut);
+        }
+    }
+
+    if outDir.len > 0 {
+        if format == "html" {
+            dbPushStr(&indexBuf, "</ul>\n</body>\n</html>\n");
+        }
+        DocBuf idxNameBuf = dbNew();
+        dbPushStr(&idxNameBuf, "index");
+        dbPushStr(&idxNameBuf, ext);
+        str idxName = dbTake(&idxNameBuf);
+        dbFree(&idxNameBuf);
+        str idxPath = path_join(outDir, idxName);
+        str idxText = dbTake(&indexBuf);
+        if !write_file(idxPath, idxText) {
+            eprint("error: failed to write '");
+            eprint(idxPath);
+            eprintln("'");
+            errorCount += 1;
+        }
+        str_free(idxText);
+        str_free(idxPath);
+        str_free(idxName);
+    }
+
+    dbFree(&symBuf);
+    dbFree(&indexBuf);
+    docReset();
+    slFree(&files);
+
+    if errorCount > 0 {
+        return 1;
+    }
+    return 0;
+}

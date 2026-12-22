@@ -1,0 +1,575 @@
+//! Zynx Standard Library: RAII Collections (`import "std/collections";`).
+//! Provides generic `Deque<T>`, `RingBuf<T>`, `HashMap<K, V>`, and `BitSet` with
+//! deterministic RAII cleanup. Legacy `IntList` and `StrIntMap` are deprecated.
+
+import "std/mem";
+import "std/option";
+import "std/result";
+
+// --- Legacy concrete collections (deprecated; prefer `Vec<T>` and `HashMap<K, V>`) ---
+
+pub class IntList {
+    private *int data;
+    private int count;
+    private int cap;
+
+    pub IntList() {
+        this.data = null;
+        this.count = 0;
+        this.cap = 0;
+    }
+
+    ~IntList() {
+        if this.data != null {
+            free(this.data as *u8);
+            this.data = null;
+        }
+        this.count = 0;
+        this.cap = 0;
+    }
+
+    pub fn push(int item) => void {
+        if this.count >= this.cap {
+            int ncap = if this.cap == 0 { 8 } else { this.cap * 2 };
+            this.data = realloc_bytes(this.data as *u8, ncap * 8) as *int;
+            this.cap = ncap;
+        }
+        this.data[this.count] = item;
+        this.count += 1;
+    }
+
+    pub fn pop() => OptionInt {
+        if this.count == 0 {
+            return none_int();
+        }
+        this.count -= 1;
+        return some_int(this.data[this.count]);
+    }
+
+    pub fn get(int idx) => OptionInt {
+        if idx < 0 || idx >= this.count {
+            return none_int();
+        }
+        return some_int(this.data[idx]);
+    }
+
+    pub fn len() => int {
+        return this.count;
+    }
+
+    pub fn sum() => int {
+        int acc = 0;
+        int i = 0;
+        while i < this.count {
+            acc += this.data[i];
+            i += 1;
+        }
+        return acc;
+    }
+}
+
+pub class StrIntMap {
+    private *str keys;
+    private *int vals;
+    private int count;
+    private int cap;
+
+    pub StrIntMap() {
+        this.keys = null;
+        this.vals = null;
+        this.count = 0;
+        this.cap = 0;
+    }
+
+    ~StrIntMap() {
+        if this.keys != null { free(this.keys as *u8); this.keys = null; }
+        if this.vals != null { free(this.vals as *u8); this.vals = null; }
+        this.count = 0;
+        this.cap = 0;
+    }
+
+    pub fn put(str key, int v) => void {
+        int i = 0;
+        while i < this.count {
+            if this.keys[i] == key {
+                this.vals[i] = v;
+                return;
+            }
+            i += 1;
+        }
+        if this.count >= this.cap {
+            int ncap = if this.cap == 0 { 8 } else { this.cap * 2 };
+            this.keys = realloc_bytes(this.keys as *u8, ncap * sizeof(str)) as *str;
+            this.vals = realloc_bytes(this.vals as *u8, ncap * 8) as *int;
+            this.cap = ncap;
+        }
+        this.keys[this.count] = key;
+        this.vals[this.count] = v;
+        this.count += 1;
+    }
+
+    pub fn get(str key) => OptionInt {
+        int i = 0;
+        while i < this.count {
+            if this.keys[i] == key {
+                return some_int(this.vals[i]);
+            }
+            i += 1;
+        }
+        return none_int();
+    }
+
+    pub fn len() => int {
+        return this.count;
+    }
+}
+
+// --- Phase A generic RAII collections ---
+
+/// Double-ended growable circular queue with deterministic RAII cleanup.
+///
+/// # Ownership
+/// - Owns its contiguous backing buffer; `~Deque()` frees it on scope exit.
+pub class Deque<T> {
+    private *T data;
+    private int head;
+    private int count;
+    private int cap;
+
+    /// Constructs an empty `Deque<T>`.
+    pub Deque() {
+        this.data = null;
+        this.head = 0;
+        this.count = 0;
+        this.cap = 0;
+    }
+
+    ~Deque() {
+        if this.data != null {
+            free(this.data as *u8);
+            this.data = null;
+        }
+        this.head = 0;
+        this.count = 0;
+        this.cap = 0;
+    }
+
+    private fn grow() => void {
+        int ncap = if this.cap == 0 { 8 } else { this.cap * 2 };
+        *T next = allocArray<T>(ncap);
+        int i = 0;
+        while i < this.count {
+            next[i] = this.data[(this.head + i) % this.cap];
+            i += 1;
+        }
+        if this.data != null {
+            free(this.data as *u8);
+        }
+        this.data = next;
+        this.head = 0;
+        this.cap = ncap;
+    }
+
+    /// Appends `item` to the back of the deque.
+    pub fn pushBack(T item) => void {
+        if this.count >= this.cap {
+            this.grow();
+        }
+        int idx = (this.head + this.count) % this.cap;
+        this.data[idx] = item;
+        this.count += 1;
+    }
+
+    /// Prepends `item` to the front of the deque.
+    pub fn pushFront(T item) => void {
+        if this.count >= this.cap {
+            this.grow();
+        }
+        this.head = (this.head - 1 + this.cap) % this.cap;
+        this.data[this.head] = item;
+        this.count += 1;
+    }
+
+    /// Removes and returns the back element, or `Option::None` if empty.
+    pub fn popBack() => Option<T> {
+        if this.count == 0 {
+            return Option::None;
+        }
+        this.count -= 1;
+        int idx = (this.head + this.count) % this.cap;
+        return Option::Some(this.data[idx]);
+    }
+
+    /// Removes and returns the front element, or `Option::None` if empty.
+    pub fn popFront() => Option<T> {
+        if this.count == 0 {
+            return Option::None;
+        }
+        T valItem = this.data[this.head];
+        this.head = (this.head + 1) % this.cap;
+        this.count -= 1;
+        return Option::Some(valItem);
+    }
+
+    /// Returns the element at logical index `idx` from the front, or `Option::None`.
+    pub fn get(int idx) => Option<T> {
+        if idx < 0 || idx >= this.count {
+            return Option::None;
+        }
+        return Option::Some(this.data[(this.head + idx) % this.cap]);
+    }
+
+    /// Returns the number of elements in the deque.
+    pub fn len() => int => this.count;
+
+    /// Returns `true` when the deque contains no elements.
+    pub fn isEmpty() => bool => this.count == 0;
+
+    /// Removes all elements while keeping allocated capacity.
+    pub fn clear() => void {
+        this.head = 0;
+        this.count = 0;
+    }
+}
+
+/// Fixed-capacity FIFO ring buffer with zero reallocation after construction.
+///
+/// # Ownership
+/// - Owns its contiguous backing buffer; `~RingBuf()` frees it on scope exit.
+pub class RingBuf<T> {
+    private *T data;
+    private int head;
+    private int count;
+    private int cap;
+
+    /// Creates a ring buffer holding up to `capacity` elements (minimum `1`).
+    pub RingBuf(int capacity) {
+        this.cap = if capacity < 1 { 1 } else { capacity };
+        this.data = allocArray<T>(this.cap);
+        this.head = 0;
+        this.count = 0;
+    }
+
+    ~RingBuf() {
+        if this.data != null {
+            free(this.data as *u8);
+            this.data = null;
+        }
+        this.head = 0;
+        this.count = 0;
+        this.cap = 0;
+    }
+
+    /// Pushes `item` at the tail. Returns `false` if the buffer is already full.
+    pub fn push(T item) => bool {
+        if this.count >= this.cap {
+            return false;
+        }
+        int idx = (this.head + this.count) % this.cap;
+        this.data[idx] = item;
+        this.count += 1;
+        return true;
+    }
+
+    /// Pops and returns the oldest element, or `Option::None` if empty.
+    pub fn pop() => Option<T> {
+        if this.count == 0 {
+            return Option::None;
+        }
+        T item = this.data[this.head];
+        this.head = (this.head + 1) % this.cap;
+        this.count -= 1;
+        return Option::Some(item);
+    }
+
+    /// Returns the oldest element without removing it, or `Option::None` if empty.
+    pub fn peek() => Option<T> {
+        if this.count == 0 {
+            return Option::None;
+        }
+        return Option::Some(this.data[this.head]);
+    }
+
+    /// Returns the current element count.
+    pub fn len() => int => this.count;
+
+    /// Returns the fixed maximum capacity.
+    pub fn capacity() => int => this.cap;
+
+    /// Returns `true` when empty.
+    pub fn isEmpty() => bool => this.count == 0;
+
+    /// Returns `true` when at full capacity.
+    pub fn isFull() => bool => this.count >= this.cap;
+
+    /// Clears all elements without releasing memory.
+    pub fn clear() => void {
+        this.head = 0;
+        this.count = 0;
+    }
+}
+
+/// Compact packed bitset storing `numBits` flags in `ceil(numBits / 8)` bytes.
+///
+/// # Ownership
+/// - Owns its byte buffer; `~BitSet()` frees it on scope exit.
+pub class BitSet {
+    private *u8 bytes;
+    private int byteLen;
+    private int numBits;
+
+    /// Allocates a zero-initialized bitset of `numBits` bits.
+    pub BitSet(int numBits) {
+        this.numBits = if numBits < 0 { 0 } else { numBits };
+        this.byteLen = (this.numBits + 7) / 8;
+        this.bytes = if this.byteLen > 0 { allocZeroed<u8>(this.byteLen) } else { null };
+    }
+
+    ~BitSet() {
+        if this.bytes != null {
+            free(this.bytes);
+            this.bytes = null;
+        }
+        this.byteLen = 0;
+        this.numBits = 0;
+    }
+
+    /// Sets bit `idx` to `1`. No-op if `idx` is out of range.
+    pub fn set(int idx) => void {
+        if idx < 0 || idx >= this.numBits {
+            return;
+        }
+        int bi = idx / 8;
+        u8 mask = (1 << (idx & 7)) as u8;
+        this.bytes[bi] = this.bytes[bi] | mask;
+    }
+
+    /// Clears bit `idx` to `0`. No-op if `idx` is out of range.
+    pub fn clearBit(int idx) => void {
+        if idx < 0 || idx >= this.numBits {
+            return;
+        }
+        int bi = idx / 8;
+        u8 mask = (1 << (idx & 7)) as u8;
+        this.bytes[bi] = this.bytes[bi] & (~mask);
+    }
+
+    /// Returns `true` if bit `idx` is `1` (`false` if out of range).
+    pub fn test(int idx) => bool {
+        if idx < 0 || idx >= this.numBits {
+            return false;
+        }
+        int bi = idx / 8;
+        int bit = (this.bytes[bi] as int) >> (idx & 7);
+        return (bit & 1) != 0;
+    }
+
+    /// Counts how many bits are currently set to `1`.
+    pub fn count() => int {
+        int total = 0;
+        int i = 0;
+        while i < this.byteLen {
+            int b = this.bytes[i] as int;
+            while b != 0 {
+                b = b & (b - 1);
+                total += 1;
+            }
+            i += 1;
+        }
+        return total;
+    }
+
+    /// Resets all bits to `0`.
+    pub fn reset() => void {
+        zeroBytes(this.bytes, this.byteLen);
+    }
+}
+
+/// Slot metadata entry inside `HashMap<K, V>`.
+/// `state`: `0` = empty, `1` = occupied, `2` = tombstone.
+pub struct MapSlot<K, V> {
+    int state;
+    K key;
+    V value;
+}
+
+/// SplitMix-style 64-bit integer hash helper for `HashMap<int, V>`.
+pub fn hashInt(int x) => int {
+    int h = x ^ (x >> 30);
+    h = h * 0xbf58476d1ce4e5b;
+    h = h ^ (h >> 27);
+    return h;
+}
+
+/// Equality helper for `HashMap<int, V>`.
+pub fn eqInt(int a, int b) => bool => a == b;
+
+/// FNV-1a 64-bit string hash helper for `HashMap<str, V>`.
+pub fn hashStr(str s) => int {
+    int h = 146959810393466560;
+    int i = 0;
+    while i < s.len {
+        h = (h ^ (s[i] as int)) * 1099511628211;
+        i += 1;
+    }
+    return h;
+}
+
+/// Equality helper for `HashMap<str, V>`.
+pub fn eqStr(str a, str b) => bool => a == b;
+
+/// Open-addressing hash map using caller-supplied hash and equality function pointers
+/// (no trait-bound syntax is required in Zynx v0.2.2).
+///
+/// # Ownership
+/// - Owns its slot array; `~HashMap()` frees it on scope exit.
+/// - Keys and values stored by value are not individually destroyed; avoid storing owning
+///   raw pointers without releasing them before destruction.
+pub class HashMap<K, V> {
+    private *MapSlot<K, V> slots;
+    private int cap;
+    private int count;
+    private int tombstones;
+    private (K) => int hashFn;
+    private (K, K) => bool eqFn;
+
+    /// Creates an empty hash map using `hashFn` and `eqFn`.
+    pub HashMap((K) => int hashFn, (K, K) => bool eqFn) {
+        this.slots = null;
+        this.cap = 0;
+        this.count = 0;
+        this.tombstones = 0;
+        this.hashFn = hashFn;
+        this.eqFn = eqFn;
+    }
+
+    ~HashMap() {
+        if this.slots != null {
+            free(this.slots as *u8);
+            this.slots = null;
+        }
+        this.cap = 0;
+        this.count = 0;
+        this.tombstones = 0;
+    }
+
+    private fn rehash(int newCap) => void {
+        *MapSlot<K, V> next = allocZeroed<MapSlot<K, V>>(newCap);
+        int oldCap = this.cap;
+        *MapSlot<K, V> oldSlots = this.slots;
+        this.slots = next;
+        this.cap = newCap;
+        this.count = 0;
+        this.tombstones = 0;
+        int i = 0;
+        while i < oldCap {
+            if oldSlots[i].state == 1 {
+                this.insertRaw(oldSlots[i].key, oldSlots[i].value);
+            }
+            i += 1;
+        }
+        if oldSlots != null {
+            free(oldSlots as *u8);
+        }
+    }
+
+    private fn insertRaw(K key, V value) => void {
+        int mask = this.cap - 1;
+        int idx = (this.hashFn(key) & 0x7FFFFFFFFFFFFFFF) & mask;
+        int firstTomb = -1;
+        int step = 0;
+        while step < this.cap {
+            int st = this.slots[idx].state;
+            if st == 0 {
+                int dst = if firstTomb >= 0 { firstTomb } else { idx };
+                if firstTomb >= 0 { this.tombstones -= 1; }
+                this.slots[dst].state = 1;
+                this.slots[dst].key = key;
+                this.slots[dst].value = value;
+                this.count += 1;
+                return;
+            }
+            if st == 1 && this.eqFn(this.slots[idx].key, key) {
+                this.slots[idx].value = value;
+                return;
+            }
+            if st == 2 && firstTomb < 0 {
+                firstTomb = idx;
+            }
+            idx = (idx + 1) & mask;
+            step += 1;
+        }
+    }
+
+    /// Inserts or updates `(key, value)`. Rehashes automatically above ~62% load.
+    pub fn put(K key, V value) => void {
+        if this.cap == 0 {
+            this.rehash(16);
+        } else if (this.count + this.tombstones + 1) * 8 >= this.cap * 5 {
+            int targetCap = if this.count * 2 >= this.cap { this.cap * 2 } else { this.cap };
+            this.rehash(targetCap);
+        }
+        this.insertRaw(key, value);
+    }
+
+    /// Looks up `key`, returning `Option::Some(value)` if present or `Option::None`.
+    pub fn get(K key) => Option<V> {
+        if this.cap == 0 {
+            return Option::None;
+        }
+        int mask = this.cap - 1;
+        int idx = (this.hashFn(key) & 0x7FFFFFFFFFFFFFFF) & mask;
+        int step = 0;
+        while step < this.cap {
+            int st = this.slots[idx].state;
+            if st == 0 {
+                return Option::None;
+            }
+            if st == 1 && this.eqFn(this.slots[idx].key, key) {
+                return Option::Some(this.slots[idx].value);
+            }
+            idx = (idx + 1) & mask;
+            step += 1;
+        }
+        return Option::None;
+    }
+
+    /// Returns `true` if `key` is present in the map.
+    pub fn contains(K key) => bool {
+        return match this.get(key) {
+            Some(v) => true,
+            None => false,
+        };
+    }
+
+    /// Removes `key` if present. Returns `true` if an entry was removed.
+    pub fn remove(K key) => bool {
+        if this.cap == 0 {
+            return false;
+        }
+        int mask = this.cap - 1;
+        int idx = (this.hashFn(key) & 0x7FFFFFFFFFFFFFFF) & mask;
+        int step = 0;
+        while step < this.cap {
+            int st = this.slots[idx].state;
+            if st == 0 {
+                return false;
+            }
+            if st == 1 && this.eqFn(this.slots[idx].key, key) {
+                this.slots[idx].state = 2;
+                this.count -= 1;
+                this.tombstones += 1;
+                return true;
+            }
+            idx = (idx + 1) & mask;
+            step += 1;
+        }
+        return false;
+    }
+
+    /// Returns the number of live entries.
+    pub fn len() => int => this.count;
+
+    /// Returns `true` when the map contains no live entries.
+    pub fn isEmpty() => bool => this.count == 0;
+}

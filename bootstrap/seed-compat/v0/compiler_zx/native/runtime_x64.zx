@@ -1,0 +1,4143 @@
+import "./binfmt";
+
+// =========================================================================
+// Section 7e: Native backend - zero-libc runtime stubs
+// =========================================================================
+
+val int XTARGET_WINDOWS = 1;
+val int XTARGET_LINUX = 2;
+val int XMAX_ARGS = 64;
+
+// kernel32.dll import indices (must match xp_import_name order).
+val int XIMP_EXIT_PROCESS = 0;
+val int XIMP_GET_STD_HANDLE = 1;
+val int XIMP_WRITE_FILE = 2;
+val int XIMP_GET_PROCESS_HEAP = 3;
+val int XIMP_HEAP_ALLOC = 4;
+val int XIMP_HEAP_FREE = 5;
+val int XIMP_HEAP_REALLOC = 6;
+val int XIMP_CREATE_FILE_W = 7;
+val int XIMP_READ_FILE = 8;
+val int XIMP_GET_FILE_SIZE_EX = 9;
+val int XIMP_CLOSE_HANDLE = 10;
+val int XIMP_DELETE_FILE_W = 11;
+val int XIMP_GET_FILE_ATTRIBUTES_W = 12;
+val int XIMP_GET_COMMAND_LINE_W = 13;
+val int XIMP_MOVE_FILE_EX_W = 14;
+val int XIMP_CREATE_PROCESS_W = 15;
+val int XIMP_WAIT_FOR_SINGLE_OBJECT = 16;
+val int XIMP_GET_EXIT_CODE_PROCESS = 17;
+val int XIMP_GET_CONSOLE_OUTPUT_CP = 18;
+val int XIMP_SET_CONSOLE_OUTPUT_CP = 19;
+val int XIMP_GET_CONSOLE_CP = 20;
+val int XIMP_SET_CONSOLE_CP = 21;
+val int XIMP_MULTI_BYTE_TO_WIDE_CHAR = 22;
+val int XIMP_WIDE_CHAR_TO_MULTI_BYTE = 23;
+val int XIMP_GET_ENVIRONMENT_VARIABLE_W = 24;
+val int XIMP_CREATE_DIRECTORY_W = 25;
+val int XIMP_REMOVE_DIRECTORY_W = 26;
+val int XIMP_FIND_FIRST_FILE_W = 27;
+val int XIMP_FIND_NEXT_FILE_W = 28;
+val int XIMP_FIND_CLOSE = 29;
+val int XIMP_GET_LAST_ERROR = 30;
+val int XIMP_GET_CURRENT_DIRECTORY_W = 31;
+val int XIMP_SET_CURRENT_DIRECTORY_W = 32;
+val int XIMP_CREATE_PIPE = 33;
+val int XIMP_SET_HANDLE_INFORMATION = 34;
+val int XIMP_PEEK_NAMED_PIPE = 35;
+val int XIMP_GET_ENVIRONMENT_STRINGS_W = 36;
+val int XIMP_FREE_ENVIRONMENT_STRINGS_W = 37;
+val int XIMP_SLEEP = 38;
+val int XIMP_QUERY_PERFORMANCE_COUNTER = 39;
+val int XIMP_QUERY_PERFORMANCE_FREQUENCY = 40;
+val int XIMP_CREATE_THREAD = 41;
+val int XIMP_LOAD_LIBRARY_W = 42;
+val int XIMP_GET_PROC_ADDRESS = 43;
+val int XIMP_FREE_LIBRARY = 44;
+
+// Runtime stub labels.
+int xrt_entry_start = -1;
+int xrt_print = -1;
+int xrt_eprint = -1;
+int xrt_read_byte = -1;
+int xrt_str_eq = -1;
+int xrt_alloc = -1;
+int xrt_free = -1;
+int xrt_str_free = -1;
+int xrt_slice_dup = -1;
+int xrt_copy_bytes = -1;
+int xrt_exit_proc = -1;
+int xrt_os_id = -1;
+int xrt_arch_id = -1;
+int xrt_realloc_bytes = -1;
+int xrt_str_from_parts = -1;
+int xrt_arg_count = -1;
+int xrt_arg_get = -1;
+int xrt_env_get = -1;
+int xrt_read_file = -1;
+int xrt_write_file = -1;
+int xrt_append_file = -1;
+int xrt_file_exists = -1;
+int xrt_file_size = -1;
+int xrt_remove_file = -1;
+int xrt_rename_file = -1;
+int xrt_is_dir = -1;
+int xrt_is_file = -1;
+int xrt_is_symlink = -1;
+int xrt_mkdir = -1;
+int xrt_rmdir = -1;
+int xrt_dir_open = -1;
+int xrt_dir_next_raw = -1;
+int xrt_dir_close = -1;
+int xrt_getcwd_raw = -1;
+int xrt_chdir = -1;
+int xrt_run_cmd = -1;
+int xrt_run_cmd_capture_raw = -1;
+int xrt_clock_monotonic_ns = -1;
+int xrt_sleep_ms = -1;
+int xrt_atomic_add = -1;
+int xrt_atomic_cas = -1;
+int xrt_thread_spawn = -1;
+int xrt_thread_join = -1;
+int xrt_dl_open = -1;
+int xrt_dl_sym = -1;
+int xrt_dl_close = -1;
+int xrt_ffi_call6 = -1;
+int xrt_linux_syscall6 = -1;
+int xrt_str_concat_rt = -1;
+int xrt_panic_oob = -1;
+int xrt_panic_divzero = -1;
+int xrt_panic_overflow = -1;
+int xrt_cstr_copy = -1;
+int xrt_str_len = -1;
+int xrt_restore_console_cp = -1;
+
+// `.data` offsets used by the runtime.
+int xrt_h_stdin = 0;
+int xrt_h_stdout = 0;
+int xrt_h_stderr = 0;
+int xrt_h_heap = 0;
+int xrt_orig_out_cp = 0;
+int xrt_orig_in_cp = 0;
+int xrt_argc_off = 0;
+int xrt_envp_off = 0;
+int xrt_ptrs_off = 0;
+int xrt_lens_off = 0;
+int xrt_linux_slab_cur = 0;
+int xrt_linux_slab_end = 0;
+
+fn xin_add_rodata_raw(str s) => int {
+    int off = xa_rodata_len;
+    int i = 0;
+    while i < s.len {
+        xin_rodata_grow(1);
+        xa_rodata[xa_rodata_len] = s[i];
+        xa_rodata_len += 1;
+        i += 1;
+    }
+    return off;
+}
+
+fn xrt_allocate() => void {
+    xrt_entry_start = xin_new_label();
+    xrt_print = xin_new_label();
+    xrt_eprint = xin_new_label();
+    xrt_read_byte = xin_new_label();
+    xrt_str_eq = xin_new_label();
+    xrt_alloc = xin_new_label();
+    xrt_free = xin_new_label();
+    xrt_str_free = xin_new_label();
+    xrt_slice_dup = xin_new_label();
+    xrt_copy_bytes = xin_new_label();
+    xrt_exit_proc = xin_new_label();
+    xrt_os_id = xin_new_label();
+    xrt_arch_id = xin_new_label();
+    xrt_realloc_bytes = xin_new_label();
+    xrt_str_from_parts = xin_new_label();
+    xrt_arg_count = xin_new_label();
+    xrt_arg_get = xin_new_label();
+    xrt_env_get = xin_new_label();
+    xrt_read_file = xin_new_label();
+    xrt_write_file = xin_new_label();
+    xrt_append_file = xin_new_label();
+    xrt_file_exists = xin_new_label();
+    xrt_file_size = xin_new_label();
+    xrt_remove_file = xin_new_label();
+    xrt_rename_file = xin_new_label();
+    xrt_is_dir = xin_new_label();
+    xrt_is_file = xin_new_label();
+    xrt_is_symlink = xin_new_label();
+    xrt_mkdir = xin_new_label();
+    xrt_rmdir = xin_new_label();
+    xrt_dir_open = xin_new_label();
+    xrt_dir_next_raw = xin_new_label();
+    xrt_dir_close = xin_new_label();
+    xrt_getcwd_raw = xin_new_label();
+    xrt_chdir = xin_new_label();
+    xrt_run_cmd = xin_new_label();
+    xrt_run_cmd_capture_raw = xin_new_label();
+    xrt_clock_monotonic_ns = xin_new_label();
+    xrt_sleep_ms = xin_new_label();
+    xrt_atomic_add = xin_new_label();
+    xrt_atomic_cas = xin_new_label();
+    xrt_thread_spawn = xin_new_label();
+    xrt_thread_join = xin_new_label();
+    xrt_dl_open = xin_new_label();
+    xrt_dl_sym = xin_new_label();
+    xrt_dl_close = xin_new_label();
+    xrt_ffi_call6 = xin_new_label();
+    xrt_linux_syscall6 = xin_new_label();
+    xrt_str_concat_rt = xin_new_label();
+    xrt_panic_oob = xin_new_label();
+    xrt_panic_divzero = xin_new_label();
+    xrt_panic_overflow = xin_new_label();
+    xrt_cstr_copy = xin_new_label();
+    xrt_str_len = xin_new_label();
+    xrt_restore_console_cp = xin_new_label();
+}
+
+// Returns the stub label for a built-in extern name, or -1.
+fn xrt_lookup_extern(str name) => int {
+    if name == "print" { return xrt_print; }
+    if name == "eprint" { return xrt_eprint; }
+    if name == "read_byte" { return xrt_read_byte; }
+    if name == "alloc" { return xrt_alloc; }
+    if name == "free" { return xrt_free; }
+    if name == "str_free" { return xrt_str_free; }
+    if name == "copy_bytes" { return xrt_copy_bytes; }
+    if name == "exit_proc" { return xrt_exit_proc; }
+    if name == "os_id" { return xrt_os_id; }
+    if name == "arch_id" { return xrt_arch_id; }
+    if name == "realloc_bytes" { return xrt_realloc_bytes; }
+    if name == "str_from_parts" { return xrt_str_from_parts; }
+    if name == "arg_count" { return xrt_arg_count; }
+    if name == "arg_get" { return xrt_arg_get; }
+    if name == "env_get" { return xrt_env_get; }
+    if name == "read_file" { return xrt_read_file; }
+    if name == "write_file" { return xrt_write_file; }
+    if name == "append_file" { return xrt_append_file; }
+    if name == "file_exists" { return xrt_file_exists; }
+    if name == "file_size" { return xrt_file_size; }
+    if name == "remove_file" { return xrt_remove_file; }
+    if name == "rename_file" { return xrt_rename_file; }
+    if name == "is_dir" { return xrt_is_dir; }
+    if name == "is_file" { return xrt_is_file; }
+    if name == "is_symlink" { return xrt_is_symlink; }
+    if name == "mkdir" { return xrt_mkdir; }
+    if name == "rmdir" { return xrt_rmdir; }
+    if name == "dir_open" { return xrt_dir_open; }
+    if name == "dir_next_raw" { return xrt_dir_next_raw; }
+    if name == "dir_close" { return xrt_dir_close; }
+    if name == "getcwd_raw" { return xrt_getcwd_raw; }
+    if name == "chdir" { return xrt_chdir; }
+    if name == "run_cmd" { return xrt_run_cmd; }
+    if name == "run_cmd_capture_raw" { return xrt_run_cmd_capture_raw; }
+    if name == "clock_monotonic_ns" { return xrt_clock_monotonic_ns; }
+    if name == "sleep_ms" { return xrt_sleep_ms; }
+    if name == "atomic_add" { return xrt_atomic_add; }
+    if name == "atomic_cas" { return xrt_atomic_cas; }
+    if name == "thread_spawn" { return xrt_thread_spawn; }
+    if name == "thread_join" { return xrt_thread_join; }
+    if name == "dl_open" { return xrt_dl_open; }
+    if name == "dl_sym" { return xrt_dl_sym; }
+    if name == "dl_close" { return xrt_dl_close; }
+    if name == "ffi_call6" { return xrt_ffi_call6; }
+    if name == "linux_syscall6" { return xrt_linux_syscall6; }
+    return -1;
+}
+
+fn xrt_emit_entry(int target, int init_globals_label, int main_label, bool main_returns_int) => void {
+    if target == XTARGET_WINDOWS {
+        xin_push(XRBP);
+        xin_mov_rr(XRBP, XRSP);
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_ri64(XRCX, -10);
+        xin_call_iat(XIMP_GET_STD_HANDLE);
+        xin_mov_rip_data_r(xrt_h_stdin, XRAX);
+        xin_mov_ri64(XRCX, -11);
+        xin_call_iat(XIMP_GET_STD_HANDLE);
+        xin_mov_rip_data_r(xrt_h_stdout, XRAX);
+        xin_mov_ri64(XRCX, -12);
+        xin_call_iat(XIMP_GET_STD_HANDLE);
+        xin_mov_rip_data_r(xrt_h_stderr, XRAX);
+        xin_call_iat(XIMP_GET_PROCESS_HEAP);
+        xin_mov_rip_data_r(xrt_h_heap, XRAX);
+        xin_call_iat(XIMP_GET_CONSOLE_OUTPUT_CP);
+        xin_mov_rip_data_r(xrt_orig_out_cp, XRAX);
+        xin_call_iat(XIMP_GET_CONSOLE_CP);
+        xin_mov_rip_data_r(xrt_orig_in_cp, XRAX);
+        xin_mov_ri64(XRCX, 65001);
+        xin_call_iat(XIMP_SET_CONSOLE_OUTPUT_CP);
+        xin_mov_ri64(XRCX, 65001);
+        xin_call_iat(XIMP_SET_CONSOLE_CP);
+        xrt_capture_args(target);
+        xin_call_label(init_globals_label);
+        xin_call_label(main_label);
+        if !main_returns_int {
+            xin_mov_ri64(XRAX, 0);
+        }
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_call_label(xrt_restore_console_cp);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_call_iat(XIMP_EXIT_PROCESS);
+        xin_ret();
+        return;
+    }
+    xin_mov_rm64(XRAX, XRSP, 0);
+    xin_imul_ri32(XRAX, XRAX, 8);
+    xin_lea(XRDX, XRSP, 16);
+    xin_add_rr(XRDX, XRAX);
+    xin_mov_rip_data_r(xrt_envp_off, XRDX);
+    xrt_capture_args(target);
+    xin_mov_ri64(XRBP, 0);
+    xin_call_label(init_globals_label);
+    xin_call_label(main_label);
+    if !main_returns_int {
+        xin_mov_ri64(XRAX, 0);
+    }
+    xin_mov_rr(XRDI, XRAX);
+    xin_mov_ri64(XRAX, 60);
+    xin_syscall();
+}
+
+fn xrt_emit_write_stub(int target, int label, int win_handle_off, int linux_fd) => void {
+    xin_bind_label(label);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int done = xin_new_label();
+    xin_mov_rm64(XRDX, XRBP, 16);
+    xin_mov_rm64(XR8, XRBP, 24);
+    xin_test_rr(XRDX, XRDX);
+    xin_jcc(XCC_E, done);
+    xin_cmp_ri32(XR8, 0);
+    xin_jcc(XCC_LE, done);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 64);
+        xin_mov_r_rip_data(XRCX, win_handle_off);
+        xin_lea(XR9, XRBP, -8);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_call_iat(XIMP_WRITE_FILE);
+        xin_mov_rr(XRSP, XRBP);
+    } else {
+        xin_mov_rr(XRSI, XRDX);
+        xin_mov_rr(XRDX, XR8);
+        xin_mov_ri64(XRDI, linux_fd);
+        xin_mov_ri64(XRAX, 1);
+        xin_syscall();
+    }
+    xin_bind_label(done);
+    xin_pop(XRBP);
+    xin_ret();
+}
+
+fn xrt_emit(int target, int init_globals_label, int main_label, bool main_returns_int) => void {
+    xrt_h_stdin = xin_alloc_data(8, 8);
+    xrt_h_stdout = xin_alloc_data(8, 8);
+    xrt_h_stderr = xin_alloc_data(8, 8);
+    xrt_h_heap = xin_alloc_data(8, 8);
+    xrt_orig_out_cp = xin_alloc_data(8, 8);
+    xrt_orig_in_cp = xin_alloc_data(8, 8);
+    xrt_argc_off = xin_alloc_data(8, 8);
+    xrt_envp_off = xin_alloc_data(8, 8);
+    xrt_ptrs_off = xin_alloc_data(64 * 8, 8);
+    xrt_lens_off = xin_alloc_data(64 * 8, 8);
+    xrt_linux_slab_cur = xin_alloc_data(8, 8);
+    xrt_linux_slab_end = xin_alloc_data(8, 8);
+
+    xin_bind_label(xrt_entry_start);
+    xrt_emit_entry(target, init_globals_label, main_label, main_returns_int);
+
+    xrt_emit_write_stub(target, xrt_print, xrt_h_stdout, 1);
+    xrt_emit_write_stub(target, xrt_eprint, xrt_h_stderr, 2);
+
+    xin_bind_label(xrt_restore_console_cp);
+    if target == XTARGET_WINDOWS {
+        xin_push(XRBP);
+        xin_mov_rr(XRBP, XRSP);
+        xin_sub_ri32_patchable(XRSP, 32);
+        int skip_out = xin_new_label();
+        xin_mov_r_rip_data(XRCX, xrt_orig_out_cp);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_E, skip_out);
+        xin_cmp_ri32(XRCX, 65001);
+        xin_jcc(XCC_E, skip_out);
+        xin_call_iat(XIMP_SET_CONSOLE_OUTPUT_CP);
+        xin_bind_label(skip_out);
+        int skip_in = xin_new_label();
+        xin_mov_r_rip_data(XRCX, xrt_orig_in_cp);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_E, skip_in);
+        xin_cmp_ri32(XRCX, 65001);
+        xin_jcc(XCC_E, skip_in);
+        xin_call_iat(XIMP_SET_CONSOLE_CP);
+        xin_bind_label(skip_in);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+    } else {
+        xin_ret();
+    }
+
+    xin_bind_label(xrt_exit_proc);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 48);
+        xin_call_label(xrt_restore_console_cp);
+        xin_mov_rm64(XRCX, XRBP, 16);
+        xin_call_iat(XIMP_EXIT_PROCESS);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+    } else {
+        xin_mov_rm64(XRDI, XRBP, 16);
+        xin_mov_ri64(XRAX, 60);
+        xin_syscall();
+    }
+
+    // read_byte() => int64
+    xin_bind_label(xrt_read_byte);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int rb_eof = xin_new_label();
+    int rb_end = xin_new_label();
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 64);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_r_rip_data(XRCX, xrt_h_stdin);
+        xin_lea(XRDX, XRBP, -8);
+        xin_mov_ri64(XR8, 1);
+        xin_lea(XR9, XRBP, -16);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_call_iat(XIMP_READ_FILE);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, rb_eof);
+        xin_movsxd_rm32(XRCX, XRBP, -16);
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_LE, rb_eof);
+        xin_movzx_rm8(XRAX, XRBP, -8);
+        xin_jmp(rb_end);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 16);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_ri64(XRDI, 0);
+        xin_lea(XRSI, XRBP, -8);
+        xin_mov_ri64(XRDX, 1);
+        xin_mov_ri64(XRAX, 0);
+        xin_syscall();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_LE, rb_eof);
+        xin_movzx_rm8(XRAX, XRBP, -8);
+        xin_jmp(rb_end);
+    }
+    xin_bind_label(rb_eof);
+    xin_mov_ri64(XRAX, -1);
+    xin_bind_label(rb_end);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // str_eq(str a, str b) => int64
+    xin_bind_label(xrt_str_eq);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int eq_false = xin_new_label();
+    int eq_true = xin_new_label();
+    int eq_loop = xin_new_label();
+    xin_mov_rm64(XRCX, XRBP, 24);
+    xin_mov_rm64(XRDX, XRBP, 40);
+    xin_cmp_rr(XRCX, XRDX);
+    xin_jcc(XCC_NE, eq_false);
+    xin_cmp_ri32(XRCX, 0);
+    xin_jcc(XCC_LE, eq_true);
+    xin_mov_rm64(XRSI, XRBP, 16);
+    xin_mov_rm64(XRDI, XRBP, 32);
+    xin_cmp_rr(XRSI, XRDI);
+    xin_jcc(XCC_E, eq_true);
+    xin_test_rr(XRSI, XRSI);
+    xin_jcc(XCC_E, eq_false);
+    xin_test_rr(XRDI, XRDI);
+    xin_jcc(XCC_E, eq_false);
+    xin_bind_label(eq_loop);
+    xin_movzx_rm8(XRAX, XRSI, 0);
+    xin_movzx_rm8(XRDX, XRDI, 0);
+    xin_cmp_rr(XRAX, XRDX);
+    xin_jcc(XCC_NE, eq_false);
+    xin_add_ri32(XRSI, 1);
+    xin_add_ri32(XRDI, 1);
+    xin_add_ri32(XRCX, -1);
+    xin_test_rr(XRCX, XRCX);
+    xin_jcc(XCC_NE, eq_loop);
+    xin_bind_label(eq_true);
+    xin_mov_ri64(XRAX, 1);
+    xin_pop(XRBP);
+    xin_ret();
+    xin_bind_label(eq_false);
+    xin_mov_ri64(XRAX, 0);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // alloc(int64 bytes) => *u8
+    xin_bind_label(xrt_alloc);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int al_ok = xin_new_label();
+    xin_mov_rm64(XR8, XRBP, 16);
+    xin_cmp_ri32(XR8, 0);
+    xin_jcc(XCC_G, al_ok);
+    xin_mov_ri64(XR8, 1);
+    xin_bind_label(al_ok);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 32);
+        xin_mov_r_rip_data(XRCX, xrt_h_heap);
+        xin_mov_ri64(XRDX, 8);
+        xin_call_iat(XIMP_HEAP_ALLOC);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+    } else {
+        int big_mmap = xin_new_label();
+        int slab_take = xin_new_label();
+        xin_cmp_ri32(XR8, 65536);
+        xin_jcc(XCC_G, big_mmap);
+
+        xin_mov_rr(XRCX, XR8);
+        xin_add_ri32(XRCX, 23);
+        xin_and_ri32(XRCX, -16);
+
+        xin_mov_r_rip_data(XRAX, xrt_linux_slab_cur);
+        xin_mov_r_rip_data(XRDX, xrt_linux_slab_end);
+        xin_test_rr(XRAX, XRAX);
+        int slab_refill = xin_new_label();
+        xin_jcc(XCC_E, slab_refill);
+        xin_mov_rr(XR9, XRAX);
+        xin_add_rr(XR9, XRCX);
+        xin_cmp_rr(XR9, XRDX);
+        xin_jcc(XCC_LE, slab_take);
+
+        xin_bind_label(slab_refill);
+        xin_sub_ri32_patchable(XRSP, 16);
+        xin_mov_mr64(XRBP, -8, XRCX);
+        xin_mov_ri64(XRDI, 0);
+        xin_mov_ri64(XRSI, 2097152);
+        xin_mov_ri64(XRDX, 3);
+        xin_mov_ri64(XR10, 34);
+        xin_mov_ri64(XR8, -1);
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XRAX, 9);
+        xin_syscall();
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_rr(XRSP, XRBP);
+        xin_mov_rr(XRDX, XRAX);
+        xin_add_ri32(XRDX, 2097152);
+        xin_mov_rip_data_r(xrt_linux_slab_end, XRDX);
+        xin_mov_rr(XR9, XRAX);
+        xin_add_rr(XR9, XRCX);
+
+        xin_bind_label(slab_take);
+        xin_mov_rip_data_r(xrt_linux_slab_cur, XR9);
+        xin_mov_rr(XRDX, XRCX);
+        xin_add_ri32(XRDX, 1);
+        xin_mov_mr64(XRAX, 0, XRDX);
+        xin_add_ri32(XRAX, 8);
+        xin_pop(XRBP);
+        xin_ret();
+
+        xin_bind_label(big_mmap);
+        xin_mov_rr(XRSI, XR8);
+        xin_add_ri32(XRSI, 4103);
+        xin_and_ri32(XRSI, -4096);
+        xin_mov_ri64(XRDI, 0);
+        xin_mov_ri64(XRDX, 3);
+        xin_mov_ri64(XR10, 34);
+        xin_mov_ri64(XR8, -1);
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XRAX, 9);
+        xin_syscall();
+        xin_mov_mr64(XRAX, 0, XRSI);
+        xin_add_ri32(XRAX, 8);
+        xin_pop(XRBP);
+        xin_ret();
+    }
+
+    // free(*u8 ptr)
+    xin_bind_label(xrt_free);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int fr_done = xin_new_label();
+    xin_mov_rm64(XR8, XRBP, 16);
+    xin_test_rr(XR8, XR8);
+    xin_jcc(XCC_E, fr_done);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 32);
+        xin_mov_r_rip_data(XRCX, xrt_h_heap);
+        xin_mov_ri64(XRDX, 0);
+        xin_call_iat(XIMP_HEAP_FREE);
+        xin_mov_rr(XRSP, XRBP);
+    } else {
+        xin_mov_rr(XRDI, XR8);
+        xin_add_ri32(XRDI, -8);
+        xin_mov_rm64(XRSI, XRDI, 0);
+        xin_mov_rr(XRAX, XRSI);
+        xin_and_ri32(XRAX, 1);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_NE, fr_done);
+        xin_mov_ri64(XRAX, 11);
+        xin_syscall();
+    }
+    xin_bind_label(fr_done);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // str_free(str s): pointer is the first argument slot; tail-call free.
+    xin_bind_label(xrt_str_free);
+    xin_jmp(xrt_free);
+
+    // slice_dup(*u8 src, int elem, int len) => *u8
+    xin_bind_label(xrt_slice_dup);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_sub_ri32_patchable(XRSP, 32);
+    int dup_null = xin_new_label();
+    xin_mov_rm64(XRAX, XRBP, 24);
+    xin_mov_rm64(XRCX, XRBP, 32);
+    xin_imul_rr(XRAX, XRCX);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_LE, dup_null);
+    xin_mov_mr64(XRBP, -8, XRAX);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_call_label(xrt_alloc);
+    xin_mov_mr64(XRBP, -16, XRAX);
+    xin_mov_rr(XRDI, XRAX);
+    xin_mov_rm64(XRSI, XRBP, 16);
+    xin_mov_rm64(XRCX, XRBP, -8);
+    xin_rep_movsb();
+    xin_mov_rm64(XRAX, XRBP, -16);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+    xin_bind_label(dup_null);
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // copy_bytes(*u8 dst, *u8 src, int len)
+    xin_bind_label(xrt_copy_bytes);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int cp_done = xin_new_label();
+    xin_mov_rm64(XRCX, XRBP, 32);
+    xin_cmp_ri32(XRCX, 0);
+    xin_jcc(XCC_LE, cp_done);
+    xin_mov_rm64(XRDI, XRBP, 16);
+    xin_mov_rm64(XRSI, XRBP, 24);
+    xin_rep_movsb();
+    xin_bind_label(cp_done);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // os_id()
+    xin_bind_label(xrt_os_id);
+    int os_val = 2;
+    if target == XTARGET_LINUX {
+        os_val = 1;
+    }
+    xin_mov_ri64(XRAX, os_val);
+    xin_ret();
+
+    // arch_id() -> 1 (x86-64)
+    xin_bind_label(xrt_arch_id);
+    xin_mov_ri64(XRAX, 1);
+    xin_ret();
+
+    xrt_emit_extended(target);
+}
+
+// =========================================================================
+// Section 7f: Native backend - argument capture and extended runtime stubs
+// =========================================================================
+
+fn xrt_capture_args(int target) => void {
+    if target == XTARGET_WINDOWS {
+        xin_call_iat(XIMP_GET_COMMAND_LINE_W);
+        xin_mov_mr64(XRBP, -8, XRAX);
+
+        xin_mov_ri64(XRCX, 65001);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rm64(XR8, XRBP, -8);
+        xin_mov_ri64(XR9, -1);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_mov_mr64(XRSP, 56, XRAX);
+        xin_call_iat(XIMP_WIDE_CHAR_TO_MULTI_BYTE);
+        xin_cmp_ri32(XRAX, 1);
+        int cap_sz_ok = xin_new_label();
+        xin_jcc(XCC_GE, cap_sz_ok);
+        xin_mov_ri64(XRAX, 1);
+        xin_bind_label(cap_sz_ok);
+        xin_mov_mr64(XRBP, -16, XRAX);
+
+        xin_mov_r_rip_data(XRCX, xrt_h_heap);
+        xin_mov_ri64(XRDX, 8);
+        xin_mov_rm64(XR8, XRBP, -16);
+        xin_call_iat(XIMP_HEAP_ALLOC);
+        xin_mov_mr64(XRBP, -24, XRAX);
+
+        xin_mov_ri64(XRCX, 65001);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rm64(XR8, XRBP, -8);
+        xin_mov_ri64(XR9, -1);
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_mov_mr64(XRSP, 56, XRAX);
+        xin_call_iat(XIMP_WIDE_CHAR_TO_MULTI_BYTE);
+
+        xin_mov_rm64(XR12, XRBP, -24);
+        xin_mov_ri64(XR13, 0);
+        int skip_ws = xin_new_label();
+        int ws_skip = xin_new_label();
+        int not_ws = xin_new_label();
+        int done = xin_new_label();
+        int quoted = xin_new_label();
+        int qloop = xin_new_label();
+        int qend = xin_new_label();
+        int unquoted = xin_new_label();
+        int uloop = xin_new_label();
+        int uend = xin_new_label();
+        int record = xin_new_label();
+
+        xin_bind_label(skip_ws);
+        xin_movzx_rm8(XRAX, XR12, 0);
+        xin_cmp_ri32(XRAX, 32);
+        xin_jcc(XCC_E, ws_skip);
+        xin_cmp_ri32(XRAX, 9);
+        xin_jcc(XCC_E, ws_skip);
+        xin_jmp(not_ws);
+        xin_bind_label(ws_skip);
+        xin_add_ri32(XR12, 1);
+        xin_jmp(skip_ws);
+
+        xin_bind_label(not_ws);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, done);
+        xin_cmp_ri32(XR13, XMAX_ARGS);
+        xin_jcc(XCC_GE, done);
+        xin_cmp_ri32(XRAX, 34);
+        xin_jcc(XCC_E, quoted);
+        xin_jmp(unquoted);
+
+        xin_bind_label(quoted);
+        xin_add_ri32(XR12, 1);
+        xin_mov_rr(XR14, XR12);
+        xin_bind_label(qloop);
+        xin_movzx_rm8(XRAX, XR12, 0);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, qend);
+        xin_cmp_ri32(XRAX, 34);
+        xin_jcc(XCC_E, qend);
+        xin_add_ri32(XR12, 1);
+        xin_jmp(qloop);
+        xin_bind_label(qend);
+        xin_mov_rr(XR15, XR12);
+        xin_sub_rr(XR15, XR14);
+        xin_add_ri32(XR12, 1);
+        xin_jmp(record);
+
+        xin_bind_label(unquoted);
+        xin_mov_rr(XR14, XR12);
+        xin_bind_label(uloop);
+        xin_movzx_rm8(XRAX, XR12, 0);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, uend);
+        xin_cmp_ri32(XRAX, 32);
+        xin_jcc(XCC_E, uend);
+        xin_cmp_ri32(XRAX, 9);
+        xin_jcc(XCC_E, uend);
+        xin_add_ri32(XR12, 1);
+        xin_jmp(uloop);
+        xin_bind_label(uend);
+        xin_mov_rr(XR15, XR12);
+        xin_sub_rr(XR15, XR14);
+
+        xin_bind_label(record);
+        xin_lea_rip_reloc(XRAX, XREL_DATA, xrt_ptrs_off);
+        xin_mov_rr(XRCX, XR13);
+        xin_imul_ri32(XRCX, XRCX, 8);
+        xin_add_rr(XRAX, XRCX);
+        xin_mov_mr64(XRAX, 0, XR14);
+        xin_lea_rip_reloc(XRAX, XREL_DATA, xrt_lens_off);
+        xin_mov_rr(XRCX, XR13);
+        xin_imul_ri32(XRCX, XRCX, 8);
+        xin_add_rr(XRAX, XRCX);
+        xin_mov_mr64(XRAX, 0, XR15);
+        xin_add_ri32(XR13, 1);
+        xin_jmp(skip_ws);
+
+        xin_bind_label(done);
+        xin_mov_rip_data_r(xrt_argc_off, XR13);
+        return;
+    }
+
+    xin_mov_rm64(XR13, XRSP, 0);
+    int clamped = xin_new_label();
+    xin_cmp_ri32(XR13, XMAX_ARGS);
+    xin_jcc(XCC_LE, clamped);
+    xin_mov_ri64(XR13, XMAX_ARGS);
+    xin_bind_label(clamped);
+    xin_mov_rip_data_r(xrt_argc_off, XR13);
+    xin_mov_rr(XR12, XRSP);
+    xin_add_ri32(XR12, 8);
+    xin_mov_ri64(XR14, 0);
+    int lloop = xin_new_label();
+    int ldone = xin_new_label();
+    int sloop = xin_new_label();
+    int send = xin_new_label();
+    xin_bind_label(lloop);
+    xin_cmp_rr(XR14, XR13);
+    xin_jcc(XCC_GE, ldone);
+    xin_mov_rr(XRAX, XR14);
+    xin_imul_ri32(XRAX, XRAX, 8);
+    xin_add_rr(XRAX, XR12);
+    xin_mov_rm64(XRAX, XRAX, 0);
+    xin_lea_rip_reloc(XRCX, XREL_DATA, xrt_ptrs_off);
+    xin_mov_rr(XRDX, XR14);
+    xin_imul_ri32(XRDX, XRDX, 8);
+    xin_add_rr(XRCX, XRDX);
+    xin_mov_mr64(XRCX, 0, XRAX);
+    xin_mov_rr(XRDX, XRAX);
+    xin_mov_ri64(XRCX, 0);
+    xin_bind_label(sloop);
+    xin_movzx_rm8(XRAX, XRDX, 0);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_E, send);
+    xin_add_ri32(XRDX, 1);
+    xin_add_ri32(XRCX, 1);
+    xin_jmp(sloop);
+    xin_bind_label(send);
+    xin_lea_rip_reloc(XRAX, XREL_DATA, xrt_lens_off);
+    xin_mov_rr(XRDX, XR14);
+    xin_imul_ri32(XRDX, XRDX, 8);
+    xin_add_rr(XRAX, XRDX);
+    xin_mov_mr64(XRAX, 0, XRCX);
+    xin_add_ri32(XR14, 1);
+    xin_jmp(lloop);
+    xin_bind_label(ldone);
+}
+
+fn xrt_emit_extended(int target) => void {
+    // str_len(ptr) => int64
+    xin_bind_label(xrt_str_len);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_mov_rm64(XRDX, XRBP, 16);
+    xin_mov_ri64(XRCX, 0);
+    int sl_loop = xin_new_label();
+    int sl_done = xin_new_label();
+    xin_test_rr(XRDX, XRDX);
+    xin_jcc(XCC_E, sl_done);
+    xin_bind_label(sl_loop);
+    xin_movzx_rm8(XRAX, XRDX, 0);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_E, sl_done);
+    xin_add_ri32(XRDX, 1);
+    xin_add_ri32(XRCX, 1);
+    xin_jmp(sl_loop);
+    xin_bind_label(sl_done);
+    xin_mov_rr(XRAX, XRCX);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // cstr_copy(ptr, len) => *u8  (Windows: UTF-16LE for *W APIs; Linux: UTF-8)
+    xin_bind_label(xrt_cstr_copy);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 80);
+        int empty_wstr = xin_new_label();
+        int done_wstr = xin_new_label();
+        xin_mov_rm64(XR9, XRBP, 24);
+        xin_cmp_ri32(XR9, 0);
+        xin_jcc(XCC_LE, empty_wstr);
+
+        xin_mov_ri64(XRCX, 65001);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rm64(XR8, XRBP, 16);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_call_iat(XIMP_MULTI_BYTE_TO_WIDE_CHAR);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_LE, empty_wstr);
+        xin_mov_mr64(XRBP, -8, XRAX);
+
+        xin_add_ri32(XRAX, 1);
+        xin_imul_ri32(XRAX, XRAX, 2);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -16, XRAX);
+
+        xin_mov_ri64(XRCX, 65001);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rm64(XR8, XRBP, 16);
+        xin_mov_rm64(XR9, XRBP, 24);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_call_iat(XIMP_MULTI_BYTE_TO_WIDE_CHAR);
+
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_add_rr(XRCX, XRCX);
+        xin_add_rr(XRAX, XRCX);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_mr8(XRAX, 0, XRDX);
+        xin_mov_mr8(XRAX, 1, XRDX);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_jmp(done_wstr);
+
+        xin_bind_label(empty_wstr);
+        xin_mov_ri64(XRAX, 2);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_mr8(XRAX, 0, XRDX);
+        xin_mov_mr8(XRAX, 1, XRDX);
+
+        xin_bind_label(done_wstr);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+    } else {
+        xin_sub_ri32_patchable(XRSP, 32);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_add_ri32(XRAX, 1);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRCX, XRBP, 16);
+        xin_mov_mr64(XRSP, 8, XRCX);
+        xin_mov_rm64(XRCX, XRBP, 24);
+        xin_mov_mr64(XRSP, 16, XRCX);
+        xin_call_label(xrt_copy_bytes);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_rm64(XRCX, XRBP, 24);
+        xin_add_rr(XRAX, XRCX);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_mr8(XRAX, 0, XRDX);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+    }
+
+    // str_from_parts(ptr, len) => str
+    xin_bind_label(xrt_str_from_parts);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_rm64(XRCX, XRBP, 24);
+    xin_mov_rm64(XRDX, XRBP, 32);
+    xin_mov_mr64(XRAX, 0, XRCX);
+    int sfp_ok = xin_new_label();
+    xin_cmp_ri32(XRDX, 0);
+    xin_jcc(XCC_G, sfp_ok);
+    xin_mov_ri64(XRDX, 0);
+    xin_mov_ri64(XRCX, 0);
+    xin_mov_mr64(XRAX, 0, XRCX);
+    xin_bind_label(sfp_ok);
+    xin_mov_mr64(XRAX, 8, XRDX);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // realloc_bytes(ptr, bytes) => *u8
+    xin_bind_label(xrt_realloc_bytes);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_sub_ri32_patchable(XRSP, 64);
+    xin_mov_rm64(XR9, XRBP, 24);
+    int rb_sz_ok = xin_new_label();
+    xin_cmp_ri32(XR9, 0);
+    xin_jcc(XCC_G, rb_sz_ok);
+    xin_mov_ri64(XR9, 1);
+    xin_bind_label(rb_sz_ok);
+    xin_mov_rm64(XR8, XRBP, 16);
+    int rb_have = xin_new_label();
+    int rb_done = xin_new_label();
+    xin_test_rr(XR8, XR8);
+    xin_jcc(XCC_NE, rb_have);
+    xin_mov_mr64(XRSP, 0, XR9);
+    xin_call_label(xrt_alloc);
+    xin_jmp(rb_done);
+    xin_bind_label(rb_have);
+    if target == XTARGET_WINDOWS {
+        xin_mov_r_rip_data(XRCX, xrt_h_heap);
+        xin_mov_ri64(XRDX, 8);
+        xin_call_iat(XIMP_HEAP_REALLOC);
+    } else {
+        int rb_reuse = xin_new_label();
+        xin_mov_rm64(XRAX, XR8, -8);
+        xin_and_ri32(XRAX, -2);
+        xin_add_ri32(XRAX, -8);
+        xin_cmp_rr(XR9, XRAX);
+        xin_jcc(XCC_LE, rb_reuse);
+        xin_mov_mr64(XRBP, -8, XR9);
+        xin_mov_mr64(XRBP, -16, XR8);
+        xin_mov_mr64(XRSP, 0, XR9);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -24, XRAX);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_mr64(XRSP, 8, XRCX);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_rm64(XRCX, XRCX, -8);
+        xin_and_ri32(XRCX, -2);
+        xin_add_ri32(XRCX, -8);
+        xin_mov_mr64(XRSP, 16, XRCX);
+        xin_call_label(xrt_copy_bytes);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_jmp(rb_done);
+        xin_bind_label(rb_reuse);
+        xin_mov_rr(XRAX, XR8);
+    }
+    xin_bind_label(rb_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // arg_count() => int64
+    xin_bind_label(xrt_arg_count);
+    xin_mov_r_rip_data(XRAX, xrt_argc_off);
+    xin_ret();
+
+    // arg_get(index) => str
+    xin_bind_label(xrt_arg_get);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_rm64(XRCX, XRBP, 24);
+    int ag_zero = xin_new_label();
+    int ag_done = xin_new_label();
+    xin_cmp_ri32(XRCX, 0);
+    xin_jcc(XCC_L, ag_zero);
+    xin_mov_r_rip_data(XRDX, xrt_argc_off);
+    xin_cmp_rr(XRCX, XRDX);
+    xin_jcc(XCC_GE, ag_zero);
+    xin_mov_rr(XRSI, XRCX);
+    xin_imul_ri32(XRSI, XRSI, 8);
+    xin_lea_rip_reloc(XRDX, XREL_DATA, xrt_ptrs_off);
+    xin_add_rr(XRDX, XRSI);
+    xin_mov_rm64(XRDX, XRDX, 0);
+    xin_mov_mr64(XRAX, 0, XRDX);
+    xin_lea_rip_reloc(XRDX, XREL_DATA, xrt_lens_off);
+    xin_add_rr(XRDX, XRSI);
+    xin_mov_rm64(XRDX, XRDX, 0);
+    xin_mov_mr64(XRAX, 8, XRDX);
+    xin_jmp(ag_done);
+    xin_bind_label(ag_zero);
+    xin_mov_ri64(XRDX, 0);
+    xin_mov_mr64(XRAX, 0, XRDX);
+    xin_mov_mr64(XRAX, 8, XRDX);
+    xin_bind_label(ag_done);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // env_get(str name) => str   sret at [rbp+16], name at [rbp+24..32]
+    xin_bind_label(xrt_env_get);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int eg_empty = xin_new_label();
+    int eg_done = xin_new_label();
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 112);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, eg_empty);
+        xin_mov_rm64(XRCX, XRBP, 32);
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_LE, eg_empty);
+
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_mr64(XRSP, 8, XRCX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+
+        xin_mov_rr(XRCX, XRAX);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_ri64(XR8, 0);
+        xin_call_iat(XIMP_GET_ENVIRONMENT_VARIABLE_W);
+        xin_cmp_ri32(XRAX, 0);
+        int eg_win_have_len = xin_new_label();
+        xin_jcc(XCC_G, eg_win_have_len);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_jmp(eg_empty);
+
+        xin_bind_label(eg_win_have_len);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_imul_ri32(XRAX, XRAX, 2);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -24, XRAX);
+
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_rm64(XRDX, XRBP, -24);
+        xin_mov_rm64(XR8, XRBP, -16);
+        xin_call_iat(XIMP_GET_ENVIRONMENT_VARIABLE_W);
+        xin_mov_mr64(XRBP, -32, XRAX);
+
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+
+        xin_mov_rm64(XRAX, XRBP, -32);
+        xin_cmp_ri32(XRAX, 0);
+        int eg_win_nonempty = xin_new_label();
+        xin_jcc(XCC_G, eg_win_nonempty);
+        xin_mov_rm64(XRCX, XRBP, -24);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_jmp(eg_empty);
+
+        xin_bind_label(eg_win_nonempty);
+        xin_mov_ri64(XRCX, 65001);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rm64(XR8, XRBP, -24);
+        xin_mov_rm64(XR9, XRBP, -32);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_mov_mr64(XRSP, 56, XRAX);
+        xin_call_iat(XIMP_WIDE_CHAR_TO_MULTI_BYTE);
+        xin_cmp_ri32(XRAX, 0);
+        int eg_win_utf8_ok = xin_new_label();
+        xin_jcc(XCC_G, eg_win_utf8_ok);
+        xin_mov_rm64(XRCX, XRBP, -24);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_jmp(eg_empty);
+
+        xin_bind_label(eg_win_utf8_ok);
+        xin_mov_mr64(XRBP, -40, XRAX);
+        xin_add_ri32(XRAX, 1);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -48, XRAX);
+
+        xin_mov_ri64(XRCX, 65001);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rm64(XR8, XRBP, -24);
+        xin_mov_rm64(XR9, XRBP, -32);
+        xin_mov_rm64(XRAX, XRBP, -48);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -40);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_mov_mr64(XRSP, 56, XRAX);
+        xin_call_iat(XIMP_WIDE_CHAR_TO_MULTI_BYTE);
+
+        xin_mov_rm64(XRCX, XRBP, -24);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRCX, XRBP, -48);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_rm64(XRDX, XRBP, -40);
+        xin_mov_mr64(XRAX, 8, XRDX);
+        xin_jmp(eg_done);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 64);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, eg_empty);
+        xin_mov_rm64(XRCX, XRBP, 32);
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_LE, eg_empty);
+
+        xin_mov_r_rip_data(XRAX, xrt_envp_off);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, eg_empty);
+        xin_mov_mr64(XRBP, -8, XRAX);
+
+        int eg_loop = xin_new_label();
+        int eg_cmp = xin_new_label();
+        int eg_next = xin_new_label();
+        int eg_eq_check = xin_new_label();
+
+        xin_bind_label(eg_loop);
+        xin_mov_rm64(XRSI, XRBP, -8);
+        xin_mov_rm64(XRSI, XRSI, 0);
+        xin_test_rr(XRSI, XRSI);
+        xin_jcc(XCC_E, eg_empty);
+
+        xin_mov_rm64(XRDI, XRBP, 24);
+        xin_mov_rm64(XRCX, XRBP, 32);
+        xin_bind_label(eg_cmp);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_E, eg_eq_check);
+        xin_movzx_rm8(XRAX, XRSI, 0);
+        xin_movzx_rm8(XRDX, XRDI, 0);
+        xin_cmp_rr(XRAX, XRDX);
+        xin_jcc(XCC_NE, eg_next);
+        xin_add_ri32(XRSI, 1);
+        xin_add_ri32(XRDI, 1);
+        xin_add_ri32(XRCX, -1);
+        xin_jmp(eg_cmp);
+
+        xin_bind_label(eg_eq_check);
+        xin_movzx_rm8(XRAX, XRSI, 0);
+        xin_cmp_ri32(XRAX, 61);
+        xin_jcc(XCC_NE, eg_next);
+
+        xin_add_ri32(XRSI, 1);
+        xin_mov_mr64(XRBP, -16, XRSI);
+        xin_mov_mr64(XRSP, 0, XRSI);
+        xin_call_label(xrt_str_len);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_LE, eg_empty);
+        xin_mov_mr64(XRBP, -24, XRAX);
+        xin_add_ri32(XRAX, 1);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -32, XRAX);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_mr64(XRSP, 8, XRCX);
+        xin_mov_rm64(XRDX, XRBP, -24);
+        xin_mov_mr64(XRSP, 16, XRDX);
+        xin_call_label(xrt_copy_bytes);
+
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRCX, XRBP, -32);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_rm64(XRDX, XRBP, -24);
+        xin_mov_mr64(XRAX, 8, XRDX);
+        xin_jmp(eg_done);
+
+        xin_bind_label(eg_next);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_add_ri32(XRAX, 8);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_jmp(eg_loop);
+    }
+    xin_bind_label(eg_empty);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_ri64(XRCX, 0);
+    xin_mov_mr64(XRAX, 0, XRCX);
+    xin_mov_mr64(XRAX, 8, XRCX);
+    xin_bind_label(eg_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    xrt_emit_file_runtime(target);
+    xrt_emit_run_cmd(target);
+}
+
+fn xrt_emit_run_cmd(int target) => void {
+    xin_bind_label(xrt_run_cmd);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 240);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+
+        xin_lea(XRDI, XRBP, -144);
+        xin_mov_ri64(XRCX, 17);
+        xin_mov_ri64(XRAX, 0);
+        int rc_zero = xin_new_label();
+        xin_bind_label(rc_zero);
+        xin_mov_mr64(XRDI, 0, XRAX);
+        xin_add_ri32(XRDI, 8);
+        xin_add_ri32(XRCX, -1);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_NE, rc_zero);
+
+        xin_mov_ri64(XRAX, 104);
+        xin_mov_mr32(XRBP, -120, XRAX);
+
+        xin_mov_ri64(XRCX, 0);
+        xin_mov_rm64(XRDX, XRBP, -8);
+        xin_mov_ri64(XR8, 0);
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XRAX, 1);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_mov_mr64(XRSP, 56, XRAX);
+        xin_lea(XRAX, XRBP, -120);
+        xin_mov_mr64(XRSP, 64, XRAX);
+        xin_lea(XRAX, XRBP, -144);
+        xin_mov_mr64(XRSP, 72, XRAX);
+        xin_call_iat(XIMP_CREATE_PROCESS_W);
+        xin_mov_mr64(XRBP, -16, XRAX);
+
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+
+        int rc_fail = xin_new_label();
+        int rc_done = xin_new_label();
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, rc_fail);
+
+        xin_mov_rm64(XRCX, XRBP, -144);
+        xin_mov_ri64(XRDX, 0xFFFFFFFF);
+        xin_call_iat(XIMP_WAIT_FOR_SINGLE_OBJECT);
+
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -144);
+        xin_lea(XRDX, XRBP, -16);
+        xin_call_iat(XIMP_GET_EXIT_CODE_PROCESS);
+
+        xin_mov_rm64(XRCX, XRBP, -144);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_rm64(XRCX, XRBP, -136);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+
+        xin_movsxd_rm32(XRAX, XRBP, -16);
+        xin_jmp(rc_done);
+        xin_bind_label(rc_fail);
+        xin_mov_ri64(XRAX, -1);
+        xin_bind_label(rc_done);
+    } else {
+        int sh_off = xin_add_rodata_raw("/bin/sh");
+        xin_rodata_grow(1);
+        xa_rodata[xa_rodata_len] = 0;
+        xa_rodata_len += 1;
+        int dashc_off = xin_add_rodata_raw("-c");
+        xin_rodata_grow(1);
+        xa_rodata[xa_rodata_len] = 0;
+        xa_rodata_len += 1;
+
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+
+        xin_mov_rr(XRDX, XRAX);
+        xin_mov_ri64(XRCX, 0);
+        int sp_loop = xin_new_label();
+        int sp_found = xin_new_label();
+        int sp_done = xin_new_label();
+        xin_bind_label(sp_loop);
+        xin_movzx_rm8(XRAX, XRDX, 0);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, sp_done);
+        xin_cmp_ri32(XRAX, 32);
+        xin_jcc(XCC_E, sp_found);
+        xin_add_ri32(XRDX, 1);
+        xin_jmp(sp_loop);
+        xin_bind_label(sp_found);
+        xin_mov_ri64(XRCX, 1);
+        xin_bind_label(sp_done);
+        xin_mov_mr64(XRBP, -16, XRCX);
+
+        xin_mov_ri64(XRAX, 57);
+        xin_syscall();
+        int lrc_child = xin_new_label();
+        int lrc_fail = xin_new_label();
+        int lrc_done = xin_new_label();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_E, lrc_child);
+        xin_jcc(XCC_L, lrc_fail);
+
+        xin_mov_mr64(XRBP, -24, XRAX);
+        xin_mov_ri64(XRCX, 0);
+        xin_mov_mr64(XRBP, -32, XRCX);
+        xin_mov_rr(XRDI, XRAX);
+        xin_lea(XRSI, XRBP, -32);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_ri64(XR10, 0);
+        xin_mov_ri64(XRAX, 61);
+        xin_syscall();
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+
+        int lrc_sig = xin_new_label();
+        xin_movsxd_rm32(XRAX, XRBP, -32);
+        xin_mov_rr(XRCX, XRAX);
+        xin_and_ri32(XRCX, 127);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_NE, lrc_sig);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_ri64(XRCX, 256);
+        xin_div_r(XRCX);
+        xin_and_ri32(XRAX, 255);
+        xin_jmp(lrc_done);
+        xin_bind_label(lrc_sig);
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(lrc_done);
+
+        xin_bind_label(lrc_child);
+        int ch_sh = xin_new_label();
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_NE, ch_sh);
+        xin_mov_rm64(XRDI, XRBP, -8);
+        xin_mov_mr64(XRBP, -64, XRDI);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -56, XRAX);
+        xin_lea(XRSI, XRBP, -64);
+        xin_mov_r_rip_data(XRDX, xrt_envp_off);
+        xin_mov_ri64(XRAX, 59);
+        xin_syscall();
+        xin_mov_ri64(XRDI, 127);
+        xin_mov_ri64(XRAX, 60);
+        xin_syscall();
+
+        xin_bind_label(ch_sh);
+        xin_lea_rip_reloc(XRDI, XREL_RODATA, sh_off);
+        xin_mov_mr64(XRBP, -64, XRDI);
+        xin_lea_rip_reloc(XRAX, XREL_RODATA, dashc_off);
+        xin_mov_mr64(XRBP, -56, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_mr64(XRBP, -48, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -40, XRAX);
+        xin_lea(XRSI, XRBP, -64);
+        xin_mov_r_rip_data(XRDX, xrt_envp_off);
+        xin_mov_ri64(XRAX, 59);
+        xin_syscall();
+        xin_mov_ri64(XRDI, 127);
+        xin_mov_ri64(XRAX, 60);
+        xin_syscall();
+
+        xin_bind_label(lrc_fail);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_ri64(XRAX, -1);
+        xin_bind_label(lrc_done);
+    }
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+}
+
+fn xrt_emit_file_runtime(int target) => void {
+    int rf_fail = xin_new_label();
+    int rf_done = xin_new_label();
+
+    // read_file(str path) => str
+    xin_bind_label(xrt_read_file);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 160);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 32);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRCX, XRAX);
+        xin_mov_ri64(XRDX, 0x80000000);
+        xin_mov_ri64(XR8, 1);
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XRAX, 3);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_ri64(XRAX, 128);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_call_iat(XIMP_CREATE_FILE_W);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, -1);
+        xin_jcc(XCC_E, rf_fail);
+        xin_mov_rr(XRCX, XRAX);
+        xin_lea(XRDX, XRBP, -24);
+        xin_call_iat(XIMP_GET_FILE_SIZE_EX);
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_add_ri32(XRAX, 1);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -32, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -40, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_rm64(XRDX, XRBP, -32);
+        xin_mov_rm64(XR8, XRBP, -24);
+        xin_lea(XR9, XRBP, -40);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_call_iat(XIMP_READ_FILE);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRCX, XRBP, -32);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_rm64(XRCX, XRBP, -40);
+        xin_mov_mr64(XRAX, 8, XRCX);
+        xin_jmp(rf_done);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 32);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRDI, XRAX);
+        xin_mov_ri64(XRSI, 0);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_ri64(XRAX, 2);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_L, rf_fail);
+        xin_mov_rm64(XRDI, XRBP, -16);
+        xin_mov_ri64(XRSI, 0);
+        xin_mov_ri64(XRDX, 2);
+        xin_mov_ri64(XRAX, 8);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -24, XRAX);
+        xin_mov_rm64(XRDI, XRBP, -16);
+        xin_mov_ri64(XRSI, 0);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_ri64(XRAX, 8);
+        xin_syscall();
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_add_ri32(XRAX, 1);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -32, XRAX);
+        xin_mov_rm64(XRDI, XRBP, -16);
+        xin_mov_rm64(XRSI, XRBP, -32);
+        xin_mov_rm64(XRDX, XRBP, -24);
+        xin_mov_ri64(XRAX, 0);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -40, XRAX);
+        xin_mov_rm64(XRDI, XRBP, -16);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRCX, XRBP, -32);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_rm64(XRCX, XRBP, -40);
+        xin_mov_mr64(XRAX, 8, XRCX);
+        xin_jmp(rf_done);
+    }
+    xin_bind_label(rf_fail);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_ri64(XRCX, 0);
+    xin_mov_mr64(XRAX, 0, XRCX);
+    xin_mov_mr64(XRAX, 8, XRCX);
+    xin_bind_label(rf_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // write_file(str path, str content) => bool
+    int wf_bad = xin_new_label();
+    int wf_good = xin_new_label();
+    int wf_out = xin_new_label();
+    xin_bind_label(xrt_write_file);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 160);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRCX, XRAX);
+        xin_mov_ri64(XRDX, 0x40000000);
+        xin_mov_ri64(XR8, 0);
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XRAX, 2);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_ri64(XRAX, 128);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_call_iat(XIMP_CREATE_FILE_W);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, -1);
+        xin_jcc(XCC_E, wf_bad);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -24, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_rm64(XRDX, XRBP, 32);
+        xin_mov_rm64(XR8, XRBP, 40);
+        xin_lea(XR9, XRBP, -24);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_call_iat(XIMP_WRITE_FILE);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_mov_rm64(XRCX, XRBP, 40);
+        xin_cmp_rr(XRAX, XRCX);
+        xin_jcc(XCC_E, wf_good);
+        xin_jmp(wf_bad);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRDI, XRAX);
+        xin_mov_ri64(XRSI, 577);
+        xin_mov_ri64(XRDX, 420);
+        xin_mov_ri64(XRAX, 2);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_L, wf_bad);
+        xin_mov_rm64(XRDI, XRBP, -16);
+        xin_mov_rm64(XRSI, XRBP, 32);
+        xin_mov_rm64(XRDX, XRBP, 40);
+        xin_mov_ri64(XRAX, 1);
+        xin_syscall();
+        int wf_no_chmod = xin_new_label();
+        xin_mov_rm64(XRCX, XRBP, 40);
+        xin_cmp_ri32(XRCX, 4);
+        xin_jcc(XCC_L, wf_no_chmod);
+        xin_mov_rm64(XRDX, XRBP, 32);
+        xin_movzx_rm8(XRAX, XRDX, 0);
+        xin_cmp_ri32(XRAX, 127);
+        xin_jcc(XCC_NE, wf_no_chmod);
+        xin_movzx_rm8(XRAX, XRDX, 1);
+        xin_cmp_ri32(XRAX, 69);
+        xin_jcc(XCC_NE, wf_no_chmod);
+        xin_mov_rm64(XRDI, XRBP, -16);
+        xin_mov_ri64(XRSI, 493);
+        xin_mov_ri64(XRAX, 91);
+        xin_syscall();
+        xin_bind_label(wf_no_chmod);
+        xin_mov_rm64(XRDI, XRBP, -16);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_jmp(wf_good);
+    }
+    xin_bind_label(wf_bad);
+    xin_mov_ri64(XRAX, 0);
+    xin_jmp(wf_out);
+    xin_bind_label(wf_good);
+    xin_mov_ri64(XRAX, 1);
+    xin_bind_label(wf_out);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // file_exists(str path) => bool
+    int fe_bad = xin_new_label();
+    int fe_out = xin_new_label();
+    xin_bind_label(xrt_file_exists);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRCX, XRAX);
+        xin_call_iat(XIMP_GET_FILE_ATTRIBUTES_W);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_movsxd_rm32(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, -1);
+        xin_jcc(XCC_E, fe_bad);
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(fe_out);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRDI, XRAX);
+        xin_mov_ri64(XRSI, 0);
+        xin_mov_ri64(XRAX, 21);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_NE, fe_bad);
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(fe_out);
+    }
+    xin_bind_label(fe_bad);
+    xin_mov_ri64(XRAX, 0);
+    xin_bind_label(fe_out);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // remove_file(str path) => bool
+    int rm_bad = xin_new_label();
+    int rm_out = xin_new_label();
+    xin_bind_label(xrt_remove_file);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRCX, XRAX);
+        xin_call_iat(XIMP_DELETE_FILE_W);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, rm_bad);
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(rm_out);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRDI, XRAX);
+        xin_mov_ri64(XRAX, 87);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_NE, rm_bad);
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(rm_out);
+    }
+    xin_bind_label(rm_bad);
+    xin_mov_ri64(XRAX, 0);
+    xin_bind_label(rm_out);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // append_file(str path, str content) => bool
+    int af_bad = xin_new_label();
+    int af_good = xin_new_label();
+    int af_out = xin_new_label();
+    xin_bind_label(xrt_append_file);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 160);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRCX, XRAX);
+        xin_mov_ri64(XRDX, 4);
+        xin_mov_ri64(XR8, 1);
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XRAX, 4);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_ri64(XRAX, 128);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_call_iat(XIMP_CREATE_FILE_W);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, -1);
+        xin_jcc(XCC_E, af_bad);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -24, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_rm64(XRDX, XRBP, 32);
+        xin_mov_rm64(XR8, XRBP, 40);
+        xin_lea(XR9, XRBP, -24);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_call_iat(XIMP_WRITE_FILE);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_mov_rm64(XRCX, XRBP, 40);
+        xin_cmp_rr(XRAX, XRCX);
+        xin_jcc(XCC_E, af_good);
+        xin_jmp(af_bad);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRDI, XRAX);
+        xin_mov_ri64(XRSI, 1089);
+        xin_mov_ri64(XRDX, 420);
+        xin_mov_ri64(XRAX, 2);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_L, af_bad);
+        xin_mov_rm64(XRDI, XRBP, -16);
+        xin_mov_rm64(XRSI, XRBP, 32);
+        xin_mov_rm64(XRDX, XRBP, 40);
+        xin_mov_ri64(XRAX, 1);
+        xin_syscall();
+        xin_mov_rm64(XRDI, XRBP, -16);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_jmp(af_good);
+    }
+    xin_bind_label(af_bad);
+    xin_mov_ri64(XRAX, 0);
+    xin_jmp(af_out);
+    xin_bind_label(af_good);
+    xin_mov_ri64(XRAX, 1);
+    xin_bind_label(af_out);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // file_size(str path) => int64
+    int fs_bad = xin_new_label();
+    int fs_out = xin_new_label();
+    xin_bind_label(xrt_file_size);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 160);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRCX, XRAX);
+        xin_mov_ri64(XRDX, 0x80000000);
+        xin_mov_ri64(XR8, 1);
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XRAX, 3);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_ri64(XRAX, 128);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_call_iat(XIMP_CREATE_FILE_W);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, -1);
+        xin_jcc(XCC_E, fs_bad);
+        xin_mov_ri64(XRCX, -1);
+        xin_mov_mr64(XRBP, -24, XRCX);
+        xin_mov_rr(XRCX, XRAX);
+        xin_lea(XRDX, XRBP, -24);
+        xin_call_iat(XIMP_GET_FILE_SIZE_EX);
+        xin_mov_mr64(XRBP, -32, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_rm64(XRAX, XRBP, -32);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, fs_bad);
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_jmp(fs_out);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRDI, XRAX);
+        xin_mov_ri64(XRSI, 0);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_ri64(XRAX, 2);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_L, fs_bad);
+        xin_mov_rr(XRDI, XRAX);
+        xin_mov_ri64(XRSI, 0);
+        xin_mov_ri64(XRDX, 2);
+        xin_mov_ri64(XRAX, 8);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -24, XRAX);
+        xin_mov_rm64(XRDI, XRBP, -16);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_L, fs_bad);
+        xin_jmp(fs_out);
+    }
+    xin_bind_label(fs_bad);
+    xin_mov_ri64(XRAX, -1);
+    xin_bind_label(fs_out);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // rename_file(str old_path, str new_path) => bool
+    int rn_bad = xin_new_label();
+    int rn_out = xin_new_label();
+    xin_bind_label(xrt_rename_file);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_sub_ri32_patchable(XRSP, 96);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_rm64(XRAX, XRBP, 24);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_cstr_copy);
+    xin_mov_mr64(XRBP, -8, XRAX);
+    xin_mov_rm64(XRAX, XRBP, 32);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_rm64(XRAX, XRBP, 40);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_cstr_copy);
+    xin_mov_mr64(XRBP, -16, XRAX);
+    if target == XTARGET_WINDOWS {
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_rm64(XRDX, XRBP, -16);
+        xin_mov_ri64(XR8, 1);
+        xin_call_iat(XIMP_MOVE_FILE_EX_W);
+        xin_mov_mr64(XRBP, -24, XRAX);
+    } else {
+        xin_mov_rm64(XRDI, XRBP, -8);
+        xin_mov_rm64(XRSI, XRBP, -16);
+        xin_mov_ri64(XRAX, 82);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -24, XRAX);
+    }
+    xin_mov_rm64(XRCX, XRBP, -8);
+    xin_mov_mr64(XRSP, 0, XRCX);
+    xin_call_label(xrt_free);
+    xin_mov_rm64(XRCX, XRBP, -16);
+    xin_mov_mr64(XRSP, 0, XRCX);
+    xin_call_label(xrt_free);
+    xin_mov_rm64(XRAX, XRBP, -24);
+    if target == XTARGET_WINDOWS {
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, rn_bad);
+    } else {
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_NE, rn_bad);
+    }
+    xin_mov_ri64(XRAX, 1);
+    xin_jmp(rn_out);
+    xin_bind_label(rn_bad);
+    xin_mov_ri64(XRAX, 0);
+    xin_bind_label(rn_out);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    xrt_emit_dir_runtime(target);
+    xrt_emit_process_runtime(target);
+}
+
+fn xrt_emit_stat_kind(int target, int label, int kind) => void {
+    // kind: 0=dir, 1=file, 2=symlink
+    xin_bind_label(label);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int false_lbl = xin_new_label();
+    int done_lbl = xin_new_label();
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRCX, XRAX);
+        xin_call_iat(XIMP_GET_FILE_ATTRIBUTES_W);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_movsxd_rm32(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, -1);
+        xin_jcc(XCC_E, false_lbl);
+        if kind == 2 {
+            xin_and_ri32(XRAX, 0x400);
+            xin_test_rr(XRAX, XRAX);
+            xin_jcc(XCC_E, false_lbl);
+        } else if kind == 0 {
+            xin_mov_rr(XRCX, XRAX);
+            xin_and_ri32(XRCX, 0x400);
+            xin_test_rr(XRCX, XRCX);
+            xin_jcc(XCC_NE, false_lbl);
+            xin_and_ri32(XRAX, 0x10);
+            xin_test_rr(XRAX, XRAX);
+            xin_jcc(XCC_E, false_lbl);
+        } else {
+            xin_mov_rr(XRCX, XRAX);
+            xin_and_ri32(XRCX, 0x400);
+            xin_test_rr(XRCX, XRCX);
+            xin_jcc(XCC_NE, false_lbl);
+            xin_and_ri32(XRAX, 0x10);
+            xin_test_rr(XRAX, XRAX);
+            xin_jcc(XCC_NE, false_lbl);
+        }
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(done_lbl);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 224);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_ri64(XRDI, -100);
+        xin_mov_rr(XRSI, XRAX);
+        xin_lea(XRDX, XRBP, -160);
+        xin_mov_ri64(XR10, 0x100);
+        xin_mov_ri64(XRAX, 262);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_NE, false_lbl);
+        xin_movsxd_rm32(XRAX, XRBP, -136);
+        xin_and_ri32(XRAX, 0xF000);
+        int want = if kind == 0 { 0x4000 } else if kind == 1 { 0x8000 } else { 0xA000 };
+        xin_cmp_ri32(XRAX, want);
+        xin_jcc(XCC_NE, false_lbl);
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(done_lbl);
+    }
+    xin_bind_label(false_lbl);
+    xin_mov_ri64(XRAX, 0);
+    xin_bind_label(done_lbl);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+}
+
+fn xrt_emit_path_bool(int target, int label, int win_imp, bool win_second_null, int linux_sysno, int linux_mode) => void {
+    xin_bind_label(label);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int bad = xin_new_label();
+    int done = xin_new_label();
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRCX, XRAX);
+        if win_second_null {
+            xin_mov_ri64(XRDX, 0);
+        }
+        xin_call_iat(win_imp);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_movsxd_rm32(XRAX, XRBP, -16);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, bad);
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(done);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRDI, XRAX);
+        if linux_mode >= 0 {
+            xin_mov_ri64(XRSI, linux_mode);
+        }
+        xin_mov_ri64(XRAX, linux_sysno);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_NE, bad);
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(done);
+    }
+    xin_bind_label(bad);
+    xin_mov_ri64(XRAX, 0);
+    xin_bind_label(done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+}
+
+fn xrt_emit_dir_runtime(int target) => void {
+    xrt_emit_stat_kind(target, xrt_is_dir, 0);
+    xrt_emit_stat_kind(target, xrt_is_file, 1);
+    xrt_emit_stat_kind(target, xrt_is_symlink, 2);
+
+    xrt_emit_path_bool(target, xrt_mkdir, XIMP_CREATE_DIRECTORY_W, true, 83, 493);
+    xrt_emit_path_bool(target, xrt_rmdir, XIMP_REMOVE_DIRECTORY_W, false, 84, -1);
+    xrt_emit_path_bool(target, xrt_chdir, XIMP_SET_CURRENT_DIRECTORY_W, false, 80, -1);
+
+    // dir_open(str path) => int
+    xin_bind_label(xrt_dir_open);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int do_fail = xin_new_label();
+    int do_done = xin_new_label();
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 112);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRCX, XRBP, 24);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, do_fail);
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_LE, do_fail);
+
+        xin_add_ri32(XRCX, 3);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRCX, XRBP, 16);
+        xin_mov_mr64(XRSP, 8, XRCX);
+        xin_mov_rm64(XRDX, XRBP, 24);
+        xin_mov_mr64(XRSP, 16, XRDX);
+        xin_call_label(xrt_copy_bytes);
+
+        xin_mov_rm64(XRDX, XRBP, -8);
+        xin_mov_rm64(XRCX, XRBP, 24);
+        xin_add_rr(XRDX, XRCX);
+        xin_movzx_rm8(XRAX, XRDX, -1);
+        int append_star = xin_new_label();
+        xin_cmp_ri32(XRAX, 47);
+        xin_jcc(XCC_E, append_star);
+        xin_cmp_ri32(XRAX, 92);
+        xin_jcc(XCC_E, append_star);
+        xin_mov_ri64(XRAX, 92);
+        xin_mov_mr8(XRDX, 0, XRAX);
+        xin_add_ri32(XRCX, 1);
+        xin_add_ri32(XRDX, 1);
+        xin_bind_label(append_star);
+        xin_mov_ri64(XRAX, 42);
+        xin_mov_mr8(XRDX, 0, XRAX);
+        xin_add_ri32(XRCX, 1);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr8(XRDX, 1, XRAX);
+        xin_mov_mr64(XRBP, -16, XRCX);
+
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_mr64(XRSP, 8, XRCX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -24, XRAX);
+
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+
+        xin_mov_ri64(XRAX, 640);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -32, XRAX);
+
+        xin_mov_rm64(XRCX, XRBP, -24);
+        xin_lea(XRDX, XRAX, 8);
+        xin_call_iat(XIMP_FIND_FIRST_FILE_W);
+        xin_mov_mr64(XRBP, -40, XRAX);
+
+        xin_mov_rm64(XRCX, XRBP, -24);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+
+        xin_mov_rm64(XRAX, XRBP, -40);
+        xin_cmp_ri32(XRAX, -1);
+        int win_ok = xin_new_label();
+        xin_jcc(XCC_NE, win_ok);
+        xin_mov_rm64(XRCX, XRBP, -32);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_jmp(do_fail);
+
+        xin_bind_label(win_ok);
+        xin_mov_rm64(XRCX, XRBP, -32);
+        xin_mov_mr64(XRCX, 0, XRAX);
+        xin_mov_ri64(XRDX, 1);
+        xin_mov_mr64(XRCX, 600, XRDX);
+        xin_mov_rr(XRAX, XRCX);
+        xin_jmp(do_done);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 96);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_ri64(XRDI, -100);
+        xin_mov_rr(XRSI, XRAX);
+        xin_mov_ri64(XRDX, 0x10000);
+        xin_mov_ri64(XR10, 0);
+        xin_mov_ri64(XRAX, 257);
+        xin_syscall();
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_L, do_fail);
+
+        xin_mov_ri64(XRAX, 4128);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_ri64(XRCX, 0);
+        xin_mov_mr64(XRAX, 8, XRCX);
+        xin_mov_mr64(XRAX, 16, XRCX);
+        xin_mov_mr64(XRAX, 24, XRCX);
+        xin_jmp(do_done);
+    }
+    xin_bind_label(do_fail);
+    xin_mov_ri64(XRAX, -1);
+    xin_bind_label(do_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // dir_next_raw(int handle, *int status_out) => str
+    xin_bind_label(xrt_dir_next_raw);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int dn_eof = xin_new_label();
+    int dn_err = xin_new_label();
+    int dn_done = xin_new_label();
+    xin_sub_ri32_patchable(XRSP, 96);
+    xin_mov_rm64(XRAX, XRBP, 24);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_LE, dn_err);
+    xin_mov_mr64(XRBP, -8, XRAX);
+
+    if target == XTARGET_WINDOWS {
+        int dn_loop = xin_new_label();
+        int dn_have = xin_new_label();
+        int dn_emit = xin_new_label();
+        int dn_next_call = xin_new_label();
+
+        xin_bind_label(dn_loop);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_rm64(XRAX, XRCX, 600);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, dn_next_call);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRCX, 600, XRAX);
+        xin_jmp(dn_have);
+
+        xin_bind_label(dn_next_call);
+        xin_lea(XRDX, XRCX, 8);
+        xin_mov_rm64(XRCX, XRCX, 0);
+        xin_call_iat(XIMP_FIND_NEXT_FILE_W);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_NE, dn_have);
+        xin_call_iat(XIMP_GET_LAST_ERROR);
+        xin_cmp_ri32(XRAX, 18);
+        xin_jcc(XCC_E, dn_eof);
+        xin_jmp(dn_err);
+
+        xin_bind_label(dn_have);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_lea(XRSI, XRCX, 52);
+        xin_mov_mr64(XRBP, -16, XRSI);
+        xin_movzx_rm8(XRAX, XRSI, 0);
+        xin_cmp_ri32(XRAX, 46);
+        xin_jcc(XCC_NE, dn_emit);
+        xin_movzx_rm8(XRAX, XRSI, 1);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_NE, dn_emit);
+        xin_movzx_rm8(XRAX, XRSI, 2);
+        xin_movzx_rm8(XRDX, XRSI, 3);
+        xin_add_rr(XRAX, XRDX);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, dn_loop);
+        xin_movzx_rm8(XRAX, XRSI, 2);
+        xin_cmp_ri32(XRAX, 46);
+        xin_jcc(XCC_NE, dn_emit);
+        xin_movzx_rm8(XRAX, XRSI, 3);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_NE, dn_emit);
+        xin_movzx_rm8(XRAX, XRSI, 4);
+        xin_movzx_rm8(XRDX, XRSI, 5);
+        xin_add_rr(XRAX, XRDX);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, dn_loop);
+
+        xin_bind_label(dn_emit);
+        xin_mov_ri64(XRCX, 65001);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rm64(XR8, XRBP, -16);
+        xin_mov_ri64(XR9, -1);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_mov_mr64(XRSP, 56, XRAX);
+        xin_call_iat(XIMP_WIDE_CHAR_TO_MULTI_BYTE);
+        xin_cmp_ri32(XRAX, 1);
+        xin_jcc(XCC_L, dn_err);
+        xin_mov_mr64(XRBP, -24, XRAX);
+
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -32, XRAX);
+
+        xin_mov_ri64(XRCX, 65001);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rm64(XR8, XRBP, -16);
+        xin_mov_ri64(XR9, -1);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_mov_mr64(XRSP, 56, XRAX);
+        xin_call_iat(XIMP_WIDE_CHAR_TO_MULTI_BYTE);
+
+        xin_mov_rm64(XRCX, XRBP, 32);
+        xin_test_rr(XRCX, XRCX);
+        int skip_st1 = xin_new_label();
+        xin_jcc(XCC_E, skip_st1);
+        xin_mov_ri64(XRAX, 1);
+        xin_mov_mr64(XRCX, 0, XRAX);
+        xin_bind_label(skip_st1);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRCX, XRBP, -32);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_rm64(XRDX, XRBP, -24);
+        xin_add_ri32(XRDX, -1);
+        xin_mov_mr64(XRAX, 8, XRDX);
+        xin_jmp(dn_done);
+    } else {
+        int dn_loop = xin_new_label();
+        int dn_parse = xin_new_label();
+        int dn_emit = xin_new_label();
+
+        xin_bind_label(dn_loop);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_rm64(XRAX, XRCX, 8);
+        xin_mov_rm64(XRDX, XRCX, 16);
+        xin_cmp_rr(XRAX, XRDX);
+        xin_jcc(XCC_L, dn_parse);
+
+        xin_mov_rm64(XRDI, XRCX, 0);
+        xin_lea(XRSI, XRCX, 32);
+        xin_mov_ri64(XRDX, 4096);
+        xin_mov_ri64(XRAX, 217);
+        xin_syscall();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_E, dn_eof);
+        xin_jcc(XCC_L, dn_err);
+
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_mr64(XRCX, 8, XRDX);
+        xin_mov_mr64(XRCX, 16, XRAX);
+        xin_mov_ri64(XRAX, 0);
+
+        xin_bind_label(dn_parse);
+        xin_lea(XRSI, XRCX, 32);
+        xin_add_rr(XRSI, XRAX);
+        xin_movzx_rm8(XRDX, XRSI, 16);
+        xin_movzx_rm8(XR8, XRSI, 17);
+        xin_imul_ri32(XR8, XR8, 256);
+        xin_add_rr(XRDX, XR8);
+        xin_add_rr(XRAX, XRDX);
+        xin_mov_mr64(XRCX, 8, XRAX);
+
+        xin_lea(XRSI, XRSI, 19);
+        xin_mov_mr64(XRBP, -16, XRSI);
+        xin_movzx_rm8(XRAX, XRSI, 0);
+        xin_cmp_ri32(XRAX, 46);
+        xin_jcc(XCC_NE, dn_emit);
+        xin_movzx_rm8(XRAX, XRSI, 1);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, dn_loop);
+        xin_cmp_ri32(XRAX, 46);
+        xin_jcc(XCC_NE, dn_emit);
+        xin_movzx_rm8(XRAX, XRSI, 2);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, dn_loop);
+
+        xin_bind_label(dn_emit);
+        xin_mov_rm64(XRSI, XRBP, -16);
+        xin_mov_mr64(XRSP, 0, XRSI);
+        xin_call_label(xrt_str_len);
+        xin_mov_mr64(XRBP, -24, XRAX);
+        xin_add_ri32(XRAX, 1);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -32, XRAX);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_mr64(XRSP, 8, XRCX);
+        xin_mov_rm64(XRDX, XRBP, -24);
+        xin_mov_mr64(XRSP, 16, XRDX);
+        xin_call_label(xrt_copy_bytes);
+        xin_mov_rm64(XRAX, XRBP, -32);
+        xin_mov_rm64(XRDX, XRBP, -24);
+        xin_add_rr(XRAX, XRDX);
+        xin_mov_ri64(XRCX, 0);
+        xin_mov_mr8(XRAX, 0, XRCX);
+
+        xin_mov_rm64(XRCX, XRBP, 32);
+        xin_test_rr(XRCX, XRCX);
+        int skip_st2 = xin_new_label();
+        xin_jcc(XCC_E, skip_st2);
+        xin_mov_ri64(XRAX, 1);
+        xin_mov_mr64(XRCX, 0, XRAX);
+        xin_bind_label(skip_st2);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRCX, XRBP, -32);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_mr64(XRAX, 8, XRDX);
+        xin_jmp(dn_done);
+    }
+
+    xin_bind_label(dn_eof);
+    xin_mov_rm64(XRCX, XRBP, 32);
+    xin_test_rr(XRCX, XRCX);
+    int skip_st3 = xin_new_label();
+    xin_jcc(XCC_E, skip_st3);
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_mr64(XRCX, 0, XRAX);
+    xin_bind_label(skip_st3);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_ri64(XRCX, 0);
+    xin_mov_mr64(XRAX, 0, XRCX);
+    xin_mov_mr64(XRAX, 8, XRCX);
+    xin_jmp(dn_done);
+
+    xin_bind_label(dn_err);
+    xin_mov_rm64(XRCX, XRBP, 32);
+    xin_test_rr(XRCX, XRCX);
+    int skip_st4 = xin_new_label();
+    xin_jcc(XCC_E, skip_st4);
+    xin_mov_ri64(XRAX, -1);
+    xin_mov_mr64(XRCX, 0, XRAX);
+    xin_bind_label(skip_st4);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_ri64(XRCX, 0);
+    xin_mov_mr64(XRAX, 0, XRCX);
+    xin_mov_mr64(XRAX, 8, XRCX);
+
+    xin_bind_label(dn_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // dir_close(int handle) => void
+    xin_bind_label(xrt_dir_close);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int dc_done = xin_new_label();
+    xin_sub_ri32_patchable(XRSP, 64);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_LE, dc_done);
+    xin_mov_mr64(XRBP, -8, XRAX);
+    if target == XTARGET_WINDOWS {
+        xin_mov_rm64(XRCX, XRAX, 0);
+        xin_call_iat(XIMP_FIND_CLOSE);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+    } else {
+        xin_mov_rm64(XRDI, XRAX, 0);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+    }
+    xin_bind_label(dc_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // getcwd_raw(*bool ok_out) => str
+    xin_bind_label(xrt_getcwd_raw);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int gw_bad = xin_new_label();
+    int gw_done = xin_new_label();
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 112);
+        xin_mov_ri64(XRCX, 0);
+        xin_mov_ri64(XRDX, 0);
+        xin_call_iat(XIMP_GET_CURRENT_DIRECTORY_W);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_E, gw_bad);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_imul_ri32(XRAX, XRAX, 2);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_rr(XRDX, XRAX);
+        xin_call_iat(XIMP_GET_CURRENT_DIRECTORY_W);
+        xin_cmp_ri32(XRAX, 0);
+        int gw_free_wbuf = xin_new_label();
+        xin_jcc(XCC_E, gw_free_wbuf);
+
+        xin_mov_ri64(XRCX, 65001);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rm64(XR8, XRBP, -16);
+        xin_mov_ri64(XR9, -1);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_mov_mr64(XRSP, 56, XRAX);
+        xin_call_iat(XIMP_WIDE_CHAR_TO_MULTI_BYTE);
+        xin_cmp_ri32(XRAX, 1);
+        xin_jcc(XCC_L, gw_free_wbuf);
+        xin_mov_mr64(XRBP, -24, XRAX);
+
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -32, XRAX);
+
+        xin_mov_ri64(XRCX, 65001);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rm64(XR8, XRBP, -16);
+        xin_mov_ri64(XR9, -1);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 48, XRAX);
+        xin_mov_mr64(XRSP, 56, XRAX);
+        xin_call_iat(XIMP_WIDE_CHAR_TO_MULTI_BYTE);
+
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+
+        xin_mov_rm64(XRCX, XRBP, 24);
+        xin_test_rr(XRCX, XRCX);
+        int skip_ok1 = xin_new_label();
+        xin_jcc(XCC_E, skip_ok1);
+        xin_mov_ri64(XRAX, 1);
+        xin_mov_mr8(XRCX, 0, XRAX);
+        xin_bind_label(skip_ok1);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRCX, XRBP, -32);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_rm64(XRDX, XRBP, -24);
+        xin_add_ri32(XRDX, -1);
+        xin_mov_mr64(XRAX, 8, XRDX);
+        xin_jmp(gw_done);
+
+        xin_bind_label(gw_free_wbuf);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_jmp(gw_bad);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 64);
+        xin_mov_ri64(XRAX, 4096);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRDI, XRAX);
+        xin_mov_ri64(XRSI, 4096);
+        xin_mov_ri64(XRAX, 79);
+        xin_syscall();
+        xin_cmp_ri32(XRAX, 1);
+        int gw_free = xin_new_label();
+        xin_jcc(XCC_LE, gw_free);
+        xin_mov_rr(XRDX, XRAX);
+        xin_add_ri32(XRDX, -1);
+        xin_mov_rm64(XRCX, XRBP, 24);
+        xin_test_rr(XRCX, XRCX);
+        int skip_ok2 = xin_new_label();
+        xin_jcc(XCC_E, skip_ok2);
+        xin_mov_ri64(XRAX, 1);
+        xin_mov_mr8(XRCX, 0, XRAX);
+        xin_bind_label(skip_ok2);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_mr64(XRAX, 8, XRDX);
+        xin_jmp(gw_done);
+
+        xin_bind_label(gw_free);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+    }
+    xin_bind_label(gw_bad);
+    xin_mov_rm64(XRCX, XRBP, 24);
+    xin_test_rr(XRCX, XRCX);
+    int skip_ok3 = xin_new_label();
+    xin_jcc(XCC_E, skip_ok3);
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_mr8(XRCX, 0, XRAX);
+    xin_bind_label(skip_ok3);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_ri64(XRCX, 0);
+    xin_mov_mr64(XRAX, 0, XRCX);
+    xin_mov_mr64(XRAX, 8, XRCX);
+    xin_bind_label(gw_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+}
+
+fn xrt_add_rodata_cstr(str s) => int {
+    int off = xin_add_rodata_raw(s);
+    xin_rodata_grow(1);
+    xa_rodata[xa_rodata_len] = 0;
+    xa_rodata_len += 1;
+    return off;
+}
+
+fn xrt_emit_drain_stream_linux(int cap_append, int fd_off, int open_off, int revents_off, int buf_off, int len_off, int cap_off) => void {
+    int skip_stream = xin_new_label();
+    int try_read = xin_new_label();
+    int do_close = xin_new_label();
+    int after_stream = xin_new_label();
+
+    xin_mov_rm64(XRAX, XRBP, open_off);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_E, skip_stream);
+
+    xin_movzx_rm8(XRAX, XRBP, revents_off);
+    xin_mov_rr(XRCX, XRAX);
+    xin_and_ri32(XRCX, 0x11);
+    xin_test_rr(XRCX, XRCX);
+    xin_jcc(XCC_NE, try_read);
+    xin_and_ri32(XRAX, 0x28);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_NE, do_close);
+    xin_jmp(after_stream);
+
+    xin_bind_label(try_read);
+    xin_movsxd_rm32(XRDI, XRBP, fd_off);
+    xin_lea(XRSI, XRSP, 64);
+    xin_mov_ri64(XRDX, 1024);
+    xin_mov_ri64(XRAX, 0);
+    xin_syscall();
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_E, do_close);
+    int read_ok = xin_new_label();
+    xin_jcc(XCC_G, read_ok);
+    xin_cmp_ri32(XRAX, -4);
+    xin_jcc(XCC_E, after_stream);
+    xin_jmp(do_close);
+
+    xin_bind_label(read_ok);
+    xin_lea(XRCX, XRBP, buf_off);
+    xin_mov_mr64(XRSP, 0, XRCX);
+    xin_lea(XRCX, XRBP, len_off);
+    xin_mov_mr64(XRSP, 8, XRCX);
+    xin_lea(XRCX, XRBP, cap_off);
+    xin_mov_mr64(XRSP, 16, XRCX);
+    xin_lea(XRCX, XRSP, 64);
+    xin_mov_mr64(XRSP, 24, XRCX);
+    xin_mov_mr64(XRSP, 32, XRAX);
+    xin_call_label(cap_append);
+    xin_jmp(after_stream);
+
+    xin_bind_label(do_close);
+    xin_movsxd_rm32(XRDI, XRBP, fd_off);
+    xin_mov_ri64(XRAX, 3);
+    xin_syscall();
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_mr64(XRBP, open_off, XRAX);
+
+    xin_bind_label(skip_stream);
+    xin_bind_label(after_stream);
+}
+
+fn xrt_emit_win_drain_pipe(int cap_append, int handle_off, int open_off, int buf_off, int len_off, int cap_off) => void {
+    int skip_pipe = xin_new_label();
+    int close_pipe = xin_new_label();
+    int next_pipe = xin_new_label();
+
+    xin_mov_rm64(XRAX, XRBP, open_off);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_E, skip_pipe);
+
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_mr64(XRBP, -272, XRAX);
+    xin_mov_rm64(XRCX, XRBP, handle_off);
+    xin_mov_ri64(XRDX, 0);
+    xin_mov_ri64(XR8, 0);
+    xin_mov_ri64(XR9, 0);
+    xin_lea(XRAX, XRBP, -272);
+    xin_mov_mr64(XRSP, 32, XRAX);
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_mr64(XRSP, 40, XRAX);
+    xin_call_iat(XIMP_PEEK_NAMED_PIPE);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_E, close_pipe);
+
+    xin_mov_rm64(XRAX, XRBP, -272);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_E, next_pipe);
+
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_mr64(XRBP, -272, XRAX);
+    xin_mov_rm64(XRCX, XRBP, handle_off);
+    xin_lea(XRDX, XRSP, 96);
+    xin_mov_ri64(XR8, 1024);
+    xin_lea(XR9, XRBP, -272);
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_mr64(XRSP, 32, XRAX);
+    xin_call_iat(XIMP_READ_FILE);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_E, close_pipe);
+
+    xin_mov_rm64(XRAX, XRBP, -272);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_LE, next_pipe);
+
+    xin_lea(XRCX, XRBP, buf_off);
+    xin_mov_mr64(XRSP, 0, XRCX);
+    xin_lea(XRCX, XRBP, len_off);
+    xin_mov_mr64(XRSP, 8, XRCX);
+    xin_lea(XRCX, XRBP, cap_off);
+    xin_mov_mr64(XRSP, 16, XRCX);
+    xin_lea(XRCX, XRSP, 96);
+    xin_mov_mr64(XRSP, 24, XRCX);
+    xin_mov_mr64(XRSP, 32, XRAX);
+    xin_call_label(cap_append);
+    xin_mov_ri64(XRAX, 1);
+    xin_mov_mr64(XRBP, -280, XRAX);
+    xin_jmp(next_pipe);
+
+    xin_bind_label(close_pipe);
+    xin_mov_rm64(XRCX, XRBP, handle_off);
+    xin_call_iat(XIMP_CLOSE_HANDLE);
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_mr64(XRBP, open_off, XRAX);
+
+    xin_bind_label(skip_pipe);
+    xin_bind_label(next_pipe);
+}
+
+fn xrt_emit_process_runtime(int target) => void {
+    int cap_append = xin_new_label();
+    xin_bind_label(cap_append);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_sub_ri32_patchable(XRSP, 48);
+    int ca_done = xin_new_label();
+    int ca_copy = xin_new_label();
+    int ca_grow_loop = xin_new_label();
+    int ca_do_realloc = xin_new_label();
+    int ca_cap_ok = xin_new_label();
+
+    xin_mov_rm64(XR9, XRBP, 48);
+    xin_cmp_ri32(XR9, 0);
+    xin_jcc(XCC_LE, ca_done);
+    xin_mov_rm64(XR10, XRBP, 24);
+    xin_mov_rm64(XR10, XR10, 0);
+    xin_mov_rr(XR11, XR10);
+    xin_add_rr(XR11, XR9);
+    xin_add_ri32(XR11, 1);
+    xin_mov_rm64(XR8, XRBP, 32);
+    xin_mov_rm64(XR8, XR8, 0);
+    xin_cmp_rr(XR11, XR8);
+    xin_jcc(XCC_LE, ca_copy);
+
+    xin_cmp_ri32(XR8, 0);
+    xin_jcc(XCC_G, ca_cap_ok);
+    xin_mov_ri64(XR8, 1024);
+    xin_bind_label(ca_cap_ok);
+    xin_bind_label(ca_grow_loop);
+    xin_cmp_rr(XR8, XR11);
+    xin_jcc(XCC_GE, ca_do_realloc);
+    xin_add_rr(XR8, XR8);
+    xin_jmp(ca_grow_loop);
+
+    xin_bind_label(ca_do_realloc);
+    xin_mov_mr64(XRBP, -8, XR8);
+    xin_mov_rm64(XRCX, XRBP, 16);
+    xin_mov_rm64(XRCX, XRCX, 0);
+    xin_mov_mr64(XRSP, 0, XRCX);
+    xin_mov_mr64(XRSP, 8, XR8);
+    xin_call_label(xrt_realloc_bytes);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_E, ca_done);
+    xin_mov_rm64(XRCX, XRBP, 16);
+    xin_mov_mr64(XRCX, 0, XRAX);
+    xin_mov_rm64(XRCX, XRBP, 32);
+    xin_mov_rm64(XR8, XRBP, -8);
+    xin_mov_mr64(XRCX, 0, XR8);
+
+    xin_bind_label(ca_copy);
+    if target == XTARGET_WINDOWS {
+        xin_mov_mr64(XRBP, -16, XRSI);
+        xin_mov_mr64(XRBP, -24, XRDI);
+    }
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_rm64(XRAX, XRAX, 0);
+    xin_mov_rm64(XRCX, XRBP, 24);
+    xin_mov_rm64(XRCX, XRCX, 0);
+    xin_add_rr(XRAX, XRCX);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_rm64(XRDX, XRBP, 40);
+    xin_mov_mr64(XRSP, 8, XRDX);
+    xin_mov_rm64(XR8, XRBP, 48);
+    xin_mov_mr64(XRSP, 16, XR8);
+    xin_call_label(xrt_copy_bytes);
+    if target == XTARGET_WINDOWS {
+        xin_mov_rm64(XRSI, XRBP, -16);
+        xin_mov_rm64(XRDI, XRBP, -24);
+    }
+
+    xin_mov_rm64(XRCX, XRBP, 24);
+    xin_mov_rm64(XRDX, XRCX, 0);
+    xin_mov_rm64(XR8, XRBP, 48);
+    xin_add_rr(XRDX, XR8);
+    xin_mov_mr64(XRCX, 0, XRDX);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_rm64(XRAX, XRAX, 0);
+    xin_add_rr(XRAX, XRDX);
+    xin_mov_ri64(XR9, 0);
+    xin_mov_mr8(XRAX, 0, XR9);
+
+    xin_bind_label(ca_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    xin_bind_label(xrt_run_cmd_capture_raw);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 1440);
+        int fail_early = xin_new_label();
+        int fail_close_out = xin_new_label();
+        int fail_close_all = xin_new_label();
+        int done_lbl = xin_new_label();
+
+        xin_lea(XR10, XRBP, -288);
+        xin_mov_ri64(XRCX, 36);
+        xin_mov_ri64(XRAX, 0);
+        int zloop = xin_new_label();
+        xin_bind_label(zloop);
+        xin_mov_mr64(XR10, 0, XRAX);
+        xin_add_ri32(XR10, 8);
+        xin_add_ri32(XRCX, -1);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_NE, zloop);
+
+        xin_mov_rm64(XR10, XRBP, 40);
+        xin_mov_mr64(XR10, 0, XRAX);
+        xin_mov_mr64(XR10, 8, XRAX);
+        xin_mov_rm64(XR10, XRBP, 48);
+        xin_mov_mr64(XR10, 0, XRAX);
+        xin_mov_mr64(XR10, 8, XRAX);
+
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, fail_early);
+
+        xin_mov_ri64(XRAX, 24);
+        xin_mov_mr32(XRBP, -72, XRAX);
+        xin_mov_ri64(XRAX, 1);
+        xin_mov_mr32(XRBP, -56, XRAX);
+
+        xin_lea(XRCX, XRBP, -24);
+        xin_lea(XRDX, XRBP, -32);
+        xin_lea(XR8, XRBP, -72);
+        xin_mov_ri64(XR9, 0);
+        xin_call_iat(XIMP_CREATE_PIPE);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, fail_early);
+
+        xin_mov_rm64(XRCX, XRBP, -24);
+        xin_mov_ri64(XRDX, 1);
+        xin_mov_ri64(XR8, 0);
+        xin_call_iat(XIMP_SET_HANDLE_INFORMATION);
+
+        xin_lea(XRCX, XRBP, -40);
+        xin_lea(XRDX, XRBP, -48);
+        xin_lea(XR8, XRBP, -72);
+        xin_mov_ri64(XR9, 0);
+        xin_call_iat(XIMP_CREATE_PIPE);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, fail_close_out);
+
+        xin_mov_rm64(XRCX, XRBP, -40);
+        xin_mov_ri64(XRDX, 1);
+        xin_mov_ri64(XR8, 0);
+        xin_call_iat(XIMP_SET_HANDLE_INFORMATION);
+
+        int no_clear_env = xin_new_label();
+        int env_ready = xin_new_label();
+        xin_mov_rm64(XRAX, XRBP, 32);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, no_clear_env);
+
+        xin_call_iat(XIMP_GET_ENVIRONMENT_STRINGS_W);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, no_clear_env);
+        xin_mov_mr64(XRBP, -280, XRAX);
+
+        xin_mov_rr(XRDX, XRAX);
+        int measure_loop = xin_new_label();
+        int measure_done = xin_new_label();
+        xin_bind_label(measure_loop);
+        xin_movzx_rm8(XR8, XRDX, 0);
+        xin_movzx_rm8(XR9, XRDX, 1);
+        xin_test_rr(XR8, XR8);
+        int m_not_end = xin_new_label();
+        xin_jcc(XCC_NE, m_not_end);
+        xin_test_rr(XR9, XR9);
+        xin_jcc(XCC_E, measure_done);
+        xin_bind_label(m_not_end);
+        int m_entry = xin_new_label();
+        xin_bind_label(m_entry);
+        xin_movzx_rm8(XR8, XRDX, 0);
+        xin_movzx_rm8(XR9, XRDX, 1);
+        xin_add_ri32(XRDX, 2);
+        xin_test_rr(XR8, XR8);
+        xin_jcc(XCC_NE, m_entry);
+        xin_test_rr(XR9, XR9);
+        xin_jcc(XCC_NE, m_entry);
+        xin_jmp(measure_loop);
+        xin_bind_label(measure_done);
+        xin_sub_rr(XRDX, XRAX);
+        xin_add_ri32(XRDX, 24);
+        xin_mov_mr64(XRSP, 0, XRDX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -16, XRAX);
+
+        int env_free_raw = xin_new_label();
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, env_free_raw);
+
+        xin_mov_rm64(XRCX, XRBP, -280);
+        xin_mov_rr(XRDX, XRAX);
+        int wc_loop = xin_new_label();
+        int wc_keep = xin_new_label();
+        int wc_skip = xin_new_label();
+        int wc_done = xin_new_label();
+        xin_bind_label(wc_loop);
+        xin_movzx_rm8(XR8, XRCX, 0);
+        xin_movzx_rm8(XR9, XRCX, 1);
+        xin_test_rr(XR8, XR8);
+        int wc_nonempty = xin_new_label();
+        xin_jcc(XCC_NE, wc_nonempty);
+        xin_test_rr(XR9, XR9);
+        xin_jcc(XCC_E, wc_done);
+        xin_bind_label(wc_nonempty);
+        xin_movzx_rm8(XR8, XRCX, 0);
+        xin_and_ri32(XR8, 0xDF);
+        xin_cmp_ri32(XR8, 80);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_movzx_rm8(XR8, XRCX, 1);
+        xin_test_rr(XR8, XR8);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_movzx_rm8(XR8, XRCX, 2);
+        xin_and_ri32(XR8, 0xDF);
+        xin_cmp_ri32(XR8, 65);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_movzx_rm8(XR8, XRCX, 3);
+        xin_test_rr(XR8, XR8);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_movzx_rm8(XR8, XRCX, 4);
+        xin_and_ri32(XR8, 0xDF);
+        xin_cmp_ri32(XR8, 84);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_movzx_rm8(XR8, XRCX, 5);
+        xin_test_rr(XR8, XR8);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_movzx_rm8(XR8, XRCX, 6);
+        xin_and_ri32(XR8, 0xDF);
+        xin_cmp_ri32(XR8, 72);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_movzx_rm8(XR8, XRCX, 7);
+        xin_test_rr(XR8, XR8);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_movzx_rm8(XR8, XRCX, 8);
+        xin_cmp_ri32(XR8, 61);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_movzx_rm8(XR8, XRCX, 9);
+        xin_test_rr(XR8, XR8);
+        xin_jcc(XCC_E, wc_skip);
+
+        xin_bind_label(wc_keep);
+        xin_movzx_rm8(XR8, XRCX, 0);
+        xin_movzx_rm8(XR9, XRCX, 1);
+        xin_mov_mr8(XRDX, 0, XR8);
+        xin_mov_mr8(XRDX, 1, XR9);
+        xin_add_ri32(XRCX, 2);
+        xin_add_ri32(XRDX, 2);
+        xin_test_rr(XR8, XR8);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_test_rr(XR9, XR9);
+        xin_jcc(XCC_NE, wc_keep);
+        xin_jmp(wc_loop);
+
+        xin_bind_label(wc_skip);
+        xin_movzx_rm8(XR8, XRCX, 0);
+        xin_movzx_rm8(XR9, XRCX, 1);
+        xin_add_ri32(XRCX, 2);
+        xin_test_rr(XR8, XR8);
+        xin_jcc(XCC_NE, wc_skip);
+        xin_test_rr(XR9, XR9);
+        xin_jcc(XCC_NE, wc_skip);
+        xin_jmp(wc_loop);
+
+        xin_bind_label(wc_done);
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XR8, 80); xin_mov_mr8(XRDX, 0, XR8); xin_mov_mr8(XRDX, 1, XR9);
+        xin_mov_ri64(XR8, 65); xin_mov_mr8(XRDX, 2, XR8); xin_mov_mr8(XRDX, 3, XR9);
+        xin_mov_ri64(XR8, 84); xin_mov_mr8(XRDX, 4, XR8); xin_mov_mr8(XRDX, 5, XR9);
+        xin_mov_ri64(XR8, 72); xin_mov_mr8(XRDX, 6, XR8); xin_mov_mr8(XRDX, 7, XR9);
+        xin_mov_ri64(XR8, 61); xin_mov_mr8(XRDX, 8, XR8); xin_mov_mr8(XRDX, 9, XR9);
+        xin_mov_mr8(XRDX, 10, XR9); xin_mov_mr8(XRDX, 11, XR9);
+        xin_mov_mr8(XRDX, 12, XR9); xin_mov_mr8(XRDX, 13, XR9);
+
+        xin_bind_label(env_free_raw);
+        xin_mov_rm64(XRCX, XRBP, -280);
+        xin_call_iat(XIMP_FREE_ENVIRONMENT_STRINGS_W);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -280, XRAX);
+        xin_jmp(env_ready);
+
+        xin_bind_label(no_clear_env);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -16, XRAX);
+
+        xin_bind_label(env_ready);
+        xin_mov_ri64(XRAX, 104);
+        xin_mov_mr32(XRBP, -176, XRAX);
+        xin_mov_ri64(XRAX, 0x100);
+        xin_mov_mr32(XRBP, -116, XRAX);
+        xin_mov_r_rip_data(XRAX, xrt_h_stdin);
+        xin_mov_mr64(XRBP, -96, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -32);
+        xin_mov_mr64(XRBP, -88, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -48);
+        xin_mov_mr64(XRBP, -80, XRAX);
+
+        xin_mov_ri64(XRCX, 0);
+        xin_mov_rm64(XRDX, XRBP, -8);
+        xin_mov_ri64(XR8, 0);
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XRAX, 1);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_rm64(XR10, XRBP, -16);
+        xin_mov_ri64(XRAX, 0);
+        int no_uenv = xin_new_label();
+        xin_test_rr(XR10, XR10);
+        xin_jcc(XCC_E, no_uenv);
+        xin_mov_ri64(XRAX, 0x400);
+        xin_bind_label(no_uenv);
+        xin_mov_mr64(XRSP, 40, XRAX);
+        xin_mov_mr64(XRSP, 48, XR10);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRSP, 56, XRAX);
+        xin_lea(XRAX, XRBP, -176);
+        xin_mov_mr64(XRSP, 64, XRAX);
+        xin_lea(XRAX, XRBP, -200);
+        xin_mov_mr64(XRSP, 72, XRAX);
+        xin_call_iat(XIMP_CREATE_PROCESS_W);
+        xin_mov_mr64(XRBP, -272, XRAX);
+
+        xin_mov_rm64(XRCX, XRBP, -32);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_rm64(XRCX, XRBP, -48);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -16, XRAX);
+
+        xin_mov_rm64(XRAX, XRBP, -272);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, fail_close_all);
+
+        xin_mov_ri64(XRAX, 1);
+        xin_mov_mr64(XRBP, -256, XRAX);
+        xin_mov_mr64(XRBP, -264, XRAX);
+
+        int win_loop = xin_new_label();
+        int win_drain_done = xin_new_label();
+        xin_bind_label(win_loop);
+        xin_mov_rm64(XRAX, XRBP, -256);
+        xin_mov_rm64(XRCX, XRBP, -264);
+        xin_test_rr(XRAX, XRAX);
+        int win_have = xin_new_label();
+        xin_jcc(XCC_NE, win_have);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_E, win_drain_done);
+        xin_bind_label(win_have);
+
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -280, XRAX);
+        xrt_emit_win_drain_pipe(cap_append, -24, -256, -208, -216, -224);
+        xrt_emit_win_drain_pipe(cap_append, -40, -264, -232, -240, -248);
+
+        xin_mov_rm64(XRAX, XRBP, -280);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_NE, win_loop);
+        xin_mov_rm64(XRAX, XRBP, -256);
+        xin_mov_rm64(XRCX, XRBP, -264);
+        xin_test_rr(XRAX, XRAX);
+        int win_sleep = xin_new_label();
+        xin_jcc(XCC_NE, win_sleep);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_E, win_drain_done);
+        xin_bind_label(win_sleep);
+        xin_mov_ri64(XRCX, 1);
+        xin_call_iat(XIMP_SLEEP);
+        xin_jmp(win_loop);
+
+        xin_bind_label(win_drain_done);
+        xin_mov_rm64(XRCX, XRBP, -200);
+        xin_mov_ri64(XRDX, -1);
+        xin_call_iat(XIMP_WAIT_FOR_SINGLE_OBJECT);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -272, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -200);
+        xin_lea(XRDX, XRBP, -272);
+        xin_call_iat(XIMP_GET_EXIT_CODE_PROCESS);
+        xin_mov_rm64(XRCX, XRBP, -200);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_rm64(XRCX, XRBP, -192);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+
+        xin_mov_rm64(XRAX, XRBP, 40);
+        xin_mov_rm64(XRCX, XRBP, -208);
+        xin_mov_rm64(XRDX, XRBP, -216);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_mr64(XRAX, 8, XRDX);
+        xin_mov_rm64(XRAX, XRBP, 48);
+        xin_mov_rm64(XRCX, XRBP, -232);
+        xin_mov_rm64(XRDX, XRBP, -240);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_mr64(XRAX, 8, XRDX);
+        xin_movsxd_rm32(XRAX, XRBP, -272);
+        xin_jmp(done_lbl);
+
+        xin_bind_label(fail_close_all);
+        xin_mov_rm64(XRCX, XRBP, -40);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_rm64(XRCX, XRBP, -24);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_jmp(fail_early);
+
+        xin_bind_label(fail_close_out);
+        xin_mov_rm64(XRCX, XRBP, -24);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_rm64(XRCX, XRBP, -32);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+
+        xin_bind_label(fail_early);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_ri64(XRAX, -1);
+        xin_bind_label(done_lbl);
+    } else {
+        int sh_off = xrt_add_rodata_cstr("/bin/sh");
+        int dashc_off = xrt_add_rodata_cstr("-c");
+        int empty_path_off = xrt_add_rodata_cstr("PATH=");
+        xin_sub_ri32_patchable(XRSP, 1280);
+        int fail_early = xin_new_label();
+        int fail_close_out = xin_new_label();
+        int fail_close_all = xin_new_label();
+        int done_lbl = xin_new_label();
+
+        xin_mov_ri64(XRAX, 0);
+        int sl = -160;
+        while sl < 0 {
+            xin_mov_mr64(XRBP, sl, XRAX);
+            sl += 8;
+        }
+        xin_mov_rm64(XRCX, XRBP, 40);
+        xin_mov_mr64(XRCX, 0, XRAX);
+        xin_mov_mr64(XRCX, 8, XRAX);
+        xin_mov_rm64(XRCX, XRBP, 48);
+        xin_mov_mr64(XRCX, 0, XRAX);
+        xin_mov_mr64(XRCX, 8, XRAX);
+
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+
+        xin_mov_rr(XRDX, XRAX);
+        xin_mov_ri64(XRCX, 0);
+        int sp_loop = xin_new_label();
+        int sp_found = xin_new_label();
+        int sp_done = xin_new_label();
+        xin_bind_label(sp_loop);
+        xin_movzx_rm8(XRAX, XRDX, 0);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, sp_done);
+        xin_cmp_ri32(XRAX, 32);
+        xin_jcc(XCC_E, sp_found);
+        xin_add_ri32(XRDX, 1);
+        xin_jmp(sp_loop);
+        xin_bind_label(sp_found);
+        xin_mov_ri64(XRCX, 1);
+        xin_bind_label(sp_done);
+        xin_mov_mr64(XRBP, -16, XRCX);
+
+        int no_env = xin_new_label();
+        xin_mov_rm64(XRAX, XRBP, 32);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, no_env);
+        xin_mov_r_rip_data(XR8, xrt_envp_off);
+        xin_mov_ri64(XR9, 0);
+        int ec_loop = xin_new_label();
+        int ec_done = xin_new_label();
+        xin_bind_label(ec_loop);
+        xin_mov_rm64(XRAX, XR8, 0);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, ec_done);
+        xin_add_ri32(XR8, 8);
+        xin_add_ri32(XR9, 1);
+        xin_jmp(ec_loop);
+        xin_bind_label(ec_done);
+        xin_add_ri32(XR9, 2);
+        xin_imul_ri32(XR9, XR9, 8);
+        xin_mov_mr64(XRSP, 0, XR9);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -40, XRAX);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, no_env);
+
+        xin_mov_r_rip_data(XR8, xrt_envp_off);
+        xin_mov_rr(XR9, XRAX);
+        int cp_loop = xin_new_label();
+        int cp_keep = xin_new_label();
+        int cp_next = xin_new_label();
+        int cp_done = xin_new_label();
+        xin_bind_label(cp_loop);
+        xin_mov_rm64(XRCX, XR8, 0);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_E, cp_done);
+        xin_movzx_rm8(XRDX, XRCX, 0);
+        xin_cmp_ri32(XRDX, 80);
+        xin_jcc(XCC_NE, cp_keep);
+        xin_movzx_rm8(XRDX, XRCX, 1);
+        xin_cmp_ri32(XRDX, 65);
+        xin_jcc(XCC_NE, cp_keep);
+        xin_movzx_rm8(XRDX, XRCX, 2);
+        xin_cmp_ri32(XRDX, 84);
+        xin_jcc(XCC_NE, cp_keep);
+        xin_movzx_rm8(XRDX, XRCX, 3);
+        xin_cmp_ri32(XRDX, 72);
+        xin_jcc(XCC_NE, cp_keep);
+        xin_movzx_rm8(XRDX, XRCX, 4);
+        xin_cmp_ri32(XRDX, 61);
+        xin_jcc(XCC_E, cp_next);
+        xin_bind_label(cp_keep);
+        xin_mov_mr64(XR9, 0, XRCX);
+        xin_add_ri32(XR9, 8);
+        xin_bind_label(cp_next);
+        xin_add_ri32(XR8, 8);
+        xin_jmp(cp_loop);
+        xin_bind_label(cp_done);
+        xin_lea_rip_reloc(XRDX, XREL_RODATA, empty_path_off);
+        xin_mov_mr64(XR9, 0, XRDX);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_mr64(XR9, 8, XRDX);
+        xin_bind_label(no_env);
+
+        xin_lea(XRDI, XRBP, -24);
+        xin_mov_ri64(XRAX, 22);
+        xin_syscall();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_L, fail_early);
+
+        xin_lea(XRDI, XRBP, -32);
+        xin_mov_ri64(XRAX, 22);
+        xin_syscall();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_L, fail_close_out);
+
+        xin_mov_ri64(XRAX, 57);
+        xin_syscall();
+        int child_lbl = xin_new_label();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_E, child_lbl);
+        xin_jcc(XCC_L, fail_close_all);
+
+        xin_mov_mr64(XRBP, -48, XRAX);
+        xin_movsxd_rm32(XRDI, XRBP, -20);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_movsxd_rm32(XRDI, XRBP, -28);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+
+        xin_mov_ri64(XRAX, 1);
+        xin_mov_mr64(XRBP, -104, XRAX);
+        xin_mov_mr64(XRBP, -112, XRAX);
+
+        int poll_loop = xin_new_label();
+        int poll_done = xin_new_label();
+        xin_bind_label(poll_loop);
+        xin_mov_rm64(XRAX, XRBP, -104);
+        xin_mov_rm64(XRCX, XRBP, -112);
+        xin_test_rr(XRAX, XRAX);
+        int poll_have = xin_new_label();
+        xin_jcc(XCC_NE, poll_have);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_E, poll_done);
+        xin_bind_label(poll_have);
+
+        int out_neg = xin_new_label();
+        int out_fd_set = xin_new_label();
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, out_neg);
+        xin_movsxd_rm32(XRDX, XRBP, -24);
+        xin_jmp(out_fd_set);
+        xin_bind_label(out_neg);
+        xin_mov_ri64(XRDX, -1);
+        xin_bind_label(out_fd_set);
+        xin_mov_mr32(XRBP, -128, XRDX);
+        xin_mov_ri64(XRDX, 1);
+        xin_mov_mr32(XRBP, -124, XRDX);
+
+        int err_neg = xin_new_label();
+        int err_fd_set = xin_new_label();
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_E, err_neg);
+        xin_movsxd_rm32(XRDX, XRBP, -32);
+        xin_jmp(err_fd_set);
+        xin_bind_label(err_neg);
+        xin_mov_ri64(XRDX, -1);
+        xin_bind_label(err_fd_set);
+        xin_mov_mr32(XRBP, -120, XRDX);
+        xin_mov_ri64(XRDX, 1);
+        xin_mov_mr32(XRBP, -116, XRDX);
+
+        xin_lea(XRDI, XRBP, -128);
+        xin_mov_ri64(XRSI, 2);
+        xin_mov_ri64(XRDX, -1);
+        xin_mov_ri64(XRAX, 7);
+        xin_syscall();
+        xin_cmp_ri32(XRAX, -4);
+        xin_jcc(XCC_E, poll_loop);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_L, poll_done);
+
+        xrt_emit_drain_stream_linux(cap_append, -24, -104, -122, -56, -64, -72);
+        xrt_emit_drain_stream_linux(cap_append, -32, -112, -114, -80, -88, -96);
+        xin_jmp(poll_loop);
+
+        xin_bind_label(poll_done);
+        int skip_clo = xin_new_label();
+        xin_mov_rm64(XRAX, XRBP, -104);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, skip_clo);
+        xin_movsxd_rm32(XRDI, XRBP, -24);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_bind_label(skip_clo);
+
+        int skip_cle = xin_new_label();
+        xin_mov_rm64(XRAX, XRBP, -112);
+        xin_test_rr(XRAX, XRAX);
+        xin_jcc(XCC_E, skip_cle);
+        xin_movsxd_rm32(XRDI, XRBP, -32);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_bind_label(skip_cle);
+
+        int wait_retry = xin_new_label();
+        xin_bind_label(wait_retry);
+        xin_mov_rm64(XRDI, XRBP, -48);
+        xin_lea(XRSI, XRBP, -136);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_ri64(XR10, 0);
+        xin_mov_ri64(XRAX, 61);
+        xin_syscall();
+        xin_cmp_ri32(XRAX, -4);
+        xin_jcc(XCC_E, wait_retry);
+
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRCX, XRBP, -40);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+
+        xin_mov_rm64(XRAX, XRBP, 40);
+        xin_mov_rm64(XRCX, XRBP, -56);
+        xin_mov_rm64(XRDX, XRBP, -64);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_mr64(XRAX, 8, XRDX);
+        xin_mov_rm64(XRAX, XRBP, 48);
+        xin_mov_rm64(XRCX, XRBP, -80);
+        xin_mov_rm64(XRDX, XRBP, -88);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_mr64(XRAX, 8, XRDX);
+
+        int sig_lbl = xin_new_label();
+        xin_movsxd_rm32(XRAX, XRBP, -136);
+        xin_mov_rr(XRCX, XRAX);
+        xin_and_ri32(XRCX, 127);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_NE, sig_lbl);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_ri64(XR8, 256);
+        xin_div_r(XR8);
+        xin_and_ri32(XRAX, 255);
+        xin_jmp(done_lbl);
+        xin_bind_label(sig_lbl);
+        xin_add_ri32(XRCX, 128);
+        xin_mov_rr(XRAX, XRCX);
+        xin_jmp(done_lbl);
+
+        xin_bind_label(child_lbl);
+        xin_movsxd_rm32(XRDI, XRBP, -24);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_movsxd_rm32(XRDI, XRBP, -32);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_movsxd_rm32(XRDI, XRBP, -20);
+        xin_mov_ri64(XRSI, 1);
+        xin_mov_ri64(XRAX, 33);
+        xin_syscall();
+        xin_movsxd_rm32(XRDI, XRBP, -28);
+        xin_mov_ri64(XRSI, 2);
+        xin_mov_ri64(XRAX, 33);
+        xin_syscall();
+        xin_movsxd_rm32(XRDI, XRBP, -20);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_movsxd_rm32(XRDI, XRBP, -28);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+
+        int child_saved_env = xin_new_label();
+        int child_env_ok = xin_new_label();
+        xin_mov_rm64(XRDX, XRBP, -40);
+        xin_test_rr(XRDX, XRDX);
+        xin_jcc(XCC_E, child_saved_env);
+        xin_jmp(child_env_ok);
+        xin_bind_label(child_saved_env);
+        xin_mov_r_rip_data(XRDX, xrt_envp_off);
+        xin_bind_label(child_env_ok);
+
+        int ch_sh = xin_new_label();
+        xin_mov_rm64(XRCX, XRBP, -16);
+        xin_test_rr(XRCX, XRCX);
+        xin_jcc(XCC_NE, ch_sh);
+        xin_mov_rm64(XRDI, XRBP, -8);
+        xin_mov_mr64(XRBP, -160, XRDI);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -152, XRAX);
+        xin_lea(XRSI, XRBP, -160);
+        xin_mov_ri64(XRAX, 59);
+        xin_syscall();
+        xin_mov_ri64(XRDI, 127);
+        xin_mov_ri64(XRAX, 60);
+        xin_syscall();
+
+        xin_bind_label(ch_sh);
+        xin_lea_rip_reloc(XRDI, XREL_RODATA, sh_off);
+        xin_mov_mr64(XRBP, -160, XRDI);
+        xin_lea_rip_reloc(XRAX, XREL_RODATA, dashc_off);
+        xin_mov_mr64(XRBP, -152, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_mr64(XRBP, -144, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRBP, -136, XRAX);
+        xin_lea(XRSI, XRBP, -160);
+        xin_mov_ri64(XRAX, 59);
+        xin_syscall();
+        xin_mov_ri64(XRDI, 127);
+        xin_mov_ri64(XRAX, 60);
+        xin_syscall();
+
+        xin_bind_label(fail_close_all);
+        xin_movsxd_rm32(XRDI, XRBP, -32);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_movsxd_rm32(XRDI, XRBP, -28);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_bind_label(fail_close_out);
+        xin_movsxd_rm32(XRDI, XRBP, -24);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_movsxd_rm32(XRDI, XRBP, -20);
+        xin_mov_ri64(XRAX, 3);
+        xin_syscall();
+        xin_bind_label(fail_early);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRCX, XRBP, -40);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_ri64(XRAX, -1);
+        xin_bind_label(done_lbl);
+    }
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    xin_bind_label(xrt_clock_monotonic_ns);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_sub_ri32_patchable(XRSP, 64);
+        xin_lea(XRCX, XRBP, -8);
+        xin_call_iat(XIMP_QUERY_PERFORMANCE_COUNTER);
+        xin_lea(XRCX, XRBP, -16);
+        xin_call_iat(XIMP_QUERY_PERFORMANCE_FREQUENCY);
+        xin_mov_rm64(XRCX, XRBP, -16);
+        int clk_zero = xin_new_label();
+        int clk_done = xin_new_label();
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_LE, clk_zero);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_mov_ri64(XRDX, 0);
+        xin_div_r(XRCX);
+        xin_imul_ri32(XRAX, XRAX, 1000000000);
+        xin_mov_rr(XR8, XRAX);
+        xin_imul_ri32(XRAX, XRDX, 1000000000);
+        xin_mov_ri64(XRDX, 0);
+        xin_div_r(XRCX);
+        xin_add_rr(XRAX, XR8);
+        xin_jmp(clk_done);
+        xin_bind_label(clk_zero);
+        xin_mov_ri64(XRAX, 0);
+        xin_bind_label(clk_done);
+    } else {
+        xin_sub_ri32_patchable(XRSP, 32);
+        xin_mov_ri64(XRDI, 1);
+        xin_lea(XRSI, XRBP, -16);
+        xin_mov_ri64(XRAX, 228);
+        xin_syscall();
+        int clk_zero = xin_new_label();
+        int clk_done = xin_new_label();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_L, clk_zero);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_imul_ri32(XRAX, XRAX, 1000000000);
+        xin_mov_rm64(XRDX, XRBP, -8);
+        xin_add_rr(XRAX, XRDX);
+        xin_jmp(clk_done);
+        xin_bind_label(clk_zero);
+        xin_mov_ri64(XRAX, 0);
+        xin_bind_label(clk_done);
+    }
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // sleep_ms(int ms) => void
+    xin_bind_label(xrt_sleep_ms);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_mov_rm64(XRCX, XRBP, 16);
+        int slp_done = xin_new_label();
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_LE, slp_done);
+        xin_sub_ri32_patchable(XRSP, 32);
+        xin_call_iat(XIMP_SLEEP);
+        xin_bind_label(slp_done);
+    } else {
+        xin_mov_rm64(XRAX, XRBP, 16);
+        int slp_done = xin_new_label();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_LE, slp_done);
+        xin_sub_ri32_patchable(XRSP, 32);
+        xin_mov_ri64(XRCX, 1000);
+        xin_mov_ri64(XRDX, 0);
+        xin_div_r(XRCX);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_imul_ri32(XRDX, XRDX, 1000000);
+        xin_mov_mr64(XRBP, -8, XRDX);
+        xin_lea(XRDI, XRBP, -16);
+        xin_mov_ri64(XRSI, 0);
+        xin_mov_ri64(XRAX, 35);
+        xin_syscall();
+        xin_bind_label(slp_done);
+    }
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // atomic_add(*int ptr, int delta) => int
+    xin_bind_label(xrt_atomic_add);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_mov_rm64(XRCX, XRBP, 16);
+    xin_mov_rm64(XRAX, XRBP, 24);
+    xin_emit(0xF0); xin_emit(0x48); xin_emit(0x0F); xin_emit(0xC1); xin_emit(0x01);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // atomic_cas(*int ptr, int expected, int desired) => bool
+    xin_bind_label(xrt_atomic_cas);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_mov_rm64(XRCX, XRBP, 16);
+    xin_mov_rm64(XRAX, XRBP, 24);
+    xin_mov_rm64(XRDX, XRBP, 32);
+    xin_emit(0xF0); xin_emit(0x48); xin_emit(0x0F); xin_emit(0xB1); xin_emit(0x11);
+    xin_setcc_rax(XCC_E);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // thread_spawn / thread_join
+    if target == XTARGET_WINDOWS {
+        int win_tramp = xin_new_label();
+        xin_bind_label(win_tramp);
+        xin_push(XRBP);
+        xin_mov_rr(XRBP, XRSP);
+        xin_sub_ri32_patchable(XRSP, 32);
+        xin_mov_rm64(XR10, XRCX, 0);
+        xin_mov_rm64(XR11, XRCX, 8);
+        xin_mov_mr64(XRBP, -8, XR10);
+        xin_mov_mr64(XRBP, -16, XR11);
+        xin_push(XRCX);
+        xin_call_label(xrt_free);
+        xin_add_ri32(XRSP, 8);
+        // Align stack so callee (`entry`) observes Win64/Zynx `RSP % 16 == 8` on entry.
+        xin_add_ri32(XRSP, -8);
+        xin_mov_rm64(XR11, XRBP, -16);
+        xin_push(XR11);
+        xin_mov_rm64(XR10, XRBP, -8);
+        xin_call_reg(XR10);
+        xin_add_ri32(XRSP, 16);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+
+        xin_bind_label(xrt_thread_spawn);
+        xin_push(XRBP);
+        xin_mov_rr(XRBP, XRSP);
+        xin_sub_ri32_patchable(XRSP, 64);
+        xin_mov_ri64(XRAX, 16);
+        xin_push(XRAX);
+        xin_call_label(xrt_alloc);
+        xin_add_ri32(XRSP, 8);
+        int ts_fail = xin_new_label();
+        int ts_done = xin_new_label();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_E, ts_fail);
+        xin_mov_rm64(XR10, XRBP, 16);
+        xin_mov_rm64(XR11, XRBP, 24);
+        xin_mov_mr64(XRAX, 0, XR10);
+        xin_mov_mr64(XRAX, 8, XR11);
+        xin_mov_ri64(XRCX, 0);
+        xin_mov_ri64(XRDX, 0);
+        xin_lea_rip_label(XR8, win_tramp);
+        xin_mov_rr(XR9, XRAX);
+        xin_mov_ri64(XR10, 0);
+        xin_mov_mr64(XRSP, 32, XR10);
+        xin_mov_mr64(XRSP, 40, XR10);
+        xin_call_iat(XIMP_CREATE_THREAD);
+        xin_jmp(ts_done);
+        xin_bind_label(ts_fail);
+        xin_mov_ri64(XRAX, 0);
+        xin_bind_label(ts_done);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+
+        xin_bind_label(xrt_thread_join);
+        xin_push(XRBP);
+        xin_mov_rr(XRBP, XRSP);
+        xin_sub_ri32_patchable(XRSP, 48);
+        xin_mov_rm64(XRCX, XRBP, 16);
+        int tj_fail = xin_new_label();
+        int tj_done = xin_new_label();
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_E, tj_fail);
+        xin_mov_mr64(XRBP, -8, XRCX);
+        xin_mov_ri64(XRDX, -1);
+        xin_call_iat(XIMP_WAIT_FOR_SINGLE_OBJECT);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_call_iat(XIMP_CLOSE_HANDLE);
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(tj_done);
+        xin_bind_label(tj_fail);
+        xin_mov_ri64(XRAX, 0);
+        xin_bind_label(tj_done);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+    } else {
+        xin_bind_label(xrt_thread_spawn);
+        xin_push(XRBP);
+        xin_mov_rr(XRBP, XRSP);
+        xin_sub_ri32_patchable(XRSP, 32);
+        xin_mov_ri64(XRDI, 0);
+        xin_mov_ri64(XRSI, 1048576);
+        xin_mov_ri64(XRDX, 3);
+        xin_mov_ri64(XR10, 0x22);
+        xin_mov_ri64(XR8, -1);
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XRAX, 9);
+        xin_syscall();
+        int ts_fail = xin_new_label();
+        int ts_done = xin_new_label();
+        int ts_child = xin_new_label();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_LE, ts_fail);
+        xin_mov_ri64(XRCX, 1);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_rm64(XR10, XRBP, 16);
+        xin_mov_rm64(XR11, XRBP, 24);
+        xin_mov_mr64(XRAX, 8, XR10);
+        xin_mov_mr64(XRAX, 16, XR11);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRSI, XRAX);
+        xin_add_ri32(XRSI, 1048560);
+        xin_mov_mr64(XRSI, 0, XRAX);
+        // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_CHILD_CLEARTID
+        xin_mov_ri64(XRDI, 0x250F00);
+        xin_mov_ri64(XRDX, 0);
+        xin_mov_rr(XR10, XRAX);
+        xin_mov_ri64(XR8, 0);
+        xin_mov_ri64(XRAX, 56);
+        xin_syscall();
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_E, ts_child);
+        xin_jcc(XCC_L, ts_fail);
+        xin_mov_rm64(XRAX, XRBP, -8);
+        xin_jmp(ts_done);
+        xin_bind_label(ts_child);
+        xin_pop(XRBX);
+        xin_mov_rm64(XR11, XRBX, 16);
+        xin_push(XR11);
+        xin_mov_rm64(XR10, XRBX, 8);
+        xin_call_reg(XR10);
+        xin_mov_ri64(XRDI, 0);
+        xin_mov_ri64(XRAX, 60);
+        xin_syscall();
+        xin_bind_label(ts_fail);
+        xin_mov_ri64(XRAX, 0);
+        xin_bind_label(ts_done);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+
+        xin_bind_label(xrt_thread_join);
+        xin_push(XRBP);
+        xin_mov_rr(XRBP, XRSP);
+        xin_mov_rm64(XRDI, XRBP, 16);
+        int tj_fail = xin_new_label();
+        int tj_wait = xin_new_label();
+        int tj_done = xin_new_label();
+        xin_cmp_ri32(XRDI, 0);
+        xin_jcc(XCC_E, tj_fail);
+        xin_bind_label(tj_wait);
+        xin_mov_rm64(XRDX, XRDI, 0);
+        xin_mov_ri64(XR8, 0xFFFFFFFF);
+        xin_and_rr(XRDX, XR8);
+        xin_cmp_ri32(XRDX, 0);
+        int tj_free = xin_new_label();
+        xin_jcc(XCC_E, tj_free);
+        xin_mov_ri64(XRSI, 0);
+        xin_mov_ri64(XR10, 0);
+        xin_mov_ri64(XRAX, 202);
+        xin_syscall();
+        xin_jmp(tj_wait);
+        xin_bind_label(tj_free);
+        xin_mov_ri64(XRSI, 1048576);
+        xin_mov_ri64(XRAX, 11);
+        xin_syscall();
+        xin_mov_ri64(XRAX, 1);
+        xin_jmp(tj_done);
+        xin_bind_label(tj_fail);
+        xin_mov_ri64(XRAX, 0);
+        xin_bind_label(tj_done);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+    }
+
+    // Internal helper: str_concat_rt([rbp+16]=dst, [rbp+24]=a_ptr, [rbp+32]=a_len, [rbp+40]=b_ptr, [rbp+48]=b_len)
+    xin_bind_label(xrt_str_concat_rt);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_sub_ri32_patchable(XRSP, 32);
+    xin_mov_rm64(XRAX, XRBP, 32);
+    xin_mov_rm64(XRDX, XRBP, 48);
+    xin_add_rr(XRAX, XRDX);
+    xin_mov_mr64(XRBP, -8, XRAX);
+    int sc_nonempty = xin_new_label();
+    int sc_done = xin_new_label();
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_NE, sc_nonempty);
+    xin_mov_rm64(XRCX, XRBP, 16);
+    xin_mov_ri64(XRDX, 0);
+    xin_mov_mr64(XRCX, 0, XRDX);
+    xin_mov_mr64(XRCX, 8, XRDX);
+    xin_jmp(sc_done);
+    xin_bind_label(sc_nonempty);
+    xin_push(XRAX);
+    xin_call_label(xrt_alloc);
+    xin_add_ri32(XRSP, 8);
+    xin_mov_mr64(XRBP, -16, XRAX);
+    int sc_skip_a = xin_new_label();
+    xin_mov_rm64(XRCX, XRBP, 32);
+    xin_cmp_ri32(XRCX, 0);
+    xin_jcc(XCC_E, sc_skip_a);
+    xin_push(XRCX);
+    xin_mov_rm64(XRDX, XRBP, 24);
+    xin_push(XRDX);
+    xin_push(XRAX);
+    xin_call_label(xrt_copy_bytes);
+    xin_add_ri32(XRSP, 24);
+    xin_bind_label(sc_skip_a);
+    int sc_skip_b = xin_new_label();
+    xin_mov_rm64(XRCX, XRBP, 48);
+    xin_cmp_ri32(XRCX, 0);
+    xin_jcc(XCC_E, sc_skip_b);
+    xin_push(XRCX);
+    xin_mov_rm64(XRDX, XRBP, 40);
+    xin_push(XRDX);
+    xin_mov_rm64(XRAX, XRBP, -16);
+    xin_mov_rm64(XRDX, XRBP, 32);
+    xin_add_rr(XRAX, XRDX);
+    xin_push(XRAX);
+    xin_call_label(xrt_copy_bytes);
+    xin_add_ri32(XRSP, 24);
+    xin_bind_label(sc_skip_b);
+    xin_mov_rm64(XRCX, XRBP, 16);
+    xin_mov_rm64(XRAX, XRBP, -16);
+    xin_mov_rm64(XRDX, XRBP, -8);
+    xin_mov_mr64(XRCX, 0, XRAX);
+    xin_mov_mr64(XRCX, 8, XRDX);
+    xin_bind_label(sc_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // Runtime safety panic stubs (print message to stderr and exit 101)
+    str msg_oob = "panic: index out of bounds\n";
+    int off_oob = xin_add_rodata_raw(msg_oob);
+    xin_bind_label(xrt_panic_oob);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_mov_ri64(XRAX, msg_oob.len);
+    xin_push(XRAX);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_oob);
+    xin_push(XRAX);
+    xin_call_label(xrt_eprint);
+    xin_add_ri32(XRSP, 16);
+    xin_add_ri32(XRSP, -8);
+    xin_mov_ri64(XRAX, 101);
+    xin_push(XRAX);
+    xin_call_label(xrt_exit_proc);
+    xin_ret();
+
+    str msg_dz = "panic: division by zero\n";
+    int off_dz = xin_add_rodata_raw(msg_dz);
+    xin_bind_label(xrt_panic_divzero);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_mov_ri64(XRAX, msg_dz.len);
+    xin_push(XRAX);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_dz);
+    xin_push(XRAX);
+    xin_call_label(xrt_eprint);
+    xin_add_ri32(XRSP, 16);
+    xin_add_ri32(XRSP, -8);
+    xin_mov_ri64(XRAX, 101);
+    xin_push(XRAX);
+    xin_call_label(xrt_exit_proc);
+    xin_ret();
+
+    str msg_ov = "panic: integer overflow\n";
+    int off_ov = xin_add_rodata_raw(msg_ov);
+    xin_bind_label(xrt_panic_overflow);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_mov_ri64(XRAX, msg_ov.len);
+    xin_push(XRAX);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_ov);
+    xin_push(XRAX);
+    xin_call_label(xrt_eprint);
+    xin_add_ri32(XRSP, 16);
+    xin_add_ri32(XRSP, -8);
+    xin_mov_ri64(XRAX, 101);
+    xin_push(XRAX);
+    xin_call_label(xrt_exit_proc);
+    xin_ret();
+
+    // --- Phase D dynamic library & C ABI trampoline stubs ---
+
+    // dl_open(str path) => *u8  (Windows: LoadLibraryW; Linux static ELF64: null)
+    xin_bind_label(xrt_dl_open);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_add_ri32(XRSP, -48);
+        int dl_open_null = xin_new_label();
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_E, dl_open_null);
+        xin_mov_rm64(XRCX, XRBP, 24);
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_LE, dl_open_null);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_mr64(XRSP, 8, XRCX);
+        xin_call_label(xrt_cstr_copy);
+        xin_mov_mr64(XRBP, -8, XRAX);
+        xin_mov_rr(XRCX, XRAX);
+        xin_call_iat(XIMP_LOAD_LIBRARY_W);
+        xin_mov_mr64(XRBP, -16, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_mov_rm64(XRAX, XRBP, -16);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+        xin_bind_label(dl_open_null);
+        xin_mov_ri64(XRAX, 0);
+    } else {
+        xin_mov_ri64(XRAX, 0);
+    }
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // dl_sym(*u8 handle, str name) => *u8  (Windows: GetProcAddress with stack ASCII buffer)
+    xin_bind_label(xrt_dl_sym);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_add_ri32(XRSP, -304); // 256B name buffer at [rbp-256] + 48B call/shadow space (16B aligned)
+        int dls_null = xin_new_label();
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_E, dls_null);
+        xin_mov_rm64(XRCX, XRBP, 32); // name.len
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_LE, dls_null);
+        xin_cmp_ri32(XRCX, 255);
+        xin_jcc(XCC_G, dls_null);
+        xin_mov_rm64(XR8, XRBP, 24); // name.ptr (caller-saved; preserve Win64 RSI/RDI)
+        xin_lea(XR9, XRBP, -256);
+        int dls_loop = xin_new_label();
+        int dls_copy_done = xin_new_label();
+        xin_bind_label(dls_loop);
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_LE, dls_copy_done);
+        xin_movzx_rm8(XR10, XR8, 0);
+        xin_mov_mr8(XR9, 0, XR10);
+        xin_add_ri32(XR8, 1);
+        xin_add_ri32(XR9, 1);
+        xin_add_ri32(XRCX, -1);
+        xin_jmp(dls_loop);
+        xin_bind_label(dls_copy_done);
+        xin_mov_ri64(XR10, 0);
+        xin_mov_mr8(XR9, 0, XR10);
+        xin_mov_rm64(XRCX, XRBP, 16);
+        xin_lea(XRDX, XRBP, -256);
+        xin_call_iat(XIMP_GET_PROC_ADDRESS);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+        xin_bind_label(dls_null);
+        xin_mov_ri64(XRAX, 0);
+    } else {
+        xin_mov_ri64(XRAX, 0);
+    }
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // dl_close(*u8 handle) => bool  (Windows: FreeLibrary)
+    xin_bind_label(xrt_dl_close);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_add_ri32(XRSP, -32);
+        int dlc_false = xin_new_label();
+        xin_mov_rm64(XRCX, XRBP, 16);
+        xin_cmp_ri32(XRCX, 0);
+        xin_jcc(XCC_E, dlc_false);
+        xin_call_iat(XIMP_FREE_LIBRARY);
+        xin_cmp_ri32(XRAX, 0);
+        xin_setcc_rax(XCC_NE);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+        xin_bind_label(dlc_false);
+        xin_mov_ri64(XRAX, 0);
+    } else {
+        xin_mov_ri64(XRAX, 0);
+    }
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // ffi_call6(*u8 fnPtr, int a0..a5) => int
+    xin_bind_label(xrt_ffi_call6);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_mov_rm64(XR10, XRBP, 16);
+    if target == XTARGET_WINDOWS {
+        xin_add_ri32(XRSP, -48); // 32B shadow space + 16B for a4/a5 (16B aligned)
+        xin_mov_rm64(XRCX, XRBP, 24);
+        xin_mov_rm64(XRDX, XRBP, 32);
+        xin_mov_rm64(XR8, XRBP, 40);
+        xin_mov_rm64(XR9, XRBP, 48);
+        xin_mov_rm64(XRAX, XRBP, 56);
+        xin_mov_mr64(XRSP, 32, XRAX);
+        xin_mov_rm64(XRAX, XRBP, 64);
+        xin_mov_mr64(XRSP, 40, XRAX);
+    } else {
+        xin_mov_rm64(XRDI, XRBP, 24);
+        xin_mov_rm64(XRSI, XRBP, 32);
+        xin_mov_rm64(XRDX, XRBP, 40);
+        xin_mov_rm64(XRCX, XRBP, 48);
+        xin_mov_rm64(XR8, XRBP, 56);
+        xin_mov_rm64(XR9, XRBP, 64);
+    }
+    xin_call_reg(XR10);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // linux_syscall6(int num, int a0..a5) => int
+    // Direct Linux x86-64 syscall trampoline for static ELF64 (returns -1 on Windows).
+    xin_bind_label(xrt_linux_syscall6);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    if target == XTARGET_WINDOWS {
+        xin_mov_ri64(XRAX, -1);
+    } else {
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRDI, XRBP, 24);
+        xin_mov_rm64(XRSI, XRBP, 32);
+        xin_mov_rm64(XRDX, XRBP, 40);
+        // Linux x86-64 syscall ABI passes arg3 in r10 (syscall clobbers rcx/r11).
+        xin_mov_rm64(XR10, XRBP, 48);
+        xin_mov_rm64(XR8, XRBP, 56);
+        xin_mov_rm64(XR9, XRBP, 64);
+        xin_syscall();
+    }
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+}
+

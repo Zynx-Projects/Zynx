@@ -1,0 +1,532 @@
+import "./binfmt";
+import "./arm64_asm";
+import "./sha256";
+
+// =========================================================================
+// Deterministic macOS ARM64 Mach-O executable emitter (pure Zynx)
+// Ad-hoc SHA-256 LC_CODE_SIGNATURE + LC_DYLD_CHAINED_FIXUPS for libSystem.
+// =========================================================================
+
+val int XMO_PAGE_SIZE = 0x4000;
+val int XMO_CS_PAGE_SIZE = 0x1000;
+val int XMO_TEXT_VMADDR = 0x100000000;
+val int XMO_TEXT_FILE_OFF = 0x1000;
+
+fn xm_put_u32_be(*XByteBuf b, int off, int v) => void {
+    int x = xu32(v);
+    b.data[off] = ((x - (x % 16777216)) / 16777216) as u8;
+    b.data[off + 1] = (((x - (x % 65536)) / 65536) % 256) as u8;
+    b.data[off + 2] = (((x - (x % 256)) / 256) % 256) as u8;
+    b.data[off + 3] = (x % 256) as u8;
+}
+
+fn xm_put_u64_be(*XByteBuf b, int off, int v) => void {
+    int lo32 = xu32(v);
+    int hi32 = xu32((v - (v % 0x100000000)) / 0x100000000);
+    xm_put_u32_be(b, off, hi32);
+    xm_put_u32_be(b, off + 4, lo32);
+}
+
+fn xm_read_u32(int off) => int {
+    int b0 = aa_code[off] as int;
+    int b1 = aa_code[off + 1] as int;
+    int b2 = aa_code[off + 2] as int;
+    int b3 = aa_code[off + 3] as int;
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+}
+
+fn xm_write_u32(*XByteBuf b, int off, int v) => void {
+    xb_put_u32(b, off, xu32(v));
+}
+
+fn xm_write_cstr_padded(*XByteBuf b, int off, str s, int max_len) => void {
+    int n = if s.len < max_len { s.len } else { max_len };
+    int i = 0;
+    while i < n {
+        b.data[off + i] = s[i];
+        i += 1;
+    }
+}
+
+fn xm_write_seg(*XByteBuf b, int off, int cmdsize, str name, int vmaddr, int vmsize, int fileoff, int filesize, int maxprot, int initprot, int nsects) => void {
+    xb_put_u32(b, off, 0x19); // LC_SEGMENT_64
+    xb_put_u32(b, off + 4, cmdsize);
+    xm_write_cstr_padded(b, off + 8, name, 16);
+    xb_put_u64(b, off + 24, vmaddr);
+    xb_put_u64(b, off + 32, vmsize);
+    xb_put_u64(b, off + 40, fileoff);
+    xb_put_u64(b, off + 48, filesize);
+    xb_put_u32(b, off + 56, maxprot);
+    xb_put_u32(b, off + 60, initprot);
+    xb_put_u32(b, off + 64, nsects);
+    xb_put_u32(b, off + 68, 0);
+}
+
+fn xm_write_sect(*XByteBuf b, int off, str sectname, str segname, int addr, int size, int foff, int align, int flags) => void {
+    xm_write_cstr_padded(b, off, sectname, 16);
+    xm_write_cstr_padded(b, off + 16, segname, 16);
+    xb_put_u64(b, off + 32, addr);
+    xb_put_u64(b, off + 40, size);
+    xb_put_u32(b, off + 48, foff);
+    xb_put_u32(b, off + 52, align);
+    xb_put_u32(b, off + 56, 0);
+    xb_put_u32(b, off + 60, 0);
+    xb_put_u32(b, off + 64, flags);
+    xb_put_u32(b, off + 68, 0);
+    xb_put_u32(b, off + 72, 0);
+    xb_put_u32(b, off + 76, 0);
+}
+
+fn xm_import_name(int idx) => str {
+    if idx == 0 { return "_exit"; }
+    if idx == 1 { return "_read"; }
+    if idx == 2 { return "_write"; }
+    if idx == 3 { return "_open"; }
+    if idx == 4 { return "_close"; }
+    if idx == 5 { return "_lseek"; }
+    if idx == 6 { return "_unlink"; }
+    if idx == 7 { return "_rename"; }
+    if idx == 8 { return "_malloc"; }
+    if idx == 9 { return "_realloc"; }
+    if idx == 10 { return "_free"; }
+    if idx == 11 { return "_getenv"; }
+    if idx == 12 { return "_posix_spawn"; }
+    if idx == 13 { return "_waitpid"; }
+    if idx == 14 { return "_fchmod"; }
+    if idx == 15 { return "_access"; }
+    if idx == 16 { return "_lstat"; }
+    if idx == 17 { return "_mkdir"; }
+    if idx == 18 { return "_rmdir"; }
+    if idx == 19 { return "_opendir"; }
+    if idx == 20 { return "_readdir"; }
+    if idx == 21 { return "_closedir"; }
+    if idx == 22 { return "_getcwd"; }
+    if idx == 23 { return "_chdir"; }
+    if idx == 24 { return "___error"; }
+    if idx == 25 { return "_pipe"; }
+    if idx == 26 { return "_poll"; }
+    if idx == 27 { return "_posix_spawn_file_actions_init"; }
+    if idx == 28 { return "_posix_spawn_file_actions_adddup2"; }
+    if idx == 29 { return "_posix_spawn_file_actions_addclose"; }
+    if idx == 30 { return "_posix_spawn_file_actions_destroy"; }
+    if idx == 31 { return "_clock_gettime_nsec_np"; }
+    if idx == 32 { return "_usleep"; }
+    if idx == 33 { return "_pthread_create"; }
+    if idx == 34 { return "_pthread_join"; }
+    if idx == 35 { return "_dlopen"; }
+    if idx == 36 { return "_dlsym"; }
+    return "_dlclose";
+}
+
+fn xm_build_chained_fixups(int imp_count, int data_seg_off, int data_pages, int seg_count) => XByteBuf {
+    int starts_offset = 32;
+    int seg_starts_rel = 24;
+    int seg_starts_size = x_align_up(22 + data_pages * 2, 8);
+    int starts_total = seg_starts_rel + seg_starts_size;
+    int imports_offset = x_align_up(starts_offset + starts_total, 4);
+    int symbols_offset = imports_offset + imp_count * 4;
+
+    XByteBuf syms = xb_new();
+    xb_push(&syms, 0);
+    *int sym_offs = alloc(imp_count * 8) as *int;
+    int i = 0;
+    while i < imp_count {
+        sym_offs[i] = syms.len;
+        xb_append_cstr(&syms, xm_import_name(i));
+        i += 1;
+    }
+
+    int total = x_align_up(symbols_offset + syms.len, 8);
+    XByteBuf buf = xb_new();
+    xb_zeros(&buf, total);
+
+    xb_put_u32(&buf, 0, 0);
+    xb_put_u32(&buf, 4, starts_offset);
+    xb_put_u32(&buf, 8, imports_offset);
+    xb_put_u32(&buf, 12, symbols_offset);
+    xb_put_u32(&buf, 16, imp_count);
+    xb_put_u32(&buf, 20, 1); // DYLD_CHAINED_IMPORT
+    xb_put_u32(&buf, 24, 0);
+
+    // seg_count = 4 or 5 (__PAGEZERO, __TEXT, __DATA, [__DWARF,] __LINKEDIT)
+    xb_put_u32(&buf, starts_offset, seg_count);
+    xb_put_u32(&buf, starts_offset + 12, seg_starts_rel);
+
+    int ss = starts_offset + seg_starts_rel;
+    xb_put_u32(&buf, ss, seg_starts_size);
+    xb_put_u16(&buf, ss + 4, XMO_PAGE_SIZE);
+    xb_put_u16(&buf, ss + 6, 6); // DYLD_CHAINED_PTR_64_OFFSET
+    xb_put_u64(&buf, ss + 8, data_seg_off);
+    xb_put_u32(&buf, ss + 16, 0);
+    xb_put_u16(&buf, ss + 20, data_pages);
+    int p = 0;
+    while p < data_pages {
+        int pval = if p == 0 && imp_count > 0 { 0 } else { 0xFFFF };
+        xb_put_u16(&buf, ss + 22 + p * 2, pval);
+        p += 1;
+    }
+
+    i = 0;
+    while i < imp_count {
+        int word = sym_offs[i] * 512 + 1; // lib_ordinal = 1
+        xb_put_u32(&buf, imports_offset + i * 4, word);
+        i += 1;
+    }
+
+    i = 0;
+    while i < syms.len {
+        buf.data[symbols_offset + i] = syms.data[i];
+        i += 1;
+    }
+    free(sym_offs as *u8);
+    free(syms.data);
+    return buf;
+}
+
+fn xmacho_emit(int unused_opt) => XByteBuf {
+    if aa_code_len == 0 {
+        aa_ret();
+    }
+
+    XByteBuf code = xb_new();
+    xb_append(&code, aa_code, aa_code_len);
+
+    XByteBuf rodata = xb_new();
+    if aa_rodata_len == 0 {
+        xb_push(&rodata, 0);
+    } else {
+        xb_append(&rodata, aa_rodata, aa_rodata_len);
+    }
+
+    int text_file_off = XMO_TEXT_FILE_OFF;
+    int text_vaddr = XMO_TEXT_VMADDR + text_file_off;
+    int rodata_file_off = x_align_up(text_file_off + code.len, 16);
+    int rodata_vaddr = XMO_TEXT_VMADDR + rodata_file_off;
+    int text_seg_size = x_align_up(rodata_file_off + rodata.len, XMO_PAGE_SIZE);
+
+    int imp_count = 38;
+    int data_seg_file_off = text_seg_size;
+    int data_seg_vaddr = XMO_TEXT_VMADDR + data_seg_file_off;
+    int got_size = x_align_up(imp_count * 8, 8);
+    int data_sec_off = got_size;
+    int data_sec_vaddr = data_seg_vaddr + data_sec_off;
+    int data_sec_size = if aa_data_size < 8 { 8 } else { aa_data_size };
+    int data_seg_size = x_align_up(data_sec_off + data_sec_size, XMO_PAGE_SIZE);
+
+    // Patch ADRP / ADD / LDR PC-relative relocations in code.
+    int ri = 0;
+    while ri < aa_relocs_len {
+        int roff = aa_relocs[ri];
+        int tkind = aa_relocs[ri + 1];
+        int toff = aa_relocs[ri + 2];
+        int rkind = aa_relocs[ri + 3];
+
+        int pc_vaddr = text_vaddr + roff;
+        int target_vaddr = text_vaddr;
+        if tkind == AREL_CODE {
+            target_vaddr = text_vaddr + toff;
+        } else if tkind == AREL_RODATA {
+            target_vaddr = rodata_vaddr + toff;
+        } else if tkind == AREL_DATA {
+            target_vaddr = data_sec_vaddr + toff;
+        } else {
+            target_vaddr = data_seg_vaddr + toff * 8;
+        }
+
+        int b0 = code.data[roff] as int;
+        int b1 = code.data[roff + 1] as int;
+        int b2 = code.data[roff + 2] as int;
+        int b3 = code.data[roff + 3] as int;
+        int insn = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+
+        if rkind == ARK_ADRP {
+            int rd = insn % 32;
+            int tpage = (target_vaddr - (target_vaddr % 4096)) / 4096;
+            int ppage = (pc_vaddr - (pc_vaddr % 4096)) / 4096;
+            int diff = tpage - ppage;
+            int lo2 = aa_mask(diff, 4);
+            int dhi = (diff - lo2) / 4;
+            int hi19 = aa_mask(dhi, 524288);
+            int patched = 0x90000000 + lo2 * 536870912 + hi19 * 32 + rd;
+            xm_write_u32(&code, roff, patched);
+        } else if rkind == ARK_ADD12 {
+            int rd_rn = insn % 1024;
+            int pageoff = target_vaddr % 4096;
+            xm_write_u32(&code, roff, 0x91000000 + pageoff * 1024 + rd_rn);
+        } else {
+            int rd_rn = insn % 1024;
+            int pageoff = target_vaddr % 4096;
+            int scaled = (pageoff - (pageoff % 8)) / 8;
+            xm_write_u32(&code, roff, 0xF9400000 + scaled * 1024 + rd_rn);
+        }
+        ri += 4;
+    }
+
+    int data_pages = data_seg_size / XMO_PAGE_SIZE;
+    if data_pages < 1 {
+        data_pages = 1;
+    }
+
+    int dwarf_seg_file_off = data_seg_file_off + data_seg_size;
+    int dwarf_seg_vaddr = XMO_TEXT_VMADDR + dwarf_seg_file_off;
+    int d_info_off = 0;
+    int d_abbrev_off = 0;
+    int d_line_off = 0;
+    int d_str_off = 0;
+    int dwarf_seg_size = 0;
+
+    XByteBuf nlist_buf = xb_new();
+    XByteBuf sym_strtab = xb_new();
+    int nsyms = 0;
+    if g_dwarf_enabled {
+        dw_encode(text_vaddr, code.len, true);
+        d_info_off = dwarf_seg_file_off;
+        d_abbrev_off = d_info_off + g_dw_sec_info.len;
+        d_line_off = d_abbrev_off + g_dw_sec_abbrev.len;
+        d_str_off = d_line_off + g_dw_sec_line.len;
+        int d_end = d_str_off + g_dw_sec_str.len;
+        int d_span = d_end - dwarf_seg_file_off;
+        if d_span < 1 { d_span = 1; }
+        dwarf_seg_size = x_align_up(d_span, XMO_PAGE_SIZE);
+
+        xb_push(&sym_strtab, 0);
+        int fi = 0;
+        while fi < g_dw_funcs_len {
+            DbgFunc df = g_dw_funcs[fi];
+            int strx = sym_strtab.len;
+            xb_push(&sym_strtab, 95); // '_'
+            xb_append_cstr(&sym_strtab, df.name);
+            int nb = nlist_buf.len;
+            xb_zeros(&nlist_buf, 16);
+            xb_put_u32(&nlist_buf, nb, strx);
+            nlist_buf.data[nb + 4] = 0x0F; // N_EXT | N_SECT
+            nlist_buf.data[nb + 5] = 1;    // __text
+            xb_put_u64(&nlist_buf, nb + 8, text_vaddr + df.code_start);
+            nsyms += 1;
+            fi += 1;
+        }
+        while sym_strtab.len < 4 {
+            xb_push(&sym_strtab, 0);
+        }
+        xb_pad_to(&sym_strtab, 8);
+    }
+
+    int seg_count = if g_dwarf_enabled { 5 } else { 4 };
+    XByteBuf fixups = xm_build_chained_fixups(imp_count, data_seg_file_off, data_pages, seg_count);
+
+    int linkedit_file_off = dwarf_seg_file_off + dwarf_seg_size;
+    int linkedit_vaddr = XMO_TEXT_VMADDR + linkedit_file_off;
+    int fixups_file_off = linkedit_file_off;
+    int fixups_size = fixups.len;
+
+    int symtab_file_off = if g_dwarf_enabled { x_align_up(fixups_file_off + fixups_size, 8) } else { 0 };
+    int stroff_file_off = if g_dwarf_enabled { symtab_file_off + nlist_buf.len } else { 0 };
+    int linkedit_after_syms = if g_dwarf_enabled { stroff_file_off + sym_strtab.len } else { fixups_file_off + fixups_size };
+
+    int codesig_file_off = x_align_up(linkedit_after_syms, 16);
+    int code_limit = codesig_file_off;
+    int n_code_slots = (code_limit + XMO_CS_PAGE_SIZE - 1) / XMO_CS_PAGE_SIZE;
+    int ident_len = 5; // "zynx\0"
+    int cd_header_size = 88;
+    int superblob_header = 20;
+    int hash_rel_off = cd_header_size + ident_len;
+    int cd_length = hash_rel_off + n_code_slots * 32;
+    int codesig_size = superblob_header + cd_length;
+
+    int linkedit_file_size = (codesig_file_off + codesig_size) - linkedit_file_off;
+    int linkedit_vmsize = x_align_up(linkedit_file_size, XMO_PAGE_SIZE);
+    int total_size = linkedit_file_off + linkedit_file_size;
+
+    XByteBuf out = xb_new();
+    xb_zeros(&out, total_size);
+
+    // Mach-O 64 Header (32B) + 12 or 13 load commands.
+    int ncmds = if g_dwarf_enabled { 13 } else { 12 };
+    int sizeofcmds = if g_dwarf_enabled { 880 + 392 } else { 880 };
+    xm_write_u32(&out, 0, 0xFEEDFACF);
+    xm_write_u32(&out, 4, 0x0100000C); // CPU_TYPE_ARM64
+    xm_write_u32(&out, 8, 0);
+    xm_write_u32(&out, 12, 2); // MH_EXECUTE
+    xm_write_u32(&out, 16, ncmds);
+    xm_write_u32(&out, 20, sizeofcmds);
+    xm_write_u32(&out, 24, 0x00200085); // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    xm_write_u32(&out, 28, 0);
+
+    int cur = 32;
+    xm_write_seg(&out, cur, 72, "__PAGEZERO", 0, XMO_TEXT_VMADDR, 0, 0, 0, 0, 0);
+    cur += 72;
+
+    xm_write_seg(&out, cur, 232, "__TEXT", XMO_TEXT_VMADDR, text_seg_size, 0, text_seg_size, 5, 5, 2);
+    cur += 72;
+    xm_write_sect(&out, cur, "__text", "__TEXT", text_vaddr, code.len, text_file_off, 2, 0x80000400);
+    cur += 80;
+    xm_write_sect(&out, cur, "__const", "__TEXT", rodata_vaddr, rodata.len, rodata_file_off, 4, 0);
+    cur += 80;
+
+    xm_write_seg(&out, cur, 232, "__DATA", data_seg_vaddr, data_seg_size, data_seg_file_off, data_seg_size, 3, 3, 2);
+    cur += 72;
+    xm_write_sect(&out, cur, "__got", "__DATA", data_seg_vaddr, got_size, data_seg_file_off, 3, 0);
+    cur += 80;
+    xm_write_sect(&out, cur, "__data", "__DATA", data_sec_vaddr, data_sec_size, data_seg_file_off + data_sec_off, 3, 0);
+    cur += 80;
+
+    if g_dwarf_enabled {
+        xm_write_seg(&out, cur, 392, "__DWARF", dwarf_seg_vaddr, dwarf_seg_size, dwarf_seg_file_off, dwarf_seg_size, 1, 1, 4);
+        cur += 72;
+        xm_write_sect(&out, cur, "__debug_info", "__DWARF", dwarf_seg_vaddr + (d_info_off - dwarf_seg_file_off), g_dw_sec_info.len, d_info_off, 0, 0x02000000);
+        cur += 80;
+        xm_write_sect(&out, cur, "__debug_abbrev", "__DWARF", dwarf_seg_vaddr + (d_abbrev_off - dwarf_seg_file_off), g_dw_sec_abbrev.len, d_abbrev_off, 0, 0x02000000);
+        cur += 80;
+        xm_write_sect(&out, cur, "__debug_line", "__DWARF", dwarf_seg_vaddr + (d_line_off - dwarf_seg_file_off), g_dw_sec_line.len, d_line_off, 0, 0x02000000);
+        cur += 80;
+        xm_write_sect(&out, cur, "__debug_str", "__DWARF", dwarf_seg_vaddr + (d_str_off - dwarf_seg_file_off), g_dw_sec_str.len, d_str_off, 0, 0x02000000);
+        cur += 80;
+    }
+
+    xm_write_seg(&out, cur, 72, "__LINKEDIT", linkedit_vaddr, linkedit_vmsize, linkedit_file_off, linkedit_file_size, 1, 1, 0);
+    cur += 72;
+
+    // 5. LC_DYLD_CHAINED_FIXUPS
+    xm_write_u32(&out, cur, 0x80000034);
+    xm_write_u32(&out, cur + 4, 16);
+    xm_write_u32(&out, cur + 8, fixups_file_off);
+    xm_write_u32(&out, cur + 12, fixups_size);
+    cur += 16;
+
+    // 6. LC_SYMTAB
+    xm_write_u32(&out, cur, 2);
+    xm_write_u32(&out, cur + 4, 24);
+    if g_dwarf_enabled {
+        xm_write_u32(&out, cur + 8, symtab_file_off);
+        xm_write_u32(&out, cur + 12, nsyms);
+        xm_write_u32(&out, cur + 16, stroff_file_off);
+        xm_write_u32(&out, cur + 20, sym_strtab.len);
+    }
+    cur += 24;
+
+    // 7. LC_DYSYMTAB
+    xm_write_u32(&out, cur, 11);
+    xm_write_u32(&out, cur + 4, 80);
+    if g_dwarf_enabled {
+        xm_write_u32(&out, cur + 16, 0);
+        xm_write_u32(&out, cur + 20, nsyms);
+    }
+    cur += 80;
+
+    // 8. LC_LOAD_DYLINKER
+    xm_write_u32(&out, cur, 14);
+    xm_write_u32(&out, cur + 4, 32);
+    xm_write_u32(&out, cur + 8, 12);
+    xm_write_cstr_padded(&out, cur + 12, "/usr/lib/dyld", 20);
+    cur += 32;
+
+    // 9. LC_BUILD_VERSION (macOS 13.0)
+    xm_write_u32(&out, cur, 0x32);
+    xm_write_u32(&out, cur + 4, 24);
+    xm_write_u32(&out, cur + 8, 1);
+    xm_write_u32(&out, cur + 12, 0x000D0000);
+    xm_write_u32(&out, cur + 16, 0x000D0000);
+    xm_write_u32(&out, cur + 20, 0);
+    cur += 24;
+
+    // 10. LC_MAIN
+    xm_write_u32(&out, cur, 0x80000028);
+    xm_write_u32(&out, cur + 4, 24);
+    xb_put_u64(&out, cur + 8, text_file_off + aa_entry_off);
+    xb_put_u64(&out, cur + 16, 0);
+    cur += 24;
+
+    // 11. LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
+    xm_write_u32(&out, cur, 12);
+    xm_write_u32(&out, cur + 4, 56);
+    xm_write_u32(&out, cur + 8, 24);
+    xm_write_u32(&out, cur + 12, 2);
+    xm_write_u32(&out, cur + 16, 0x054B0000);
+    xm_write_u32(&out, cur + 20, 0x00010000);
+    xm_write_cstr_padded(&out, cur + 24, "/usr/lib/libSystem.B.dylib", 32);
+    cur += 56;
+
+    // 12. LC_CODE_SIGNATURE
+    xm_write_u32(&out, cur, 0x1D);
+    xm_write_u32(&out, cur + 4, 16);
+    xm_write_u32(&out, cur + 8, codesig_file_off);
+    xm_write_u32(&out, cur + 12, codesig_size);
+
+    // Copy sections into image.
+    if code.len > 0 {
+        copy_bytes(&out.data[text_file_off], code.data, code.len);
+    }
+    if rodata.len > 0 {
+        copy_bytes(&out.data[rodata_file_off], rodata.data, rodata.len);
+    }
+    // Emit chained bind slots in __DATA,__got (bit63=1, next=2 if non-last, ordinal=i).
+    int i = 0;
+    while i < imp_count {
+        int next = if i + 1 < imp_count { 2 } else { 0 };
+        xb_put_u32(&out, data_seg_file_off + i * 8, i);
+        xm_write_u32(&out, data_seg_file_off + i * 8 + 4, 2147483648 + next * 524288);
+        i += 1;
+    }
+    if fixups_size > 0 {
+        copy_bytes(&out.data[fixups_file_off], fixups.data, fixups_size);
+    }
+    if g_dwarf_enabled {
+        if g_dw_sec_info.len > 0 { copy_bytes(&out.data[d_info_off], g_dw_sec_info.data, g_dw_sec_info.len); }
+        if g_dw_sec_abbrev.len > 0 { copy_bytes(&out.data[d_abbrev_off], g_dw_sec_abbrev.data, g_dw_sec_abbrev.len); }
+        if g_dw_sec_line.len > 0 { copy_bytes(&out.data[d_line_off], g_dw_sec_line.data, g_dw_sec_line.len); }
+        if g_dw_sec_str.len > 0 { copy_bytes(&out.data[d_str_off], g_dw_sec_str.data, g_dw_sec_str.len); }
+        if nlist_buf.len > 0 { copy_bytes(&out.data[symtab_file_off], nlist_buf.data, nlist_buf.len); }
+        if sym_strtab.len > 0 { copy_bytes(&out.data[stroff_file_off], sym_strtab.data, sym_strtab.len); }
+    }
+
+    // Write ad-hoc CodeDirectory SHA-256 SuperBlob.
+    xm_put_u32_be(&out, codesig_file_off, 0xFADE0CC0);
+    xm_put_u32_be(&out, codesig_file_off + 4, codesig_size);
+    xm_put_u32_be(&out, codesig_file_off + 8, 1);
+    xm_put_u32_be(&out, codesig_file_off + 12, 0);
+    xm_put_u32_be(&out, codesig_file_off + 16, superblob_header);
+
+    int cd_off = codesig_file_off + superblob_header;
+    xm_put_u32_be(&out, cd_off, 0xFADE0C02);
+    xm_put_u32_be(&out, cd_off + 4, cd_length);
+    xm_put_u32_be(&out, cd_off + 8, 0x00020400);
+    xm_put_u32_be(&out, cd_off + 12, 2); // CS_ADHOC
+    xm_put_u32_be(&out, cd_off + 16, hash_rel_off);
+    xm_put_u32_be(&out, cd_off + 20, cd_header_size);
+    xm_put_u32_be(&out, cd_off + 24, 0);
+    xm_put_u32_be(&out, cd_off + 28, n_code_slots);
+    xm_put_u32_be(&out, cd_off + 32, code_limit);
+    out.data[cd_off + 36] = 32;
+    out.data[cd_off + 37] = 2; // CS_HASHTYPE_SHA256
+    out.data[cd_off + 38] = 0;
+    out.data[cd_off + 39] = 12; // 2^12 = 4096
+    xm_put_u32_be(&out, cd_off + 40, 0);
+    xm_put_u32_be(&out, cd_off + 44, 0);
+    xm_put_u32_be(&out, cd_off + 48, 0);
+    xm_put_u32_be(&out, cd_off + 52, 0);
+    xm_put_u64_be(&out, cd_off + 56, 0);
+    xm_put_u64_be(&out, cd_off + 64, 0);
+    xm_put_u64_be(&out, cd_off + 72, text_seg_size);
+    xm_put_u64_be(&out, cd_off + 80, 1); // CS_EXECSEG_MAIN_BINARY
+
+    xm_write_cstr_padded(&out, cd_off + cd_header_size, "zynx", 5);
+
+    int hashes_pos = cd_off + hash_rel_off;
+    int slot = 0;
+    while slot < n_code_slots {
+        int ps = slot * XMO_CS_PAGE_SIZE;
+        int pe = ps + XMO_CS_PAGE_SIZE;
+        if pe > code_limit {
+            pe = code_limit;
+        }
+        xsha256_slice(out.data, ps, pe - ps, out.data, hashes_pos + slot * 32);
+        slot += 1;
+    }
+
+    sb_free_xb(&nlist_buf);
+    sb_free_xb(&sym_strtab);
+    free(code.data);
+    free(rodata.data);
+    free(fixups.data);
+    return out;
+}

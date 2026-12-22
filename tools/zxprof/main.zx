@@ -1,0 +1,565 @@
+// Pure-Zynx Standalone Profiler (`tools/zxprof`).
+// Reads `ZPROF1` trace files produced by `zynxc --profile` or `std/prof`,
+// optionally symbolizes raw addresses via `lib/zynx_binfmt`, and outputs:
+//   - Chrome Trace Event Format JSON (`zxprof chrome`)
+//   - Gregg folded FlameGraph stacks (`zxprof flamegraph`)
+//   - Human-readable hot-span summary (`zxprof summary`)
+
+import "std/console";
+import "std/fs";
+import "std/mem";
+import "std/os";
+import "../../lib/zynx_binfmt/dwarf_reader";
+
+struct ProfEvent {
+    int kind;   // 1 = Begin ('B'), 2 = End ('E')
+    str name;
+    int ts_ns;
+    int addr;
+}
+
+struct FlameEntry {
+    str stack;
+    int dur_ns;
+}
+
+struct SummaryEntry {
+    str name;
+    int count;
+    int total_ns;
+    int self_ns;
+}
+
+struct StrOut {
+    *u8 data;
+    int len;
+    int cap;
+}
+
+fn so_new() => StrOut {
+    return StrOut { data: null, len: 0, cap: 0 };
+}
+
+fn so_ensure(*StrOut s, int add) => void {
+    if s.len + add <= s.cap { return; }
+    int ncap = if s.cap == 0 { 1024 } else { s.cap * 2 };
+    while ncap < s.len + add { ncap = ncap * 2; }
+    s.data = realloc_bytes(s.data, ncap);
+    s.cap = ncap;
+}
+
+fn so_push_str(*StrOut s, str v) => void {
+    if v.len == 0 { return; }
+    so_ensure(s, v.len);
+    copy_bytes(&s.data[s.len], v.ptr, v.len);
+    s.len += v.len;
+}
+
+fn so_push_byte(*StrOut s, u8 b) => void {
+    so_ensure(s, 1);
+    s.data[s.len] = b;
+    s.len += 1;
+}
+
+fn so_push_int(*StrOut s, int n0) => void {
+    int n = n0;
+    if n < 0 {
+        so_push_byte(s, 45);
+        n = 0 - n;
+    }
+    if n == 0 {
+        so_push_byte(s, 48);
+        return;
+    }
+    *u8 tmp = alloc(32);
+    int k = 0;
+    while n > 0 {
+        tmp[k] = (48 + (n % 10)) as u8;
+        n = n / 10;
+        k += 1;
+    }
+    int i = k - 1;
+    while i >= 0 {
+        so_push_byte(s, tmp[i]);
+        i -= 1;
+    }
+    free(tmp);
+}
+
+fn so_push_json_escaped(*StrOut s, str v) => void {
+    so_push_byte(s, 34); // '"'
+    int i = 0;
+    while i < v.len {
+        int b = v[i] as int;
+        if b == 34 {
+            so_push_str(s, "\\\"");
+        } else if b == 92 {
+            so_push_str(s, "\\\\");
+        } else if b == 10 {
+            so_push_str(s, "\\n");
+        } else if b == 13 {
+            so_push_str(s, "\\r");
+        } else if b == 9 {
+            so_push_str(s, "\\t");
+        } else {
+            so_push_byte(s, b as u8);
+        }
+        i += 1;
+    }
+    so_push_byte(s, 34);
+}
+
+fn so_as_str(*StrOut s) => str {
+    if s.data == null { return ""; }
+    return str_from_parts(s.data, s.len);
+}
+
+fn so_free(*StrOut s) => void {
+    if s.data != null { free(s.data); }
+    s.data = null;
+    s.len = 0;
+    s.cap = 0;
+}
+
+fn zp_slice(str s, int start, int end) => str {
+    if end <= start { return ""; }
+    return str_from_parts(&s.ptr[start], end - start);
+}
+
+fn zp_parse_int(str s) => (bool, int) {
+    if s.len == 0 { return (false, 0); }
+    int i = 0;
+    int base = 10;
+    if s.len >= 2 && s[0] == 48 && (s[1] == 120 || s[1] == 88) {
+        base = 16;
+        i = 2;
+    }
+    int v = 0;
+    while i < s.len {
+        int b = s[i] as int;
+        int d = -1;
+        if b >= 48 && b <= 57 { d = b - 48; }
+        else if base == 16 && b >= 97 && b <= 102 { d = 10 + (b - 97); }
+        else if base == 16 && b >= 65 && b <= 70 { d = 10 + (b - 65); }
+        else { return (false, 0); }
+        v = v * base + d;
+        i += 1;
+    }
+    return (true, v);
+}
+
+fn zp_symbolize(*BinImage img, *DwProgram dw, bool has_bin, int addr, str fallback) => str {
+    if !has_bin || addr == 0 {
+        return fallback;
+    }
+    int i = 0;
+    while i < dw.funcs_len {
+        DwFunc f = dw.funcs[i];
+        if addr >= f.low_pc && addr < f.high_pc {
+            return f.name;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < img.syms_len {
+        BinSymbol sy = img.syms[i];
+        if sy.addr != 0 && addr >= sy.addr && (sy.size == 0 || addr < sy.addr + sy.size) {
+            return sy.name;
+        }
+        i += 1;
+    }
+    return fallback;
+}
+
+fn zp_parse_trace(str text) => (bool, *ProfEvent, int) {
+    *ProfEvent evs = null;
+    int ev_len = 0;
+    int ev_cap = 0;
+    bool saw_header = false;
+
+    int pos = 0;
+    while pos < text.len {
+        int line_start = pos;
+        while pos < text.len && text[pos] != 10 {
+            pos += 1;
+        }
+        int line_end = pos;
+        if pos < text.len && text[pos] == 10 {
+            pos += 1;
+        }
+        if line_end > line_start && text[line_end - 1] == 13 {
+            line_end -= 1;
+        }
+        if line_end <= line_start {
+            continue;
+        }
+        str line = zp_slice(text, line_start, line_end);
+        if line == "ZPROF1" {
+            saw_header = true;
+            continue;
+        }
+        if line.len >= 5 && line[0] == 77 && line[1] == 69 && line[2] == 84 && line[3] == 65 && line[4] == 32 {
+            continue;
+        }
+        if line.len >= 5 && line[0] == 69 && line[1] == 86 && line[2] == 32 {
+            int p = 3;
+            int kch = line[p] as int;
+            int kind = 0;
+            if kch == 66 { kind = 1; }
+            else if kch == 69 { kind = 2; }
+            else { continue; }
+            p += 1;
+            while p < line.len && line[p] == 32 { p += 1; }
+            int n0 = p;
+            while p < line.len && line[p] != 32 { p += 1; }
+            str name = zp_slice(line, n0, p);
+            while p < line.len && line[p] == 32 { p += 1; }
+            int t0 = p;
+            while p < line.len && line[p] != 32 { p += 1; }
+            bool ok_t = false;
+            int ts = 0;
+            ok_t, ts = zp_parse_int(zp_slice(line, t0, p));
+            while p < line.len && line[p] == 32 { p += 1; }
+            int a0 = p;
+            while p < line.len && line[p] != 32 { p += 1; }
+            bool ok_a = false;
+            int addr = 0;
+            if p > a0 {
+                ok_a, addr = zp_parse_int(zp_slice(line, a0, p));
+            }
+            if ok_t {
+                if ev_len >= ev_cap {
+                    int ncap = if ev_cap == 0 { 64 } else { ev_cap * 2 };
+                    evs = realloc_bytes(evs as *u8, ncap * sizeof(ProfEvent)) as *ProfEvent;
+                    ev_cap = ncap;
+                }
+                evs[ev_len] = ProfEvent { kind: kind, name: name, ts_ns: ts, addr: addr };
+                ev_len += 1;
+            }
+        }
+    }
+    return (saw_header, evs, ev_len);
+}
+
+fn zp_emit_chrome(*ProfEvent evs, int ev_len, *BinImage img, *DwProgram dw, bool has_bin) => StrOut {
+    StrOut out = so_new();
+    so_push_str(&out, "{\"traceEvents\":[\n");
+    int i = 0;
+    while i < ev_len {
+        ProfEvent e = evs[i];
+        str sym = zp_symbolize(img, dw, has_bin, e.addr, e.name);
+        if i > 0 {
+            so_push_str(&out, ",\n");
+        }
+        so_push_str(&out, "  {\"name\":");
+        so_push_json_escaped(&out, sym);
+        so_push_str(&out, ",\"cat\":\"zynx\",\"ph\":\"");
+        so_push_str(&out, if e.kind == 1 { "B" } else { "E" });
+        so_push_str(&out, "\",\"ts\":");
+        so_push_int(&out, e.ts_ns / 1000);
+        so_push_str(&out, ",\"pid\":1,\"tid\":1}");
+        i += 1;
+    }
+    so_push_str(&out, "\n]}\n");
+    return out;
+}
+
+fn zp_emit_flamegraph(*ProfEvent evs, int ev_len, *BinImage img, *DwProgram dw, bool has_bin) => StrOut {
+    *str stk_name = realloc_bytes(null, 256 * sizeof(str)) as *str;
+    *int stk_start = realloc_bytes(null, 256 * 8) as *int;
+    *int stk_child = realloc_bytes(null, 256 * 8) as *int;
+    int sp = 0;
+
+    *FlameEntry flames = null;
+    int fl_len = 0;
+    int fl_cap = 0;
+
+    int i = 0;
+    while i < ev_len {
+        ProfEvent e = evs[i];
+        str sym = zp_symbolize(img, dw, has_bin, e.addr, e.name);
+        if e.kind == 1 {
+            if sp < 256 {
+                stk_name[sp] = sym;
+                stk_start[sp] = e.ts_ns;
+                stk_child[sp] = 0;
+                sp += 1;
+            }
+        } else if e.kind == 2 && sp > 0 {
+            sp -= 1;
+            int total = e.ts_ns - stk_start[sp];
+            if total < 0 { total = 0; }
+            int self_ns = total - stk_child[sp];
+            if self_ns < 0 { self_ns = 0; }
+            if sp > 0 {
+                stk_child[sp - 1] += total;
+            }
+            StrOut path = so_new();
+            int k = 0;
+            while k <= sp {
+                if k > 0 { so_push_byte(&path, 59); } // ';'
+                so_push_str(&path, stk_name[k]);
+                k += 1;
+            }
+            str key = so_as_str(&path);
+            bool found = false;
+            int j = 0;
+            while j < fl_len {
+                if flames[j].stack == key {
+                    flames[j].dur_ns += self_ns;
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                if fl_len >= fl_cap {
+                    int ncap = if fl_cap == 0 { 32 } else { fl_cap * 2 };
+                    flames = realloc_bytes(flames as *u8, ncap * sizeof(FlameEntry)) as *FlameEntry;
+                    fl_cap = ncap;
+                }
+                flames[fl_len] = FlameEntry { stack: key, dur_ns: self_ns };
+                fl_len += 1;
+            } else {
+                so_free(&path);
+            }
+        }
+        i += 1;
+    }
+
+    StrOut out = so_new();
+    i = 0;
+    while i < fl_len {
+        so_push_str(&out, flames[i].stack);
+        so_push_byte(&out, 32);
+        int us = flames[i].dur_ns / 1000;
+        if us == 0 && flames[i].dur_ns > 0 { us = 1; }
+        so_push_int(&out, us);
+        so_push_byte(&out, 10);
+        i += 1;
+    }
+
+    free(stk_name as *u8);
+    free(stk_start as *u8);
+    free(stk_child as *u8);
+    if flames != null { free(flames as *u8); }
+    return out;
+}
+
+fn zp_emit_summary(*ProfEvent evs, int ev_len, *BinImage img, *DwProgram dw, bool has_bin) => StrOut {
+    *str stk_name = realloc_bytes(null, 256 * sizeof(str)) as *str;
+    *int stk_start = realloc_bytes(null, 256 * 8) as *int;
+    *int stk_child = realloc_bytes(null, 256 * 8) as *int;
+    int sp = 0;
+
+    *SummaryEntry rows = null;
+    int rlen = 0;
+    int rcap = 0;
+
+    int i = 0;
+    while i < ev_len {
+        ProfEvent e = evs[i];
+        str sym = zp_symbolize(img, dw, has_bin, e.addr, e.name);
+        if e.kind == 1 {
+            if sp < 256 {
+                stk_name[sp] = sym;
+                stk_start[sp] = e.ts_ns;
+                stk_child[sp] = 0;
+                sp += 1;
+            }
+        } else if e.kind == 2 && sp > 0 {
+            sp -= 1;
+            int total = e.ts_ns - stk_start[sp];
+            if total < 0 { total = 0; }
+            int self_ns = total - stk_child[sp];
+            if self_ns < 0 { self_ns = 0; }
+            if sp > 0 { stk_child[sp - 1] += total; }
+            str nm = stk_name[sp];
+            bool found = false;
+            int j = 0;
+            while j < rlen {
+                if rows[j].name == nm {
+                    rows[j].count += 1;
+                    rows[j].total_ns += total;
+                    rows[j].self_ns += self_ns;
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                if rlen >= rcap {
+                    int ncap = if rcap == 0 { 32 } else { rcap * 2 };
+                    rows = realloc_bytes(rows as *u8, ncap * sizeof(SummaryEntry)) as *SummaryEntry;
+                    rcap = ncap;
+                }
+                rows[rlen] = SummaryEntry { name: nm, count: 1, total_ns: total, self_ns: self_ns };
+                rlen += 1;
+            }
+        }
+        i += 1;
+    }
+
+    StrOut out = so_new();
+    so_push_str(&out, "NAME\tCALLS\tTOTAL_US\tSELF_US\n");
+    i = 0;
+    while i < rlen {
+        so_push_str(&out, rows[i].name);
+        so_push_byte(&out, 9);
+        so_push_int(&out, rows[i].count);
+        so_push_byte(&out, 9);
+        so_push_int(&out, rows[i].total_ns / 1000);
+        so_push_byte(&out, 9);
+        so_push_int(&out, rows[i].self_ns / 1000);
+        so_push_byte(&out, 10);
+        i += 1;
+    }
+
+    free(stk_name as *u8);
+    free(stk_start as *u8);
+    free(stk_child as *u8);
+    if rows != null { free(rows as *u8); }
+    return out;
+}
+
+fn print_usage() => void {
+    print("zxprof 0.2.2 - Zynx Standalone Profiler\n\n");
+    print("Usage:\n");
+    print("  zxprof chrome <trace.zprof> [-o out.json] [--binary <bin>]\n");
+    print("  zxprof flamegraph <trace.zprof> [-o out.folded] [--binary <bin>]\n");
+    print("  zxprof summary <trace.zprof> [--binary <bin>]\n");
+    print("  zxprof --help | --version\n");
+}
+
+fn main() => int {
+    int argc = arg_count();
+    if argc < 2 {
+        print_usage();
+        return 2;
+    }
+    str cmd = arg_get(1);
+    if cmd == "--help" || cmd == "-h" {
+        print_usage();
+        return 0;
+    }
+    if cmd == "--version" || cmd == "-V" {
+        print("zxprof 0.2.2\n");
+        return 0;
+    }
+    if cmd != "chrome" && cmd != "flamegraph" && cmd != "summary" {
+        eprint("zxprof: unknown command '");
+        eprint(cmd);
+        eprint("'\n");
+        return 2;
+    }
+
+    str trace_path = "";
+    str out_path = "";
+    str bin_path = "";
+    int i = 2;
+    while i < argc {
+        str a = arg_get(i);
+        if a == "-o" {
+            i += 1;
+            if i >= argc { eprint("zxprof: '-o' requires a path\n"); return 2; }
+            out_path = arg_get(i);
+        } else if a == "--binary" {
+            i += 1;
+            if i >= argc { eprint("zxprof: '--binary' requires a path\n"); return 2; }
+            bin_path = arg_get(i);
+        } else if trace_path.len == 0 {
+            trace_path = a;
+        } else {
+            eprint("zxprof: unexpected argument '");
+            eprint(a);
+            eprint("'\n");
+            return 2;
+        }
+        i += 1;
+    }
+    if trace_path.len == 0 {
+        eprint("zxprof: missing <trace.zprof> input\n");
+        return 2;
+    }
+
+    bool ok_rd = false;
+    str text = "";
+    ok_rd, text = try_read_file(trace_path);
+    if !ok_rd {
+        eprint("zxprof: failed to read '");
+        eprint(trace_path);
+        eprint("'\n");
+        return 3;
+    }
+
+    bool ok_tr = false;
+    *ProfEvent evs = null;
+    int ev_len = 0;
+    ok_tr, evs, ev_len = zp_parse_trace(text);
+    if !ok_tr {
+        eprint("zxprof: invalid ZPROF1 trace file\n");
+        str_free(text);
+        if evs != null { free(evs as *u8); }
+        return 1;
+    }
+
+    bool has_bin = false;
+    str bin_bytes = "";
+    BinImage img = BinImage {
+        format: 0, arch: "", entry_vaddr: 0, text_vaddr: 0, text_size: 0,
+        raw: null, raw_len: 0, secs: null, secs_len: 0, secs_cap: 0,
+        syms: null, syms_len: 0, syms_cap: 0,
+        dw_info_off: -1, dw_info_len: 0, dw_abbrev_off: -1, dw_abbrev_len: 0,
+        dw_line_off: -1, dw_line_len: 0, dw_str_off: -1, dw_str_len: 0,
+    };
+    DwProgram dw = DwProgram {
+        producer: "", cu_name: "", cu_low_pc: 0, cu_high_pc: 0,
+        files: null, files_len: 0, files_cap: 0,
+        types: null, types_len: 0, types_cap: 0,
+        members: null, members_len: 0, members_cap: 0,
+        funcs: null, funcs_len: 0, funcs_cap: 0,
+        vars: null, vars_len: 0, vars_cap: 0,
+        lines: null, lines_len: 0, lines_cap: 0,
+    };
+    if bin_path.len > 0 {
+        bool ok_b = false;
+        ok_b, bin_bytes = try_read_file(bin_path);
+        if ok_b {
+            bool ok_bf = false;
+            ok_bf, img = bf_parse(bin_bytes);
+            if ok_bf {
+                dw = dw_parse(&img);
+                has_bin = true;
+            }
+        }
+    }
+
+    StrOut rendered = so_new();
+    if cmd == "chrome" {
+        rendered = zp_emit_chrome(evs, ev_len, &img, &dw, has_bin);
+    } else if cmd == "flamegraph" {
+        rendered = zp_emit_flamegraph(evs, ev_len, &img, &dw, has_bin);
+    } else {
+        rendered = zp_emit_summary(evs, ev_len, &img, &dw, has_bin);
+    }
+
+    int rc = 0;
+    if out_path.len > 0 {
+        if !write_file(out_path, so_as_str(&rendered)) {
+            eprint("zxprof: failed to write output\n");
+            rc = 3;
+        }
+    } else {
+        print(so_as_str(&rendered));
+    }
+
+    so_free(&rendered);
+    if has_bin {
+        dw_prog_free(&dw);
+        bf_free(&img);
+        str_free(bin_bytes);
+    }
+    if evs != null { free(evs as *u8); }
+    str_free(text);
+    return rc;
+}

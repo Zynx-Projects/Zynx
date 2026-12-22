@@ -1,0 +1,765 @@
+// Pure-Zynx CST-based source formatter (`tools/zxfmt`).
+
+// Shares `lib/zynx_syntax` with `zynxc` so lexing/trivia stay a single source of truth.
+
+// Guarantees:
+
+//   - Zero comment loss (preserves all `//` and nested `/* ... */` comments)
+
+//   - Idempotent (`format(format(x)) == format(x)`)
+
+//   - AST-preserving (`parse(format(x)) == parse(x)`)
+
+//
+
+// Usage:
+
+//   zxfmt <file.zx>           # print formatted source to stdout
+
+//   zxfmt --write <file.zx>   # format in-place
+
+//   zxfmt --check <file.zx>   # exit 0 if already formatted, 1 if diff
+
+import "std/console";
+import "std/fs";
+import "std/mem";
+import "std/os";
+import "../../lib/zynx_syntax/cst";
+
+struct FmtBuf {
+    *u8 data;
+    int len;
+    int cap;
+}
+
+fn fb_new() => FmtBuf {
+    int cap = 1024;
+    *u8 buf = alloc(cap);
+    buf[0] = 0;
+    return FmtBuf { data: buf, len: 0, cap: cap };
+}
+
+fn fb_grow(*FmtBuf b, int extra) => void {
+    int need = b.len + extra + 1;
+    if need <= b.cap {
+        return;
+    }
+    int ncap = if b.cap == 0 { 1024 }else { b.cap * 2 };
+    while ncap < need {
+        ncap = ncap * 2;
+    }
+    b.data = realloc_bytes(b.data, ncap);
+    b.cap = ncap;
+}
+
+fn fb_push_byte(*FmtBuf b, u8 ch) => void {
+    fb_grow(b, 1);
+    b.data[b.len] = ch;
+    b.len += 1;
+    b.data[b.len] = 0;
+}
+
+fn fb_push_str(*FmtBuf b, str s) => void {
+    if s.len <= 0 {
+        return;
+    }
+    fb_grow(b, s.len);
+    copy_bytes(&b.data[b.len], s.ptr, s.len);
+    b.len += s.len;
+    b.data[b.len] = 0;
+}
+
+fn fb_push_indent(*FmtBuf b, int level) => void {
+    int spaces = level * 4;
+    int i = 0;
+    while i < spaces {
+        fb_push_byte(b, 32);
+        i += 1;
+    }
+}
+
+fn fb_as_str(*FmtBuf b) => str {
+    return str_from_parts(b.data, b.len);
+}
+
+fn fb_free(*FmtBuf b) => void {
+    if b.data != null {
+        free(b.data);
+    }
+    b.data = null;
+    b.len = 0;
+    b.cap = 0;
+}
+
+fn is_word_tok(int k) => bool {
+    if k == TK_IDENT || k == TK_INT || k == TK_FLOAT || k == TK_STR { return true; }
+    if k >= TK_FN && k <= TK_ANY_TY { return true; }
+    if k >= TK_CLASS && k <= TK_LINK { return true; }
+    return false;
+}
+
+fn is_expr_end_tok(int k) => bool {
+    return k == TK_IDENT || k == TK_INT || k == TK_FLOAT || k == TK_STR
+    || k == TK_TRUE || k == TK_FALSE || k == TK_NULL || k == TK_THIS || k == TK_SUPER
+    || k == TK_RPAREN || k == TK_RBRACKET;
+}
+
+fn is_type_kw(int k) => bool {
+    return k == TK_INT_TY || k == TK_U8_TY || k == TK_FLOAT_TY
+    || k == TK_BOOL_TY || k == TK_STR_TY || k == TK_VOID_TY || k == TK_ANY_TY;
+}
+
+fn is_binop_spaced(int k) => bool {
+    return k == TK_EQ || k == TK_EQEQ || k == TK_NOTEQ
+    || k == TK_LTEQ || k == TK_GTEQ || k == TK_LTLT || k == TK_GTGT
+    || k == TK_AMPAMP || k == TK_PIPEPIPE || k == TK_PIPE || k == TK_CARET
+    || k == TK_FATARROW
+    || k == TK_PLUSEQ || k == TK_MINUSEQ || k == TK_STAREQ || k == TK_SLASHEQ
+    || k == TK_PERCENTEQ || k == TK_AMPEQ || k == TK_PIPEEQ || k == TK_CARETEQ
+    || k == TK_LTLTEQ || k == TK_GTGTEQ
+    || k == TK_PLUS || k == TK_SLASH || k == TK_PERCENT || k == TK_AS || k == TK_IS;
+}
+
+fn is_prefix_context(int prev_kind) => bool {
+    if prev_kind < 0 { return true; }
+    if prev_kind == TK_LPAREN || prev_kind == TK_LBRACKET || prev_kind == TK_LBRACE { return true; }
+    if prev_kind == TK_COMMA || prev_kind == TK_SEMI || prev_kind == TK_COLON { return true; }
+    if prev_kind == TK_EQ || prev_kind == TK_EQEQ || prev_kind == TK_NOTEQ { return true; }
+    if prev_kind == TK_LT || prev_kind == TK_LTEQ || prev_kind == TK_GT || prev_kind == TK_GTEQ { return true; }
+    if prev_kind == TK_LTLT || prev_kind == TK_GTGT { return true; }
+    if prev_kind == TK_PLUS || prev_kind == TK_MINUS || prev_kind == TK_STAR || prev_kind == TK_SLASH || prev_kind == TK_PERCENT { return true; }
+    if prev_kind == TK_AMP || prev_kind == TK_AMPAMP || prev_kind == TK_PIPE || prev_kind == TK_PIPEPIPE || prev_kind == TK_CARET || prev_kind == TK_BANG || prev_kind == TK_TILDE { return true; }
+    if prev_kind == TK_PLUSEQ || prev_kind == TK_MINUSEQ || prev_kind == TK_STAREQ || prev_kind == TK_SLASHEQ { return true; }
+    if prev_kind == TK_PERCENTEQ || prev_kind == TK_AMPEQ || prev_kind == TK_PIPEEQ || prev_kind == TK_CARETEQ || prev_kind == TK_LTLTEQ || prev_kind == TK_GTGTEQ { return true; }
+    if prev_kind == TK_FATARROW || prev_kind == TK_ELLIPSIS { return true; }
+    if prev_kind == TK_RETURN || prev_kind == TK_IF || prev_kind == TK_ELSE || prev_kind == TK_WHILE || prev_kind == TK_MATCH || prev_kind == TK_DEFER || prev_kind == TK_VAL || prev_kind == TK_AS || prev_kind == TK_SIZEOF || prev_kind == TK_TRY { return true; }
+    return false;
+}
+
+fn tok_had_leading_space(int idx) => bool {
+    SynToken t = g_syn_toks[idx];
+    int i = 0;
+    while i < t.lead_len {
+        int tk = g_syn_trivia[t.lead_start + i].kind;
+        if tk == TRIVIA_SPACE || tk == TRIVIA_NEWLINE {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn need_space_between(int prev_idx, int cur_idx, int prev_prev_kind, int generic_depth) => bool {
+    int pk = g_syn_toks[prev_idx].kind;
+    int ck = g_syn_toks[cur_idx].kind;
+
+    // Never space around `.`, `::`, `@`
+
+    if pk == TK_DOT || ck == TK_DOT { return false; }
+    if pk == TK_COLONCOLON || ck == TK_COLONCOLON { return false; }
+    if pk == TK_AT { return false; }
+
+    // Never space before `,`, `;`, `)`, `]`
+
+    if ck == TK_COMMA || ck == TK_SEMI || ck == TK_RPAREN || ck == TK_RBRACKET { return false; }
+    if ck == TK_COLON { return false; }
+
+    // Never space after `(`, `[`
+
+    if pk == TK_LPAREN || pk == TK_LBRACKET { return false; }
+
+    // Empty braces `{}` have no inner space; non-empty single-line `{ ... }` have 1 space inside.
+
+    if pk == TK_LBRACE {
+        return ck != TK_RBRACE;
+    }
+    if ck == TK_RBRACE {
+        return pk != TK_LBRACE;
+    }
+    if ck == TK_LBRACE {
+        return true;
+    }
+
+    // `[]T` slice type vs indexing `a[i]`: no space after `]` when preceded by `[` (`[]u8`, `[]*Node`)
+
+    if pk == TK_RBRACKET && prev_prev_kind == TK_LBRACKET {
+        return false;
+    }
+    if ck == TK_LBRACKET {
+        // `foo[i]`, `arr[0][1]`, `f()[0]` have no space; `[]u8` after type/keyword/op gets space
+
+        if pk == TK_IDENT || pk == TK_RPAREN || pk == TK_RBRACKET {
+            return false;
+        }
+        return true;
+    }
+
+    // Calls `foo(...)`, `sizeof(...)`, `@extern(...)` vs control-flow `if (...)`, `match (...)`
+
+    if ck == TK_LPAREN {
+        if pk == TK_IDENT || pk == TK_SIZEOF || pk == TK_RPAREN || pk == TK_RBRACKET {
+            return false;
+        }
+        if pk == TK_GT && generic_depth == 0 && !tok_had_leading_space(cur_idx) {
+            return false;
+        }
+        return true;
+    }
+
+    // Ellipsis `...Type`
+
+    if pk == TK_ELLIPSIS {
+        return false;
+    }
+
+    // Postfix vs prefix `++` / `--`
+
+    if ck == TK_PLUSPLUS || ck == TK_MINUSMINUS {
+        return !is_expr_end_tok(pk);
+    }
+    if pk == TK_PLUSPLUS || pk == TK_MINUSMINUS {
+        return is_expr_end_tok(prev_prev_kind);
+    }
+
+    // Unary `!` and `~`
+
+    if pk == TK_BANG || pk == TK_TILDE {
+        return false;
+    }
+
+    // Unary `&` (address-of) vs binary bitwise `&`
+
+    if pk == TK_AMP {
+        return !is_prefix_context(prev_prev_kind);
+    }
+    if ck == TK_AMP {
+        if pk == TK_AMP { return true; } // avoid forming `&&`
+        if !is_prefix_context(pk) { return true; }
+        return is_word_tok(pk);
+    }
+
+    // Unary `-` vs binary `-`
+
+    if pk == TK_MINUS {
+        return !is_prefix_context(prev_prev_kind);
+    }
+    if ck == TK_MINUS {
+        if pk == TK_MINUS { return true; } // avoid forming `--`
+        return true;
+    }
+
+    // Pointer type / deref `*` vs binary multiply `*`
+
+    if pk == TK_STAR {
+        // If `*` was prefix/pointer-type (not preceded by an expression-ending token), keep tight `*T` / `*p`.
+
+        if !is_expr_end_tok(prev_prev_kind) {
+            return false;
+        }
+        // `[]*u8` has prev_prev == `]` (preceded by `[`)
+
+        if prev_prev_kind == TK_RBRACKET && !tok_had_leading_space(cur_idx) {
+            return false;
+        }
+        return true;
+    }
+    if ck == TK_STAR {
+        if pk == TK_STAR && !is_expr_end_tok(prev_prev_kind) {
+            return false; // `**u8`
+        }
+        if is_expr_end_tok(pk) {
+            return true;
+        }
+        if pk == TK_RBRACKET && prev_prev_kind == TK_LBRACKET {
+            return false;
+        }
+        return true;
+    }
+
+    // Generics `<T, U>` vs comparison `<` / `>`
+
+    if ck == TK_LT {
+        if pk == TK_IDENT && !tok_had_leading_space(cur_idx) {
+            return false;
+        }
+        return true;
+    }
+    if pk == TK_LT {
+        if generic_depth > 0 {
+            return false;
+        }
+        return true;
+    }
+    if ck == TK_GT {
+        if generic_depth > 0 {
+            return false;
+        }
+        return true;
+    }
+    if pk == TK_GT {
+        if !tok_had_leading_space(cur_idx) && ck == TK_LPAREN {
+            return false;
+        }
+        return true;
+    }
+
+    // Standard spaced binary/assignment operators & punctuation
+
+    if pk == TK_COMMA || pk == TK_SEMI || pk == TK_COLON { return true; }
+    if is_binop_spaced(pk) || is_binop_spaced(ck) { return true; }
+
+    // Two adjacent word/type/keyword tokens always need a space (`int x`, `return 0`, `else if`)
+
+    if is_word_tok(pk) && is_word_tok(ck) { return true; }
+    if pk == TK_RPAREN || pk == TK_RBRACKET { return true; }
+    if is_word_tok(pk) && (ck == TK_AMP || ck == TK_BANG || ck == TK_TILDE) { return true; }
+
+    return false;
+}
+
+/// Returns true when `c` is a common ASCII horizontal rule character used in divider comments.
+fn is_comment_divider_char(u8 c) => bool {
+    return c == 61 || c == 45 || c == 42 || c == 35 || c == 95 || c == 126;
+}
+
+/// Normalizes leading whitespace inside line comments (`//`, `///`, `//!`).
+/// Ensures a single space after the marker except for bare markers, divider lines
+/// (`////`, `//---`, `//===`), or likely commented-out code ending in `;`, `{`, or `}`.
+fn normalize_line_comment(str text) => str {
+    if text.len <= 2 {
+        return text;
+    }
+    if text[0] != 47 || text[1] != 47 {
+        return text;
+    }
+    // Preserve divider lines with 4+ slashes (`//// ...`).
+    if text.len >= 4 && text[2] == 47 && text[3] == 47 {
+        return text;
+    }
+    int pfx = 2;
+    bool is_doc = false;
+    if text[2] == 47 || text[2] == 33 {
+        pfx = 3;
+        is_doc = true;
+    }
+    if text.len <= pfx {
+        return text;
+    }
+    u8 ch = text[pfx];
+    if ch == 32 || ch == 9 {
+        return text;
+    }
+    if !is_doc {
+        if is_comment_divider_char(ch) {
+            return text;
+        }
+        // Skip likely commented-out code lines so formatting does not alter them.
+        int end = text.len - 1;
+        while end > pfx && (text[end] == 32 || text[end] == 9) {
+            end -= 1;
+        }
+        u8 last = text[end];
+        if last == 59 || last == 123 || last == 125 {
+            return text;
+        }
+    }
+    int out_len = text.len + 1;
+    *u8 buf = alloc(out_len + 1);
+    copy_bytes(buf, text.ptr, pfx);
+    buf[pfx] = 32;
+    copy_bytes(&buf[pfx + 1],&text.ptr[pfx], text.len - pfx);
+    buf[out_len] = 0;
+    return str_from_parts(buf, out_len);
+}
+
+/// Reports whether `text` is an outer doc comment (`///`, not `////`).
+fn is_outer_doc_comment(str text) => bool {
+    if text.len < 3 {
+        return false;
+    }
+    if text[0] != 47 || text[1] != 47 || text[2] != 47 {
+        return false;
+    }
+    if text.len >= 4 && text[3] == 47 {
+        return false;
+    }
+    return true;
+}
+
+/// Emits a comment token's text, normalizing line comments while keeping block comments verbatim.
+fn fb_push_comment(*FmtBuf b, SynTrivia tr) => void {
+    if tr.kind == TRIVIA_LINE_COMMENT {
+        str norm = normalize_line_comment(tr.text);
+        fb_push_str(b, norm);
+        if norm.ptr != tr.text.ptr {
+            str_free(norm);
+        }
+    }else {
+        fb_push_str(b, tr.text);
+    }
+}
+
+fn format_source(str src) => (bool, str) {
+    if !cst_parse(src) {
+        return (false, "");
+    }
+    FmtBuf out = fb_new();
+    int indent = 0;
+    bool at_bol = true;
+    bool prev_was_open_brace = false;
+    bool emitted_any = false;
+    int prev_tok_idx = -1;
+    int prev_prev_kind = -1;
+    int generic_depth = 0;
+
+    int i = 0;
+    while i < g_syn_tok_len {
+        SynToken tok = g_syn_toks[i];
+        int k = tok.kind;
+        int gid = g_cst_tok_group[i];
+        bool is_ml_brace = (k == TK_LBRACE || k == TK_RBRACE) && gid >= 0 && g_cst_groups[gid].has_newline;
+
+        // Track generic angle bracket nesting (tight `<` after ident).
+
+        bool entering_generic = false;
+        if k == TK_LT && prev_tok_idx >= 0 && g_syn_toks[prev_tok_idx].kind == TK_IDENT && !tok_had_leading_space(i) {
+            entering_generic = true;
+        }
+
+        // Process leading trivia for token `i`.
+
+        int ls = tok.lead_start;
+        int ll = tok.lead_len;
+
+        // Count if there is a newline inside leading trivia (which separates
+
+        // line-level comments/blank lines from inline same-line block comments).
+
+        int last_nl = -1;
+        int ti = 0;
+        while ti < ll {
+            if g_syn_trivia[ls + ti].kind == TRIVIA_NEWLINE {
+                last_nl = ti;
+            }
+            ti += 1;
+        }
+
+        // Emit line-level leading trivia (0 ..= last_nl).
+
+        if last_nl >= 0 {
+            int nl_run = 0;
+            bool blank_pending = false;
+            bool after_comment = false;
+            bool prev_was_outer_doc = false;
+            ti = 0;
+            while ti <= last_nl {
+                SynTrivia tr = g_syn_trivia[ls + ti];
+                if tr.kind == TRIVIA_NEWLINE {
+                    nl_run += 1;
+                    // Immediately after a comment, the first newline ends the comment line itself;
+                    // only a second consecutive newline represents an intentional blank line.
+                    int threshold = if after_comment { 2 }else { 1 };
+                    if nl_run >= threshold && emitted_any && !prev_was_open_brace {
+                        blank_pending = true;
+                    }
+                }else if tr.kind == TRIVIA_LINE_COMMENT || tr.kind == TRIVIA_BLOCK_COMMENT {
+                    if !at_bol {
+                        fb_push_byte(&out, 10);
+                        at_bol = true;
+                    }
+                    bool cur_outer_doc = tr.kind == TRIVIA_LINE_COMMENT && is_outer_doc_comment(tr.text);
+                    if blank_pending && ! (prev_was_outer_doc && cur_outer_doc) {
+                        fb_push_byte(&out, 10);
+                    }
+                    blank_pending = false;
+                    fb_push_indent(&out, indent);
+                    fb_push_comment(&out, tr);
+                    fb_push_byte(&out, 10);
+                    emitted_any = true;
+                    prev_was_open_brace = false;
+                    at_bol = true;
+                    nl_run = 0;
+                    after_comment = true;
+                    prev_was_outer_doc = cur_outer_doc;
+                }
+                ti += 1;
+            }
+            // Trailing blank line before token `i` (suppressed right before `}` or EOF, right after `{`,
+            // or directly between an outer doc comment `///` and the declaration it documents).
+            if blank_pending && !prev_was_outer_doc && k != TK_RBRACE && k != TK_EOF && !prev_was_open_brace && emitted_any {
+                if !at_bol {
+                    fb_push_byte(&out, 10);
+                    at_bol = true;
+                }
+                fb_push_byte(&out, 10);
+            }
+        }
+
+        // Handle EOF after flushing any remaining leading comments before EOF.
+
+        if k == TK_EOF {
+            // Check any inline comments after last_nl before EOF.
+
+            ti = last_nl + 1;
+            while ti < ll {
+                SynTrivia tr = g_syn_trivia[ls + ti];
+                if tr.kind == TRIVIA_LINE_COMMENT || tr.kind == TRIVIA_BLOCK_COMMENT {
+                    if at_bol {
+                        fb_push_indent(&out, indent);
+                    }else {
+                        fb_push_byte(&out, 32);
+                    }
+                    fb_push_comment(&out, tr);
+                    fb_push_byte(&out, 10);
+                    at_bol = true;
+                    emitted_any = true;
+                }
+                ti += 1;
+            }
+            break;
+        }
+
+        // Dedent before a multi-line closing brace `}`.
+
+        if k == TK_RBRACE && is_ml_brace {
+            if indent > 0 {
+                indent -= 1;
+            }
+        }
+
+        // Emit any inline block comments located on the same line right before token `i`.
+
+        bool emitted_inline_comment = false;
+        ti = last_nl + 1;
+        while ti < ll {
+            SynTrivia tr = g_syn_trivia[ls + ti];
+            if tr.kind == TRIVIA_BLOCK_COMMENT || tr.kind == TRIVIA_LINE_COMMENT {
+                if at_bol {
+                    fb_push_indent(&out, indent);
+                    at_bol = false;
+                }else {
+                    fb_push_byte(&out, 32);
+                }
+                fb_push_comment(&out, tr);
+                emitted_inline_comment = true;
+                emitted_any = true;
+                if tr.kind == TRIVIA_LINE_COMMENT {
+                    fb_push_byte(&out, 10);
+                    at_bol = true;
+                    emitted_inline_comment = false;
+                }
+            }
+            ti += 1;
+        }
+
+        // Emit token `i`.
+
+        if at_bol {
+            fb_push_indent(&out, indent);
+            at_bol = false;
+        }else if emitted_inline_comment {
+            fb_push_byte(&out, 32);
+        }else if prev_tok_idx >= 0 {
+            if need_space_between(prev_tok_idx, i, prev_prev_kind, generic_depth) {
+                fb_push_byte(&out, 32);
+            }
+        }
+        fb_push_str(&out, tok.raw);
+        emitted_any = true;
+
+        if entering_generic {
+            generic_depth += 1;
+        }else if k == TK_GT && generic_depth > 0 {
+            generic_depth -= 1;
+        }else if k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE {
+            generic_depth = 0;
+        }
+
+        if k == TK_LBRACE && is_ml_brace {
+            indent += 1;
+            prev_was_open_brace = true;
+        }else {
+            prev_was_open_brace = false;
+        }
+
+        prev_prev_kind = if prev_tok_idx >= 0 { g_syn_toks[prev_tok_idx].kind }else { -1 };
+        prev_tok_idx = i;
+
+        // Emit trailing same-line trivia for token `i` (comments + newline).
+
+        int ts = tok.trail_start;
+        int tl = tok.trail_len;
+        ti = 0;
+        while ti < tl {
+            SynTrivia tr = g_syn_trivia[ts + ti];
+            if tr.kind == TRIVIA_LINE_COMMENT || tr.kind == TRIVIA_BLOCK_COMMENT {
+                fb_push_byte(&out, 32);
+                fb_push_comment(&out, tr);
+            }else if tr.kind == TRIVIA_NEWLINE {
+                fb_push_byte(&out, 10);
+                at_bol = true;
+                prev_tok_idx = -1;
+                prev_prev_kind = -1;
+            }
+            ti += 1;
+        }
+
+        i += 1;
+    }
+
+    if out.len > 0 && out.data[out.len - 1] != 10 {
+        fb_push_byte(&out, 10);
+    }
+    str res = str_from_parts(out.data, out.len);
+    return (true, res);
+}
+
+fn print_usage() => void {
+    println("zxfmt 0.2.2 - Pure Zynx CST-based source formatter");
+    println("");
+    println("Usage:");
+    println("  zxfmt <file.zx>           Format and print to stdout");
+    println("  zxfmt --write <file.zx>   Format file in-place");
+    println("  zxfmt --check <file.zx>   Check formatting (exit 0=clean, 1=diff)");
+    println("  zxfmt --verify <file.zx>  Verify lossless CST, idempotence, and comment preservation");
+}
+
+fn main() => int {
+    int argc = arg_count();
+    if argc < 2 {
+        print_usage();
+        return 2;
+    }
+
+    bool mode_write = false;
+    bool mode_check = false;
+    bool mode_verify = false;
+    str path = "";
+
+    int i = 1;
+    while i < argc {
+        str a = arg_get(i);
+        if a == "-h" || a == "--help" {
+            print_usage();
+            return 0;
+        }else if a == "--write" || a == "-w" {
+            mode_write = true;
+        }else if a == "--check" || a == "-c" {
+            mode_check = true;
+        }else if a == "--verify" {
+            mode_verify = true;
+        }else if path.len == 0 {
+            path = a;
+        }else {
+            eprint("error: unexpected argument '");
+            eprint(a);
+            eprintln("'");
+            return 2;
+        }
+        i += 1;
+    }
+
+    if path.len == 0 {
+        eprintln("error: missing source file path");
+        return 2;
+    }
+
+    ok_rd, src = try_read_file(path);
+    if !ok_rd {
+        eprint("error: failed to read '");
+        eprint(path);
+        eprintln("'");
+        return 3;
+    }
+
+    ok_f1, fmt1 = format_source(src);
+    if !ok_f1 {
+        eprint("error[");
+        eprint(g_syn_err_code);
+        eprint("]: ");
+        eprintln(g_syn_err_msg);
+        str_free(src);
+        return 1;
+    }
+
+    if mode_verify {
+        // 1) Lossless CST round-trip (modulo optional UTF-8 BOM)
+
+        str recon = cst_reconstruct();
+        int src_off = if src.len >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 { 3 }else { 0 };
+        str src_nobom = str_from_parts(&src.ptr[src_off], src.len - src_off);
+        if recon != src_nobom {
+            eprint("verify failed (lossless CST mismatch): ");
+            eprintln(path);
+            str_free(recon);
+            str_free(fmt1);
+            str_free(src);
+            return 1;
+        }
+        str_free(recon);
+
+        int orig_comments = cst_comment_count();
+
+        // 2) Idempotence: format(format(x)) == format(x)
+
+        ok_f2, fmt2 = format_source(fmt1);
+        if !ok_f2 || fmt1 != fmt2 {
+            eprint("verify failed (not idempotent): ");
+            eprintln(path);
+            if ok_f2 { str_free(fmt2); }
+            str_free(fmt1);
+            str_free(src);
+            return 1;
+        }
+
+        // 3) Comment preservation count
+
+        int fmt_comments = cst_comment_count();
+        if fmt_comments != orig_comments {
+            eprint("verify failed (comment count changed): ");
+            eprintln(path);
+            str_free(fmt2);
+            str_free(fmt1);
+            str_free(src);
+            return 1;
+        }
+
+        str_free(fmt2);
+        str_free(fmt1);
+        str_free(src);
+        return 0;
+    }
+
+    if mode_check {
+        bool clean = src == fmt1;
+        str_free(fmt1);
+        str_free(src);
+        if !clean {
+            eprint("needs formatting: ");
+            eprintln(path);
+            return 1;
+        }
+        return 0;
+    }
+
+    if mode_write {
+        if src != fmt1 {
+            if !write_file(path, fmt1) {
+                eprint("error: failed to write '");
+                eprint(path);
+                eprintln("'");
+                str_free(fmt1);
+                str_free(src);
+                return 3;
+            }
+        }
+        str_free(fmt1);
+        str_free(src);
+        return 0;
+    }
+
+    print(fmt1);
+    str_free(fmt1);
+    str_free(src);
+    return 0;
+}

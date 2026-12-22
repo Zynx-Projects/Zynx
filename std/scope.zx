@@ -1,0 +1,19 @@
+//! Kotlin-inspired scope helper functions (`import "std/scope";`).
+//! Implements `let`, `also`, and `run` as pure-Zynx generic functions with zero
+//! keyword or backend changes (`apply`/`with` receiver lambdas are deferred).
+
+/// Passes `value` to `transform` and returns its result.
+pub fn let<T, R>(T value, Fn(T) => R transform) => R {
+    return transform(value);
+}
+
+/// Executes `action` with `value` for side effects and returns `value` unchanged.
+pub fn also<T>(T value, Fn(T) => void action) => T {
+    action(value);
+    return value;
+}
+
+/// Runs `block` and returns its result.
+pub fn run<R>(Fn() => R block) => R {
+    return block();
+}

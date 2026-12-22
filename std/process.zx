@@ -1,0 +1,83 @@
+// Zynx Standard Library: Process Execution & Output Capture (`import "std/process";`).
+// Cross-platform native runtime bindings (Windows x64 / Linux x64 / macOS ARM64).
+
+import "std/mem";
+import "std/result";
+import "std/string";
+
+// Low-level native primitive. Executes `cmd` and populates `stdout_out` and
+// `stderr_out` with heap-allocated UTF-8 strings (`ptr=null, len=0` when empty
+// or when process launch fails). Returns the child exit code, or `-1` on launch
+// failure. When `clear_path` is `true`, sets `PATH=""` in the child environment.
+@extern("native") fn run_cmd_capture_raw(str cmd, bool clear_path, *str stdout_out, *str stderr_out) => int;
+
+// Executes `cmd` and waits for completion, capturing `(exit_code, stdout, stderr)`.
+// Caller owns both returned strings; release non-empty results with `str_free`
+// (calling `str_free` on an empty string is also safe).
+fn run_capture(str cmd) => (int, str, str) {
+    str out = "";
+    str err = "";
+    int rc = run_cmd_capture_raw(cmd, false, &out, &err);
+    return (rc, out, err);
+}
+
+// Same as `run_capture`, except the child runs with `PATH=""` so bare executable
+// lookups in `PATH` fail while explicit/absolute paths still resolve.
+fn run_capture_clean(str cmd) => (int, str, str) {
+    str out = "";
+    str err = "";
+    int rc = run_cmd_capture_raw(cmd, true, &out, &err);
+    return (rc, out, err);
+}
+
+pub fn proc_run(str cmd) => Result<str, IoError> {
+    rc, out, err = run_capture(cmd);
+    if rc != 0 {
+        if err.len > 0 {
+            return Result::Err(IoError::Other(err));
+        }
+        return Result::Err(IoError::Other("process exited with non-zero status"));
+    }
+    return Result::Ok(out);
+}
+
+// --- Phase A L2 RAII process wrapper ---
+
+/// RAII container holding exit status and captured UTF-8 stdout/stderr of a subprocess.
+/// Automatically releases both output buffers when leaving scope.
+pub class ProcessOutput {
+    pub int exitCode;
+    pub String stdout;
+    pub String stderr;
+
+    /// Creates an empty `ProcessOutput` with `exitCode = -1`.
+    pub ProcessOutput() {
+        this.exitCode = -1;
+        this.stdout = String("");
+        this.stderr = String("");
+    }
+}
+
+/// Executes `cmd` and populates `out` with its exit code, stdout, and stderr.
+/// Composes `run_capture` and transfers both heap strings into RAII `String` fields so
+/// callers never call `str_free` manually.
+///
+/// # Parameters
+/// - `cmd`: command line to run.
+/// - `out`: initialized `ProcessOutput` receiving the result.
+///
+/// # Returns
+/// - `Result::Ok(exitCode)` when the process launched, or `Result::Err(IoError::Other(...))` on launch failure (`rc == -1`).
+///
+/// # Safety
+/// - `out` must be a valid non-null pointer to an initialized `ProcessOutput`.
+pub fn runProcessInto(str cmd, *ProcessOutput out) => Result<int, IoError> {
+    rc, so, se = run_capture(cmd);
+    out.exitCode = rc;
+    out.stdout.adoptOwned(so);
+    out.stderr.adoptOwned(se);
+    if rc < 0 {
+        return Result::Err(IoError::Other("failed to spawn process"));
+    }
+    return Result::Ok(rc);
+}

@@ -1,0 +1,2063 @@
+import "./arm64_asm";
+
+// =========================================================================
+// Hand-encoded ARM64 native runtime stubs for macOS Mach-O (pure Zynx)
+// =========================================================================
+
+val int XTARGET_MACOS_ARM64 = 3;
+
+val int AIMP_EXIT = 0;
+val int AIMP_READ = 1;
+val int AIMP_WRITE = 2;
+val int AIMP_OPEN = 3;
+val int AIMP_CLOSE = 4;
+val int AIMP_LSEEK = 5;
+val int AIMP_UNLINK = 6;
+val int AIMP_RENAME = 7;
+val int AIMP_MALLOC = 8;
+val int AIMP_REALLOC = 9;
+val int AIMP_FREE = 10;
+val int AIMP_GETENV = 11;
+val int AIMP_POSIX_SPAWN = 12;
+val int AIMP_WAITPID = 13;
+val int AIMP_FCHMOD = 14;
+val int AIMP_ACCESS = 15;
+val int AIMP_LSTAT = 16;
+val int AIMP_MKDIR = 17;
+val int AIMP_RMDIR = 18;
+val int AIMP_OPENDIR = 19;
+val int AIMP_READDIR = 20;
+val int AIMP_CLOSEDIR = 21;
+val int AIMP_GETCWD = 22;
+val int AIMP_CHDIR = 23;
+val int AIMP_ERROR = 24;
+val int AIMP_PIPE = 25;
+val int AIMP_POLL = 26;
+val int AIMP_POSIX_SPAWN_FA_INIT = 27;
+val int AIMP_POSIX_SPAWN_FA_ADDDUP2 = 28;
+val int AIMP_POSIX_SPAWN_FA_ADDCLOSE = 29;
+val int AIMP_POSIX_SPAWN_FA_DESTROY = 30;
+val int AIMP_CLOCK_GETTIME_NSEC_NP = 31;
+val int AIMP_USLEEP = 32;
+val int AIMP_PTHREAD_CREATE = 33;
+val int AIMP_PTHREAD_JOIN = 34;
+val int AIMP_DLOPEN = 35;
+val int AIMP_DLSYM = 36;
+val int AIMP_DLCLOSE = 37;
+
+int art_entry_start = -1;
+int art_print = -1;
+int art_eprint = -1;
+int art_read_byte = -1;
+int art_str_eq = -1;
+int art_alloc = -1;
+int art_free = -1;
+int art_str_free = -1;
+int art_slice_dup = -1;
+int art_copy_bytes = -1;
+int art_exit_proc = -1;
+int art_os_id = -1;
+int art_arch_id = -1;
+int art_realloc_bytes = -1;
+int art_str_from_parts = -1;
+int art_arg_count = -1;
+int art_arg_get = -1;
+int art_env_get = -1;
+int art_read_file = -1;
+int art_write_file = -1;
+int art_append_file = -1;
+int art_file_exists = -1;
+int art_file_size = -1;
+int art_remove_file = -1;
+int art_rename_file = -1;
+int art_is_dir = -1;
+int art_is_file = -1;
+int art_is_symlink = -1;
+int art_mkdir = -1;
+int art_rmdir = -1;
+int art_dir_open = -1;
+int art_dir_next_raw = -1;
+int art_dir_close = -1;
+int art_getcwd_raw = -1;
+int art_chdir = -1;
+int art_run_cmd = -1;
+int art_run_cmd_capture_raw = -1;
+int art_clock_monotonic_ns = -1;
+int art_sleep_ms = -1;
+int art_atomic_add = -1;
+int art_atomic_cas = -1;
+int art_thread_spawn = -1;
+int art_thread_join = -1;
+int art_dl_open = -1;
+int art_dl_sym = -1;
+int art_dl_close = -1;
+int art_ffi_call6 = -1;
+int art_linux_syscall6 = -1;
+int art_str_concat_rt = -1;
+int art_panic_oob = -1;
+int art_panic_divzero = -1;
+int art_panic_overflow = -1;
+int art_cstr_copy = -1;
+int art_str_len = -1;
+
+fn art_allocate() => void {
+    art_entry_start = aa_new_label();
+    art_print = aa_new_label();
+    art_eprint = aa_new_label();
+    art_read_byte = aa_new_label();
+    art_str_eq = aa_new_label();
+    art_alloc = aa_new_label();
+    art_free = aa_new_label();
+    art_str_free = aa_new_label();
+    art_slice_dup = aa_new_label();
+    art_copy_bytes = aa_new_label();
+    art_exit_proc = aa_new_label();
+    art_os_id = aa_new_label();
+    art_arch_id = aa_new_label();
+    art_realloc_bytes = aa_new_label();
+    art_str_from_parts = aa_new_label();
+    art_arg_count = aa_new_label();
+    art_arg_get = aa_new_label();
+    art_env_get = aa_new_label();
+    art_read_file = aa_new_label();
+    art_write_file = aa_new_label();
+    art_append_file = aa_new_label();
+    art_file_exists = aa_new_label();
+    art_file_size = aa_new_label();
+    art_remove_file = aa_new_label();
+    art_rename_file = aa_new_label();
+    art_is_dir = aa_new_label();
+    art_is_file = aa_new_label();
+    art_is_symlink = aa_new_label();
+    art_mkdir = aa_new_label();
+    art_rmdir = aa_new_label();
+    art_dir_open = aa_new_label();
+    art_dir_next_raw = aa_new_label();
+    art_dir_close = aa_new_label();
+    art_getcwd_raw = aa_new_label();
+    art_chdir = aa_new_label();
+    art_run_cmd = aa_new_label();
+    art_run_cmd_capture_raw = aa_new_label();
+    art_clock_monotonic_ns = aa_new_label();
+    art_sleep_ms = aa_new_label();
+    art_atomic_add = aa_new_label();
+    art_atomic_cas = aa_new_label();
+    art_thread_spawn = aa_new_label();
+    art_thread_join = aa_new_label();
+    art_str_concat_rt = aa_new_label();
+    art_panic_oob = aa_new_label();
+    art_panic_divzero = aa_new_label();
+    art_panic_overflow = aa_new_label();
+    art_cstr_copy = aa_new_label();
+    art_str_len = aa_new_label();
+    art_dl_open = aa_new_label();
+    art_dl_sym = aa_new_label();
+    art_dl_close = aa_new_label();
+    art_ffi_call6 = aa_new_label();
+    art_linux_syscall6 = aa_new_label();
+}
+
+fn art_lookup_extern(str name) => int {
+    if name == "print" { return art_print; }
+    if name == "eprint" { return art_eprint; }
+    if name == "read_byte" { return art_read_byte; }
+    if name == "alloc" { return art_alloc; }
+    if name == "free" { return art_free; }
+    if name == "str_free" { return art_str_free; }
+    if name == "copy_bytes" { return art_copy_bytes; }
+    if name == "exit_proc" { return art_exit_proc; }
+    if name == "os_id" { return art_os_id; }
+    if name == "arch_id" { return art_arch_id; }
+    if name == "realloc_bytes" { return art_realloc_bytes; }
+    if name == "str_from_parts" { return art_str_from_parts; }
+    if name == "arg_count" { return art_arg_count; }
+    if name == "arg_get" { return art_arg_get; }
+    if name == "env_get" { return art_env_get; }
+    if name == "read_file" { return art_read_file; }
+    if name == "write_file" { return art_write_file; }
+    if name == "append_file" { return art_append_file; }
+    if name == "file_exists" { return art_file_exists; }
+    if name == "file_size" { return art_file_size; }
+    if name == "remove_file" { return art_remove_file; }
+    if name == "rename_file" { return art_rename_file; }
+    if name == "is_dir" { return art_is_dir; }
+    if name == "is_file" { return art_is_file; }
+    if name == "is_symlink" { return art_is_symlink; }
+    if name == "mkdir" { return art_mkdir; }
+    if name == "rmdir" { return art_rmdir; }
+    if name == "dir_open" { return art_dir_open; }
+    if name == "dir_next_raw" { return art_dir_next_raw; }
+    if name == "dir_close" { return art_dir_close; }
+    if name == "getcwd_raw" { return art_getcwd_raw; }
+    if name == "chdir" { return art_chdir; }
+    if name == "run_cmd" { return art_run_cmd; }
+    if name == "run_cmd_capture_raw" { return art_run_cmd_capture_raw; }
+    if name == "clock_monotonic_ns" { return art_clock_monotonic_ns; }
+    if name == "sleep_ms" { return art_sleep_ms; }
+    if name == "atomic_add" { return art_atomic_add; }
+    if name == "atomic_cas" { return art_atomic_cas; }
+    if name == "thread_spawn" { return art_thread_spawn; }
+    if name == "thread_join" { return art_thread_join; }
+    if name == "dl_open" { return art_dl_open; }
+    if name == "dl_sym" { return art_dl_sym; }
+    if name == "dl_close" { return art_dl_close; }
+    if name == "ffi_call6" { return art_ffi_call6; }
+    if name == "linux_syscall6" { return art_linux_syscall6; }
+    return -1;
+}
+
+fn art_emit_write_fd(int label, int fd) => void {
+    aa_bind_label(label);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub, 32);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(AX29, -8, AX9);
+    aa_str_64(AX29, -16, AX10);
+
+    int w_loop = aa_new_label();
+    int w_done = aa_new_label();
+    aa_bind_label(w_loop);
+    aa_ldr_64(AX2, AX29, -16);
+    aa_cmp_ri(AX2, 0);
+    aa_b_cond(ACC_LE, w_done);
+    aa_mov_ri64(AX0, fd);
+    aa_ldr_64(AX1, AX29, -8);
+    aa_call_got(AIMP_WRITE);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, w_done);
+    aa_ldr_64(AX9, AX29, -8);
+    aa_add_rr(AX9, AX9, AX0);
+    aa_str_64(AX29, -8, AX9);
+    aa_ldr_64(AX10, AX29, -16);
+    aa_sub_rr(AX10, AX10, AX0);
+    aa_str_64(AX29, -16, AX10);
+    aa_b(w_loop);
+
+    aa_bind_label(w_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+}
+
+fn art_emit_write_or_append(int label, int oflag, bool chmod_exec) => void {
+    aa_bind_label(label);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub, 80);
+
+    int wf_bad = aa_new_label();
+    int wf_good = aa_new_label();
+    int wf_done = aa_new_label();
+
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+
+    aa_mov_ri64(AX1, oflag);
+    aa_mov_ri64(AX9, 0x1A4); // 0o644
+    aa_str_64(ASP, 0, AX9);
+    aa_call_got(AIMP_OPEN);
+    aa_sxtw(AX0, AX0);
+    aa_str_64(AX29, -16, AX0);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+
+    aa_ldr_64(AX0, AX29, -16);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, wf_bad);
+
+    aa_ldr_64(AX9, AX29, 32);
+    aa_ldr_64(AX10, AX29, 40);
+    aa_str_64(AX29, -24, AX9);
+    aa_str_64(AX29, -32, AX10);
+
+    int w_loop = aa_new_label();
+    int w_after = aa_new_label();
+    int w_err = aa_new_label();
+    aa_bind_label(w_loop);
+    aa_ldr_64(AX2, AX29, -32);
+    aa_cmp_ri(AX2, 0);
+    aa_b_cond(ACC_LE, w_after);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_ldr_64(AX1, AX29, -24);
+    aa_call_got(AIMP_WRITE);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, w_err);
+    aa_ldr_64(AX9, AX29, -24);
+    aa_add_rr(AX9, AX9, AX0);
+    aa_str_64(AX29, -24, AX9);
+    aa_ldr_64(AX10, AX29, -32);
+    aa_sub_rr(AX10, AX10, AX0);
+    aa_str_64(AX29, -32, AX10);
+    aa_b(w_loop);
+
+    aa_bind_label(w_err);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_call_got(AIMP_CLOSE);
+    aa_b(wf_bad);
+
+    aa_bind_label(w_after);
+    if chmod_exec {
+        int chk_macho = aa_new_label();
+        int do_chmod = aa_new_label();
+        int no_chmod = aa_new_label();
+        aa_ldr_64(AX9, AX29, 40);
+        aa_cmp_ri(AX9, 4);
+        aa_b_cond(ACC_LT, no_chmod);
+        aa_ldr_64(AX10, AX29, 32);
+        aa_ldrb(AX11, AX10, 0);
+        aa_cmp_ri(AX11, 0x7F);
+        aa_b_cond(ACC_NE, chk_macho);
+        aa_ldrb(AX11, AX10, 1);
+        aa_cmp_ri(AX11, 0x45);
+        aa_b_cond(ACC_EQ, do_chmod);
+
+        aa_bind_label(chk_macho);
+        aa_ldrb(AX11, AX10, 0);
+        aa_cmp_ri(AX11, 0xCF);
+        aa_b_cond(ACC_NE, no_chmod);
+        aa_ldrb(AX11, AX10, 1);
+        aa_cmp_ri(AX11, 0xFA);
+        aa_b_cond(ACC_EQ, do_chmod);
+        aa_b(no_chmod);
+
+        aa_bind_label(do_chmod);
+        aa_ldr_64(AX0, AX29, -16);
+        aa_mov_ri64(AX1, 0x1ED); // 0o755
+        aa_call_got(AIMP_FCHMOD);
+
+        aa_bind_label(no_chmod);
+    }
+
+    aa_ldr_64(AX0, AX29, -16);
+    aa_call_got(AIMP_CLOSE);
+    aa_b(wf_good);
+
+    aa_bind_label(wf_bad);
+    aa_mov_ri64(AX0, 0);
+    aa_b(wf_done);
+    aa_bind_label(wf_good);
+    aa_mov_ri64(AX0, 1);
+    aa_bind_label(wf_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+}
+
+fn art_emit(int init_lbl, int main_lbl, bool main_returns_int) => void {
+    int argc_off = aa_alloc_data(8, 8);
+    int argv_off = aa_alloc_data(8, 8);
+    int envp_off = aa_alloc_data(8, 8);
+
+    // Entry point (_main(argc, argv, envp))
+    aa_bind_label(art_entry_start);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_sxtw(AX0, AX0);
+    aa_load_addr(AX9, AREL_DATA, argc_off);
+    aa_str_64(AX9, 0, AX0);
+    aa_load_addr(AX9, AREL_DATA, argv_off);
+    aa_str_64(AX9, 0, AX1);
+    aa_load_addr(AX9, AREL_DATA, envp_off);
+    aa_str_64(AX9, 0, AX2);
+
+    aa_bl(init_lbl);
+    aa_bl(main_lbl);
+    if !main_returns_int {
+        aa_mov_ri64(AX0, 0);
+    }
+    aa_call_got(AIMP_EXIT);
+
+    art_emit_write_fd(art_print, 1);
+    art_emit_write_fd(art_eprint, 2);
+
+    // read_byte() -> int (-1 on EOF)
+    aa_bind_label(art_read_byte);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_rb = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_rb, 16);
+    aa_mov_ri64(AX0, 0);
+    aa_mov_rr(AX1, ASP);
+    aa_mov_ri64(AX2, 1);
+    aa_call_got(AIMP_READ);
+    int rb_ok = aa_new_label();
+    int rb_done = aa_new_label();
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GT, rb_ok);
+    aa_mov_ri64(AX0, -1);
+    aa_b(rb_done);
+    aa_bind_label(rb_ok);
+    aa_ldrb(AX0, ASP, 0);
+    aa_bind_label(rb_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // alloc(int n) -> *u8
+    aa_bind_label(art_alloc);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX0, AX29, 16);
+    int al_ok = aa_new_label();
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GT, al_ok);
+    aa_mov_ri64(AX0, 1);
+    aa_bind_label(al_ok);
+    aa_call_got(AIMP_MALLOC);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // free(*u8 ptr)
+    aa_bind_label(art_free);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX0, AX29, 16);
+    int fr_done = aa_new_label();
+    aa_cbz(AX0, fr_done);
+    aa_call_got(AIMP_FREE);
+    aa_bind_label(fr_done);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // str_free(str s): pointer is the first argument slot; tail-call free.
+    aa_bind_label(art_str_free);
+    aa_b(art_free);
+
+    // realloc_bytes(*u8 ptr, int new_size) -> *u8
+    aa_bind_label(art_realloc_bytes);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX0, AX29, 16);
+    aa_ldr_64(AX1, AX29, 24);
+    int ra_ok = aa_new_label();
+    aa_cmp_ri(AX1, 0);
+    aa_b_cond(ACC_GT, ra_ok);
+    aa_mov_ri64(AX1, 1);
+    aa_bind_label(ra_ok);
+    aa_call_got(AIMP_REALLOC);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // exit_proc(int code)
+    aa_bind_label(art_exit_proc);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX0, AX29, 16);
+    aa_call_got(AIMP_EXIT);
+
+    // os_id() -> 3 (macOS)
+    aa_bind_label(art_os_id);
+    aa_mov_ri64(AX0, 3);
+    aa_ret();
+
+    // arch_id() -> 2 (AArch64)
+    aa_bind_label(art_arch_id);
+    aa_mov_ri64(AX0, 2);
+    aa_ret();
+
+    // copy_bytes(*u8 dst, *u8 src, int n)
+    aa_bind_label(art_copy_bytes);
+    aa_ldr_64(AX9, ASP, 0);
+    aa_ldr_64(AX10, ASP, 8);
+    aa_ldr_64(AX11, ASP, 16);
+    int cb_loop = aa_new_label();
+    int cb_done = aa_new_label();
+    aa_bind_label(cb_loop);
+    aa_cmp_ri(AX11, 0);
+    aa_b_cond(ACC_LE, cb_done);
+    aa_ldrb(AX12, AX10, 0);
+    aa_strb(AX9, 0, AX12);
+    aa_add_ri64(AX9, AX9, 1);
+    aa_add_ri64(AX10, AX10, 1);
+    aa_add_ri64(AX11, AX11, -1);
+    aa_b(cb_loop);
+    aa_bind_label(cb_done);
+    aa_ret();
+
+    // slice_dup(*u8 src, int elem_size, int len) -> *u8
+    aa_bind_label(art_slice_dup);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_sd = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_sd, 64);
+    int sd_null = aa_new_label();
+    aa_ldr_64(AX9, AX29, 24);
+    aa_ldr_64(AX10, AX29, 32);
+    aa_mul_rr(AX0, AX9, AX10);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, sd_null);
+    aa_str_64(AX29, -8, AX0);
+    aa_call_got(AIMP_MALLOC);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX11, AX29, -8);
+    aa_str_64(ASP, 0, AX0);
+    aa_str_64(ASP, 8, AX9);
+    aa_str_64(ASP, 16, AX11);
+    aa_bl(art_copy_bytes);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+    aa_bind_label(sd_null);
+    aa_mov_ri64(AX0, 0);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // str_eq(str a, str b) -> bool
+    aa_bind_label(art_str_eq);
+    aa_ldr_64(AX9, ASP, 8);
+    aa_ldr_64(AX10, ASP, 24);
+    int seq_false = aa_new_label();
+    int seq_true = aa_new_label();
+    aa_cmp_rr(AX9, AX10);
+    aa_b_cond(ACC_NE, seq_false);
+    aa_ldr_64(AX11, ASP, 0);
+    aa_ldr_64(AX12, ASP, 16);
+    int seq_loop = aa_new_label();
+    aa_bind_label(seq_loop);
+    aa_cmp_ri(AX9, 0);
+    aa_b_cond(ACC_LE, seq_true);
+    aa_ldrb(AX13, AX11, 0);
+    aa_ldrb(AX14, AX12, 0);
+    aa_cmp_rr(AX13, AX14);
+    aa_b_cond(ACC_NE, seq_false);
+    aa_add_ri64(AX11, AX11, 1);
+    aa_add_ri64(AX12, AX12, 1);
+    aa_add_ri64(AX9, AX9, -1);
+    aa_b(seq_loop);
+    aa_bind_label(seq_true);
+    aa_mov_ri64(AX0, 1);
+    aa_ret();
+    aa_bind_label(seq_false);
+    aa_mov_ri64(AX0, 0);
+    aa_ret();
+
+    // str_len(*u8 cstr) -> int
+    aa_bind_label(art_str_len);
+    aa_ldr_64(AX9, ASP, 0);
+    aa_mov_ri64(AX0, 0);
+    int sl_done = aa_new_label();
+    int sl_loop = aa_new_label();
+    aa_cbz(AX9, sl_done);
+    aa_bind_label(sl_loop);
+    aa_ldrb(AX10, AX9, 0);
+    aa_cbz(AX10, sl_done);
+    aa_add_ri64(AX9, AX9, 1);
+    aa_add_ri64(AX0, AX0, 1);
+    aa_b(sl_loop);
+    aa_bind_label(sl_done);
+    aa_ret();
+
+    // cstr_copy(*u8 ptr, int len) -> *u8
+    aa_bind_label(art_cstr_copy);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_cc = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_cc, 64);
+    aa_ldr_64(AX9, AX29, 24);
+    int cc_ok = aa_new_label();
+    aa_cmp_ri(AX9, 0);
+    aa_b_cond(ACC_GE, cc_ok);
+    aa_mov_ri64(AX9, 0);
+    aa_bind_label(cc_ok);
+    aa_str_64(AX29, -8, AX9);
+    aa_add_ri64(AX0, AX9, 1);
+    aa_call_got(AIMP_MALLOC);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX10, AX29, 16);
+    aa_ldr_64(AX11, AX29, -8);
+    aa_str_64(ASP, 0, AX0);
+    aa_str_64(ASP, 8, AX10);
+    aa_str_64(ASP, 16, AX11);
+    aa_bl(art_copy_bytes);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_ldr_64(AX11, AX29, -8);
+    aa_add_rr(AX9, AX0, AX11);
+    aa_mov_ri64(AX12, 0);
+    aa_strb(AX9, 0, AX12);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // str_from_parts(*u8 ptr, int len) -> str
+    aa_bind_label(art_str_from_parts);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_ldr_64(AX11, AX29, 32);
+    aa_str_64(AX9, 0, AX10);
+    aa_str_64(AX9, 8, AX11);
+    aa_mov_rr(AX0, AX9);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // arg_count() -> int
+    aa_bind_label(art_arg_count);
+    aa_load_addr(AX9, AREL_DATA, argc_off);
+    aa_ldr_64(AX0, AX9, 0);
+    aa_ret();
+
+    // arg_get(int idx) -> str
+    aa_bind_label(art_arg_get);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_ag = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_ag, 48);
+    aa_ldr_64(AX9, AX29, 24);
+    int ag_bad = aa_new_label();
+    int ag_done = aa_new_label();
+    aa_cmp_ri(AX9, 0);
+    aa_b_cond(ACC_LT, ag_bad);
+    aa_load_addr(AX10, AREL_DATA, argc_off);
+    aa_ldr_64(AX10, AX10, 0);
+    aa_cmp_rr(AX9, AX10);
+    aa_b_cond(ACC_GE, ag_bad);
+    aa_load_addr(AX11, AREL_DATA, argv_off);
+    aa_ldr_64(AX11, AX11, 0);
+    aa_mov_ri64(AX12, 8);
+    aa_mul_rr(AX12, AX9, AX12);
+    aa_add_rr(AX11, AX11, AX12);
+    aa_ldr_64(AX13, AX11, 0);
+    aa_cbz(AX13, ag_bad);
+    aa_str_64(AX29, -8, AX13);
+    aa_str_64(ASP, 0, AX13);
+    aa_bl(art_str_len);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX13, AX29, -8);
+    aa_str_64(AX9, 0, AX13);
+    aa_str_64(AX9, 8, AX0);
+    aa_b(ag_done);
+    aa_bind_label(ag_bad);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_mov_ri64(AX10, 0);
+    aa_str_64(AX9, 0, AX10);
+    aa_str_64(AX9, 8, AX10);
+    aa_bind_label(ag_done);
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // env_get(str name) -> str
+    aa_bind_label(art_env_get);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_eg = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_eg, 48);
+    aa_ldr_64(AX9, AX29, 24);
+    aa_ldr_64(AX10, AX29, 32);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_call_got(AIMP_GETENV);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+    aa_ldr_64(AX13, AX29, -16);
+    int eg_miss = aa_new_label();
+    int eg_done = aa_new_label();
+    aa_cbz(AX13, eg_miss);
+    aa_str_64(ASP, 0, AX13);
+    aa_bl(art_str_len);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX13, AX29, -16);
+    aa_str_64(AX9, 0, AX13);
+    aa_str_64(AX9, 8, AX0);
+    aa_b(eg_done);
+    aa_bind_label(eg_miss);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_mov_ri64(AX10, 0);
+    aa_str_64(AX9, 0, AX10);
+    aa_str_64(AX9, 8, AX10);
+    aa_bind_label(eg_done);
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // read_file(str path) -> str
+    aa_bind_label(art_read_file);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_rf = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_rf, 80);
+    int rf_fail = aa_new_label();
+    int rf_cfail = aa_new_label();
+    int rf_done = aa_new_label();
+
+    aa_ldr_64(AX9, AX29, 24);
+    aa_ldr_64(AX10, AX29, 32);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_mov_ri64(AX1, 0);
+    aa_mov_ri64(AX9, 0);
+    aa_str_64(ASP, 0, AX9);
+    aa_call_got(AIMP_OPEN);
+    aa_sxtw(AX0, AX0);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, rf_fail);
+
+    aa_mov_ri64(AX1, 0);
+    aa_mov_ri64(AX2, 2);
+    aa_call_got(AIMP_LSEEK);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, rf_cfail);
+    aa_str_64(AX29, -24, AX0);
+
+    aa_ldr_64(AX0, AX29, -16);
+    aa_mov_ri64(AX1, 0);
+    aa_mov_ri64(AX2, 0);
+    aa_call_got(AIMP_LSEEK);
+
+    aa_ldr_64(AX0, AX29, -24);
+    int rf_nz = aa_new_label();
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GT, rf_nz);
+    aa_mov_ri64(AX0, 1);
+    aa_bind_label(rf_nz);
+    aa_call_got(AIMP_MALLOC);
+    aa_str_64(AX29, -32, AX0);
+    aa_cbz(AX0, rf_cfail);
+
+    aa_mov_ri64(AX9, 0);
+    aa_str_64(AX29, -40, AX9);
+    int rf_loop = aa_new_label();
+    int rf_rdone = aa_new_label();
+    aa_bind_label(rf_loop);
+    aa_ldr_64(AX9, AX29, -40);
+    aa_ldr_64(AX10, AX29, -24);
+    aa_sub_rr(AX2, AX10, AX9);
+    aa_cmp_ri(AX2, 0);
+    aa_b_cond(ACC_LE, rf_rdone);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_ldr_64(AX1, AX29, -32);
+    aa_add_rr(AX1, AX1, AX9);
+    aa_call_got(AIMP_READ);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, rf_rdone);
+    aa_ldr_64(AX9, AX29, -40);
+    aa_add_rr(AX9, AX9, AX0);
+    aa_str_64(AX29, -40, AX9);
+    aa_b(rf_loop);
+
+    aa_bind_label(rf_rdone);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_call_got(AIMP_CLOSE);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, -32);
+    aa_ldr_64(AX11, AX29, -40);
+    aa_str_64(AX9, 0, AX10);
+    aa_str_64(AX9, 8, AX11);
+    aa_b(rf_done);
+
+    aa_bind_label(rf_cfail);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_call_got(AIMP_CLOSE);
+    aa_bind_label(rf_fail);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_mov_ri64(AX10, 0);
+    aa_str_64(AX9, 0, AX10);
+    aa_str_64(AX9, 8, AX10);
+    aa_bind_label(rf_done);
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    art_emit_write_or_append(art_write_file, 0x0601, true);
+    art_emit_write_or_append(art_append_file, 0x0209, false);
+
+    // file_exists(str path) -> bool
+    aa_bind_label(art_file_exists);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_fe = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_fe, 48);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_mov_ri64(AX1, 0);
+    aa_call_got(AIMP_ACCESS);
+    aa_sxtw(AX0, AX0);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+    aa_ldr_64(AX9, AX29, -16);
+    aa_cmp_ri(AX9, 0);
+    aa_cset(AX0, ACC_EQ);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // file_size(str path) -> int
+    aa_bind_label(art_file_size);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_fs = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_fs, 64);
+    int fs_bad = aa_new_label();
+    int fs_done = aa_new_label();
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_mov_ri64(AX1, 0);
+    aa_mov_ri64(AX9, 0);
+    aa_str_64(ASP, 0, AX9);
+    aa_call_got(AIMP_OPEN);
+    aa_sxtw(AX0, AX0);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, fs_bad);
+    aa_mov_ri64(AX1, 0);
+    aa_mov_ri64(AX2, 2);
+    aa_call_got(AIMP_LSEEK);
+    aa_str_64(AX29, -24, AX0);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_call_got(AIMP_CLOSE);
+    aa_ldr_64(AX0, AX29, -24);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, fs_bad);
+    aa_b(fs_done);
+    aa_bind_label(fs_bad);
+    aa_mov_ri64(AX0, -1);
+    aa_bind_label(fs_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // remove_file(str path) -> bool
+    aa_bind_label(art_remove_file);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_rm = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_rm, 48);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_call_got(AIMP_UNLINK);
+    aa_sxtw(AX0, AX0);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+    aa_ldr_64(AX9, AX29, -16);
+    aa_cmp_ri(AX9, 0);
+    aa_cset(AX0, ACC_EQ);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // rename_file(str old_p, str new_p) -> bool
+    aa_bind_label(art_rename_file);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_rn = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_rn, 64);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+
+    aa_ldr_64(AX9, AX29, 32);
+    aa_ldr_64(AX10, AX29, 40);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -16, AX0);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_ldr_64(AX1, AX29, -16);
+    aa_call_got(AIMP_RENAME);
+    aa_sxtw(AX0, AX0);
+    aa_str_64(AX29, -24, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_call_got(AIMP_FREE);
+    aa_ldr_64(AX9, AX29, -24);
+    aa_cmp_ri(AX9, 0);
+    aa_cset(AX0, ACC_EQ);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // run_cmd(str cmd) -> int
+    int sh_off = aa_add_rodata_cstr("/bin/sh");
+    int dashc_off = aa_add_rodata_cstr("-c");
+    aa_bind_label(art_run_cmd);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_rc = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_rc, 96);
+
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+
+    aa_load_addr(AX9, AREL_RODATA, sh_off);
+    aa_load_addr(AX10, AREL_RODATA, dashc_off);
+    aa_str_64(AX29, -64, AX9);
+    aa_str_64(AX29, -56, AX10);
+    aa_str_64(AX29, -48, AX0);
+    aa_mov_ri64(AX11, 0);
+    aa_str_64(AX29, -40, AX11);
+
+    aa_add_ri64(AX0, AX29, -16);
+    aa_mov_rr(AX1, AX9);
+    aa_mov_ri64(AX2, 0);
+    aa_mov_ri64(AX3, 0);
+    aa_add_ri64(AX4, AX29, -64);
+    aa_load_addr(AX5, AREL_DATA, envp_off);
+    aa_ldr_64(AX5, AX5, 0);
+    aa_call_got(AIMP_POSIX_SPAWN);
+    aa_sxtw(AX0, AX0);
+    aa_str_64(AX29, -24, AX0);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+
+    int rc_fail = aa_new_label();
+    int rc_done = aa_new_label();
+    aa_ldr_64(AX9, AX29, -24);
+    aa_cmp_ri(AX9, 0);
+    aa_b_cond(ACC_NE, rc_fail);
+
+    aa_ldrs_32(AX0, AX29, -16);
+    aa_add_ri64(AX1, AX29, -12);
+    aa_mov_ri64(AX2, 0);
+    aa_call_got(AIMP_WAITPID);
+    aa_sxtw(AX0, AX0);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, rc_fail);
+
+    aa_ldrs_32(AX9, AX29, -12);
+    aa_mov_ri64(AX10, 0x7F);
+    aa_and_rr(AX11, AX9, AX10);
+    int rc_sig = aa_new_label();
+    aa_cbnz(AX11, rc_sig);
+    aa_mov_ri64(AX12, 8);
+    aa_asrv_rr(AX0, AX9, AX12);
+    aa_uxtb(AX0, AX0);
+    aa_b(rc_done);
+    aa_bind_label(rc_sig);
+    aa_add_ri64(AX0, AX11, 128);
+    aa_b(rc_done);
+
+    aa_bind_label(rc_fail);
+    aa_mov_ri64(AX0, -1);
+    aa_bind_label(rc_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    art_emit_dir_runtime();
+    art_emit_process_runtime(envp_off);
+}
+
+fn art_emit_lstat_kind(int label, int want_ifmt) => void {
+    aa_bind_label(label);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub, 192);
+    int false_lbl = aa_new_label();
+    int done_lbl = aa_new_label();
+
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+
+    aa_add_ri64(AX1, AX29, -176);
+    aa_call_got(AIMP_LSTAT);
+    aa_sxtw(AX0, AX0);
+    aa_str_64(AX29, -16, AX0);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+
+    aa_ldr_64(AX9, AX29, -16);
+    aa_cbnz(AX9, false_lbl);
+
+    aa_ldrb(AX9, AX29, -172);
+    aa_ldrb(AX10, AX29, -171);
+    aa_mov_ri64(AX11, 256);
+    aa_mul_rr(AX10, AX10, AX11);
+    aa_add_rr(AX9, AX9, AX10);
+    aa_mov_ri64(AX10, 0xF000);
+    aa_and_rr(AX9, AX9, AX10);
+    aa_mov_ri64(AX10, want_ifmt);
+    aa_cmp_rr(AX9, AX10);
+    aa_cset(AX0, ACC_EQ);
+    aa_b(done_lbl);
+
+    aa_bind_label(false_lbl);
+    aa_mov_ri64(AX0, 0);
+    aa_bind_label(done_lbl);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+}
+
+fn art_emit_path_bool(int label, int imp_idx, int mode_arg) => void {
+    aa_bind_label(label);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub, 48);
+
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    if mode_arg >= 0 {
+        aa_mov_ri64(AX1, mode_arg);
+    }
+    aa_call_got(imp_idx);
+    aa_sxtw(AX0, AX0);
+    aa_str_64(AX29, -16, AX0);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+
+    aa_ldr_64(AX9, AX29, -16);
+    aa_cmp_ri(AX9, 0);
+    aa_cset(AX0, ACC_EQ);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+}
+
+fn art_emit_dir_runtime() => void {
+    art_emit_lstat_kind(art_is_dir, 0x4000);
+    art_emit_lstat_kind(art_is_file, 0x8000);
+    art_emit_lstat_kind(art_is_symlink, 0xA000);
+
+    art_emit_path_bool(art_mkdir, AIMP_MKDIR, 493);
+    art_emit_path_bool(art_rmdir, AIMP_RMDIR, -1);
+    art_emit_path_bool(art_chdir, AIMP_CHDIR, -1);
+
+    // dir_open(path: str) -> int
+    aa_bind_label(art_dir_open);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_do = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_do, 48);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_call_got(AIMP_OPENDIR);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+    aa_ldr_64(AX0, AX29, -16);
+    int do_ok = aa_new_label();
+    aa_cbnz(AX0, do_ok);
+    aa_mov_ri64(AX0, -1);
+    aa_bind_label(do_ok);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // dir_next_raw(handle: int, status_out: *int) -> str
+    aa_bind_label(art_dir_next_raw);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_dn = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_dn, 80);
+    int dn_loop = aa_new_label();
+    int dn_have = aa_new_label();
+    int dn_emit = aa_new_label();
+    int dn_eof = aa_new_label();
+    int dn_err = aa_new_label();
+    int dn_done = aa_new_label();
+
+    aa_ldr_64(AX9, AX29, 24);
+    aa_cmp_ri(AX9, 0);
+    aa_b_cond(ACC_LE, dn_err);
+
+    aa_bind_label(dn_loop);
+    aa_call_got(AIMP_ERROR);
+    aa_str_32(AX0, 0, AXZR);
+    aa_ldr_64(AX0, AX29, 24);
+    aa_call_got(AIMP_READDIR);
+    aa_cbnz(AX0, dn_have);
+    aa_call_got(AIMP_ERROR);
+    aa_ldrs_32(AX9, AX0, 0);
+    aa_cbnz(AX9, dn_err);
+    aa_b(dn_eof);
+
+    aa_bind_label(dn_have);
+    aa_str_64(AX29, -8, AX0);
+    aa_ldrb(AX9, AX0, 18);
+    aa_ldrb(AX10, AX0, 19);
+    aa_mov_ri64(AX11, 256);
+    aa_mul_rr(AX10, AX10, AX11);
+    aa_add_rr(AX9, AX9, AX10);
+    aa_str_64(AX29, -16, AX9);
+    aa_add_ri64(AX10, AX0, 21);
+    aa_str_64(AX29, -24, AX10);
+
+    aa_cmp_ri(AX9, 1);
+    int dn_chk2 = aa_new_label();
+    aa_b_cond(ACC_NE, dn_chk2);
+    aa_ldrb(AX11, AX10, 0);
+    aa_cmp_ri(AX11, 46);
+    aa_b_cond(ACC_EQ, dn_loop);
+    aa_b(dn_emit);
+
+    aa_bind_label(dn_chk2);
+    aa_cmp_ri(AX9, 2);
+    aa_b_cond(ACC_NE, dn_emit);
+    aa_ldrb(AX11, AX10, 0);
+    aa_cmp_ri(AX11, 46);
+    aa_b_cond(ACC_NE, dn_emit);
+    aa_ldrb(AX11, AX10, 1);
+    aa_cmp_ri(AX11, 46);
+    aa_b_cond(ACC_EQ, dn_loop);
+
+    aa_bind_label(dn_emit);
+    aa_ldr_64(AX9, AX29, -16);
+    aa_add_ri64(AX0, AX9, 1);
+    aa_call_got(AIMP_MALLOC);
+    aa_cbz(AX0, dn_err);
+    aa_str_64(AX29, -32, AX0);
+    aa_ldr_64(AX10, AX29, -24);
+    aa_ldr_64(AX11, AX29, -16);
+    aa_str_64(ASP, 0, AX0);
+    aa_str_64(ASP, 8, AX10);
+    aa_str_64(ASP, 16, AX11);
+    aa_bl(art_copy_bytes);
+
+    aa_ldr_64(AX0, AX29, -32);
+    aa_ldr_64(AX1, AX29, -16);
+    aa_add_rr(AX9, AX0, AX1);
+    aa_strb(AX9, 0, AXZR);
+
+    aa_ldr_64(AX10, AX29, 32);
+    int dn_skip_st1 = aa_new_label();
+    aa_cbz(AX10, dn_skip_st1);
+    aa_mov_ri64(AX11, 1);
+    aa_str_64(AX10, 0, AX11);
+    aa_bind_label(dn_skip_st1);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_str_64(AX9, 0, AX0);
+    aa_str_64(AX9, 8, AX1);
+    aa_b(dn_done);
+
+    aa_bind_label(dn_eof);
+    aa_ldr_64(AX10, AX29, 32);
+    int dn_skip_st2 = aa_new_label();
+    aa_cbz(AX10, dn_skip_st2);
+    aa_str_64(AX10, 0, AXZR);
+    aa_bind_label(dn_skip_st2);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_str_64(AX9, 0, AXZR);
+    aa_str_64(AX9, 8, AXZR);
+    aa_b(dn_done);
+
+    aa_bind_label(dn_err);
+    aa_ldr_64(AX10, AX29, 32);
+    int dn_skip_st3 = aa_new_label();
+    aa_cbz(AX10, dn_skip_st3);
+    aa_mov_ri64(AX11, -1);
+    aa_str_64(AX10, 0, AX11);
+    aa_bind_label(dn_skip_st3);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_str_64(AX9, 0, AXZR);
+    aa_str_64(AX9, 8, AXZR);
+
+    aa_bind_label(dn_done);
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // dir_close(handle: int) -> void
+    aa_bind_label(art_dir_close);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int dc_done = aa_new_label();
+    aa_ldr_64(AX0, AX29, 16);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, dc_done);
+    aa_call_got(AIMP_CLOSEDIR);
+    aa_bind_label(dc_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // getcwd_raw(ok_out: *bool) -> str
+    aa_bind_label(art_getcwd_raw);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_gw = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_gw, 32);
+    int gw_bad = aa_new_label();
+    int gw_done = aa_new_label();
+    aa_mov_ri64(AX0, 0);
+    aa_mov_ri64(AX1, 0);
+    aa_call_got(AIMP_GETCWD);
+    aa_cbz(AX0, gw_bad);
+    aa_str_64(AX29, -8, AX0);
+    aa_str_64(ASP, 0, AX0);
+    aa_bl(art_str_len);
+    aa_ldr_64(AX10, AX29, 24);
+    int gw_skip_ok1 = aa_new_label();
+    aa_cbz(AX10, gw_skip_ok1);
+    aa_mov_ri64(AX11, 1);
+    aa_strb(AX10, 0, AX11);
+    aa_bind_label(gw_skip_ok1);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, -8);
+    aa_str_64(AX9, 0, AX10);
+    aa_str_64(AX9, 8, AX0);
+    aa_b(gw_done);
+
+    aa_bind_label(gw_bad);
+    aa_ldr_64(AX10, AX29, 24);
+    int gw_skip_ok2 = aa_new_label();
+    aa_cbz(AX10, gw_skip_ok2);
+    aa_strb(AX10, 0, AXZR);
+    aa_bind_label(gw_skip_ok2);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_str_64(AX9, 0, AXZR);
+    aa_str_64(AX9, 8, AXZR);
+    aa_bind_label(gw_done);
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+}
+
+fn art_emit_drain_stream(int cap_append, int fd_off, int open_off, int revents_off, int buf_off, int len_off, int cap_off) => void {
+    int skip_stream = aa_new_label();
+    int try_read = aa_new_label();
+    int do_close = aa_new_label();
+    int after_stream = aa_new_label();
+
+    aa_ldr_64(AX9, AX29, open_off);
+    aa_cbz(AX9, skip_stream);
+    aa_ldrb(AX9, AX29, revents_off);
+    aa_mov_ri64(AX10, 0x11);
+    aa_and_rr(AX11, AX9, AX10);
+    aa_cbnz(AX11, try_read);
+    aa_mov_ri64(AX10, 0x28);
+    aa_and_rr(AX11, AX9, AX10);
+    aa_cbnz(AX11, do_close);
+    aa_b(after_stream);
+
+    aa_bind_label(try_read);
+    aa_ldrs_32(AX0, AX29, fd_off);
+    aa_add_ri64(AX1, ASP, 64);
+    aa_mov_ri64(AX2, 1024);
+    aa_call_got(AIMP_READ);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_EQ, do_close);
+    int read_ok = aa_new_label();
+    aa_b_cond(ACC_GT, read_ok);
+    aa_call_got(AIMP_ERROR);
+    aa_ldrs_32(AX9, AX0, 0);
+    aa_cmp_ri(AX9, 4);
+    aa_b_cond(ACC_EQ, after_stream);
+    aa_b(do_close);
+
+    aa_bind_label(read_ok);
+    aa_add_ri64(AX9, AX29, buf_off);
+    aa_add_ri64(AX10, AX29, len_off);
+    aa_add_ri64(AX11, AX29, cap_off);
+    aa_add_ri64(AX12, ASP, 64);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_str_64(ASP, 16, AX11);
+    aa_str_64(ASP, 24, AX12);
+    aa_str_64(ASP, 32, AX0);
+    aa_bl(cap_append);
+    aa_b(after_stream);
+
+    aa_bind_label(do_close);
+    aa_ldrs_32(AX0, AX29, fd_off);
+    aa_call_got(AIMP_CLOSE);
+    aa_mov_ri64(AX9, 0);
+    aa_str_64(AX29, open_off, AX9);
+
+    aa_bind_label(skip_stream);
+    aa_bind_label(after_stream);
+}
+
+fn art_emit_process_runtime(int envp_off) => void {
+    int sh_off = aa_add_rodata_cstr("/bin/sh");
+    int dashc_off = aa_add_rodata_cstr("-c");
+    int empty_path_off = aa_add_rodata_cstr("PATH=");
+
+    int cap_append = aa_new_label();
+    aa_bind_label(cap_append);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_ca = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_ca, 48);
+    int ca_done = aa_new_label();
+    int ca_copy = aa_new_label();
+    int ca_grow_loop = aa_new_label();
+    int ca_do_realloc = aa_new_label();
+
+    aa_ldr_64(AX9, AX29, 48);
+    aa_cmp_ri(AX9, 0);
+    aa_b_cond(ACC_LE, ca_done);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_ldr_64(AX10, AX10, 0);
+    aa_add_rr(AX11, AX10, AX9);
+    aa_add_ri64(AX12, AX11, 1);
+    aa_ldr_64(AX13, AX29, 32);
+    aa_ldr_64(AX13, AX13, 0);
+    aa_cmp_rr(AX12, AX13);
+    aa_b_cond(ACC_LE, ca_copy);
+
+    int ca_cap_nonzero = aa_new_label();
+    aa_cmp_ri(AX13, 0);
+    aa_b_cond(ACC_GT, ca_cap_nonzero);
+    aa_mov_ri64(AX13, 1024);
+    aa_bind_label(ca_cap_nonzero);
+    aa_bind_label(ca_grow_loop);
+    aa_cmp_rr(AX13, AX12);
+    aa_b_cond(ACC_GE, ca_do_realloc);
+    aa_add_rr(AX13, AX13, AX13);
+    aa_b(ca_grow_loop);
+
+    aa_bind_label(ca_do_realloc);
+    aa_str_64(AX29, -8, AX13);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX9, AX9, 0);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX13);
+    aa_bl(art_realloc_bytes);
+    aa_cbz(AX0, ca_done);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_str_64(AX9, 0, AX0);
+    aa_ldr_64(AX10, AX29, 32);
+    aa_ldr_64(AX13, AX29, -8);
+    aa_str_64(AX10, 0, AX13);
+
+    aa_bind_label(ca_copy);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX9, AX9, 0);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_ldr_64(AX10, AX10, 0);
+    aa_add_rr(AX9, AX9, AX10);
+    aa_ldr_64(AX11, AX29, 40);
+    aa_ldr_64(AX12, AX29, 48);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX11);
+    aa_str_64(ASP, 16, AX12);
+    aa_bl(art_copy_bytes);
+
+    aa_ldr_64(AX10, AX29, 24);
+    aa_ldr_64(AX11, AX10, 0);
+    aa_ldr_64(AX12, AX29, 48);
+    aa_add_rr(AX11, AX11, AX12);
+    aa_str_64(AX10, 0, AX11);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX9, AX9, 0);
+    aa_add_rr(AX9, AX9, AX11);
+    aa_strb(AX9, 0, AXZR);
+
+    aa_bind_label(ca_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    aa_bind_label(art_run_cmd_capture_raw);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_cap = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_cap, 1280);
+
+    int fail_early = aa_new_label();
+    int fail_after_spawn = aa_new_label();
+    int cap_done = aa_new_label();
+
+    aa_mov_ri64(AX9, 0);
+    aa_str_64(AX29, -8, AX9);
+    aa_str_64(AX29, -48, AX9);
+    aa_str_64(AX29, -56, AX9);
+    aa_str_64(AX29, -64, AX9);
+    aa_str_64(AX29, -72, AX9);
+    aa_str_64(AX29, -80, AX9);
+    aa_str_64(AX29, -88, AX9);
+    aa_str_64(AX29, -96, AX9);
+    aa_str_64(AX29, -104, AX9);
+    aa_str_64(AX29, -112, AX9);
+    aa_str_64(AX29, -168, AX9);
+    aa_ldr_64(AX10, AX29, 40);
+    aa_str_64(AX10, 0, AX9);
+    aa_str_64(AX10, 8, AX9);
+    aa_ldr_64(AX10, AX29, 48);
+    aa_str_64(AX10, 0, AX9);
+    aa_str_64(AX10, 8, AX9);
+
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+
+    aa_add_ri64(AX0, AX29, -24);
+    aa_call_got(AIMP_PIPE);
+    aa_sxtw(AX0, AX0);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_NE, fail_early);
+
+    aa_add_ri64(AX0, AX29, -32);
+    aa_call_got(AIMP_PIPE);
+    aa_sxtw(AX0, AX0);
+    aa_cmp_ri(AX0, 0);
+    int close_out_fail = aa_new_label();
+    aa_b_cond(ACC_NE, close_out_fail);
+
+    aa_add_ri64(AX0, AX29, -40);
+    aa_call_got(AIMP_POSIX_SPAWN_FA_INIT);
+    aa_sxtw(AX0, AX0);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_NE, fail_after_spawn);
+    aa_mov_ri64(AX9, 1);
+    aa_str_64(AX29, -168, AX9);
+
+    aa_add_ri64(AX0, AX29, -40);
+    aa_ldrs_32(AX1, AX29, -24);
+    aa_call_got(AIMP_POSIX_SPAWN_FA_ADDCLOSE);
+    aa_add_ri64(AX0, AX29, -40);
+    aa_ldrs_32(AX1, AX29, -32);
+    aa_call_got(AIMP_POSIX_SPAWN_FA_ADDCLOSE);
+    aa_add_ri64(AX0, AX29, -40);
+    aa_ldrs_32(AX1, AX29, -20);
+    aa_mov_ri64(AX2, 1);
+    aa_call_got(AIMP_POSIX_SPAWN_FA_ADDDUP2);
+    aa_add_ri64(AX0, AX29, -40);
+    aa_ldrs_32(AX1, AX29, -28);
+    aa_mov_ri64(AX2, 2);
+    aa_call_got(AIMP_POSIX_SPAWN_FA_ADDDUP2);
+    aa_add_ri64(AX0, AX29, -40);
+    aa_ldrs_32(AX1, AX29, -20);
+    aa_call_got(AIMP_POSIX_SPAWN_FA_ADDCLOSE);
+    aa_add_ri64(AX0, AX29, -40);
+    aa_ldrs_32(AX1, AX29, -28);
+    aa_call_got(AIMP_POSIX_SPAWN_FA_ADDCLOSE);
+
+    int use_saved_env = aa_new_label();
+    int do_spawn = aa_new_label();
+    aa_ldr_64(AX9, AX29, 32);
+    aa_cbz(AX9, use_saved_env);
+
+    aa_load_addr(AX9, AREL_DATA, envp_off);
+    aa_ldr_64(AX9, AX9, 0);
+    aa_mov_ri64(AX10, 0);
+    int env_cnt_loop = aa_new_label();
+    int env_cnt_done = aa_new_label();
+    aa_bind_label(env_cnt_loop);
+    aa_mov_ri64(AX11, 8);
+    aa_mul_rr(AX12, AX10, AX11);
+    aa_add_rr(AX12, AX9, AX12);
+    aa_ldr_64(AX13, AX12, 0);
+    aa_cbz(AX13, env_cnt_done);
+    aa_add_ri64(AX10, AX10, 1);
+    aa_b(env_cnt_loop);
+    aa_bind_label(env_cnt_done);
+    aa_add_ri64(AX0, AX10, 2);
+    aa_mov_ri64(AX11, 8);
+    aa_mul_rr(AX0, AX0, AX11);
+    aa_call_got(AIMP_MALLOC);
+    aa_cbz(AX0, use_saved_env);
+    aa_str_64(AX29, -48, AX0);
+    aa_load_addr(AX9, AREL_DATA, envp_off);
+    aa_ldr_64(AX9, AX9, 0);
+    aa_mov_ri64(AX10, 0);
+    aa_mov_ri64(AX11, 0);
+    int env_cp_loop = aa_new_label();
+    int env_cp_keep = aa_new_label();
+    int env_cp_next = aa_new_label();
+    int env_cp_done = aa_new_label();
+    aa_bind_label(env_cp_loop);
+    aa_mov_ri64(AX12, 8);
+    aa_mul_rr(AX13, AX10, AX12);
+    aa_add_rr(AX13, AX9, AX13);
+    aa_ldr_64(AX14, AX13, 0);
+    aa_cbz(AX14, env_cp_done);
+    aa_ldrb(AX15, AX14, 0);
+    aa_cmp_ri(AX15, 80);
+    aa_b_cond(ACC_NE, env_cp_keep);
+    aa_ldrb(AX15, AX14, 1);
+    aa_cmp_ri(AX15, 65);
+    aa_b_cond(ACC_NE, env_cp_keep);
+    aa_ldrb(AX15, AX14, 2);
+    aa_cmp_ri(AX15, 84);
+    aa_b_cond(ACC_NE, env_cp_keep);
+    aa_ldrb(AX15, AX14, 3);
+    aa_cmp_ri(AX15, 72);
+    aa_b_cond(ACC_NE, env_cp_keep);
+    aa_ldrb(AX15, AX14, 4);
+    aa_cmp_ri(AX15, 61);
+    aa_b_cond(ACC_EQ, env_cp_next);
+    aa_bind_label(env_cp_keep);
+    aa_mul_rr(AX13, AX11, AX12);
+    aa_add_rr(AX13, AX0, AX13);
+    aa_str_64(AX13, 0, AX14);
+    aa_add_ri64(AX11, AX11, 1);
+    aa_bind_label(env_cp_next);
+    aa_add_ri64(AX10, AX10, 1);
+    aa_b(env_cp_loop);
+    aa_bind_label(env_cp_done);
+    aa_mul_rr(AX13, AX11, AX12);
+    aa_add_rr(AX13, AX0, AX13);
+    aa_load_addr(AX14, AREL_RODATA, empty_path_off);
+    aa_str_64(AX13, 0, AX14);
+    aa_str_64(AX13, 8, AXZR);
+    aa_mov_rr(AX5, AX0);
+    aa_b(do_spawn);
+
+    aa_bind_label(use_saved_env);
+    aa_load_addr(AX5, AREL_DATA, envp_off);
+    aa_ldr_64(AX5, AX5, 0);
+
+    aa_bind_label(do_spawn);
+    aa_load_addr(AX9, AREL_RODATA, sh_off);
+    aa_load_addr(AX10, AREL_RODATA, dashc_off);
+    aa_ldr_64(AX11, AX29, -8);
+    aa_str_64(AX29, -160, AX9);
+    aa_str_64(AX29, -152, AX10);
+    aa_str_64(AX29, -144, AX11);
+    aa_str_64(AX29, -136, AXZR);
+
+    aa_add_ri64(AX0, AX29, -16);
+    aa_mov_rr(AX1, AX9);
+    aa_add_ri64(AX2, AX29, -40);
+    aa_mov_ri64(AX3, 0);
+    aa_add_ri64(AX4, AX29, -160);
+    aa_call_got(AIMP_POSIX_SPAWN);
+    aa_sxtw(AX0, AX0);
+    aa_str_64(AX29, -176, AX0);
+
+    aa_add_ri64(AX0, AX29, -40);
+    aa_call_got(AIMP_POSIX_SPAWN_FA_DESTROY);
+    aa_str_64(AX29, -168, AXZR);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_call_got(AIMP_FREE);
+    aa_str_64(AX29, -8, AXZR);
+
+    int no_free_env = aa_new_label();
+    aa_ldr_64(AX0, AX29, -48);
+    aa_cbz(AX0, no_free_env);
+    aa_call_got(AIMP_FREE);
+    aa_str_64(AX29, -48, AXZR);
+    aa_bind_label(no_free_env);
+
+    aa_ldrs_32(AX0, AX29, -20);
+    aa_call_got(AIMP_CLOSE);
+    aa_ldrs_32(AX0, AX29, -28);
+    aa_call_got(AIMP_CLOSE);
+
+    aa_ldr_64(AX9, AX29, -176);
+    int close_reads_fail = aa_new_label();
+    aa_cbnz(AX9, close_reads_fail);
+
+    aa_mov_ri64(AX9, 1);
+    aa_str_64(AX29, -104, AX9);
+    aa_str_64(AX29, -112, AX9);
+
+    int poll_loop = aa_new_label();
+    int poll_go = aa_new_label();
+    int poll_done = aa_new_label();
+    aa_bind_label(poll_loop);
+    aa_ldr_64(AX9, AX29, -104);
+    aa_ldr_64(AX10, AX29, -112);
+    aa_cbnz(AX9, poll_go);
+    aa_cbnz(AX10, poll_go);
+    aa_b(poll_done);
+    aa_bind_label(poll_go);
+
+    int out_fd_neg = aa_new_label();
+    int set_out_fd = aa_new_label();
+    aa_cbz(AX9, out_fd_neg);
+    aa_ldrs_32(AX12, AX29, -24);
+    aa_b(set_out_fd);
+    aa_bind_label(out_fd_neg);
+    aa_mov_ri64(AX12, -1);
+    aa_bind_label(set_out_fd);
+    aa_str_32(AX29, -128, AX12);
+    aa_mov_ri64(AX13, 1);
+    aa_str_32(AX29, -124, AX13);
+
+    int err_fd_neg = aa_new_label();
+    int set_err_fd = aa_new_label();
+    aa_cbz(AX10, err_fd_neg);
+    aa_ldrs_32(AX12, AX29, -32);
+    aa_b(set_err_fd);
+    aa_bind_label(err_fd_neg);
+    aa_mov_ri64(AX12, -1);
+    aa_bind_label(set_err_fd);
+    aa_str_32(AX29, -120, AX12);
+    aa_str_32(AX29, -116, AX13);
+
+    aa_add_ri64(AX0, AX29, -128);
+    aa_mov_ri64(AX1, 2);
+    aa_mov_ri64(AX2, -1);
+    aa_call_got(AIMP_POLL);
+    aa_sxtw(AX0, AX0);
+    int poll_check_fds = aa_new_label();
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GE, poll_check_fds);
+    aa_call_got(AIMP_ERROR);
+    aa_ldrs_32(AX9, AX0, 0);
+    aa_cmp_ri(AX9, 4);
+    aa_b_cond(ACC_EQ, poll_loop);
+    aa_b(poll_done);
+
+    aa_bind_label(poll_check_fds);
+    art_emit_drain_stream(cap_append, -24, -104, -122, -56, -64, -72);
+    art_emit_drain_stream(cap_append, -32, -112, -114, -80, -88, -96);
+    aa_b(poll_loop);
+
+    aa_bind_label(poll_done);
+    int skip_close_out = aa_new_label();
+    aa_ldr_64(AX9, AX29, -104);
+    aa_cbz(AX9, skip_close_out);
+    aa_ldrs_32(AX0, AX29, -24);
+    aa_call_got(AIMP_CLOSE);
+    aa_bind_label(skip_close_out);
+
+    int skip_close_err = aa_new_label();
+    aa_ldr_64(AX9, AX29, -112);
+    aa_cbz(AX9, skip_close_err);
+    aa_ldrs_32(AX0, AX29, -32);
+    aa_call_got(AIMP_CLOSE);
+    aa_bind_label(skip_close_err);
+
+    int wait_retry = aa_new_label();
+    aa_bind_label(wait_retry);
+    aa_ldrs_32(AX0, AX29, -16);
+    aa_add_ri64(AX1, AX29, -12);
+    aa_mov_ri64(AX2, 0);
+    aa_call_got(AIMP_WAITPID);
+    aa_sxtw(AX0, AX0);
+    int wait_ok = aa_new_label();
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GE, wait_ok);
+    aa_call_got(AIMP_ERROR);
+    aa_ldrs_32(AX9, AX0, 0);
+    aa_cmp_ri(AX9, 4);
+    aa_b_cond(ACC_EQ, wait_retry);
+    aa_mov_ri64(AX0, -1);
+    aa_b(cap_done);
+
+    aa_bind_label(wait_ok);
+    aa_ldr_64(AX9, AX29, 40);
+    aa_ldr_64(AX10, AX29, -56);
+    aa_ldr_64(AX11, AX29, -64);
+    aa_str_64(AX9, 0, AX10);
+    aa_str_64(AX9, 8, AX11);
+    aa_ldr_64(AX9, AX29, 48);
+    aa_ldr_64(AX10, AX29, -80);
+    aa_ldr_64(AX11, AX29, -88);
+    aa_str_64(AX9, 0, AX10);
+    aa_str_64(AX9, 8, AX11);
+
+    aa_ldrs_32(AX9, AX29, -12);
+    aa_mov_ri64(AX10, 0x7F);
+    aa_and_rr(AX11, AX9, AX10);
+    int cap_sig = aa_new_label();
+    aa_cbnz(AX11, cap_sig);
+    aa_mov_ri64(AX12, 8);
+    aa_asrv_rr(AX0, AX9, AX12);
+    aa_uxtb(AX0, AX0);
+    aa_b(cap_done);
+    aa_bind_label(cap_sig);
+    aa_add_ri64(AX0, AX11, 128);
+    aa_b(cap_done);
+
+    aa_bind_label(fail_after_spawn);
+    aa_ldrs_32(AX0, AX29, -28);
+    aa_call_got(AIMP_CLOSE);
+    aa_ldrs_32(AX0, AX29, -20);
+    aa_call_got(AIMP_CLOSE);
+    aa_bind_label(close_reads_fail);
+    aa_ldrs_32(AX0, AX29, -32);
+    aa_call_got(AIMP_CLOSE);
+    aa_bind_label(close_out_fail);
+    aa_ldrs_32(AX0, AX29, -24);
+    aa_call_got(AIMP_CLOSE);
+    aa_bind_label(fail_early);
+    int fe_ret = aa_new_label();
+    aa_ldr_64(AX0, AX29, -8);
+    aa_cbz(AX0, fe_ret);
+    aa_call_got(AIMP_FREE);
+    aa_bind_label(fe_ret);
+    aa_mov_ri64(AX0, -1);
+
+    aa_bind_label(cap_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    aa_bind_label(art_clock_monotonic_ns);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_mov_ri64(AX0, 4);
+    aa_call_got(AIMP_CLOCK_GETTIME_NSEC_NP);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // sleep_ms(int ms) -> void
+    aa_bind_label(art_sleep_ms);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX0, AX29, 16);
+    int slp_done = aa_new_label();
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, slp_done);
+    aa_mov_ri64(AX9, 1000);
+    aa_mul_rr(AX0, AX0, AX9);
+    aa_call_got(AIMP_USLEEP);
+    aa_bind_label(slp_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // atomic_add(*int ptr, int delta) -> int
+    aa_bind_label(art_atomic_add);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX0, AX29, 16);
+    aa_ldr_64(AX1, AX29, 24);
+    int aa_loop = aa_new_label();
+    aa_bind_label(aa_loop);
+    aa_emit_u32(0xC85FFC09); // ldaxr x9, [x0]
+    aa_add_rr(AX10, AX9, AX1);
+    aa_emit_u32(0xC80BFC0A); // stlxr w11, x10, [x0]
+    aa_cbnz(AX11, aa_loop);
+    aa_emit_u32(0xD5033BBF); // dmb ish
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // atomic_cas(*int ptr, int expected, int desired) -> bool
+    aa_bind_label(art_atomic_cas);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX0, AX29, 16);
+    aa_ldr_64(AX1, AX29, 24);
+    aa_ldr_64(AX2, AX29, 32);
+    int cas_loop = aa_new_label();
+    int cas_fail = aa_new_label();
+    int cas_done = aa_new_label();
+    aa_bind_label(cas_loop);
+    aa_emit_u32(0xC85FFC09); // ldaxr x9, [x0]
+    aa_cmp_rr(AX9, AX1);
+    aa_b_cond(ACC_NE, cas_fail);
+    aa_emit_u32(0xC80BFC02); // stlxr w11, x2, [x0]
+    aa_cbnz(AX11, cas_loop);
+    aa_emit_u32(0xD5033BBF); // dmb ish
+    aa_mov_ri64(AX0, 1);
+    aa_b(cas_done);
+    aa_bind_label(cas_fail);
+    aa_emit_u32(0xD5033F5F); // clrex
+    aa_mov_ri64(AX0, 0);
+    aa_bind_label(cas_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // Internal pthread_create C-ABI trampoline
+    int thread_tramp = aa_new_label();
+    aa_bind_label(thread_tramp);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -32);
+    aa_ldr_64(AX9, AX0, 0);
+    aa_ldr_64(AX10, AX0, 8);
+    aa_str_64(AX29, -8, AX9);
+    aa_str_64(AX29, -16, AX10);
+    aa_call_got(AIMP_FREE);
+    aa_ldr_64(AX10, AX29, -16);
+    aa_str_64(ASP, 0, AX10);
+    aa_ldr_64(AX9, AX29, -8);
+    aa_blr(AX9);
+    aa_mov_ri64(AX0, 0);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // thread_spawn(fn(*u8)=>void entry, *u8 arg) -> int
+    aa_bind_label(art_thread_spawn);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -32);
+    aa_mov_ri64(AX0, 16);
+    aa_call_got(AIMP_MALLOC);
+    int ts_fail = aa_new_label();
+    int ts_done = aa_new_label();
+    aa_cbz(AX0, ts_fail);
+    aa_str_64(AX29, -8, AX0);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(AX0, 0, AX9);
+    aa_str_64(AX0, 8, AX10);
+    aa_mov_ri64(AX9, 0);
+    aa_str_64(AX29, -16, AX9);
+    aa_add_ri64(AX0, AX29, -16);
+    aa_mov_ri64(AX1, 0);
+    aa_adr_label(AX2, thread_tramp);
+    aa_ldr_64(AX3, AX29, -8);
+    aa_call_got(AIMP_PTHREAD_CREATE);
+    aa_cbnz(AX0, ts_fail);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_b(ts_done);
+    aa_bind_label(ts_fail);
+    aa_mov_ri64(AX0, 0);
+    aa_bind_label(ts_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // thread_join(int handle) -> bool
+    aa_bind_label(art_thread_join);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX0, AX29, 16);
+    int tj_fail = aa_new_label();
+    int tj_done = aa_new_label();
+    aa_cbz(AX0, tj_fail);
+    aa_mov_ri64(AX1, 0);
+    aa_call_got(AIMP_PTHREAD_JOIN);
+    aa_cbnz(AX0, tj_fail);
+    aa_mov_ri64(AX0, 1);
+    aa_b(tj_done);
+    aa_bind_label(tj_fail);
+    aa_mov_ri64(AX0, 0);
+    aa_bind_label(tj_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // Internal helper: str_concat_rt(X0=dst, X1=a_ptr, X2=a_len, X3=b_ptr, X4=b_len)
+    aa_bind_label(art_str_concat_rt);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -96);
+    aa_str_64(AX29, -8, AX0);
+    aa_str_64(AX29, -16, AX1);
+    aa_str_64(AX29, -24, AX2);
+    aa_str_64(AX29, -32, AX3);
+    aa_str_64(AX29, -40, AX4);
+    aa_add_rr(AX9, AX2, AX4);
+    aa_str_64(AX29, -48, AX9);
+    int sc_nonempty = aa_new_label();
+    int sc_done = aa_new_label();
+    aa_cbnz(AX9, sc_nonempty);
+    aa_mov_ri64(AX10, 0);
+    aa_str_64(AX0, 0, AX10);
+    aa_str_64(AX0, 8, AX10);
+    aa_b(sc_done);
+    aa_bind_label(sc_nonempty);
+    aa_str_64(ASP, 0, AX9);
+    aa_bl(art_alloc);
+    aa_str_64(AX29, -56, AX0);
+    int sc_skip_a = aa_new_label();
+    aa_ldr_64(AX11, AX29, -24);
+    aa_cbz(AX11, sc_skip_a);
+    aa_str_64(ASP, 0, AX0);
+    aa_ldr_64(AX12, AX29, -16);
+    aa_str_64(ASP, 8, AX12);
+    aa_str_64(ASP, 16, AX11);
+    aa_bl(art_copy_bytes);
+    aa_bind_label(sc_skip_a);
+    int sc_skip_b = aa_new_label();
+    aa_ldr_64(AX11, AX29, -40);
+    aa_cbz(AX11, sc_skip_b);
+    aa_ldr_64(AX10, AX29, -56);
+    aa_ldr_64(AX12, AX29, -24);
+    aa_add_rr(AX10, AX10, AX12);
+    aa_str_64(ASP, 0, AX10);
+    aa_ldr_64(AX13, AX29, -32);
+    aa_str_64(ASP, 8, AX13);
+    aa_str_64(ASP, 16, AX11);
+    aa_bl(art_copy_bytes);
+    aa_bind_label(sc_skip_b);
+    aa_ldr_64(AX9, AX29, -8);
+    aa_ldr_64(AX10, AX29, -56);
+    aa_ldr_64(AX11, AX29, -48);
+    aa_str_64(AX9, 0, AX10);
+    aa_str_64(AX9, 8, AX11);
+    aa_bind_label(sc_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // Runtime safety panic stubs (print message to stderr and exit 101)
+    str msg_oob = "panic: index out of bounds\n";
+    int off_oob = aa_add_rodata_cstr(msg_oob);
+    aa_bind_label(art_panic_oob);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -32);
+    aa_load_addr(AX9, AREL_RODATA, off_oob);
+    aa_str_64(ASP, 0, AX9);
+    aa_mov_ri64(AX9, msg_oob.len);
+    aa_str_64(ASP, 8, AX9);
+    aa_bl(art_eprint);
+    aa_mov_ri64(AX9, 101);
+    aa_str_64(ASP, 0, AX9);
+    aa_bl(art_exit_proc);
+    aa_ret();
+
+    str msg_dz = "panic: division by zero\n";
+    int off_dz = aa_add_rodata_cstr(msg_dz);
+    aa_bind_label(art_panic_divzero);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -32);
+    aa_load_addr(AX9, AREL_RODATA, off_dz);
+    aa_str_64(ASP, 0, AX9);
+    aa_mov_ri64(AX9, msg_dz.len);
+    aa_str_64(ASP, 8, AX9);
+    aa_bl(art_eprint);
+    aa_mov_ri64(AX9, 101);
+    aa_str_64(ASP, 0, AX9);
+    aa_bl(art_exit_proc);
+    aa_ret();
+
+    str msg_ov = "panic: integer overflow\n";
+    int off_ov = aa_add_rodata_cstr(msg_ov);
+    aa_bind_label(art_panic_overflow);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -32);
+    aa_load_addr(AX9, AREL_RODATA, off_ov);
+    aa_str_64(ASP, 0, AX9);
+    aa_mov_ri64(AX9, msg_ov.len);
+    aa_str_64(ASP, 8, AX9);
+    aa_bl(art_eprint);
+    aa_mov_ri64(AX9, 101);
+    aa_str_64(ASP, 0, AX9);
+    aa_bl(art_exit_proc);
+    aa_ret();
+
+    // --- Phase D dynamic library & C ABI trampoline stubs ---
+    aa_bind_label(art_dl_open);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -32);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX10, AX29, 24);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_mov_ri64(AX1, 1); // RTLD_LAZY
+    aa_call_got(AIMP_DLOPEN);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX9, AX29, -8);
+    aa_str_64(ASP, 0, AX9);
+    aa_bl(art_free);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    aa_bind_label(art_dl_sym);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -32);
+    aa_ldr_64(AX9, AX29, 24);
+    aa_ldr_64(AX10, AX29, 32);
+    aa_str_64(ASP, 0, AX9);
+    aa_str_64(ASP, 8, AX10);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_mov_rr(AX1, AX0);
+    aa_ldr_64(AX0, AX29, 16);
+    aa_call_got(AIMP_DLSYM);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX9, AX29, -8);
+    aa_str_64(ASP, 0, AX9);
+    aa_bl(art_free);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    aa_bind_label(art_dl_close);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX0, AX29, 16);
+    aa_call_got(AIMP_DLCLOSE);
+    aa_cmp_ri(AX0, 0);
+    aa_cset(AX0, ACC_EQ);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    aa_bind_label(art_ffi_call6);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX9, AX29, 16);
+    aa_ldr_64(AX0, AX29, 24);
+    aa_ldr_64(AX1, AX29, 32);
+    aa_ldr_64(AX2, AX29, 40);
+    aa_ldr_64(AX3, AX29, 48);
+    aa_ldr_64(AX4, AX29, 56);
+    aa_ldr_64(AX5, AX29, 64);
+    aa_blr(AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // Stub on macOS ARM64 so `std/net` uses libSystem sockets cleanly.
+    aa_bind_label(art_linux_syscall6);
+    aa_mov_ri64(AX0, -1);
+    aa_ret();
+}

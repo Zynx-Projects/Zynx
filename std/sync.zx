@@ -1,0 +1,155 @@
+// Zynx Standard Library: Synchronization & Atomics (`import "std/sync";`).
+// Cross-platform lock-free atomics, Mutex, and WaitGroup.
+
+@extern("native") fn sleep_ms(int ms) => void;
+@extern("native") fn atomic_add(*int ptr, int delta) => int;
+@extern("native") fn atomic_cas(*int ptr, int expected, int desired) => bool;
+
+pub struct AtomicInt {
+    int value;
+}
+
+pub fn atomic_new(int initial) => AtomicInt {
+    return AtomicInt { value: initial };
+}
+
+pub fn atomic_load(*AtomicInt a) => int {
+    return atomic_add(&a.value, 0);
+}
+
+pub fn atomic_fetch_add(*AtomicInt a, int delta) => int {
+    return atomic_add(&a.value, delta);
+}
+
+pub fn atomic_compare_exchange(*AtomicInt a, int expected, int desired) => bool {
+    return atomic_cas(&a.value, expected, desired);
+}
+
+pub struct Mutex {
+    int state; // 0 = unlocked, 1 = locked
+}
+
+pub fn mutex_new() => Mutex {
+    return Mutex { state: 0 };
+}
+
+pub fn mutex_try_lock(*Mutex m) => bool {
+    return atomic_cas(&m.state, 0, 1);
+}
+
+pub fn mutex_lock(*Mutex m) => void {
+    int spins = 0;
+    while !atomic_cas(&m.state, 0, 1) {
+        spins += 1;
+        if spins > 64 {
+            sleep_ms(1);
+            spins = 0;
+        }
+    }
+}
+
+pub fn mutex_unlock(*Mutex m) => void {
+    atomic_cas(&m.state, 1, 0);
+}
+
+pub struct WaitGroup {
+    int count;
+}
+
+pub fn wg_new() => WaitGroup {
+    return WaitGroup { count: 0 };
+}
+
+pub fn wg_add(*WaitGroup wg, int delta) => void {
+    atomic_add(&wg.count, delta);
+}
+
+pub fn wg_done(*WaitGroup wg) => void {
+    atomic_add(&wg.count, -1);
+}
+
+pub fn wg_wait(*WaitGroup wg) => void {
+    int spins = 0;
+    while atomic_add(&wg.count, 0) > 0 {
+        spins += 1;
+        if spins > 64 {
+            sleep_ms(1);
+            spins = 0;
+        }
+    }
+}
+
+// --- Phase A camelCase atomic helpers & RAII mutex guard ---
+
+/// Relaxed memory ordering constant (current backends provide stronger ordering).
+pub val int ORDER_RELAXED = 0;
+/// Acquire memory ordering constant.
+pub val int ORDER_ACQUIRE = 1;
+/// Release memory ordering constant.
+pub val int ORDER_RELEASE = 2;
+/// Sequentially consistent memory ordering constant.
+pub val int ORDER_SEQ_CST = 3;
+
+/// Creates an `AtomicInt` initialized to `initial`.
+pub fn atomicNew(int initial) => AtomicInt => atomic_new(initial);
+
+/// Atomically loads the value of `a` (sequentially consistent via `atomic_add(..., 0)`).
+///
+/// # Safety
+/// - `a` must be a valid non-null pointer to an `AtomicInt`.
+pub fn atomicLoad(*AtomicInt a) => int => atomic_add(&a.value, 0);
+
+/// Atomically stores `value` into `a` using a lock-free compare-exchange loop.
+///
+/// # Safety
+/// - `a` must be a valid non-null pointer to an `AtomicInt`.
+pub fn atomicStore(*AtomicInt a, int value) => void {
+    int cur = atomic_add(&a.value, 0);
+    while !atomic_cas(&a.value, cur, value) {
+        cur = atomic_add(&a.value, 0);
+    }
+}
+
+/// Atomically adds `delta` to `a` and returns the previous value.
+///
+/// # Safety
+/// - `a` must be a valid non-null pointer to an `AtomicInt`.
+pub fn atomicFetchAdd(*AtomicInt a, int delta) => int => atomic_add(&a.value, delta);
+
+/// Atomically replaces `a` with `desired` if its current value equals `expected`.
+///
+/// # Safety
+/// - `a` must be a valid non-null pointer to an `AtomicInt`.
+pub fn atomicCompareExchange(*AtomicInt a, int expected, int desired) => bool {
+    return atomic_cas(&a.value, expected, desired);
+}
+
+/// RAII scoped lock guard over a `Mutex`.
+/// Acquires `m` on construction and automatically unlocks `m` when leaving scope.
+///
+/// # Ownership
+/// - Borrows `m`; does not free the mutex.
+///
+/// # Safety
+/// - `m` must outlive the `Lock` guard.
+pub class Lock {
+    private *Mutex target;
+
+    /// Locks `m` until this `Lock` leaves lexical scope.
+    ///
+    /// # Safety
+    /// - `m` must be non-null and not already held by the current thread.
+    pub Lock(*Mutex m) {
+        this.target = m;
+        if this.target != null {
+            mutex_lock(this.target);
+        }
+    }
+
+    ~Lock() {
+        if this.target != null {
+            mutex_unlock(this.target);
+            this.target = null;
+        }
+    }
+}

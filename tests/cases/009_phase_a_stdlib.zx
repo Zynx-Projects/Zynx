@@ -1,0 +1,164 @@
+import "std/arena";
+import "std/collections";
+import "std/console";
+import "std/fs";
+import "std/io";
+import "std/math";
+import "std/mem";
+import "std/option";
+import "std/os";
+import "std/process";
+import "std/rc";
+import "std/result";
+import "std/string";
+import "std/sync";
+
+struct Pair {
+    int a;
+    int b;
+}
+
+fn main() => int {
+    // std/mem L2 helpers
+    *Pair arr = allocArray<Pair>(4);
+    arr[0] = Pair { a: 3, b: 4 };
+    arr[3] = Pair { a: 10, b: 20 };
+    *int z = allocZeroed<int>(3);
+    []Pair sl = sliceFromParts<Pair>(arr, 4);
+    *u8 aligned = allocBytesAligned(128, 64);
+    bool memOk = sl.len == 4 && sl[3].b == 20 && z[2] == 0 && (((aligned as int) & 63) == 0);
+    freeAligned(aligned);
+    free(z as *u8);
+    arr = reallocArray<Pair>(arr, 8);
+    memOk = memOk && arr[0].a == 3 && arr[3].b == 20;
+    free(arr as *u8);
+
+    // std/arena
+    bool arenaOk = false;
+    {
+        Arena ar = Arena(512);
+        *int a1 = arenaAllocZeroed<int>(&ar, 16);
+        *u8 a2 = ar.allocBytes(64, 32);
+        a1[15] = 77;
+        arenaOk = a1[0] == 0 && a1[15] == 77 && (((a2 as int) & 31) == 0) && ar.bytesUsed() >= 192;
+        ar.reset();
+        arenaOk = arenaOk && ar.bytesUsed() == 0;
+    }
+
+    // std/rc (also verifies dtor tail_expr fix)
+    bool rcOk = false;
+    {
+        Rc<int> r1 = Rc<int>(rcNewBox<int>(55));
+        {
+            Rc<int> r2 = Rc<int>(r1.share());
+            rcOk = r1.strongCount() == 2 && *r2.get() == 55;
+        }
+        rcOk = rcOk && r1.strongCount() == 1;
+    }
+    bool arcOk = false;
+    {
+        Arc<int> a1 = Arc<int>(arcNewBox<int>(88));
+        {
+            Arc<int> a2 = Arc<int>(a1.share());
+            arcOk = a1.strongCount() == 2 && *a2.get() == 88;
+        }
+        arcOk = arcOk && a1.strongCount() == 1;
+    }
+
+    // std/sync
+    AtomicInt at = atomicNew(10);
+    atomicStore(&at, 25);
+    int prev = atomicFetchAdd(&at, 5);
+    bool casOk = atomicCompareExchange(&at, 30, 42);
+    Mutex mu = mutex_new();
+    {
+        Lock guard = Lock(&mu);
+        atomicStore(&at, atomicLoad(&at) + 1);
+    }
+    bool syncOk = prev == 25 && casOk && atomicLoad(&at) == 43 && mu.state == 0;
+
+    // std/string + std/io
+    String s = String("hi");
+    s.append(" ");
+    s.appendInt(123);
+    s.appendByte(33);
+    str tmpPath = "_zynx_phase_a_io_tmp.txt";
+    bool ioOk = s.view() == "hi 123!";
+    Result<int, IoError> wr = writeText(tmpPath, s.view());
+    Result<int, IoError> ap = appendText(tmpPath, "ok");
+    String rd = String("");
+    Result<int, IoError> rr = readTextInto(tmpPath, &rd);
+    ioOk = ioOk && result_is_ok(wr) && result_is_ok(ap) && result_is_ok(rr) && rd.view() == "hi 123!ok";
+    remove_file(tmpPath);
+
+    // std/collections
+    Deque<int> dq = Deque<int>();
+    dq.pushBack(2);
+    dq.pushFront(1);
+    dq.pushBack(3);
+    int d1 = unwrapOr(dq.popFront(), -1);
+    int d2 = unwrapOr(dq.popBack(), -1);
+    RingBuf<int> rb = RingBuf<int>(2);
+    bool rbOk = rb.push(10) && rb.push(20) && !rb.push(30) && rb.isFull() && unwrapOr(rb.pop(), -1) == 10;
+    BitSet bs = BitSet(100);
+    bs.set(0);
+    bs.set(63);
+    bs.set(99);
+    bs.clearBit(63);
+    bool bsOk = bs.test(0) && !bs.test(63) && bs.test(99) && bs.count() == 2;
+    HashMap<str, int> hm = HashMap<str, int>(hashStr, eqStr);
+    hm.put("alpha", 1);
+    hm.put("beta", 2);
+    hm.put("alpha", 10);
+    bool rmOk = hm.remove("beta");
+    bool hmOk = hm.len() == 1 && unwrapOr(hm.get("alpha"), -1) == 10 && !hm.contains("beta") && rmOk;
+    HashMap<int, int> im = HashMap<int, int>(hashInt, eqInt);
+    int k = 0;
+    while k < 40 {
+        im.put(k, k * k);
+        k += 1;
+    }
+    hmOk = hmOk && im.len() == 40 && unwrapOr(im.get(39), -1) == 1521;
+    bool colOk = d1 == 1 && d2 == 3 && dq.len() == 1 && rbOk && bsOk && hmOk;
+
+    // std/math
+    Complex c1 = complexNew(3.0, 4.0);
+    Complex c2 = complexNew(1.0, 2.0);
+    Complex cm = complexMul(c1, c2);
+    float mag = complexAbs(c1);
+    Matrix ma = Matrix(2, 2);
+    Matrix mb = Matrix(2, 2);
+    Matrix mc = Matrix(2, 2);
+    ma.set(0, 0, 1.0);
+    ma.set(0, 1, 2.0);
+    ma.set(1, 0, 3.0);
+    ma.set(1, 1, 4.0);
+    mb.setIdentity();
+    mb.scale(2.0);
+    bool matOk = mc.mulInto(&ma, &mb) && mc.get(1, 1) == 8.0 && mc.get(0, 1) == 4.0;
+    bool mathOk = powInt(2, 10) == 1024 && absFloat(mag - 5.0) < 1e-9 && cm.re == -5.0 && cm.im == 10.0 && matOk;
+
+    // std/process L2 wrapper
+    str cmd = if os_id() == OS_WINDOWS { "cmd /c echo proc_l2" } else { "/bin/sh -c 'printf proc_l2'" };
+    ProcessOutput po = ProcessOutput();
+    Result<int, IoError> pr = runProcessInto(cmd, &po);
+    bool procOk = result_is_ok(pr) && po.exitCode == 0 && str_starts_with(po.stdout.view(), "proc_l2");
+
+    print_bool(memOk);
+    print(":");
+    print_bool(arenaOk);
+    print(":");
+    print_bool(rcOk && arcOk);
+    print(":");
+    print_bool(syncOk);
+    print(":");
+    print_bool(ioOk);
+    print(":");
+    print_bool(colOk);
+    print(":");
+    print_bool(mathOk);
+    print(":");
+    print_bool(procOk);
+    print("\n");
+    return 0;
+}

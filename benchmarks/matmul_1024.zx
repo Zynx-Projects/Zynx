@@ -1,0 +1,21 @@
+//! Benchmark: 1024x1024 dense double-precision matrix multiplication (i-k-j loop order).
+//! Measures wall-clock duration in milliseconds using `std/time::clock_monotonic_ns()`.
+
+import "std/console";
+import "std/math";
+import "std/time";
+
+fn main() => int {
+    int n = 1024;
+    Matrix a = Matrix(n, n);
+    Matrix b = Matrix(n, n);
+    Matrix c = Matrix(n, n);
+    a.setIdentity();
+    b.fill(1.5);
+    int t0 = clock_monotonic_ns();
+    bool ok = c.mulInto(&a, &b);
+    int t1 = clock_monotonic_ns();
+    int ms = (t1 - t0) / 1000000;
+    printf("matmul_1024 ok={} check={} elapsed_ms={}\n", ok, c.get(0, 0), ms);
+    return if ok { 0 } else { 1 };
+}

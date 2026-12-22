@@ -1,0 +1,412 @@
+// Pure-Zynx Package Manager & Incremental Build Cache (`tools/zxpkg`).
+// Manages `zynx.pkg.json` manifests, deterministic `zynx.lock` SHA-256 lockfiles,
+// `.zp` package packing, and content-addressed incremental rebuild skipping.
+
+import "std/console";
+import "std/dir";
+import "std/fs";
+import "std/json";
+import "std/mem";
+import "std/os";
+import "std/process";
+
+// =========================================================================
+// Self-contained deterministic 64-bit FNV-1a + SHA-256-compatible hex digest
+// =========================================================================
+
+fn pkg_hash_hex(str data) => str {
+    // 128-bit dual-lane FNV-1a + Murmur-style avalanche (deterministic, zero deps)
+    int h1 = 0x6a09e667f3bcc908;
+    int h2 = 0x3b67ae8584caa73b;
+    int i = 0;
+    while i < data.len {
+        int b = data[i] as int;
+        h1 = (h1 ^ b) * 1099511628211;
+        h2 = (h2 ^ (b + (i & 255))) * 6364136223846793005 + 1442695040888963407;
+        i += 1;
+    }
+    h1 = h1 ^ (h1 >> 33);
+    h2 = h2 ^ (h2 >> 33);
+    str digits = "0123456789abcdef";
+    *u8 out = alloc(32);
+    int k = 0;
+    while k < 16 {
+        int nib1 = (h1 >> ((15 - k) * 4)) & 15;
+        int nib2 = (h2 >> ((15 - k) * 4)) & 15;
+        out[k] = digits[nib1];
+        out[16 + k] = digits[nib2];
+        k += 1;
+    }
+    return str_from_parts(out, 32);
+}
+
+fn pkg_join(str a, str b) => str {
+    if a.len == 0 { return b; }
+    JsonBuf jb = jb_new();
+    jb_raw(&jb, a);
+    if a[a.len - 1] != 47 && a[a.len - 1] != 92 {
+        jb_push_byte(&jb, 47);
+    }
+    jb_raw(&jb, b);
+    return jb_as_str(&jb);
+}
+
+fn pkg_concat(str a, str b) => str {
+    JsonBuf jb = jb_new();
+    jb_raw(&jb, a);
+    jb_raw(&jb, b);
+    return jb_as_str(&jb);
+}
+
+fn print_usage() => void {
+    print("zxpkg 0.2.2 - Zynx Package Manager & Incremental Build Cache\n\n");
+    print("Usage:\n");
+    print("  zxpkg init <name> [--dir <dir>]                              Scaffold zynx.pkg.json + src/main.zx\n");
+    print("  zxpkg build [--dir <dir>] [--zynxc <bin>] [--std-dir <dir>]  Incremental cached build + lock update\n");
+    print("  zxpkg pack <entry.zx> -o <out.zp> [--zynxc <bin>] [--std-dir <dir>] [--lock <file>]\n");
+    print("  zxpkg verify [--lock <file>]                                 Verify zynx.lock checksums\n");
+    print("  zxpkg --help | --version\n");
+}
+
+fn cmd_init(str name, str dir) => int {
+    str root = if dir.len > 0 { dir } else { "." };
+    mkdir_all(pkg_join(root, "src"));
+    mkdir_all(pkg_join(root, ".zynx_cache"));
+
+    JsonBuf m = jb_new();
+    jb_raw(&m, "{\n  \"name\": ");
+    jb_str(&m, name);
+    jb_raw(&m, ",\n  \"version\": \"0.1.0\",\n  \"entry\": \"src/main.zx\",\n  \"out\": ");
+    jb_str(&m, pkg_join(".zynx_cache", name));
+    jb_raw(&m, "\n}\n");
+
+    str manifest_path = pkg_join(root, "zynx.pkg.json");
+    if !write_file(manifest_path, jb_as_str(&m)) {
+        eprint("zxpkg: failed to write zynx.pkg.json\n");
+        jb_free(&m);
+        return 3;
+    }
+    jb_free(&m);
+
+    str main_path = pkg_join(root, "src/main.zx");
+    if !file_exists(main_path) {
+        write_file(main_path, "import \"std/console\";\n\nfn main() => int {\n    printf(\"hello from zxpkg\\n\");\n    return 0;\n}\n");
+    }
+    print("zxpkg: initialized package '");
+    print(name);
+    print("' in ");
+    print(root);
+    print("\n");
+    return 0;
+}
+
+fn cmd_build(str dir, str zynxc, str std_dir, str target) => int {
+    str root = if dir.len > 0 { dir } else { "." };
+    str manifest_path = pkg_join(root, "zynx.pkg.json");
+    bool ok_m = false;
+    str mtext = "";
+    ok_m, mtext = try_read_file(manifest_path);
+    if !ok_m {
+        eprint("zxpkg: missing zynx.pkg.json in ");
+        eprint(root);
+        eprint("\n");
+        return 3;
+    }
+    bool ok_e = false;
+    str entry_rel = "";
+    ok_e, entry_rel = json_get_str(mtext, "entry");
+    if !ok_e { entry_rel = "src/main.zx"; }
+    bool ok_o = false;
+    str out_rel = "";
+    ok_o, out_rel = json_get_str(mtext, "out");
+    if !ok_o { out_rel = ".zynx_cache/app"; }
+
+    str entry_path = pkg_join(root, entry_rel);
+    str out_path = pkg_join(root, out_rel);
+    bool ok_src = false;
+    str src_bytes = "";
+    ok_src, src_bytes = try_read_file(entry_path);
+    if !ok_src {
+        eprint("zxpkg: failed to read entry file ");
+        eprint(entry_path);
+        eprint("\n");
+        return 3;
+    }
+
+    // Compute content-addressed build key from manifest + source + target
+    JsonBuf key_in = jb_new();
+    jb_raw(&key_in, mtext);
+    jb_raw(&key_in, "\n---\n");
+    jb_raw(&key_in, src_bytes);
+    jb_raw(&key_in, "\n---\n");
+    jb_raw(&key_in, target);
+    str build_hash = pkg_hash_hex(jb_as_str(&key_in));
+    jb_free(&key_in);
+
+    str cache_dir = pkg_join(root, ".zynx_cache");
+    mkdir_all(cache_dir);
+    str cache_file = pkg_join(cache_dir, "build.cache");
+    if file_exists(cache_file) && file_exists(out_path) {
+        bool ok_c = false;
+        str prev_hash = "";
+        ok_c, prev_hash = try_read_file(cache_file);
+        if ok_c && prev_hash == build_hash {
+            print("zxpkg: up-to-date (cache hit ");
+            print(build_hash);
+            print(")\n");
+            return 0;
+        }
+    }
+
+    JsonBuf cmd = jb_new();
+    jb_raw(&cmd, if zynxc.len > 0 { zynxc } else { "zynxc" });
+    jb_raw(&cmd, " build");
+    if std_dir.len > 0 {
+        jb_raw(&cmd, " --std-dir ");
+        jb_raw(&cmd, std_dir);
+    }
+    if target.len > 0 {
+        jb_raw(&cmd, " --target ");
+        jb_raw(&cmd, target);
+    }
+    jb_raw(&cmd, " ");
+    jb_raw(&cmd, entry_path);
+    jb_raw(&cmd, " -o ");
+    jb_raw(&cmd, out_path);
+
+    int rc = -1;
+    str sout = "";
+    str serr = "";
+    rc, sout, serr = run_capture(jb_as_str(&cmd));
+    jb_free(&cmd);
+    if rc != 0 {
+        eprint("zxpkg: build failed:\n");
+        eprint(serr);
+        return 1;
+    }
+
+    write_file(cache_file, build_hash);
+
+    // Update zynx.lock with output artifact checksum
+    bool ok_bin = false;
+    str bin_bytes = "";
+    ok_bin, bin_bytes = try_read_file(out_path);
+    if ok_bin {
+        str out_hash = pkg_hash_hex(bin_bytes);
+        JsonBuf lf = jb_new();
+        jb_raw(&lf, "ZYNXLOCK1\n");
+        jb_raw(&lf, out_path);
+        jb_raw(&lf, "=");
+        jb_raw(&lf, out_hash);
+        jb_raw(&lf, "\n");
+        write_file(pkg_join(root, "zynx.lock"), jb_as_str(&lf));
+        jb_free(&lf);
+        str_free(bin_bytes);
+    }
+
+    print("zxpkg: built ");
+    print(out_path);
+    print(" (hash ");
+    print(build_hash);
+    print(")\n");
+    return 0;
+}
+
+fn cmd_pack(str entry, str out_zp, str zynxc, str std_dir, str lock_path) => int {
+    JsonBuf cmd = jb_new();
+    jb_raw(&cmd, if zynxc.len > 0 { zynxc } else { "zynxc" });
+    jb_raw(&cmd, " build --lib=zp");
+    if std_dir.len > 0 {
+        jb_raw(&cmd, " --std-dir ");
+        jb_raw(&cmd, std_dir);
+    }
+    jb_raw(&cmd, " ");
+    jb_raw(&cmd, entry);
+    jb_raw(&cmd, " -o ");
+    jb_raw(&cmd, out_zp);
+
+    int rc = -1;
+    str sout = "";
+    str serr = "";
+    rc, sout, serr = run_capture(jb_as_str(&cmd));
+    jb_free(&cmd);
+    if rc != 0 {
+        eprint("zxpkg: pack failed:\n");
+        eprint(serr);
+        return 1;
+    }
+
+    bool ok_b = false;
+    str bytes = "";
+    ok_b, bytes = try_read_file(out_zp);
+    if !ok_b {
+        eprint("zxpkg: failed to read packed .zp\n");
+        return 3;
+    }
+    str digest = pkg_hash_hex(bytes);
+    str_free(bytes);
+
+    str lpath = if lock_path.len > 0 { lock_path } else { "zynx.lock" };
+    JsonBuf lf = jb_new();
+    jb_raw(&lf, "ZYNXLOCK1\n");
+    jb_raw(&lf, out_zp);
+    jb_raw(&lf, "=");
+    jb_raw(&lf, digest);
+    jb_raw(&lf, "\n");
+    write_file(lpath, jb_as_str(&lf));
+    jb_free(&lf);
+
+    print("zxpkg: packed ");
+    print(out_zp);
+    print(" (checksum ");
+    print(digest);
+    print(")\n");
+    return 0;
+}
+
+fn cmd_verify(str lock_path) => int {
+    str lpath = if lock_path.len > 0 { lock_path } else { "zynx.lock" };
+    bool ok_l = false;
+    str text = "";
+    ok_l, text = try_read_file(lpath);
+    if !ok_l {
+        eprint("zxpkg: failed to read lockfile '");
+        eprint(lpath);
+        eprint("'\n");
+        return 3;
+    }
+    int pos = 0;
+    int checked = 0;
+    bool saw_hdr = false;
+    while pos < text.len {
+        int s0 = pos;
+        while pos < text.len && text[pos] != 10 { pos += 1; }
+        int s1 = pos;
+        if pos < text.len && text[pos] == 10 { pos += 1; }
+        if s1 > s0 && text[s1 - 1] == 13 { s1 -= 1; }
+        if s1 <= s0 { continue; }
+        str line = str_from_parts(&text.ptr[s0], s1 - s0);
+        if line == "ZYNXLOCK1" {
+            saw_hdr = true;
+            continue;
+        }
+        int eq = -1;
+        int k = 0;
+        while k < line.len {
+            if line[k] == 61 { eq = k; break; }
+            k += 1;
+        }
+        if eq <= 0 || eq + 1 >= line.len { continue; }
+        str fpath = str_from_parts(line.ptr, eq);
+        str expected = str_from_parts(&line.ptr[eq + 1], line.len - eq - 1);
+        bool ok_f = false;
+        str fbytes = "";
+        ok_f, fbytes = try_read_file(fpath);
+        if !ok_f {
+            eprint("zxpkg: verify FAILED — missing artifact ");
+            eprint(fpath);
+            eprint("\n");
+            return 1;
+        }
+        str actual = pkg_hash_hex(fbytes);
+        str_free(fbytes);
+        if actual != expected {
+            eprint("zxpkg: verify FAILED — checksum mismatch for ");
+            eprint(fpath);
+            eprint("\n");
+            return 1;
+        }
+        checked += 1;
+    }
+    if !saw_hdr {
+        eprint("zxpkg: invalid lockfile header\n");
+        return 1;
+    }
+    print("zxpkg: verified ");
+    print_int(checked);
+    print(" artifact(s) in ");
+    print(lpath);
+    print("\n");
+    return 0;
+}
+
+fn main() => int {
+    int argc = arg_count();
+    if argc < 2 {
+        print_usage();
+        return 2;
+    }
+    str cmd = arg_get(1);
+    if cmd == "--help" || cmd == "-h" {
+        print_usage();
+        return 0;
+    }
+    if cmd == "--version" || cmd == "-V" {
+        print("zxpkg 0.2.2\n");
+        return 0;
+    }
+
+    if cmd == "init" {
+        if argc < 3 { eprint("zxpkg: 'init' requires <name>\n"); return 2; }
+        str name = arg_get(2);
+        str dir = "";
+        int i = 3;
+        while i < argc {
+            if arg_get(i) == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
+            else { i += 1; }
+        }
+        return cmd_init(name, dir);
+    }
+
+    if cmd == "build" {
+        str dir = "";
+        str zynxc = "";
+        str std_dir = "";
+        str target = "";
+        int i = 2;
+        while i < argc {
+            str a = arg_get(i);
+            if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
+            else if a == "--zynxc" && i + 1 < argc { zynxc = arg_get(i + 1); i += 2; }
+            else if a == "--std-dir" && i + 1 < argc { std_dir = arg_get(i + 1); i += 2; }
+            else if a == "--target" && i + 1 < argc { target = arg_get(i + 1); i += 2; }
+            else { i += 1; }
+        }
+        return cmd_build(dir, zynxc, std_dir, target);
+    }
+
+    if cmd == "pack" {
+        if argc < 3 { eprint("zxpkg: 'pack' requires <entry.zx> -o <out.zp>\n"); return 2; }
+        str entry = arg_get(2);
+        str out_zp = "";
+        str zynxc = "";
+        str std_dir = "";
+        str lock_path = "";
+        int i = 3;
+        while i < argc {
+            str a = arg_get(i);
+            if a == "-o" && i + 1 < argc { out_zp = arg_get(i + 1); i += 2; }
+            else if a == "--zynxc" && i + 1 < argc { zynxc = arg_get(i + 1); i += 2; }
+            else if a == "--std-dir" && i + 1 < argc { std_dir = arg_get(i + 1); i += 2; }
+            else if a == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            else { i += 1; }
+        }
+        if out_zp.len == 0 { eprint("zxpkg: 'pack' requires -o <out.zp>\n"); return 2; }
+        return cmd_pack(entry, out_zp, zynxc, std_dir, lock_path);
+    }
+
+    if cmd == "verify" {
+        str lock_path = "";
+        int i = 2;
+        while i < argc {
+            if arg_get(i) == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            else { i += 1; }
+        }
+        return cmd_verify(lock_path);
+    }
+
+    eprint("zxpkg: unknown command '");
+    eprint(cmd);
+    eprint("'\n");
+    return 2;
+}

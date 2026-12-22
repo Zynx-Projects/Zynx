@@ -1,0 +1,588 @@
+import "std/time";
+import "./sema";
+import "./module";
+import "./native";
+
+bool g_cli_timings = false;
+str g_cli_profile_out = "";
+int g_cli_emit_kind = 0; // 0=exe, 1=obj, 2=static-lib, 3=zp, 4=dynamic-lib
+str g_cli_emit_header = "";
+
+// =========================================================================
+// Section 8: Pure Native CLI Driver (lex / parse / build / run)
+// =========================================================================
+
+fn print_usage() => void {
+    print("zynxc 0.2.2 - Zynx native compiler\n\n");
+    print("Usage:\n");
+    print("  zynxc lex <file.zx>\n");
+    print("  zynxc parse <file.zx>\n");
+    print("  zynxc build <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-g|--debug] [--timings] [-o <exe>]\n");
+    print("  zynxc run <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-g|--debug] [--timings]\n");
+    print("  zynxc --help\n");
+    print("  zynxc --version\n");
+}
+
+fn cli_validate_input_suffix(str path, bool allow_zm) => bool {
+    str base = path_basename(path);
+    bool has_dot = false;
+    int i = 0;
+    while i < base.len {
+        if base[i] == 46 {
+            has_dot = true;
+            break;
+        }
+        i += 1;
+    }
+    if !has_dot {
+        eprint("error: unknown command '");
+        eprint(path);
+        eprint("'\n\n");
+        print_usage();
+        return false;
+    }
+    if str_has_suffix(base, ".zx") || (allow_zm && str_has_suffix(base, ".zm")) {
+        return true;
+    }
+    eprint("error: unsupported source file suffix for '");
+    eprint(path);
+    eprint("'\n\n");
+    print_usage();
+    return false;
+}
+
+fn print_timing_line(str label, int ns) => void {
+    int us = if ns < 0 { 0 } else { ns / 1000 };
+    int ms = us / 1000;
+    int frac = (us % 1000) / 100;
+    eprint("  ");
+    eprint(label);
+    eprint(": ");
+    StrBuf sb = sb_new();
+    sb_push_int(&sb, ms);
+    sb_push(&sb, ".");
+    sb_push_int(&sb, frac);
+    sb_push(&sb, " ms\n");
+    eprint(sb_as_str(&sb));
+    sb_free(&sb);
+}
+
+fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
+    bool want_clock = g_cli_timings || g_cli_profile_out.len > 0;
+    int t0 = if want_clock { clock_monotonic_ns() } else { 0 };
+    mod_reset_state();
+    g_had_error = 0;
+    rc_entry, entry_path = mod_resolve_cli_entry(input_path);
+    if rc_entry == 3 {
+        eprint("error: failed to read '");
+        eprint(entry_path);
+        eprint("'\n");
+        return (3, xb_new());
+    }
+    if rc_entry != 0 {
+        return (1, xb_new());
+    }
+    if !file_exists(entry_path) {
+        eprint("error: failed to read '");
+        eprint(entry_path);
+        eprint("'\n");
+        return (3, xb_new());
+    }
+    g_cur_file = entry_path;
+    if !load_program_with_imports(entry_path) {
+        return (1, xb_new());
+    }
+    int t1 = if want_clock { clock_monotonic_ns() } else { 0 };
+    g_require_main = g_cli_emit_kind == 0;
+    if !sema_analyze() {
+        return (1, xb_new());
+    }
+    if g_cli_emit_header.len > 0 {
+        str hname = path_basename(g_cli_emit_header);
+        str hdr = ow_emit_c_header(hname);
+        if !write_file(g_cli_emit_header, hdr) {
+            eprint("error: failed to write header\n");
+            return (3, xb_new());
+        }
+    }
+    int t2 = if want_clock { clock_monotonic_ns() } else { 0 };
+    g_lib_mode = g_cli_emit_kind != 0;
+    g_allow_ext_c = g_lib_mode || g_link_libs_len > 0 || g_cli_link_libs_len > 0;
+    XByteBuf out = xb_new();
+    int t3 = 0;
+    int t4 = 0;
+    str mstem = path_basename(path_stem(input_path));
+    if target == XTARGET_MACOS_ARM64 {
+        if !ag_compile() {
+            return (1, xb_new());
+        }
+        t3 = if want_clock { clock_monotonic_ns() } else { 0 };
+        if g_cli_emit_kind == 0 {
+            if !lnk_link_static(target) {
+                return (1, xb_new());
+            }
+            out = xmacho_emit(0);
+        } else if g_cli_emit_kind == 1 {
+            out = ow_emit_macho_arm64_obj();
+        } else if g_cli_emit_kind == 2 {
+            XByteBuf obj = ow_emit_macho_arm64_obj();
+            out = ow_emit_static_archive(str_concat(mstem, ".o"), &obj, true);
+            sb_free_xb(&obj);
+        } else if g_cli_emit_kind == 4 {
+            if !lnk_link_static(target) {
+                return (1, xb_new());
+            }
+            out = dl_emit_macho_arm64_dylib(str_concat(str_concat("lib", mstem), ".dylib"));
+        } else {
+            XByteBuf obj = ow_emit_macho_arm64_obj();
+            str src_text = read_file(entry_path);
+            out = zp_emit(mstem, 3, src_text, &obj);
+            sb_free_xb(&obj);
+        }
+        t4 = if want_clock { clock_monotonic_ns() } else { 0 };
+    } else {
+        if !xg_compile(target) {
+            return (1, xb_new());
+        }
+        t3 = if want_clock { clock_monotonic_ns() } else { 0 };
+        if g_cli_emit_kind == 0 {
+            if !lnk_link_static(target) {
+                return (1, xb_new());
+            }
+            if target == XTARGET_WINDOWS {
+                out = xpe_emit(0);
+            } else {
+                out = xelf_emit(0);
+            }
+        } else if g_cli_emit_kind == 1 {
+            if target == XTARGET_WINDOWS {
+                out = ow_emit_coff_x64_obj();
+            } else {
+                out = ow_emit_elf64_x64_obj();
+            }
+        } else if g_cli_emit_kind == 2 {
+            if target == XTARGET_WINDOWS {
+                XByteBuf obj = ow_emit_coff_x64_obj();
+                out = ow_emit_static_archive(str_concat(mstem, ".obj"), &obj, false);
+                sb_free_xb(&obj);
+            } else {
+                XByteBuf obj = ow_emit_elf64_x64_obj();
+                out = ow_emit_static_archive(str_concat(mstem, ".o"), &obj, false);
+                sb_free_xb(&obj);
+            }
+        } else if g_cli_emit_kind == 4 {
+            if !lnk_link_static(target) {
+                return (1, xb_new());
+            }
+            if target == XTARGET_WINDOWS {
+                out = dl_emit_pe32_plus_dll(str_concat(mstem, ".dll"));
+            } else {
+                out = dl_emit_elf64_x64_so(str_concat(str_concat("lib", mstem), ".so"));
+            }
+        } else {
+            int tid = if target == XTARGET_WINDOWS { 1 } else { 2 };
+            XByteBuf obj = if target == XTARGET_WINDOWS { ow_emit_coff_x64_obj() } else { ow_emit_elf64_x64_obj() };
+            str src_text = read_file(entry_path);
+            out = zp_emit(mstem, tid, src_text, &obj);
+            sb_free_xb(&obj);
+        }
+        t4 = if want_clock { clock_monotonic_ns() } else { 0 };
+    }
+    if g_cli_timings {
+        eprint("timings:\n");
+        print_timing_line("load+parse", t1 - t0);
+        print_timing_line("sema      ", t2 - t1);
+        print_timing_line("codegen   ", t3 - t2);
+        print_timing_line("emit      ", t4 - t3);
+        print_timing_line("total     ", t4 - t0);
+    }
+    if g_cli_profile_out.len > 0 {
+        str tname = if target == XTARGET_WINDOWS { "windows-x64" } else if target == XTARGET_LINUX { "linux-x64" } else { "macos-arm64" };
+        StrBuf tr = sb_new();
+        sb_push(&tr, "ZPROF1\nMETA target=");
+        sb_push(&tr, tname);
+        sb_push(&tr, " source=");
+        sb_push(&tr, input_path);
+        sb_push(&tr, "\nEV B compile 0 0\nEV B load_parse 0 0\nEV E load_parse ");
+        sb_push_int(&tr, if t1 > t0 { t1 - t0 } else { 0 });
+        sb_push(&tr, " 0\nEV B sema ");
+        sb_push_int(&tr, if t1 > t0 { t1 - t0 } else { 0 });
+        sb_push(&tr, " 0\nEV E sema ");
+        sb_push_int(&tr, if t2 > t0 { t2 - t0 } else { 0 });
+        sb_push(&tr, " 0\nEV B codegen ");
+        sb_push_int(&tr, if t2 > t0 { t2 - t0 } else { 0 });
+        sb_push(&tr, " 0\nEV E codegen ");
+        sb_push_int(&tr, if t3 > t0 { t3 - t0 } else { 0 });
+        sb_push(&tr, " 0\nEV B emit ");
+        sb_push_int(&tr, if t3 > t0 { t3 - t0 } else { 0 });
+        sb_push(&tr, " 0\nEV E emit ");
+        sb_push_int(&tr, if t4 > t0 { t4 - t0 } else { 0 });
+        sb_push(&tr, " 0\nEV E compile ");
+        sb_push_int(&tr, if t4 > t0 { t4 - t0 } else { 0 });
+        sb_push(&tr, " 0\n");
+        if !write_file(g_cli_profile_out, sb_as_str(&tr)) {
+            sb_free(&tr);
+            eprint("error: failed to write profile trace\n");
+            return (3, xb_new());
+        }
+        sb_free(&tr);
+    }
+    return (0, out);
+}
+
+fn host_native_target() => int {
+    int os = os_id();
+    int arch = arch_id();
+    if os == OS_WINDOWS && arch == ARCH_X64 { return XTARGET_WINDOWS; }
+    if os == OS_LINUX && arch == ARCH_X64 { return XTARGET_LINUX; }
+    if os == OS_MACOS && arch == ARCH_ARM64 { return XTARGET_MACOS_ARM64; }
+    return -1;
+}
+
+fn resolve_native_target(str target_name) => int {
+    if target_name.len == 0 {
+        return host_native_target();
+    }
+    if target_name == "windows-x64" || target_name == "win64" { return XTARGET_WINDOWS; }
+    if target_name == "linux-x64" || target_name == "linux" { return XTARGET_LINUX; }
+    if target_name == "macos-arm64" || target_name == "darwin-arm64" || target_name == "macos" {
+        return XTARGET_MACOS_ARM64;
+    }
+    return -1;
+}
+
+fn main() => int {
+    int argc = arg_count();
+    if argc < 2 {
+        eprint("error: missing command\n");
+        print_usage();
+        return 2;
+    }
+
+    str cmd = arg_get(1);
+    if cmd == "--help" || cmd == "-h" {
+        print_usage();
+        return 0;
+    }
+    if cmd == "--version" || cmd == "-V" {
+        print("zynxc 0.2.2\n");
+        return 0;
+    }
+
+    if cmd == "lex" {
+        if argc != 3 {
+            eprint("error: 'lex' expects exactly one source file\n");
+            return 2;
+        }
+        str path = arg_get(2);
+        if !cli_validate_input_suffix(path, false) {
+            return 2;
+        }
+        if !file_exists(path) {
+            eprint("error: failed to read file\n");
+            return 3;
+        }
+        g_cur_file = path;
+        g_had_error = 0;
+        str src = read_file(path);
+        if !lex_source(src) {
+            return 1;
+        }
+        int i = 0;
+        while i < g_tok_len {
+            Token t = g_toks[i];
+            StrBuf line = sb_new();
+            sb_push_int(&line, t.line);
+            sb_push(&line, ":");
+            sb_push_int(&line, t.col);
+            sb_push_byte(&line, 9);
+            sb_push(&line, tok_kind_name(t.kind));
+            sb_push_byte(&line, 9);
+            sb_push(&line, t.text);
+            sb_push_byte(&line, 10);
+            print(sb_as_str(&line));
+            sb_free(&line);
+            i += 1;
+        }
+        return 0;
+    }
+
+    if cmd == "parse" {
+        if argc != 3 {
+            eprint("error: 'parse' expects exactly one source file\n");
+            return 2;
+        }
+        str path = arg_get(2);
+        if !cli_validate_input_suffix(path, false) {
+            return 2;
+        }
+        if !file_exists(path) {
+            eprint("error: failed to read file\n");
+            return 3;
+        }
+        g_cur_file = path;
+        g_had_error = 0;
+        str src = read_file(path);
+        if !lex_source(src) || !parse_program() {
+            return 1;
+        }
+        print("parsed ");
+        print_int(g_items_len);
+        print(" top-level item(s)\n");
+        int i = 0;
+        while i < g_items_len {
+            ItemNode it = g_items[i];
+            if it.kind == IT_FN { print("fn "); print(it.name); print("\n"); }
+            else if it.kind == IT_EXTERN { print("@extern(\""); print(it.abi); print("\") fn "); print(it.name); print("\n"); }
+            else if it.kind == IT_STRUCT { print("struct "); print(it.name); print("\n"); }
+            else if it.kind == IT_ENUM { print("enum "); print(it.name); print("\n"); }
+            else { print("global "); print(it.name); print("\n"); }
+            i += 1;
+        }
+        return 0;
+    }
+
+    if cmd == "build" {
+        str input = "";
+        str output = "";
+        str target_name = "";
+        g_cli_std_dir = "";
+        g_cli_timings = false;
+        g_cli_profile_out = "";
+        g_cli_unchecked = false;
+        g_cli_strict = false;
+        g_dwarf_enabled = false;
+        g_cli_emit_kind = 0;
+        g_cli_emit_header = "";
+        g_cli_lib_dirs_len = 0;
+        g_cli_link_libs_len = 0;
+        g_mod_pkg_dirs_len = 0;
+
+        int i = 2;
+        while i < argc {
+            str a = arg_get(i);
+            if a == "-o" {
+                i += 1;
+                if i >= argc { eprint("error: '-o' requires a path\n"); return 2; }
+                output = arg_get(i);
+            } else if a == "--std-dir" {
+                i += 1;
+                if i >= argc { eprint("error: '--std-dir' requires a directory path\n"); return 2; }
+                g_cli_std_dir = arg_get(i);
+            } else if a == "--target" {
+                i += 1;
+                if i >= argc { eprint("error: '--target' requires windows-x64, linux-x64, or macos-arm64\n"); return 2; }
+                target_name = arg_get(i);
+            } else if a == "--timings" {
+                g_cli_timings = true;
+            } else if a == "--unchecked" {
+                g_cli_unchecked = true;
+            } else if a == "--strict" {
+                g_cli_strict = true;
+            } else if a == "--profile" {
+                i += 1;
+                if i >= argc { eprint("error: '--profile' requires a trace path\n"); return 2; }
+                g_cli_profile_out = arg_get(i);
+            } else if a == "-g" || a == "--debug" {
+                g_dwarf_enabled = true;
+            } else if a == "--emit=obj" {
+                g_cli_emit_kind = 1;
+            } else if a == "--lib=static" || a == "--lib" {
+                g_cli_emit_kind = 2;
+            } else if a == "--lib=dynamic" || a == "--lib=shared" {
+                g_cli_emit_kind = 4;
+            } else if a == "--lib=zp" || a == "--emit=zp" {
+                g_cli_emit_kind = 3;
+            } else if a == "--emit-header" {
+                i += 1;
+                if i >= argc { eprint("error: '--emit-header' requires a path\n"); return 2; }
+                g_cli_emit_header = arg_get(i);
+            } else if a == "-L" {
+                i += 1;
+                if i >= argc { eprint("error: '-L' requires a directory\n"); return 2; }
+                str ldir = arg_get(i);
+                cli_add_lib_dir(ldir);
+                mod_add_pkg_dir(ldir);
+            } else if a == "-l" {
+                i += 1;
+                if i >= argc { eprint("error: '-l' requires a library name\n"); return 2; }
+                cli_add_link_lib(arg_get(i));
+            } else if str_has_prefix(a, "-L") && a.len > 2 {
+                str ldir = str_from_parts(lnk_ptr_add(a.ptr, 2), a.len - 2);
+                cli_add_lib_dir(ldir);
+                mod_add_pkg_dir(ldir);
+            } else if str_has_prefix(a, "-l") && a.len > 2 {
+                cli_add_link_lib(str_from_parts(lnk_ptr_add(a.ptr, 2), a.len - 2));
+            } else if str_has_prefix(a, "-") {
+                eprint("error: unknown option '");
+                eprint(a);
+                eprint("' for 'build'\n");
+                return 2;
+            } else {
+                if input.len > 0 {
+                    eprint("error: 'build' expects exactly one source file\n");
+                    return 2;
+                }
+                input = a;
+            }
+            i += 1;
+        }
+
+        if input.len == 0 {
+            eprint("error: 'build' requires a source file\n");
+            return 2;
+        }
+        if !cli_validate_input_suffix(input, true) {
+            return 2;
+        }
+
+        int ntarget = resolve_native_target(target_name);
+        if ntarget < 0 {
+            if target_name.len == 0 {
+                eprint("error: unsupported host; pass --target windows-x64|linux-x64|macos-arm64\n");
+            } else {
+                eprint("error: unknown --target (expected windows-x64, linux-x64, or macos-arm64)\n");
+            }
+            return 2;
+        }
+
+        if output.len == 0 {
+            if g_cli_emit_kind == 1 {
+                output = str_concat(path_stem(input), if ntarget == XTARGET_WINDOWS { ".obj" } else { ".o" });
+            } else if g_cli_emit_kind == 2 {
+                output = str_concat(path_stem(input), if ntarget == XTARGET_WINDOWS { ".lib" } else { ".a" });
+            } else if g_cli_emit_kind == 3 {
+                output = str_concat(path_stem(input), ".zp");
+            } else if g_cli_emit_kind == 4 {
+                if ntarget == XTARGET_WINDOWS {
+                    output = str_concat(path_stem(input), ".dll");
+                } else if ntarget == XTARGET_LINUX {
+                    output = str_concat(path_stem(input), ".so");
+                } else {
+                    output = str_concat(path_stem(input), ".dylib");
+                }
+            } else if ntarget == XTARGET_WINDOWS {
+                output = str_concat(path_stem(input), ".exe");
+            } else {
+                output = path_stem(input);
+            }
+        }
+
+        rc, bin = compile_file_to_native(input, ntarget);
+        if rc != 0 {
+            return rc;
+        }
+        if !write_file(output, str_from_parts(bin.data, bin.len)) {
+            sb_free_xb(&bin);
+            eprint("error: failed to write native executable\n");
+            return 3;
+        }
+        sb_free_xb(&bin);
+        return 0;
+    }
+
+    if cmd == "run" {
+        str input = "";
+        str target_name = "";
+        g_cli_std_dir = "";
+        g_cli_timings = false;
+        g_cli_profile_out = "";
+        g_cli_unchecked = false;
+        g_cli_strict = false;
+        g_dwarf_enabled = false;
+        g_cli_emit_kind = 0;
+        g_cli_emit_header = "";
+        g_cli_lib_dirs_len = 0;
+        g_cli_link_libs_len = 0;
+        g_mod_pkg_dirs_len = 0;
+        int i = 2;
+        while i < argc {
+            str a = arg_get(i);
+            if a == "--std-dir" {
+                i += 1;
+                if i >= argc { eprint("error: '--std-dir' requires a directory path\n"); return 2; }
+                g_cli_std_dir = arg_get(i);
+            } else if a == "--target" {
+                i += 1;
+                if i >= argc { eprint("error: '--target' requires windows-x64, linux-x64, or macos-arm64\n"); return 2; }
+                target_name = arg_get(i);
+            } else if a == "--timings" {
+                g_cli_timings = true;
+            } else if a == "-g" || a == "--debug" {
+                g_dwarf_enabled = true;
+            } else if a == "-L" {
+                i += 1;
+                if i >= argc { eprint("error: '-L' requires a directory\n"); return 2; }
+                str ldir = arg_get(i);
+                cli_add_lib_dir(ldir);
+                mod_add_pkg_dir(ldir);
+            } else if a == "-l" {
+                i += 1;
+                if i >= argc { eprint("error: '-l' requires a library name\n"); return 2; }
+                cli_add_link_lib(arg_get(i));
+            } else if str_has_prefix(a, "-L") && a.len > 2 {
+                str ldir = str_from_parts(lnk_ptr_add(a.ptr, 2), a.len - 2);
+                cli_add_lib_dir(ldir);
+                mod_add_pkg_dir(ldir);
+            } else if str_has_prefix(a, "-l") && a.len > 2 {
+                cli_add_link_lib(str_from_parts(lnk_ptr_add(a.ptr, 2), a.len - 2));
+            } else if a == "--" {
+                break;
+            } else if str_has_prefix(a, "-") {
+                eprint("error: unknown option '");
+                eprint(a);
+                eprint("' for 'run'\n");
+                return 2;
+            } else {
+                if input.len > 0 {
+                    eprint("error: 'run' expects one source file\n");
+                    return 2;
+                }
+                input = a;
+            }
+            i += 1;
+        }
+        if input.len == 0 {
+            eprint("error: 'run' requires a source file\n");
+            return 2;
+        }
+        if !cli_validate_input_suffix(input, true) {
+            return 2;
+        }
+
+        int ntarget = resolve_native_target(target_name);
+        if ntarget < 0 {
+            if target_name.len == 0 {
+                eprint("error: unsupported host; pass --target windows-x64|linux-x64|macos-arm64\n");
+            } else {
+                eprint("error: unknown --target (expected windows-x64, linux-x64, or macos-arm64)\n");
+            }
+            return 2;
+        }
+        if ntarget != host_native_target() {
+            eprint("error: cannot run a cross-target binary on this host; use 'zynxc build --target <target>' to cross-compile\n");
+            return 2;
+        }
+
+        rc, bin = compile_file_to_native(input, ntarget);
+        if rc != 0 {
+            return rc;
+        }
+        str exe_path = if os_id() == 2 { "_zynxc_run_tmp.exe" } else { "./_zynxc_run_tmp" };
+        if !write_file(exe_path, str_from_parts(bin.data, bin.len)) {
+            sb_free_xb(&bin);
+            eprint("error: failed to write temporary native executable\n");
+            return 3;
+        }
+        sb_free_xb(&bin);
+        int run_rc = run_cmd(exe_path);
+        remove_file(exe_path);
+        return run_rc;
+    }
+
+    eprint("error: unknown command '");
+    eprint(cmd);
+    eprint("'\n");
+    print_usage();
+    return 2;
+}

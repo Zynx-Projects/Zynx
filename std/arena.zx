@@ -1,0 +1,155 @@
+//! RAII chunked arena allocator (`import "std/arena";`).
+//! Provides fast bump allocation for batch workloads (parsers, network frames, math buffers)
+//! and releases all underlying memory in one pass when the `Arena` leaves lexical scope.
+//! Replaces the rejected `with arena {}` keyword proposal with zero compiler changes.
+
+import "std/mem";
+
+struct ArenaChunk {
+    *u8 data;
+    int used;
+    int cap;
+    *ArenaChunk next;
+}
+
+/// Region-based bump allocator with deterministic RAII cleanup.
+///
+/// # Ownership
+/// - Owns every allocated chunk; `~Arena()` frees all chunks when leaving scope.
+/// - Pointers returned by `alloc`, `allocZeroed`, and `allocBytes` are borrowed from
+///   the arena and become dangling after `reset()` or scope exit.
+///
+/// # Safety
+/// - Callers must not use returned pointers after `reset()` or destruction.
+/// - Do not pass arena-allocated pointers to `free`.
+pub class Arena {
+    private *ArenaChunk head;
+    private *ArenaChunk current;
+    private int defaultBlockSize;
+    private int totalUsed;
+
+    /// Creates an arena whose chunks are at least `blockSize` bytes (minimum `256`).
+    pub Arena(int blockSize) {
+        this.head = null;
+        this.current = null;
+        this.defaultBlockSize = if blockSize < 256 { 256 } else { blockSize };
+        this.totalUsed = 0;
+    }
+
+    ~Arena() {
+        *ArenaChunk node = this.head;
+        while node != null {
+            *ArenaChunk nxt = node.next;
+            if node.data != null {
+                free(node.data);
+            }
+            free(node as *u8);
+            node = nxt;
+        }
+        this.head = null;
+        this.current = null;
+        this.totalUsed = 0;
+    }
+
+    private fn appendChunk(int minSize) => *ArenaChunk {
+        int cap = if minSize > this.defaultBlockSize { minSize } else { this.defaultBlockSize };
+        *ArenaChunk chunk = alloc(sizeof(ArenaChunk)) as *ArenaChunk;
+        chunk.data = alloc(cap);
+        chunk.used = 0;
+        chunk.cap = cap;
+        chunk.next = null;
+        if this.head == null {
+            this.head = chunk;
+            this.current = chunk;
+        } else {
+            this.current.next = chunk;
+            this.current = chunk;
+        }
+        return chunk;
+    }
+
+    /// Allocates `size` bytes aligned up to `align` (power of two, minimum `1`).
+    ///
+    /// # Parameters
+    /// - `size`: byte count (`<= 0` returns `null`).
+    /// - `align`: alignment in bytes (values `< 1` clamp to `1`).
+    ///
+    /// # Safety
+    /// - Returned memory is uninitialized on macOS and invalidated by `reset()` or `~Arena()`.
+    pub fn allocBytes(int size, int align) => *u8 {
+        if size <= 0 {
+            return null;
+        }
+        int effAlign = if align < 1 { 1 } else { align };
+        int mask = effAlign - 1;
+        *ArenaChunk ch = this.current;
+        if ch != null {
+            int baseAddr = (ch.data as int) + ch.used;
+            int alignedAddr = (baseAddr + mask) & (~mask);
+            int pad = alignedAddr - baseAddr;
+            if ch.used + pad + size <= ch.cap {
+                ch.used += pad + size;
+                this.totalUsed += pad + size;
+                return alignedAddr as *u8;
+            }
+        }
+        // Oversized or exhausted chunk: allocate a new chunk with enough headroom for alignment.
+        *ArenaChunk fresh = this.appendChunk(size + effAlign);
+        int baseAddr2 = fresh.data as int;
+        int alignedAddr2 = (baseAddr2 + mask) & (~mask);
+        int pad2 = alignedAddr2 - baseAddr2;
+        fresh.used = pad2 + size;
+        this.totalUsed += pad2 + size;
+        return alignedAddr2 as *u8;
+    }
+
+    /// Rewinds all chunks for immediate reuse without freeing them back to the OS.
+    ///
+    /// # Safety
+    /// - Invalidates every pointer previously returned by this arena.
+    pub fn reset() => void {
+        *ArenaChunk node = this.head;
+        while node != null {
+            node.used = 0;
+            node = node.next;
+        }
+        this.current = this.head;
+        this.totalUsed = 0;
+    }
+
+    /// Returns total bytes consumed across all chunks (including alignment padding).
+    pub fn bytesUsed() => int => this.totalUsed;
+}
+
+/// Allocates uninitialized space for `count` items of type `T` inside `arena`.
+///
+/// # Ownership
+/// - Borrowed from `arena`; do not pass to `free`.
+///
+/// # Safety
+/// - `arena` must be non-null; returned pointers become invalid after `reset()` or destruction.
+pub fn arenaAlloc<T>(*Arena arena, int count) => *T {
+    if arena == null || count <= 0 {
+        return null;
+    }
+    int sz = sizeof(T);
+    int al = if sz >= 8 { 8 } else if sz >= 4 { 4 } else if sz >= 2 { 2 } else { 1 };
+    return arena.allocBytes(count * sz, al) as *T;
+}
+
+/// Allocates zero-initialized space for `count` items of type `T` inside `arena`.
+///
+/// # Ownership
+/// - Borrowed from `arena`; do not pass to `free`.
+///
+/// # Safety
+/// - `arena` must be non-null; returned pointers become invalid after `reset()` or destruction.
+pub fn arenaAllocZeroed<T>(*Arena arena, int count) => *T {
+    if arena == null || count <= 0 {
+        return null;
+    }
+    int bytes = count * sizeof(T);
+    *u8 p = arenaAlloc<T>(arena, count) as *u8;
+    zeroBytes(p, bytes);
+    return p as *T;
+}

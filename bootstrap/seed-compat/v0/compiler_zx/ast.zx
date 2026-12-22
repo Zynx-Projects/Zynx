@@ -1,0 +1,707 @@
+import "./lexer";
+
+// =========================================================================
+// Section 4: Arena-Allocated AST
+// =========================================================================
+
+// TypeNode kinds (also used as resolved semantic types!)
+val int TY_VOID = 0;
+val int TY_INT = 1;
+val int TY_U8 = 2;
+val int TY_FLOAT = 3;
+val int TY_BOOL = 4;
+val int TY_STR = 5;
+val int TY_NULL = 6;
+val int TY_NEVER = 7;
+val int TY_ERROR = 8;
+val int TY_NAMED = 9;
+val int TY_PTR = 10;
+val int TY_SLICE = 11;
+val int TY_FN = 12;
+val int TY_TUPLE = 13;
+val int TY_STRUCT = 14;
+val int TY_ENUM = 15;
+val int TY_ANY = 16;
+val int TY_INFER = 17;
+val int TY_TYPE_PARAM = 18;
+val int TY_CLOSURE = 19;
+val int TY_CLASS = 20;
+val int TY_INTERFACE = 21;
+val int TY_GENERIC = 22;
+// Fixed-width numeric primitives resolved in sema without reserving new keywords.
+val int TY_I8 = 23;
+val int TY_I16 = 24;
+val int TY_I32 = 25;
+val int TY_U16 = 26;
+val int TY_U32 = 27;
+val int TY_U64 = 28;
+val int TY_F32 = 29;
+
+val int VIS_PRIVATE = 0;
+val int VIS_PROTECTED = 1;
+val int VIS_PUB = 2;
+
+struct TypeNode {
+    int kind;
+    str name;
+    int inner;       // Ptr/Slice inner type id, StructId, EnumId, or Fn ret type id
+    int list_start;  // Fn params or Tuple elems in g_ints
+    int list_len;
+    int line;
+    int col;
+}
+
+// Item kinds
+val int IT_FN = 1;
+val int IT_EXTERN = 2;
+val int IT_STRUCT = 3;
+val int IT_ENUM = 4;
+val int IT_GLOBAL = 5;
+val int IT_IMPORT = 6;
+val int IT_CLASS = 7;
+val int IT_INTERFACE = 8;
+val int IT_LINK = 9;
+val int IT_ERROR = 10;
+
+struct ItemNode {
+    int kind;
+    str name;
+    str abi;          // for IT_EXTERN
+    int is_val;       // for IT_GLOBAL
+    int ty;           // ret ty for Fn/Extern, opt ty for Global (-1 if none)
+    int body_is_expr; // 1 if FnBody::Expr, 0 if Block
+    int body_id;      // Expr id (for Expr body or Global init) or Block id
+    int list_start;   // params / fields / variants
+    int list_len;
+    int line;
+    int col;
+    int sem_id;       // StructId / EnumId / FnId / GlobalId
+    int tp_start;     // g_strs slice for fn type_params
+    int tp_len;
+}
+
+struct ParamNode {
+    str name;
+    int ty;
+    int is_variadic;
+    int line;
+    int col;
+    int sym_id;
+}
+
+struct FieldNode {
+    str name;
+    int ty;
+    int line;
+    int col;
+}
+
+struct VariantNode {
+    str name;
+    int payload_ty; // -1 if none
+    int tag;
+    int line;
+    int col;
+}
+
+struct FieldInitNode {
+    str name;
+    int expr_id;
+    int line;
+    int col;
+}
+
+// Pattern kinds
+val int PAT_WILD = 0;
+val int PAT_BIND = 1;
+val int PAT_VARIANT = 2;
+val int PAT_INT = 3;
+val int PAT_FLOAT = 4;
+val int PAT_BOOL = 5;
+val int PAT_STR = 6;
+val int PAT_NULL = 7;
+val int PAT_TYPED_BIND = 8;
+
+struct ArmNode {
+    int pat_kind;
+    str pat_name;
+    str pat_bind;     // empty if none
+    int pat_ival;
+    int pat_ty;       // TypeNode id for PAT_TYPED_BIND
+    int body_expr;
+    int line;
+    int col;
+    // Resolved by Sema:
+    int res_kind;     // 0=wild, 1=bind, 2=variant, 3=lit, 4=typed_bind
+    int res_enum_id;
+    int res_vidx;
+    int res_sym_id;
+    int res_ty;
+}
+
+struct BlockNode {
+    int stmts_start;
+    int stmts_len;
+    int tail_expr; // -1 if none
+    int line;
+    int col;
+}
+
+// Stmt kinds
+val int ST_BLOCK = 1;
+val int ST_WHILE = 2;
+val int ST_LET = 3;
+val int ST_ASSIGN = 4;
+val int ST_MULTI = 5;
+val int ST_DEFER = 6;
+val int ST_RETURN = 7;
+val int ST_BREAK = 8;
+val int ST_CONTINUE = 9;
+val int ST_EXPR = 10;
+val int ST_LOOP = 11;
+val int ST_FOR_C = 12;
+val int ST_FOR_RANGE = 13;
+val int ST_LABEL = 14;
+val int ST_GOTO = 15;
+val int ST_DELETE = 16;
+
+struct StmtNode {
+    int kind;
+    str name;
+    int a;          // block_id / cond_expr / ty_id / target_expr / expr_id / init_stmt
+    int b;          // body_block / init_expr / op / value_expr / cond_expr / iterable_expr
+    int c;          // is_val / value_expr / step_stmt
+    int d;          // body_block (for ST_FOR_C / ST_FOR_RANGE)
+    int list_start; // multi-assign names (stored as tok indices in g_ints)
+    int list_len;
+    int line;
+    int col;
+    // Resolved by Sema:
+    int sym_id;     // Let sym, ForRange sym, or ImplicitDecl sym (-1 if regular assign)
+    int assign_is_decl;
+    int multi_syms_start;
+    int multi_decl_start;
+    int defer_plan_idx;
+    int range_mode;    // 0=StrByte, 1=SliceValue, 2=SlicePtr
+    int range_elem_ty; // element type id for SliceValue/SlicePtr
+    int label_id;      // ST_LABEL: label id; ST_GOTO: resolved target label id
+}
+
+// Expr kinds
+val int EX_INT = 1;
+val int EX_FLOAT = 2;
+val int EX_BOOL = 3;
+val int EX_STR = 4;
+val int EX_NULL = 5;
+val int EX_IDENT = 6;
+val int EX_UNARY = 7;
+val int EX_BINARY = 8;
+val int EX_CALL = 9;
+val int EX_INDEX = 10;
+val int EX_FIELD = 11;
+val int EX_STRUCT = 12;
+val int EX_ENUM = 13;
+val int EX_SLICE = 14;
+val int EX_TUPLE = 15;
+val int EX_CAST = 16;
+val int EX_SIZEOF = 17;
+val int EX_LAMBDA = 18;
+val int EX_BLOCK = 19;
+val int EX_IF = 20;
+val int EX_MATCH = 21;
+val int EX_IS = 22;
+val int EX_THIS = 23;
+val int EX_SUPER = 24;
+val int EX_NEW = 25;
+val int EX_TRY = 26;
+val int EX_UNWRAP = 27;
+
+struct ExprNode {
+    int kind;
+    str sval;
+    str sval2;      // enum variant name
+    int ival;
+    int a;          // op / lhs / callee / base / cond / scrutinee / ret_ty / block_id
+    int b;          // rhs / index / then_block / body_id / cast_ty
+    int c;          // else_block_or_if / body_is_expr
+    int d;          // else_is_if (1=if expr, 0=block, -1=none)
+    int list_start; // args / field_inits / items / arms / lambda_params
+    int list_len;
+    int line;
+    int col;
+    // Resolved by Sema:
+    int ty;
+    int sym_id;
+    int needs_arrow;   // Field: 1 if ->
+    int field_kind;    // 0=struct, 1=str.len, 2=str.ptr, 3=sl.len, 4=sl.cap, 5=sl.ptr
+    int call_kind;     // 0=direct, 1=lambda, 2=indirect, 3=closure
+    int call_fn_id;    // FnId for direct/lambda, or lifted FnId for EX_LAMBDA
+    int enum_id;
+    int enum_vidx;
+    int type_args_start;
+    int type_args_len;
+    int variadic_fixed;    // -1 if non-variadic, else fixed_count
+    int variadic_elem_ty;  // -1 if non-variadic
+    int printf_interp_idx; // -1 if none
+}
+
+// Global AST Arenas
+*int g_ints = null;
+int g_ints_len = 0;
+int g_ints_cap = 0;
+
+*str g_strs = null;
+int g_strs_len = 0;
+int g_strs_cap = 0;
+
+*TypeNode g_types = null;
+int g_types_len = 0;
+int g_types_cap = 0;
+
+*ItemNode g_items = null;
+int g_items_len = 0;
+int g_items_cap = 0;
+*str g_item_files = null;
+int g_item_files_cap = 0;
+
+*ParamNode g_params = null;
+int g_params_len = 0;
+int g_params_cap = 0;
+*int g_param_defaults = null;
+int g_param_defaults_cap = 0;
+*int g_param_is_ext = null;
+int g_param_is_ext_cap = 0;
+
+*FieldNode g_fields = null;
+int g_fields_len = 0;
+int g_fields_cap = 0;
+
+*VariantNode g_variants = null;
+int g_variants_len = 0;
+int g_variants_cap = 0;
+
+*FieldInitNode g_finits = null;
+int g_finits_len = 0;
+int g_finits_cap = 0;
+
+*ArmNode g_arms = null;
+int g_arms_len = 0;
+int g_arms_cap = 0;
+
+*BlockNode g_blocks = null;
+int g_blocks_len = 0;
+int g_blocks_cap = 0;
+
+*StmtNode g_stmts = null;
+int g_stmts_len = 0;
+int g_stmts_cap = 0;
+
+*ExprNode g_exprs = null;
+int g_exprs_len = 0;
+int g_exprs_cap = 0;
+*str g_expr_arg_names = null;
+int g_expr_arg_names_cap = 0;
+
+struct ClassFieldNode {
+    int vis;
+    int is_static;
+    int is_val;
+    str name;
+    int ty;
+    int init_expr; // -1 if none
+    int line;
+    int col;
+}
+
+struct ClassMethodNode {
+    int vis;
+    int is_static;
+    int is_virtual;
+    int is_override;
+    str name;
+    int ret_ty;
+    int body_is_expr;
+    int body_id;
+    int params_start;
+    int params_len;
+    int tp_start;
+    int tp_len;
+    int line;
+    int col;
+}
+
+struct ClassDeclNode {
+    int vis;
+    str name;
+    int tp_start;
+    int tp_len;
+    int bases_start;
+    int bases_len;
+    int fields_start;
+    int fields_len;
+    int methods_start;
+    int methods_len;
+    int has_ctor;
+    int ctor_vis;
+    int ctor_params_start;
+    int ctor_params_len;
+    int ctor_has_super;
+    int ctor_super_args_start;
+    int ctor_super_args_len;
+    int ctor_body_block;
+    int ctor_line;
+    int ctor_col;
+    int has_dtor;
+    int dtor_vis;
+    int dtor_body_block;
+    int dtor_line;
+    int dtor_col;
+    int line;
+    int col;
+}
+
+struct IfaceMethodNode {
+    str name;
+    int params_start;
+    int params_len;
+    int ret_ty;
+    int line;
+    int col;
+}
+
+struct IfaceDeclNode {
+    int vis;
+    str name;
+    int parents_start;
+    int parents_len;
+    int methods_start;
+    int methods_len;
+    int line;
+    int col;
+}
+
+*ClassFieldNode g_cfields = null;
+int g_cfields_len = 0;
+int g_cfields_cap = 0;
+
+*ClassMethodNode g_cmethods = null;
+int g_cmethods_len = 0;
+int g_cmethods_cap = 0;
+
+*ClassDeclNode g_cdecls = null;
+int g_cdecls_len = 0;
+int g_cdecls_cap = 0;
+
+*IfaceMethodNode g_imethods = null;
+int g_imethods_len = 0;
+int g_imethods_cap = 0;
+
+*IfaceDeclNode g_idecls = null;
+int g_idecls_len = 0;
+int g_idecls_cap = 0;
+
+fn add_cfield(ClassFieldNode f) => int {
+    if g_cfields_len >= g_cfields_cap {
+        int ncap = if g_cfields_cap == 0 { 64 } else { g_cfields_cap * 2 };
+        g_cfields = realloc_bytes(g_cfields as *u8, ncap * sizeof(ClassFieldNode)) as *ClassFieldNode;
+        g_cfields_cap = ncap;
+    }
+    int id = g_cfields_len;
+    g_cfields[id] = f;
+    g_cfields_len += 1;
+    return id;
+}
+
+fn add_cmethod(ClassMethodNode m) => int {
+    if g_cmethods_len >= g_cmethods_cap {
+        int ncap = if g_cmethods_cap == 0 { 64 } else { g_cmethods_cap * 2 };
+        g_cmethods = realloc_bytes(g_cmethods as *u8, ncap * sizeof(ClassMethodNode)) as *ClassMethodNode;
+        g_cmethods_cap = ncap;
+    }
+    int id = g_cmethods_len;
+    g_cmethods[id] = m;
+    g_cmethods_len += 1;
+    return id;
+}
+
+fn add_cdecl(ClassDeclNode c) => int {
+    if g_cdecls_len >= g_cdecls_cap {
+        int ncap = if g_cdecls_cap == 0 { 32 } else { g_cdecls_cap * 2 };
+        g_cdecls = realloc_bytes(g_cdecls as *u8, ncap * sizeof(ClassDeclNode)) as *ClassDeclNode;
+        g_cdecls_cap = ncap;
+    }
+    int id = g_cdecls_len;
+    g_cdecls[id] = c;
+    g_cdecls_len += 1;
+    return id;
+}
+
+fn add_imethod(IfaceMethodNode m) => int {
+    if g_imethods_len >= g_imethods_cap {
+        int ncap = if g_imethods_cap == 0 { 64 } else { g_imethods_cap * 2 };
+        g_imethods = realloc_bytes(g_imethods as *u8, ncap * sizeof(IfaceMethodNode)) as *IfaceMethodNode;
+        g_imethods_cap = ncap;
+    }
+    int id = g_imethods_len;
+    g_imethods[id] = m;
+    g_imethods_len += 1;
+    return id;
+}
+
+fn add_idecl(IfaceDeclNode d) => int {
+    if g_idecls_len >= g_idecls_cap {
+        int ncap = if g_idecls_cap == 0 { 32 } else { g_idecls_cap * 2 };
+        g_idecls = realloc_bytes(g_idecls as *u8, ncap * sizeof(IfaceDeclNode)) as *IfaceDeclNode;
+        g_idecls_cap = ncap;
+    }
+    int id = g_idecls_len;
+    g_idecls[id] = d;
+    g_idecls_len += 1;
+    return id;
+}
+
+fn pool_push_int(int v) => int {
+    if g_ints_len >= g_ints_cap {
+        int ncap = if g_ints_cap == 0 { 256 } else { g_ints_cap * 2 };
+        g_ints = realloc_bytes(g_ints as *u8, ncap * sizeof(int)) as *int;
+        g_ints_cap = ncap;
+    }
+    int idx = g_ints_len;
+    g_ints[idx] = v;
+    g_ints_len += 1;
+    return idx;
+}
+
+fn pool_push_str(str s) => int {
+    if g_strs_len >= g_strs_cap {
+        int ncap = if g_strs_cap == 0 { 128 } else { g_strs_cap * 2 };
+        g_strs = realloc_bytes(g_strs as *u8, ncap * sizeof(str)) as *str;
+        g_strs_cap = ncap;
+    }
+    int idx = g_strs_len;
+    g_strs[idx] = s;
+    g_strs_len += 1;
+    return idx;
+}
+
+fn ib_commit(*IntBuf b) => (int, int) {
+    int start = g_ints_len;
+    int i = 0;
+    while i < b.len {
+        pool_push_int(b.data[i]);
+        i += 1;
+    }
+    int n = b.len;
+    ib_free(b);
+    return (start, n);
+}
+
+fn add_type(TypeNode t) => int {
+    if g_types_len >= g_types_cap {
+        int ncap = if g_types_cap == 0 { 128 } else { g_types_cap * 2 };
+        g_types = realloc_bytes(g_types as *u8, ncap * sizeof(TypeNode)) as *TypeNode;
+        g_types_cap = ncap;
+    }
+    int id = g_types_len;
+    g_types[id] = t;
+    g_types_len += 1;
+    return id;
+}
+
+fn make_prim_ty(int kind, int line, int col) => int {
+    return add_type(TypeNode {
+        kind: kind,
+        name: "",
+        inner: -1,
+        list_start: 0,
+        list_len: 0,
+        line: line,
+        col: col,
+    });
+}
+
+fn add_item(ItemNode it) => int {
+    if g_items_len >= g_items_cap {
+        int ncap = if g_items_cap == 0 { 64 } else { g_items_cap * 2 };
+        g_items = realloc_bytes(g_items as *u8, ncap * sizeof(ItemNode)) as *ItemNode;
+        g_items_cap = ncap;
+    }
+    if g_items_len >= g_item_files_cap {
+        int fcap = if g_item_files_cap == 0 { 64 } else { g_item_files_cap * 2 };
+        g_item_files = realloc_bytes(g_item_files as *u8, fcap * sizeof(str)) as *str;
+        g_item_files_cap = fcap;
+    }
+    int id = g_items_len;
+    g_items[id] = it;
+    g_item_files[id] = g_cur_file;
+    g_items_len += 1;
+    return id;
+}
+
+fn add_param(ParamNode p) => int {
+    if g_params_len >= g_params_cap {
+        int ncap = if g_params_cap == 0 { 128 } else { g_params_cap * 2 };
+        g_params = realloc_bytes(g_params as *u8, ncap * sizeof(ParamNode)) as *ParamNode;
+        g_params_cap = ncap;
+    }
+    if g_params_len >= g_param_defaults_cap {
+        int dcap = if g_param_defaults_cap == 0 { 128 } else { g_param_defaults_cap * 2 };
+        g_param_defaults = realloc_bytes(g_param_defaults as *u8, dcap * sizeof(int)) as *int;
+        g_param_defaults_cap = dcap;
+    }
+    if g_params_len >= g_param_is_ext_cap {
+        int ecap = if g_param_is_ext_cap == 0 { 128 } else { g_param_is_ext_cap * 2 };
+        g_param_is_ext = realloc_bytes(g_param_is_ext as *u8, ecap * sizeof(int)) as *int;
+        g_param_is_ext_cap = ecap;
+    }
+    int id = g_params_len;
+    g_params[id] = p;
+    g_param_defaults[id] = -1;
+    g_param_is_ext[id] = 0;
+    g_params_len += 1;
+    return id;
+}
+
+fn add_field(FieldNode f) => int {
+    if g_fields_len >= g_fields_cap {
+        int ncap = if g_fields_cap == 0 { 128 } else { g_fields_cap * 2 };
+        g_fields = realloc_bytes(g_fields as *u8, ncap * sizeof(FieldNode)) as *FieldNode;
+        g_fields_cap = ncap;
+    }
+    int id = g_fields_len;
+    g_fields[id] = f;
+    g_fields_len += 1;
+    return id;
+}
+
+fn add_variant(VariantNode v) => int {
+    if g_variants_len >= g_variants_cap {
+        int ncap = if g_variants_cap == 0 { 64 } else { g_variants_cap * 2 };
+        g_variants = realloc_bytes(g_variants as *u8, ncap * sizeof(VariantNode)) as *VariantNode;
+        g_variants_cap = ncap;
+    }
+    int id = g_variants_len;
+    g_variants[id] = v;
+    g_variants_len += 1;
+    return id;
+}
+
+fn add_finit(FieldInitNode f) => int {
+    if g_finits_len >= g_finits_cap {
+        int ncap = if g_finits_cap == 0 { 128 } else { g_finits_cap * 2 };
+        g_finits = realloc_bytes(g_finits as *u8, ncap * sizeof(FieldInitNode)) as *FieldInitNode;
+        g_finits_cap = ncap;
+    }
+    int id = g_finits_len;
+    g_finits[id] = f;
+    g_finits_len += 1;
+    return id;
+}
+
+fn add_arm(ArmNode a) => int {
+    if g_arms_len >= g_arms_cap {
+        int ncap = if g_arms_cap == 0 { 64 } else { g_arms_cap * 2 };
+        g_arms = realloc_bytes(g_arms as *u8, ncap * sizeof(ArmNode)) as *ArmNode;
+        g_arms_cap = ncap;
+    }
+    int id = g_arms_len;
+    g_arms[id] = a;
+    g_arms_len += 1;
+    return id;
+}
+
+fn add_block(BlockNode b) => int {
+    if g_blocks_len >= g_blocks_cap {
+        int ncap = if g_blocks_cap == 0 { 128 } else { g_blocks_cap * 2 };
+        g_blocks = realloc_bytes(g_blocks as *u8, ncap * sizeof(BlockNode)) as *BlockNode;
+        g_blocks_cap = ncap;
+    }
+    int id = g_blocks_len;
+    g_blocks[id] = b;
+    g_blocks_len += 1;
+    return id;
+}
+
+fn add_stmt(StmtNode s) => int {
+    if g_stmts_len >= g_stmts_cap {
+        int ncap = if g_stmts_cap == 0 { 256 } else { g_stmts_cap * 2 };
+        g_stmts = realloc_bytes(g_stmts as *u8, ncap * sizeof(StmtNode)) as *StmtNode;
+        g_stmts_cap = ncap;
+    }
+    int id = g_stmts_len;
+    g_stmts[id] = s;
+    g_stmts_len += 1;
+    return id;
+}
+
+fn add_expr(ExprNode e) => int {
+    if g_exprs_len >= g_exprs_cap {
+        int ncap = if g_exprs_cap == 0 { 512 } else { g_exprs_cap * 2 };
+        g_exprs = realloc_bytes(g_exprs as *u8, ncap * sizeof(ExprNode)) as *ExprNode;
+        g_exprs_cap = ncap;
+    }
+    if g_exprs_len >= g_expr_arg_names_cap {
+        int acap = if g_expr_arg_names_cap == 0 { 512 } else { g_expr_arg_names_cap * 2 };
+        g_expr_arg_names = realloc_bytes(g_expr_arg_names as *u8, acap * sizeof(str)) as *str;
+        g_expr_arg_names_cap = acap;
+    }
+    int id = g_exprs_len;
+    g_exprs[id] = e;
+    g_expr_arg_names[id] = "";
+    g_exprs_len += 1;
+    return id;
+}
+
+fn new_expr(int kind, int line, int col) => ExprNode {
+    return ExprNode {
+        kind: kind,
+        sval: "",
+        sval2: "",
+        ival: 0,
+        a: -1,
+        b: -1,
+        c: -1,
+        d: -1,
+        list_start: 0,
+        list_len: 0,
+        line: line,
+        col: col,
+        ty: -1,
+        sym_id: -1,
+        needs_arrow: 0,
+        field_kind: 0,
+        call_kind: 0,
+        call_fn_id: -1,
+        enum_id: -1,
+        enum_vidx: -1,
+        type_args_start: 0,
+        type_args_len: 0,
+        variadic_fixed: -1,
+        variadic_elem_ty: -1,
+        printf_interp_idx: -1,
+    };
+}
+
+fn new_stmt(int kind, int line, int col) => StmtNode {
+    return StmtNode {
+        kind: kind,
+        name: "",
+        a: -1,
+        b: -1,
+        c: -1,
+        d: -1,
+        list_start: 0,
+        list_len: 0,
+        line: line,
+        col: col,
+        sym_id: -1,
+        assign_is_decl: 0,
+        multi_syms_start: 0,
+        multi_decl_start: 0,
+        defer_plan_idx: -1,
+        range_mode: -1,
+        range_elem_ty: -1,
+        label_id: -1,
+    };
+}
+

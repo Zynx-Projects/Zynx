@@ -1,0 +1,494 @@
+// Shared pure-Zynx binary format reader (`lib/zynx_binfmt/reader.zx`).
+// Supports ELF64 (Linux), PE32+ / DWARF-in-PE (Windows), and Mach-O 64 (macOS).
+// Strictly read-only with explicit bounds validation on every access; never
+// depends on `compiler_zx/` internals.
+
+import "std/mem";
+
+val int BINFMT_UNKNOWN = 0;
+val int BINFMT_ELF64 = 1;
+val int BINFMT_PE32PLUS = 2;
+val int BINFMT_MACHO64 = 3;
+
+struct BinSection {
+    str name;
+    int vaddr;
+    int file_off;
+    int size;
+}
+
+struct BinSymbol {
+    str name;
+    int addr;
+    int size;
+}
+
+struct BinImage {
+    int format;
+    str arch;
+    int entry_vaddr;
+    int text_vaddr;
+    int text_size;
+    *u8 raw;
+    int raw_len;
+    *BinSection secs;
+    int secs_len;
+    int secs_cap;
+    *BinSymbol syms;
+    int syms_len;
+    int syms_cap;
+    // Cached DWARF v4 section slices (offset & length into `raw`, -1 if absent)
+    int dw_info_off;
+    int dw_info_len;
+    int dw_abbrev_off;
+    int dw_abbrev_len;
+    int dw_line_off;
+    int dw_line_len;
+    int dw_str_off;
+    int dw_str_len;
+}
+
+fn bf_empty_str() => str {
+    return str_from_parts(null, 0);
+}
+
+fn bf_clone_slice(*u8 data, int off, int len) => str {
+    if len <= 0 {
+        return bf_empty_str();
+    }
+    *u8 buf = alloc(len + 1);
+    copy_bytes(buf, &data[off], len);
+    buf[len] = 0;
+    return str_from_parts(buf, len);
+}
+
+fn bf_read_cstr(*u8 data, int data_len, int off, int max_len) => str {
+    if off < 0 || off >= data_len {
+        return bf_empty_str();
+    }
+    int limit = data_len - off;
+    if max_len > 0 && max_len < limit {
+        limit = max_len;
+    }
+    int n = 0;
+    while n < limit && data[off + n] != 0 {
+        n += 1;
+    }
+    return bf_clone_slice(data, off, n);
+}
+
+fn bf_u16(*u8 data, int data_len, int off) => int {
+    if off < 0 || off + 2 > data_len { return 0; }
+    return (data[off] as int) | ((data[off + 1] as int) << 8);
+}
+
+fn bf_u32(*u8 data, int data_len, int off) => int {
+    if off < 0 || off + 4 > data_len { return 0; }
+    return (data[off] as int)
+        | ((data[off + 1] as int) << 8)
+        | ((data[off + 2] as int) << 16)
+        | ((data[off + 3] as int) << 24);
+}
+
+fn bf_u64(*u8 data, int data_len, int off) => int {
+    if off < 0 || off + 8 > data_len { return 0; }
+    int lo = bf_u32(data, data_len, off);
+    int hi = bf_u32(data, data_len, off + 4);
+    return lo | (hi << 32);
+}
+
+fn bf_add_sec(*BinImage img, str name, int vaddr, int foff, int size) => void {
+    if foff < 0 || size < 0 || foff + size > img.raw_len {
+        // Still record section metadata safely if virtual-only, clamp raw lookup later.
+    }
+    if img.secs_len >= img.secs_cap {
+        int ncap = if img.secs_cap == 0 { 16 } else { img.secs_cap * 2 };
+        img.secs = realloc_bytes(img.secs as *u8, ncap * sizeof(BinSection)) as *BinSection;
+        img.secs_cap = ncap;
+    }
+    img.secs[img.secs_len] = BinSection {
+        name: name,
+        vaddr: vaddr,
+        file_off: foff,
+        size: size,
+    };
+    img.secs_len += 1;
+
+    if name == ".text" || name == "__text" {
+        img.text_vaddr = vaddr;
+        img.text_size = size;
+    } else if (name == ".debug_info" || name == "__debug_info") && foff >= 0 && foff + size <= img.raw_len {
+        img.dw_info_off = foff;
+        img.dw_info_len = size;
+    } else if (name == ".debug_abbrev" || name == "__debug_abbrev") && foff >= 0 && foff + size <= img.raw_len {
+        img.dw_abbrev_off = foff;
+        img.dw_abbrev_len = size;
+    } else if (name == ".debug_line" || name == "__debug_line") && foff >= 0 && foff + size <= img.raw_len {
+        img.dw_line_off = foff;
+        img.dw_line_len = size;
+    } else if (name == ".debug_str" || name == "__debug_str") && foff >= 0 && foff + size <= img.raw_len {
+        img.dw_str_off = foff;
+        img.dw_str_len = size;
+    }
+}
+
+fn bf_add_sym(*BinImage img, str name, int addr, int size) => void {
+    if name.len == 0 {
+        return;
+    }
+    if img.syms_len >= img.syms_cap {
+        int ncap = if img.syms_cap == 0 { 32 } else { img.syms_cap * 2 };
+        img.syms = realloc_bytes(img.syms as *u8, ncap * sizeof(BinSymbol)) as *BinSymbol;
+        img.syms_cap = ncap;
+    }
+    img.syms[img.syms_len] = BinSymbol {
+        name: name,
+        addr: addr,
+        size: size,
+    };
+    img.syms_len += 1;
+}
+
+fn bf_parse_dec_str(str s, int start) => int {
+    int v = 0;
+    int i = start;
+    while i < s.len {
+        int b = s[i] as int;
+        if b < 48 || b > 57 {
+            break;
+        }
+        v = v * 10 + (b - 48);
+        i += 1;
+    }
+    return v;
+}
+
+fn bf_parse_elf64(*BinImage img) => bool {
+    *u8 d = img.raw;
+    int n = img.raw_len;
+    if n < 64 { return false; }
+    if d[4] != 2 || d[5] != 1 { return false; } // ELFCLASS64 + ELFDATA2LSB
+
+    int mach = bf_u16(d, n, 18);
+    img.format = BINFMT_ELF64;
+    img.arch = if mach == 62 { "x86-64" } else if mach == 183 { "arm64" } else { "unknown" };
+    img.entry_vaddr = bf_u64(d, n, 24);
+
+    int shoff = bf_u64(d, n, 40);
+    int shentsize = bf_u16(d, n, 58);
+    int shnum = bf_u16(d, n, 60);
+    int shstrndx = bf_u16(d, n, 62);
+    if shoff <= 0 || shentsize < 64 || shnum <= 0 || shoff + shnum * shentsize > n {
+        return true;
+    }
+
+    int shstr_off = 0;
+    int shstr_sz = 0;
+    if shstrndx < shnum {
+        int sh = shoff + shstrndx * shentsize;
+        shstr_off = bf_u64(d, n, sh + 24);
+        shstr_sz = bf_u64(d, n, sh + 32);
+    }
+
+    int symtab_off = -1;
+    int symtab_sz = 0;
+    int symtab_ent = 24;
+    int symtab_link = -1;
+
+    int i = 0;
+    while i < shnum {
+        int sh = shoff + i * shentsize;
+        int sh_name = bf_u32(d, n, sh);
+        int sh_type = bf_u32(d, n, sh + 4);
+        int sh_addr = bf_u64(d, n, sh + 16);
+        int sh_offset = bf_u64(d, n, sh + 24);
+        int sh_size = bf_u64(d, n, sh + 32);
+        int sh_link = bf_u32(d, n, sh + 40);
+        int sh_entsize = bf_u64(d, n, sh + 56);
+
+        str sname = bf_empty_str();
+        if shstr_off > 0 && sh_name < shstr_sz && shstr_off + sh_name < n {
+            sname = bf_read_cstr(d, n, shstr_off + sh_name, shstr_sz - sh_name);
+        }
+        if i > 0 {
+            bf_add_sec(img, sname, sh_addr, sh_offset, sh_size);
+        } else {
+            str_free(sname);
+        }
+        if sh_type == 2 { // SHT_SYMTAB
+            symtab_off = sh_offset;
+            symtab_sz = sh_size;
+            symtab_ent = if sh_entsize >= 24 { sh_entsize } else { 24 };
+            symtab_link = sh_link;
+        }
+        i += 1;
+    }
+
+    if symtab_off >= 0 && symtab_link >= 0 && symtab_link < shnum && symtab_off + symtab_sz <= n {
+        int str_sh = shoff + symtab_link * shentsize;
+        int str_off = bf_u64(d, n, str_sh + 24);
+        int str_sz = bf_u64(d, n, str_sh + 32);
+        int count = symtab_sz / symtab_ent;
+        int si = 1;
+        while si < count {
+            int p = symtab_off + si * symtab_ent;
+            int st_name = bf_u32(d, n, p);
+            int st_val = bf_u64(d, n, p + 8);
+            int st_size = bf_u64(d, n, p + 16);
+            if st_name > 0 && st_name < str_sz && str_off + st_name < n {
+                str nm = bf_read_cstr(d, n, str_off + st_name, str_sz - st_name);
+                bf_add_sym(img, nm, st_val, st_size);
+            }
+            si += 1;
+        }
+    }
+    return true;
+}
+
+fn bf_parse_pe32plus(*BinImage img) => bool {
+    *u8 d = img.raw;
+    int n = img.raw_len;
+    if n < 0x84 { return false; }
+    int pe_off = bf_u32(d, n, 0x3C);
+    if pe_off < 0 || pe_off + 24 > n { return false; }
+    if d[pe_off] != 80 || d[pe_off + 1] != 69 || d[pe_off + 2] != 0 || d[pe_off + 3] != 0 {
+        return false;
+    }
+
+    int coff = pe_off + 4;
+    int mach = bf_u16(d, n, coff);
+    int nsecs = bf_u16(d, n, coff + 2);
+    int sym_ptr = bf_u32(d, n, coff + 8);
+    int nsyms = bf_u32(d, n, coff + 12);
+    int opt_sz = bf_u16(d, n, coff + 16);
+    int opt = coff + 20;
+    if opt + opt_sz > n || opt_sz < 40 { return false; }
+    int magic = bf_u16(d, n, opt);
+    if magic != 0x020B { return false; } // PE32+
+
+    int entry_rva = bf_u32(d, n, opt + 16);
+    int image_base = bf_u64(d, n, opt + 24);
+
+    img.format = BINFMT_PE32PLUS;
+    img.arch = if mach == 0x8664 { "x86-64" } else if mach == 0xAA64 { "arm64" } else { "unknown" };
+    img.entry_vaddr = image_base + entry_rva;
+
+    int strtab_off = 0;
+    int strtab_sz = 0;
+    if sym_ptr > 0 {
+        int st_pos = sym_ptr + nsyms * 18;
+        if st_pos + 4 <= n {
+            strtab_off = st_pos;
+            strtab_sz = bf_u32(d, n, st_pos);
+            if strtab_off + strtab_sz > n {
+                strtab_sz = n - strtab_off;
+            }
+        }
+    }
+
+    int sec_base = opt + opt_sz;
+    int text_rva = 0;
+    int i = 0;
+    while i < nsecs {
+        int sh = sec_base + i * 40;
+        if sh + 40 > n { break; }
+        str raw_nm = bf_read_cstr(d, n, sh, 8);
+        str sname = raw_nm;
+        if raw_nm.len > 1 && raw_nm[0] == 47 && strtab_off > 0 {
+            int soff = bf_parse_dec_str(raw_nm, 1);
+            if soff >= 4 && soff < strtab_sz {
+                str_free(raw_nm);
+                sname = bf_read_cstr(d, n, strtab_off + soff, strtab_sz - soff);
+            }
+        }
+        int vsize = bf_u32(d, n, sh + 8);
+        int rva = bf_u32(d, n, sh + 12);
+        int raw_sz = bf_u32(d, n, sh + 16);
+        int raw_off = bf_u32(d, n, sh + 20);
+        int use_sz = if vsize > 0 && vsize <= raw_sz { vsize } else { raw_sz };
+        if sname == ".text" {
+            text_rva = rva;
+        }
+        bf_add_sec(img, sname, image_base + rva, raw_off, use_sz);
+        i += 1;
+    }
+
+    if sym_ptr > 0 && nsyms > 0 && sym_ptr + nsyms * 18 <= n {
+        int si = 0;
+        while si < nsyms {
+            int p = sym_ptr + si * 18;
+            int z = bf_u32(d, n, p);
+            int soff = bf_u32(d, n, p + 4);
+            int val_off = bf_u32(d, n, p + 8);
+            int sec_num = bf_u16(d, n, p + 12);
+            int aux = d[p + 17] as int;
+            str snm = bf_empty_str();
+            if z == 0 {
+                if strtab_off > 0 && soff >= 4 && soff < strtab_sz {
+                    snm = bf_read_cstr(d, n, strtab_off + soff, strtab_sz - soff);
+                }
+            } else {
+                snm = bf_read_cstr(d, n, p, 8);
+            }
+            if sec_num == 1 && snm.len > 0 {
+                bf_add_sym(img, snm, image_base + text_rva + val_off, 0);
+            } else {
+                str_free(snm);
+            }
+            si = si + 1 + aux;
+        }
+    }
+    return true;
+}
+
+fn bf_parse_macho64(*BinImage img) => bool {
+    *u8 d = img.raw;
+    int n = img.raw_len;
+    if n < 32 { return false; }
+
+    int cputype = bf_u32(d, n, 4);
+    int ncmds = bf_u32(d, n, 16);
+    img.format = BINFMT_MACHO64;
+    img.arch = if cputype == 0x0100000C { "arm64" } else if cputype == 0x01000007 { "x86-64" } else { "unknown" };
+
+    int text_vm_base = 0;
+    int main_entryoff = -1;
+    int symoff = 0;
+    int nsyms = 0;
+    int stroff = 0;
+    int strsize = 0;
+
+    int cur = 32;
+    int ci = 0;
+    while ci < ncmds {
+        if cur + 8 > n { break; }
+        int cmd = bf_u32(d, n, cur);
+        int cmdsize = bf_u32(d, n, cur + 4);
+        if cmdsize < 8 || cur + cmdsize > n { break; }
+
+        if cmd == 0x19 && cmdsize >= 72 { // LC_SEGMENT_64
+            str segname = bf_read_cstr(d, n, cur + 8, 16);
+            int vmaddr = bf_u64(d, n, cur + 24);
+            int nsects = bf_u32(d, n, cur + 64);
+            if segname == "__TEXT" {
+                text_vm_base = vmaddr;
+            }
+            str_free(segname);
+            int sc = cur + 72;
+            int si = 0;
+            while si < nsects && sc + 80 <= cur + cmdsize {
+                str sectname = bf_read_cstr(d, n, sc, 16);
+                int saddr = bf_u64(d, n, sc + 32);
+                int ssize = bf_u64(d, n, sc + 40);
+                int sfoff = bf_u32(d, n, sc + 48);
+                bf_add_sec(img, sectname, saddr, sfoff, ssize);
+                sc += 80;
+                si += 1;
+            }
+        } else if cmd == 0x80000028 && cmdsize >= 24 { // LC_MAIN
+            main_entryoff = bf_u64(d, n, cur + 8);
+        } else if cmd == 2 && cmdsize >= 24 { // LC_SYMTAB
+            symoff = bf_u32(d, n, cur + 8);
+            nsyms = bf_u32(d, n, cur + 12);
+            stroff = bf_u32(d, n, cur + 16);
+            strsize = bf_u32(d, n, cur + 20);
+        }
+        cur += cmdsize;
+        ci += 1;
+    }
+
+    if main_entryoff >= 0 && text_vm_base > 0 {
+        img.entry_vaddr = text_vm_base + main_entryoff;
+    }
+
+    if symoff > 0 && nsyms > 0 && stroff > 0 && symoff + nsyms * 16 <= n && stroff + strsize <= n {
+        int si = 0;
+        while si < nsyms {
+            int p = symoff + si * 16;
+            int strx = bf_u32(d, n, p);
+            int n_value = bf_u64(d, n, p + 8);
+            if strx > 0 && strx < strsize {
+                str nm = bf_read_cstr(d, n, stroff + strx, strsize - strx);
+                bf_add_sym(img, nm, n_value, 0);
+            }
+            si += 1;
+        }
+    }
+    return true;
+}
+
+fn bf_parse(str bytes) => (bool, BinImage) {
+    BinImage img = BinImage {
+        format: BINFMT_UNKNOWN,
+        arch: "unknown",
+        entry_vaddr: 0,
+        text_vaddr: 0,
+        text_size: 0,
+        raw: bytes.ptr,
+        raw_len: bytes.len,
+        secs: null,
+        secs_len: 0,
+        secs_cap: 0,
+        syms: null,
+        syms_len: 0,
+        syms_cap: 0,
+        dw_info_off: -1,
+        dw_info_len: 0,
+        dw_abbrev_off: -1,
+        dw_abbrev_len: 0,
+        dw_line_off: -1,
+        dw_line_len: 0,
+        dw_str_off: -1,
+        dw_str_len: 0,
+    };
+    if bytes.len < 4 {
+        return (false, img);
+    }
+    *u8 d = bytes.ptr;
+    // ELF64: 0x7F 'E' 'L' 'F'
+    if d[0] == 0x7F && d[1] == 69 && d[2] == 76 && d[3] == 70 {
+        bool ok = bf_parse_elf64(&img);
+        return (ok, img);
+    }
+    // PE32+: 'M' 'Z'
+    if d[0] == 77 && d[1] == 90 {
+        bool ok = bf_parse_pe32plus(&img);
+        return (ok, img);
+    }
+    // Mach-O 64 LE: 0xFEEDFACF -> CF FA ED FE
+    if d[0] == 0xCF && d[1] == 0xFA && d[2] == 0xED && d[3] == 0xFE {
+        bool ok = bf_parse_macho64(&img);
+        return (ok, img);
+    }
+    return (false, img);
+}
+
+fn bf_format_name(int fmt) => str {
+    if fmt == BINFMT_ELF64 { return "ELF64"; }
+    if fmt == BINFMT_PE32PLUS { return "PE32+ (DWARF-in-PE)"; }
+    if fmt == BINFMT_MACHO64 { return "Mach-O 64"; }
+    return "unknown";
+}
+
+fn bf_free(*BinImage img) => void {
+    int i = 0;
+    while i < img.secs_len {
+        str_free(img.secs[i].name);
+        i += 1;
+    }
+    if img.secs != null {
+        free(img.secs as *u8);
+        img.secs = null;
+    }
+    i = 0;
+    while i < img.syms_len {
+        str_free(img.syms[i].name);
+        i += 1;
+    }
+    if img.syms != null {
+        free(img.syms as *u8);
+        img.syms = null;
+    }
+    img.secs_len = 0;
+    img.syms_len = 0;
+}

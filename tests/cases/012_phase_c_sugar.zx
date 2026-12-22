@@ -1,0 +1,57 @@
+import "std/console";
+import "std/option";
+import "std/scope";
+
+struct Vec2 {
+    float x;
+    float y;
+}
+
+fn normSq(this Vec2 v) => float => v.x * v.x + v.y * v.y;
+
+fn scaleAdd(int base, int factor = 2, int bonus = 5) => int {
+    return base * factor + bonus;
+}
+
+fn pairVals() => (int, int) => (7, 9);
+
+fn main() => int {
+    // Named & default arguments
+    int d1 = scaleAdd(3);
+    int d2 = scaleAdd(bonus: 1, base: 4);
+    int d3 = scaleAdd(2, factor: 10, bonus: 0);
+    bool argOk = d1 == 11 && d2 == 9 && d3 == 20;
+
+    // Extension function (`this` receiver)
+    Vec2 v = Vec2 { x: 3.0, y: 4.0 };
+    bool extOk = v.normSq() == 25.0;
+
+    // `val (a, b) = ...;` destructuring declaration
+    val (pa, pb) = pairVals();
+    bool destOk = pa == 7 && pb == 9;
+
+    // Postfix `!!` on Option<T> and pointer
+    Option<int> someV = Option<int>::Some(42);
+    int num = 99;
+    *int ptr = &num;
+    bool unwrapOk = (someV!!) == 42 && *(ptr!!) == 99;
+
+    // Scope helpers (`std/scope`: let / also / run)
+    int side = 0;
+    int lv = let(5, (int x) => int => x * 3);
+    int av = also(10, (int x) => void { side = x; });
+    int rv = run(() => int => 77);
+    bool scopeOk = lv == 15 && av == 10 && side == 10 && rv == 77;
+
+    print_bool(argOk);
+    print(":");
+    print_bool(extOk);
+    print(":");
+    print_bool(destOk);
+    print(":");
+    print_bool(unwrapOk);
+    print(":");
+    print_bool(scopeOk);
+    print("\n");
+    return 0;
+}

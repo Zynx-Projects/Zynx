@@ -1,0 +1,682 @@
+import "./parser";
+import "./native/zp";
+
+// =========================================================================
+// Multi-file `import`, `.zm` manifest, and external `std/` module loader
+// =========================================================================
+
+str g_cli_std_dir = "";
+str g_proj_std_dir = "";
+str g_entry_dir_root = "";
+
+*str g_dep_aliases = null;
+*str g_dep_roots = null;
+int g_deps_len = 0;
+int g_deps_cap = 0;
+
+*str g_mod_visited = null;
+int g_mod_visited_len = 0;
+int g_mod_visited_cap = 0;
+
+*str g_mod_loading = null;
+int g_mod_loading_len = 0;
+int g_mod_loading_cap = 0;
+
+*str g_mod_pkg_dirs = null;
+int g_mod_pkg_dirs_len = 0;
+int g_mod_pkg_dirs_cap = 0;
+
+fn mod_add_pkg_dir(str dir) => void {
+    if g_mod_pkg_dirs_len >= g_mod_pkg_dirs_cap {
+        int ncap = if g_mod_pkg_dirs_cap == 0 { 8 } else { g_mod_pkg_dirs_cap * 2 };
+        g_mod_pkg_dirs = realloc_bytes(g_mod_pkg_dirs as *u8, ncap * sizeof(str)) as *str;
+        g_mod_pkg_dirs_cap = ncap;
+    }
+    g_mod_pkg_dirs[g_mod_pkg_dirs_len] = dir;
+    g_mod_pkg_dirs_len += 1;
+}
+
+fn mod_reset_state() => void {
+    g_mod_visited_len = 0;
+    g_mod_loading_len = 0;
+    g_deps_len = 0;
+    g_proj_std_dir = "";
+    g_entry_dir_root = "";
+}
+
+fn mod_deps_push(str alias, str root_dir) => void {
+    if g_deps_len >= g_deps_cap {
+        int ncap = if g_deps_cap == 0 { 16 } else { g_deps_cap * 2 };
+        g_dep_aliases = realloc_bytes(g_dep_aliases as *u8, ncap * sizeof(str)) as *str;
+        g_dep_roots = realloc_bytes(g_dep_roots as *u8, ncap * sizeof(str)) as *str;
+        g_deps_cap = ncap;
+    }
+    int k = 0;
+    while k < g_deps_len {
+        if g_dep_aliases[k] == alias {
+            g_dep_roots[k] = root_dir;
+            return;
+        }
+        k += 1;
+    }
+    g_dep_aliases[g_deps_len] = alias;
+    g_dep_roots[g_deps_len] = root_dir;
+    g_deps_len += 1;
+}
+
+fn mod_list_contains(*str arr, int n, str key) => bool {
+    int i = 0;
+    while i < n {
+        if arr[i] == key { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn mod_visited_push(str key) => void {
+    if g_mod_visited_len >= g_mod_visited_cap {
+        int ncap = if g_mod_visited_cap == 0 { 32 } else { g_mod_visited_cap * 2 };
+        g_mod_visited = realloc_bytes(g_mod_visited as *u8, ncap * sizeof(str)) as *str;
+        g_mod_visited_cap = ncap;
+    }
+    g_mod_visited[g_mod_visited_len] = key;
+    g_mod_visited_len += 1;
+}
+
+fn mod_loading_push(str key) => void {
+    if g_mod_loading_len >= g_mod_loading_cap {
+        int ncap = if g_mod_loading_cap == 0 { 32 } else { g_mod_loading_cap * 2 };
+        g_mod_loading = realloc_bytes(g_mod_loading as *u8, ncap * sizeof(str)) as *str;
+        g_mod_loading_cap = ncap;
+    }
+    g_mod_loading[g_mod_loading_len] = key;
+    g_mod_loading_len += 1;
+}
+
+fn str_has_prefix(str s, str p) => bool {
+    if s.len < p.len { return false; }
+    int i = 0;
+    while i < p.len {
+        if s[i] != p[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn str_has_suffix(str s, str p) => bool {
+    if s.len < p.len { return false; }
+    int off = s.len - p.len;
+    int i = 0;
+    while i < p.len {
+        if s[off + i] != p[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn mod_norm_slashes(str s) => str {
+    StrBuf b = sb_new();
+    int i = 0;
+    while i < s.len {
+        u8 c = s[i];
+        if c == 92 {
+            sb_push_byte(&b, 47);
+        } else {
+            sb_push_byte(&b, c);
+        }
+        i += 1;
+    }
+    return sb_as_str(&b);
+}
+
+fn mod_join(str base, str rel) => str {
+    if base.len == 0 || base == "." {
+        return rel;
+    }
+    if base == "/" {
+        return str_concat("/", rel);
+    }
+    return str_concat3(base, "/", rel);
+}
+
+fn mod_normalize_path(str raw) => str {
+    str s = mod_norm_slashes(raw);
+    *str segs = null;
+    int segs_len = 0;
+    int segs_cap = 0;
+    bool leading_slash = s.len > 0 && s[0] == 47;
+    int i = 0;
+    while i < s.len {
+        while i < s.len && s[i] == 47 { i += 1; }
+        int start = i;
+        while i < s.len && s[i] != 47 { i += 1; }
+        if i > start {
+            str seg = str_slice(s, start, i);
+            if seg == "." {
+                // skip
+            } else if seg == ".." {
+                if segs_len > 0 && segs[segs_len - 1] != ".." {
+                    segs_len -= 1;
+                } else {
+                    if segs_len >= segs_cap {
+                        int ncap = if segs_cap == 0 { 16 } else { segs_cap * 2 };
+                        segs = realloc_bytes(segs as *u8, ncap * sizeof(str)) as *str;
+                        segs_cap = ncap;
+                    }
+                    segs[segs_len] = seg;
+                    segs_len += 1;
+                }
+            } else {
+                if segs_len >= segs_cap {
+                    int ncap = if segs_cap == 0 { 16 } else { segs_cap * 2 };
+                    segs = realloc_bytes(segs as *u8, ncap * sizeof(str)) as *str;
+                    segs_cap = ncap;
+                }
+                segs[segs_len] = seg;
+                segs_len += 1;
+            }
+        }
+    }
+    StrBuf out = sb_new();
+    if leading_slash { sb_push_byte(&out, 47); }
+    int k = 0;
+    while k < segs_len {
+        if k > 0 { sb_push_byte(&out, 47); }
+        sb_push(&out, segs[k]);
+        k += 1;
+    }
+    if segs != null { free(segs as *u8); }
+    str res = sb_clone_str(&out);
+    sb_free(&out);
+    return res;
+}
+
+struct ZmManifest {
+    str name;
+    str version;
+    str entry;
+    str std_dir;
+    int imp_start;
+    int imp_len;
+    int imp_line_start;
+    int imp_col_start;
+}
+
+fn mod_parse_zm_manifest(str src, str base_dir, bool record_deps) => (bool, ZmManifest) {
+    ZmManifest empty = ZmManifest {
+        name: "",
+        version: "",
+        entry: "",
+        std_dir: "",
+        imp_start: 0,
+        imp_len: 0,
+        imp_line_start: 0,
+        imp_col_start: 0,
+    };
+    if !lex_source(src) {
+        return (false, empty);
+    }
+
+    int imp_start = g_strs_len;
+    IntBuf imp_lines = ib_new();
+    IntBuf imp_cols = ib_new();
+    int pos = 0;
+    while pos < g_tok_len {
+        Token t = g_toks[pos];
+        if t.kind == TK_EOF {
+            break;
+        }
+        if t.kind == TK_IMPORT {
+            pos += 1;
+            if pos >= g_tok_len || g_toks[pos].kind != TK_STR {
+                ib_free(&imp_lines);
+                ib_free(&imp_cols);
+                diag_error("E0107", "expected import path string literal in .zm manifest", t.line, t.col);
+                return (false, empty);
+            }
+            str spec = g_toks[pos].text;
+            int sl = g_toks[pos].line;
+            int sc = g_toks[pos].col;
+            pos += 1;
+            if pos >= g_tok_len || g_toks[pos].kind != TK_SEMI {
+                ib_free(&imp_lines);
+                ib_free(&imp_cols);
+                diag_error("E0107", "expected ';' in .zm manifest", sl, sc);
+                return (false, empty);
+            }
+            pos += 1;
+            pool_push_str(spec);
+            ib_push(&imp_lines, sl);
+            ib_push(&imp_cols, sc);
+            empty.imp_len += 1;
+            continue;
+        }
+        if t.kind != TK_IDENT {
+            ib_free(&imp_lines);
+            ib_free(&imp_cols);
+            diag_error("E0107", "unexpected token in .zm manifest", t.line, t.col);
+            return (false, empty);
+        }
+        str kw = t.text;
+        pos += 1;
+        if kw == "module" {
+            if pos >= g_tok_len || g_toks[pos].kind != TK_IDENT {
+                ib_free(&imp_lines);
+                ib_free(&imp_cols);
+                diag_error("E0107", "expected module identifier in .zm manifest", t.line, t.col);
+                return (false, empty);
+            }
+            empty.name = g_toks[pos].text;
+            pos += 1;
+        } else if kw == "version" {
+            if pos >= g_tok_len || g_toks[pos].kind != TK_STR {
+                ib_free(&imp_lines);
+                ib_free(&imp_cols);
+                diag_error("E0107", "expected version string literal in .zm manifest", t.line, t.col);
+                return (false, empty);
+            }
+            empty.version = g_toks[pos].text;
+            pos += 1;
+        } else if kw == "entry" {
+            if pos >= g_tok_len || g_toks[pos].kind != TK_STR {
+                ib_free(&imp_lines);
+                ib_free(&imp_cols);
+                diag_error("E0107", "expected entry file string in .zm manifest", t.line, t.col);
+                return (false, empty);
+            }
+            empty.entry = mod_normalize_path(mod_join(base_dir, mod_norm_slashes(g_toks[pos].text)));
+            pos += 1;
+        } else if kw == "std" {
+            if pos >= g_tok_len || g_toks[pos].kind != TK_STR {
+                ib_free(&imp_lines);
+                ib_free(&imp_cols);
+                diag_error("E0107", "expected std directory string in .zm manifest", t.line, t.col);
+                return (false, empty);
+            }
+            empty.std_dir = mod_normalize_path(mod_join(base_dir, mod_norm_slashes(g_toks[pos].text)));
+            pos += 1;
+        } else if kw == "dep" {
+            if pos >= g_tok_len || g_toks[pos].kind != TK_IDENT {
+                ib_free(&imp_lines);
+                ib_free(&imp_cols);
+                diag_error("E0107", "expected dependency alias identifier in .zm manifest", t.line, t.col);
+                return (false, empty);
+            }
+            str alias = g_toks[pos].text;
+            pos += 1;
+            if pos >= g_tok_len || g_toks[pos].kind != TK_STR {
+                ib_free(&imp_lines);
+                ib_free(&imp_cols);
+                diag_error("E0107", "expected dependency directory string in .zm manifest", t.line, t.col);
+                return (false, empty);
+            }
+            str dep_dir = mod_normalize_path(mod_join(base_dir, mod_norm_slashes(g_toks[pos].text)));
+            pos += 1;
+            if record_deps {
+                mod_deps_push(alias, dep_dir);
+            }
+        } else {
+            ib_free(&imp_lines);
+            ib_free(&imp_cols);
+            diag_error("E0107", str_concat("unknown .zm manifest directive: ", kw), t.line, t.col);
+            return (false, empty);
+        }
+        if pos >= g_tok_len || g_toks[pos].kind != TK_SEMI {
+            ib_free(&imp_lines);
+            ib_free(&imp_cols);
+            diag_error("E0107", "expected ';' in .zm manifest", t.line, t.col);
+            return (false, empty);
+        }
+        pos += 1;
+    }
+
+    empty.imp_start = imp_start;
+    ls, _l = ib_commit(&imp_lines);
+    cs, _c = ib_commit(&imp_cols);
+    empty.imp_line_start = ls;
+    empty.imp_col_start = cs;
+    return (true, empty);
+}
+
+fn mod_resolve_cli_entry(str input_path) => (int, str) {
+    if !str_has_suffix(input_path, ".zm") {
+        if !file_exists(input_path) {
+            return (3, input_path);
+        }
+        return (0, input_path);
+    }
+    if !file_exists(input_path) {
+        return (3, input_path);
+    }
+    g_cur_file = input_path;
+    str src = read_file(input_path);
+    ok, mf = mod_parse_zm_manifest(src, path_dir(input_path), true);
+    if !ok {
+        return (1, "");
+    }
+    if mf.std_dir.len > 0 {
+        g_proj_std_dir = mf.std_dir;
+    }
+    if mf.entry.len == 0 {
+        diag_error("E0107", str_concat("project manifest missing entry directive: ", input_path), 1, 1);
+        return (1, "");
+    }
+    return (0, mf.entry);
+}
+
+fn mod_resolve_under(str base, str rel) => str {
+    str raw = mod_join(base, rel);
+    if str_has_suffix(rel, ".zx") || str_has_suffix(rel, ".zm") {
+        str norm = mod_normalize_path(raw);
+        if file_exists(norm) { return norm; }
+        return "";
+    }
+    str zx = mod_normalize_path(str_concat(raw, ".zx"));
+    if file_exists(zx) { return zx; }
+    str mzm = mod_normalize_path(str_concat(raw, "/mod.zm"));
+    if file_exists(mzm) { return mzm; }
+    return "";
+}
+
+fn mod_find_std_file(str rel_no_prefix) => str {
+    // 1. Explicit `--std-dir <dir>`
+    if g_cli_std_dir.len > 0 {
+        return mod_resolve_under(g_cli_std_dir, rel_no_prefix);
+    }
+    // 2. `ZYNX_STD_DIR` env var
+    str env_std = env_get("ZYNX_STD_DIR");
+    if env_std.len > 0 {
+        str hit = mod_resolve_under(env_std, rel_no_prefix);
+        if hit.len > 0 { return hit; }
+    }
+    // 3. `std "<dir>";` from zynx.zm
+    if g_proj_std_dir.len > 0 {
+        str hit = mod_resolve_under(g_proj_std_dir, rel_no_prefix);
+        if hit.len > 0 { return hit; }
+    }
+    // 4. Executable-adjacent `std/` and up to 4 ancestors
+    if arg_count() > 0 {
+        str cur = path_dir(arg_get(0));
+        int step = 0;
+        while step < 5 && cur.len > 0 {
+            str hit = mod_resolve_under(mod_join(cur, "std"), rel_no_prefix);
+            if hit.len > 0 { return hit; }
+            str parent = path_dir(cur);
+            if parent == cur { break; }
+            cur = parent;
+            step += 1;
+        }
+    }
+    // 5. `./std` (source-ancestor search intentionally removed to prevent untrusted std hijacking)
+    str cwd_hit = mod_resolve_under("std", rel_no_prefix);
+    if cwd_hit.len > 0 { return cwd_hit; }
+    return "";
+}
+
+fn mod_load_nearest_zynx_zm(str start_dir) => bool {
+    str cur = start_dir;
+    int step = 0;
+    while step < 6 {
+        str cand = mod_normalize_path(mod_join(cur, "zynx.zm"));
+        if file_exists(cand) {
+            str saved = g_cur_file;
+            g_cur_file = cand;
+            str src = read_file(cand);
+            ok, mf = mod_parse_zm_manifest(src, path_dir(cand), true);
+            g_cur_file = saved;
+            if !ok { return false; }
+            if mf.std_dir.len > 0 && g_proj_std_dir.len == 0 {
+                g_proj_std_dir = mf.std_dir;
+            }
+            return true;
+        }
+        if cur.len == 0 || cur == "." || cur == "/" {
+            break;
+        }
+        str parent = path_dir(cur);
+        if parent == cur { break; }
+        cur = parent;
+        step += 1;
+    }
+    return true;
+}
+
+fn mod_load_target(str target_path, str spec, int line, int col) => bool {
+    str key = mod_normalize_path(target_path);
+    if mod_list_contains(g_mod_loading, g_mod_loading_len, key) {
+        diag_error("E0107", str_concat("cyclic module import ", spec), line, col);
+        return false;
+    }
+    if mod_list_contains(g_mod_visited, g_mod_visited_len, key) {
+        return true;
+    }
+    if !file_exists(target_path) {
+        diag_error("E0107", str_concat("imported module not found: ", spec), line, col);
+        return false;
+    }
+    str src = read_file(target_path);
+    str next_dir = path_dir(target_path);
+    if str_has_suffix(target_path, ".zm") {
+        return mod_load_zm_unit(key, target_path, src, next_dir);
+    }
+    return mod_load_unit(key, target_path, src, next_dir);
+}
+
+fn mod_resolve_import(str raw_spec, int iline, int icol, str cur_dir) => bool {
+    str spec = mod_norm_slashes(raw_spec);
+    if spec.len == 0 {
+        diag_error("E0107", "import path cannot be empty", iline, icol);
+        return false;
+    }
+    if str_has_prefix(spec, "std/") {
+        str rel = str_slice(spec, 4, spec.len);
+        if rel.len == 0 {
+            diag_error("E0107", str_concat("invalid standard module path: ", raw_spec), iline, icol);
+            return false;
+        }
+        str target = mod_find_std_file(rel);
+        if target.len == 0 {
+            diag_error("E0107", str_concat("standard module not found: ", raw_spec), iline, icol);
+            return false;
+        }
+        return mod_load_target(target, raw_spec, iline, icol);
+    }
+
+    if !str_has_prefix(spec, "./") && !str_has_prefix(spec, "../") {
+        // 2a. Std-first lookup even without `std/` prefix
+        str std_hit = mod_find_std_file(spec);
+        if std_hit.len > 0 {
+            return mod_load_target(std_hit, raw_spec, iline, icol);
+        }
+        // 2b. Named local dependencies in `zynx.zm`
+        int di = 0;
+        while di < g_deps_len {
+            str alias = g_dep_aliases[di];
+            str droot = g_dep_roots[di];
+            if spec == alias {
+                str mzm = mod_normalize_path(mod_join(droot, "mod.zm"));
+                if file_exists(mzm) {
+                    return mod_load_target(mzm, raw_spec, iline, icol);
+                }
+                str izx = mod_normalize_path(str_concat(droot, ".zx"));
+                if file_exists(izx) {
+                    return mod_load_target(izx, raw_spec, iline, icol);
+                }
+            } else if str_has_prefix(spec, str_concat(alias, "/")) {
+                str rest = str_slice(spec, alias.len + 1, spec.len);
+                str dt = mod_resolve_under(droot, rest);
+                if dt.len == 0 {
+                    diag_error("E0107", str_concat("dependency module not found: ", raw_spec), iline, icol);
+                    return false;
+                }
+                return mod_load_target(dt, raw_spec, iline, icol);
+            }
+            di += 1;
+        }
+        // 2c. Third-party `.zp` package lookup in `-L` pkg dirs, `./libs`, and current dir
+        str zp_rel = str_concat(spec, ".zp");
+        str zp_path = "";
+        int pi = 0;
+        while pi < g_mod_pkg_dirs_len {
+            str cand = mod_normalize_path(mod_join(g_mod_pkg_dirs[pi], zp_rel));
+            if file_exists(cand) { zp_path = cand; break; }
+            pi += 1;
+        }
+        if zp_path.len == 0 {
+            str c1 = mod_normalize_path(mod_join(mod_join(cur_dir, "libs"), zp_rel));
+            if file_exists(c1) { zp_path = c1; }
+        }
+        if zp_path.len == 0 {
+            str c2 = mod_normalize_path(mod_join(cur_dir, zp_rel));
+            if file_exists(c2) { zp_path = c2; }
+        }
+        if zp_path.len > 0 {
+            if mod_list_contains(g_mod_visited, g_mod_visited_len, zp_path) {
+                return true;
+            }
+            str raw_zp = read_file(zp_path);
+            zok, zsrc = zp_read_source(raw_zp, iline, icol);
+            if !zok { return false; }
+            return mod_load_unit(zp_path, zp_path, zsrc, path_dir(zp_path));
+        }
+    }
+
+    str target_path = mod_resolve_under(cur_dir, spec);
+    if target_path.len == 0 {
+        diag_error("E0107", str_concat("imported module not found: ", raw_spec), iline, icol);
+        return false;
+    }
+    return mod_load_target(target_path, raw_spec, iline, icol);
+}
+
+fn mod_load_zm_unit(str key, str display_name, str src, str cur_dir) => bool {
+    if mod_list_contains(g_mod_visited, g_mod_visited_len, key) {
+        return true;
+    }
+    mod_loading_push(key);
+    str saved_file = g_cur_file;
+    g_cur_file = display_name;
+
+    ok, mf = mod_parse_zm_manifest(src, cur_dir, false);
+    if !ok {
+        g_cur_file = saved_file;
+        g_mod_loading_len -= 1;
+        return false;
+    }
+    if mf.entry.len > 0 {
+        if !mod_load_target(mf.entry, mf.entry, 1, 1) {
+            g_cur_file = saved_file;
+            g_mod_loading_len -= 1;
+            return false;
+        }
+    }
+    int k = 0;
+    while k < mf.imp_len {
+        str ispec = g_strs[mf.imp_start + k];
+        int iline = g_ints[mf.imp_line_start + k];
+        int icol = g_ints[mf.imp_col_start + k];
+        if !mod_resolve_import(ispec, iline, icol, cur_dir) {
+            g_cur_file = saved_file;
+            g_mod_loading_len -= 1;
+            return false;
+        }
+        k += 1;
+    }
+
+    g_cur_file = saved_file;
+    g_mod_loading_len -= 1;
+    mod_visited_push(key);
+    return true;
+}
+
+fn mod_load_unit(str key, str display_name, str src, str cur_dir) => bool {
+    if mod_list_contains(g_mod_visited, g_mod_visited_len, key) {
+        return true;
+    }
+    mod_loading_push(key);
+    str saved_file = g_cur_file;
+    g_cur_file = display_name;
+
+    int start_item = g_items_len;
+    if !lex_source(src) {
+        g_cur_file = saved_file;
+        g_mod_loading_len -= 1;
+        return false;
+    }
+    if !parse_append_items() {
+        g_cur_file = saved_file;
+        g_mod_loading_len -= 1;
+        return false;
+    }
+    int end_item = g_items_len;
+    int count = end_item - start_item;
+
+    *ItemNode own = null;
+    int own_len = 0;
+    *str imps = null;
+    *int imp_lines = null;
+    *int imp_cols = null;
+    int imps_len = 0;
+    if count > 0 {
+        own = alloc(count * sizeof(ItemNode)) as *ItemNode;
+        imps = alloc(count * sizeof(str)) as *str;
+        imp_lines = alloc(count * sizeof(int)) as *int;
+        imp_cols = alloc(count * sizeof(int)) as *int;
+    }
+    int k = 0;
+    while k < count {
+        ItemNode it = g_items[start_item + k];
+        if it.kind == IT_IMPORT {
+            imps[imps_len] = it.name;
+            imp_lines[imps_len] = it.line;
+            imp_cols[imps_len] = it.col;
+            imps_len += 1;
+        } else {
+            own[own_len] = it;
+            own_len += 1;
+        }
+        k += 1;
+    }
+    g_items_len = start_item;
+
+    int m = 0;
+    while m < imps_len {
+        if !mod_resolve_import(imps[m], imp_lines[m], imp_cols[m], cur_dir) {
+            if own != null { free(own as *u8); }
+            if imps != null { free(imps as *u8); }
+            if imp_lines != null { free(imp_lines as *u8); }
+            if imp_cols != null { free(imp_cols as *u8); }
+            g_cur_file = saved_file;
+            g_mod_loading_len -= 1;
+            return false;
+        }
+        m += 1;
+    }
+
+    int j = 0;
+    while j < own_len {
+        add_item(own[j]);
+        j += 1;
+    }
+    if own != null { free(own as *u8); }
+    if imps != null { free(imps as *u8); }
+    if imp_lines != null { free(imp_lines as *u8); }
+    if imp_cols != null { free(imp_cols as *u8); }
+    g_cur_file = saved_file;
+    g_mod_loading_len -= 1;
+    mod_visited_push(key);
+    return true;
+}
+
+fn load_program_with_imports(str entry_path) => bool {
+    parse_reset_arenas();
+    g_mod_visited_len = 0;
+    g_mod_loading_len = 0;
+    g_entry_dir_root = path_dir(entry_path);
+    if !mod_load_nearest_zynx_zm(g_entry_dir_root) {
+        return false;
+    }
+    str key = mod_normalize_path(entry_path);
+    str src = read_file(entry_path);
+    return mod_load_unit(key, entry_path, src, path_dir(entry_path));
+}

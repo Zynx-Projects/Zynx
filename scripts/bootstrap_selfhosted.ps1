@@ -1,0 +1,262 @@
+param(
+    [string]$Stage0 = $env:ZYNX_STAGE0,
+    [switch]$SkipStage0Hash,
+    [switch]$PublishStage0
+)
+
+# Rust-free, zero-C-compiler self-hosted bootstrap:
+#   bootstrap/stage0/zynxc-<target>(.exe) (verified against bootstrap/bootstrap.lock)
+#     -> zynxc_1
+#     -> zynxc_2
+#     -> zynxc_3  (must be byte-for-byte identical to zynxc_2)
+#     -> target/bootstrap-native/zynxc(.exe) (published only after all checks pass)
+#
+# `PATH` is cleared for every compiler invocation so no `cc`/`gcc`/`clang`/`cargo` is used.
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $RepoRoot
+
+try {
+    $OutRoot = Join-Path $RepoRoot "target/bootstrap-native"
+    $Stage1Dir = Join-Path $OutRoot "stage1"
+    $Stage2Dir = Join-Path $OutRoot "stage2"
+    $Stage3Dir = Join-Path $OutRoot "stage3"
+    $VerifyDir = Join-Path $OutRoot "verify"
+    $LockFile = Join-Path $RepoRoot "bootstrap/bootstrap.lock"
+
+    foreach ($dir in @($Stage1Dir, $Stage2Dir, $Stage3Dir, $VerifyDir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+
+    $HostIsWin = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+        [System.Runtime.InteropServices.OSPlatform]::Windows)
+    $HostIsMac = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+        [System.Runtime.InteropServices.OSPlatform]::OSX)
+    $HostIsLinux = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+        [System.Runtime.InteropServices.OSPlatform]::Linux)
+    $HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+
+    if ($HostIsWin -and $HostArch -eq [System.Runtime.InteropServices.Architecture]::X64) {
+        $Target = "windows-x64"
+    } elseif ($HostIsMac -and $HostArch -eq [System.Runtime.InteropServices.Architecture]::Arm64) {
+        $Target = "macos-arm64"
+    } elseif ($HostIsLinux -and $HostArch -eq [System.Runtime.InteropServices.Architecture]::X64) {
+        $Target = "linux-x64"
+    } else {
+        throw "unsupported host: OS=$($PSVersionTable.OS), arch=$HostArch; supported: Windows x64, Linux x64, macOS ARM64"
+    }
+
+    $ExeSuffix = if ($HostIsWin) { ".exe" } else { "" }
+    $Source = Join-Path $RepoRoot "compiler_zx/zynx.zm"
+    $StdDir = Join-Path $RepoRoot "std"
+
+    function Get-LockValue {
+        param([string]$Key)
+        if (-not (Test-Path $LockFile)) {
+            return $null
+        }
+        foreach ($line in (Get-Content -Path $LockFile)) {
+            $trimmed = $line.Trim()
+            if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
+            $parts = $trimmed.Split("=", 2)
+            if ($parts.Length -eq 2 -and $parts[0].Trim() -eq $Key) {
+                return $parts[1].Trim()
+            }
+        }
+        return $null
+    }
+
+    $ExpectedHash = Get-LockValue -Key $Target
+    $Stage0Version = Get-LockValue -Key "stage0_version"
+    if (-not $Stage0Version) { $Stage0Version = "0.1.0" }
+
+    $DefaultStage0 = Join-Path $RepoRoot "bootstrap/stage0/zynxc-$Target$ExeSuffix"
+    $FallbackStage0 = Join-Path $RepoRoot "bootstrap/stage0/zynxc$ExeSuffix"
+
+    if ($Stage0) {
+        $Stage0Exe = $Stage0
+    } elseif (Test-Path $DefaultStage0) {
+        $Stage0Exe = $DefaultStage0
+    } elseif (Test-Path $FallbackStage0) {
+        $Stage0Exe = $FallbackStage0
+    } else {
+        $Stage0Exe = $DefaultStage0
+        $DownloadUrl = if ($env:ZYNX_STAGE0_URL) {
+            $env:ZYNX_STAGE0_URL
+        } elseif ($env:ZYNX_STAGE0_BASE_URL) {
+            "$($env:ZYNX_STAGE0_BASE_URL.TrimEnd('/'))/zynxc-$Target$ExeSuffix"
+        } else {
+            $null
+        }
+        if ($DownloadUrl) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Stage0Exe) | Out-Null
+            Write-Host "[0/5] Downloading stage0 ($Target) from $DownloadUrl..."
+            Invoke-WebRequest -Uri $DownloadUrl -OutFile $Stage0Exe
+        }
+    }
+
+    if (-not (Test-Path $Stage0Exe)) {
+        throw "stage0 compiler not found: $Stage0Exe. Generate it with 'scripts/bootstrap_native.ps1 -WithRustSeed -PublishStage0' or pass -Stage0 <path>."
+    }
+
+    Write-Host "[0/5] Verifying stage0 ($Target, lock v$Stage0Version)..."
+    $ActualStage0Hash = (Get-FileHash -Algorithm SHA256 -Path $Stage0Exe).Hash.ToLowerInvariant()
+    Write-Host "  stage0 binary : $Stage0Exe"
+    Write-Host "  stage0 sha256 : $ActualStage0Hash"
+    if (-not $SkipStage0Hash) {
+        if (-not $ExpectedHash) {
+            throw "missing '$Target' checksum in $LockFile"
+        }
+        if ($ActualStage0Hash -ne $ExpectedHash.ToLowerInvariant()) {
+            throw "stage0 SHA-256 mismatch against $LockFile (expected=$ExpectedHash, actual=$ActualStage0Hash)"
+        }
+        Write-Host "  STAGE0 LOCK VERIFIED"
+    } else {
+        Write-Host "  [WARN] stage0 checksum verification skipped (-SkipStage0Hash)"
+    }
+
+    $SavedPath = $env:PATH
+    $env:PATH = ""
+
+    function Invoke-NativeStage {
+        param(
+            [string]$Compiler,
+            [string]$Output,
+            [string]$Label
+        )
+        Write-Host "[$Label] $Compiler -> $Output"
+        & $Compiler build --std-dir $StdDir --target $Target $Source -o $Output
+        if ($LASTEXITCODE -ne 0) {
+            throw "$Label failed with exit code $LASTEXITCODE"
+        }
+        if (-not (Test-Path $Output)) {
+            throw "$Label produced no output binary"
+        }
+    }
+
+    try {
+        $Stage1Exe = Join-Path $Stage1Dir "zynxc_1$ExeSuffix"
+        $Stage2Exe = Join-Path $Stage2Dir "zynxc_2$ExeSuffix"
+        $Stage3Exe = Join-Path $Stage3Dir "zynxc_3$ExeSuffix"
+        $FinalExe = Join-Path $OutRoot "zynxc$ExeSuffix"
+
+        Invoke-NativeStage -Compiler $Stage0Exe -Output $Stage1Exe -Label "1/5 stage0 -> zynxc_1"
+        Invoke-NativeStage -Compiler $Stage1Exe -Output $Stage2Exe -Label "2/5 zynxc_1 -> zynxc_2"
+        Invoke-NativeStage -Compiler $Stage2Exe -Output $Stage3Exe -Label "3/5 zynxc_2 -> zynxc_3"
+
+        Write-Host "[4/5] Verifying SHA-256 fixed point (stage2 == stage3)..."
+        $Hash2 = (Get-FileHash -Algorithm SHA256 -Path $Stage2Exe).Hash.ToLowerInvariant()
+        $Hash3 = (Get-FileHash -Algorithm SHA256 -Path $Stage3Exe).Hash.ToLowerInvariant()
+        Write-Host "  stage2/zynxc_2 : $Hash2"
+        Write-Host "  stage3/zynxc_3 : $Hash3"
+        if ($Hash2 -ne $Hash3) {
+            throw "native fixed point violated: sha256(zynxc_2) != sha256(zynxc_3)"
+        }
+        Write-Host "  FIXED POINT VERIFIED: sha256(zynxc_2) == sha256(zynxc_3)"
+
+        Write-Host "[5/5] Building & running pure-Zynx tools (zxtest + zxfmt + zxdb + zxdoc)..."
+        $ZxTestStage2Exe = Join-Path $VerifyDir "zxtest$ExeSuffix"
+        $ZxTestFinalExe = Join-Path $OutRoot "zxtest$ExeSuffix"
+        $ZxFmtStage2Exe = Join-Path $VerifyDir "zxfmt$ExeSuffix"
+        $ZxFmtFinalExe = Join-Path $OutRoot "zxfmt$ExeSuffix"
+        $ZxDbStage2Exe = Join-Path $VerifyDir "zxdb$ExeSuffix"
+        $ZxDbFinalExe = Join-Path $OutRoot "zxdb$ExeSuffix"
+        $ZxDocStage2Exe = Join-Path $VerifyDir "zxdoc$ExeSuffix"
+        $ZxDocFinalExe = Join-Path $OutRoot "zxdoc$ExeSuffix"
+        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxtest/zxtest.zm") -o $ZxTestStage2Exe
+        if ($LASTEXITCODE -ne 0) {
+            throw "failed to build tools/zxtest/zxtest.zm"
+        }
+        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxfmt/zxfmt.zm") -o $ZxFmtStage2Exe
+        if ($LASTEXITCODE -ne 0) {
+            throw "failed to build tools/zxfmt/zxfmt.zm"
+        }
+        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxdb/zxdb.zm") -o $ZxDbStage2Exe
+        if ($LASTEXITCODE -ne 0) {
+            throw "failed to build tools/zxdb/zxdb.zm"
+        }
+        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxdoc/zxdoc.zm") -o $ZxDocStage2Exe
+        if ($LASTEXITCODE -ne 0) {
+            throw "failed to build tools/zxdoc/zxdoc.zm"
+        }
+        $env:PATH = $SavedPath
+        & $ZxTestStage2Exe --zynxc $Stage2Exe --std-dir $StdDir --root $RepoRoot
+        if ($LASTEXITCODE -ne 0) {
+            throw "zxtest suite failed"
+        }
+        & $ZxFmtStage2Exe --verify (Join-Path $RepoRoot "tools/zxfmt/main.zx")
+        if ($LASTEXITCODE -ne 0) { throw "zxfmt --verify failed on tools/zxfmt/main.zx" }
+        & $ZxFmtStage2Exe --check (Join-Path $RepoRoot "tools/zxfmt/main.zx")
+        if ($LASTEXITCODE -ne 0) { throw "zxfmt --check failed on tools/zxfmt/main.zx" }
+        & $ZxFmtStage2Exe --verify (Join-Path $RepoRoot "lib/zynx_syntax/lexer.zx")
+        if ($LASTEXITCODE -ne 0) { throw "zxfmt --verify failed on lib/zynx_syntax/lexer.zx" }
+        & $ZxFmtStage2Exe --verify (Join-Path $RepoRoot "lib/zynx_syntax/cst.zx")
+        if ($LASTEXITCODE -ne 0) { throw "zxfmt --verify failed on lib/zynx_syntax/cst.zx" }
+        Write-Host "  [PASS] zxfmt self-check & CST/idempotence/comment verification"
+        $DbgWin = Join-Path $VerifyDir "dbg_sample_win.exe"
+        & $Stage2Exe build -g --std-dir $StdDir --target windows-x64 (Join-Path $RepoRoot "tests/cases/003_struct_ptr.zx") -o $DbgWin
+        if ($LASTEXITCODE -ne 0) { throw "failed to build -g sample" }
+        $InspectOut = (& $ZxDbStage2Exe inspect $DbgWin) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or ($InspectOut -notmatch "PE32\+ \(DWARF-in-PE\)")) {
+            throw "zxdb inspect failed on DWARF-in-PE sample"
+        }
+        Remove-Item -Force $DbgWin -ErrorAction SilentlyContinue
+        Write-Host "  [PASS] zxdb v0 inspect verification"
+        & $ZxDocStage2Exe --check --check-markers (Join-Path $RepoRoot "lib/zynx_syntax")
+        if ($LASTEXITCODE -ne 0) { throw "zxdoc --check-markers failed on lib/zynx_syntax" }
+        & $ZxDocStage2Exe --check --check-markers (Join-Path $RepoRoot "tools/zxdoc")
+        if ($LASTEXITCODE -ne 0) { throw "zxdoc --check-markers failed on tools/zxdoc" }
+        Write-Host "  [PASS] zxdoc comment & marker verification"
+        $env:PATH = ""
+
+        Write-Host "Publishing verified canonical compiler & tools..."
+        $PublishDir = Join-Path $OutRoot ".publish"
+        $OldStdDir = Join-Path $OutRoot ".std-old"
+        $OutStdDir = Join-Path $OutRoot "std"
+        Remove-Item -Recurse -Force $PublishDir, $OldStdDir -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path (Join-Path $PublishDir "std") | Out-Null
+        Copy-Item -Force $Stage2Exe (Join-Path $PublishDir "zynxc$ExeSuffix")
+        Copy-Item -Force $ZxTestStage2Exe (Join-Path $PublishDir "zxtest$ExeSuffix")
+        Copy-Item -Force $ZxFmtStage2Exe (Join-Path $PublishDir "zxfmt$ExeSuffix")
+        Copy-Item -Force $ZxDbStage2Exe (Join-Path $PublishDir "zxdb$ExeSuffix")
+        Copy-Item -Force $ZxDocStage2Exe (Join-Path $PublishDir "zxdoc$ExeSuffix")
+        Copy-Item -Force (Join-Path $StdDir "*.zx") (Join-Path $PublishDir "std")
+        Copy-Item -Force (Join-Path $StdDir "std.zm") (Join-Path $PublishDir "std")
+        if (Test-Path $OutStdDir) {
+            Move-Item -Force $OutStdDir $OldStdDir
+        }
+        Move-Item -Force (Join-Path $PublishDir "std") $OutStdDir
+        Copy-Item -Force (Join-Path $PublishDir "zynxc$ExeSuffix") $FinalExe
+        Copy-Item -Force (Join-Path $PublishDir "zxtest$ExeSuffix") $ZxTestFinalExe
+        Copy-Item -Force (Join-Path $PublishDir "zxfmt$ExeSuffix") $ZxFmtFinalExe
+        Copy-Item -Force (Join-Path $PublishDir "zxdb$ExeSuffix") $ZxDbFinalExe
+        Copy-Item -Force (Join-Path $PublishDir "zxdoc$ExeSuffix") $ZxDocFinalExe
+        Remove-Item -Recurse -Force $PublishDir, $OldStdDir -ErrorAction SilentlyContinue
+        $FinalHash = (Get-FileHash -Algorithm SHA256 -Path $FinalExe).Hash.ToLowerInvariant()
+        if ($FinalHash -ne $Hash2) {
+            throw "canonical compiler differs from verified stage2"
+        }
+        Write-Host "  Canonical native compiler : $FinalExe"
+        Write-Host "  Canonical native test tool: $ZxTestFinalExe"
+        Write-Host "  Canonical native formatter: $ZxFmtFinalExe"
+        Write-Host "  Canonical native debugger : $ZxDbFinalExe"
+        Write-Host "  Canonical native doc tool : $ZxDocFinalExe"
+
+        if ($PublishStage0) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $DefaultStage0) | Out-Null
+            Copy-Item -Force $Stage2Exe $DefaultStage0
+            Write-Host "  Published stage0 binary: $DefaultStage0 (sha256=$Hash2)"
+        }
+
+        Write-Host ""
+        Write-Host "ALL RUST-FREE SELF-HOSTED BOOTSTRAP CHECKS PASSED!"
+    }
+    finally {
+        $env:PATH = $SavedPath
+    }
+}
+finally {
+    Pop-Location
+}

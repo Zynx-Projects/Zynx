@@ -1,0 +1,672 @@
+import "./obj_writer";
+
+// =========================================================================
+// Minimal Deterministic Static Linker (pure Zynx)
+// Reads .o/.obj and !<arch>\n .a/.lib across Mach-O ARM64, ELF64, and COFF.
+// =========================================================================
+
+*str g_cli_lib_dirs = null;
+int g_cli_lib_dirs_len = 0;
+int g_cli_lib_dirs_cap = 0;
+
+*str g_cli_link_libs = null;
+int g_cli_link_libs_len = 0;
+int g_cli_link_libs_cap = 0;
+
+fn cli_add_lib_dir(str dir) => void {
+    if g_cli_lib_dirs_len >= g_cli_lib_dirs_cap {
+        int ncap = if g_cli_lib_dirs_cap == 0 { 8 } else { g_cli_lib_dirs_cap * 2 };
+        g_cli_lib_dirs = realloc_bytes(g_cli_lib_dirs as *u8, ncap * sizeof(str)) as *str;
+        g_cli_lib_dirs_cap = ncap;
+    }
+    g_cli_lib_dirs[g_cli_lib_dirs_len] = dir;
+    g_cli_lib_dirs_len += 1;
+}
+
+fn cli_add_link_lib(str lib) => void {
+    if g_cli_link_libs_len >= g_cli_link_libs_cap {
+        int ncap = if g_cli_link_libs_cap == 0 { 8 } else { g_cli_link_libs_cap * 2 };
+        g_cli_link_libs = realloc_bytes(g_cli_link_libs as *u8, ncap * sizeof(str)) as *str;
+        g_cli_link_libs_cap = ncap;
+    }
+    g_cli_link_libs[g_cli_link_libs_len] = lib;
+    g_cli_link_libs_len += 1;
+}
+
+fn lnk_u16(*u8 b, int off) => int {
+    return (b[off] as int) + (b[off + 1] as int) * 256;
+}
+
+fn lnk_u32(*u8 b, int off) => int {
+    return (b[off] as int)
+        + (b[off + 1] as int) * 256
+        + (b[off + 2] as int) * 65536
+        + (b[off + 3] as int) * 16777216;
+}
+
+fn lnk_i32(*u8 b, int off) => int {
+    int v = lnk_u32(b, off);
+    if v >= 2147483648 { return v - 4294967296; }
+    return v;
+}
+
+fn lnk_u64(*u8 b, int off) => int {
+    int lo = lnk_u32(b, off);
+    int hi = lnk_u32(b, off + 4);
+    return lo + hi * 4294967296;
+}
+
+fn lnk_ptr_add(*u8 p, int off) => *u8 {
+    return &p[off];
+}
+
+fn lnk_cstr(*u8 b, int blen, int off) => str {
+    if off < 0 || off >= blen { return ""; }
+    int end = off;
+    while end < blen && b[end] != 0 { end += 1; }
+    return str_from_parts(lnk_ptr_add(b, off), end - off);
+}
+
+fn lnk_cstr_max(*u8 b, int off, int max_len) => str {
+    int n = 0;
+    while n < max_len && b[off + n] != 0 { n += 1; }
+    return str_from_parts(lnk_ptr_add(b, off), n);
+}
+
+fn lnk_parse_dec(*u8 b, int off, int max_len) => int {
+    int v = 0;
+    int i = 0;
+    while i < max_len && b[off + i] == 32 { i += 1; }
+    while i < max_len {
+        int c = b[off + i] as int;
+        if c < 48 || c > 57 { break; }
+        v = v * 10 + (c - 48);
+        i += 1;
+    }
+    return v;
+}
+
+fn lnk_strip_leading_us(str s) => str {
+    if s.len > 0 && s[0] == 95 {
+        return str_from_parts(lnk_ptr_add(s.ptr, 1), s.len - 1);
+    }
+    return s;
+}
+
+fn lnk_find_lib_file(str lib) => str {
+    if file_exists(lib) { return lib; }
+    int i = 0;
+    while i < g_cli_lib_dirs_len {
+        str dir = g_cli_lib_dirs[i];
+        str sep = if dir.len > 0 && (dir[dir.len - 1] == 47 || dir[dir.len - 1] == 92) { "" } else { "/" };
+        str p1 = str_concat(dir, str_concat(sep, str_concat("lib", str_concat(lib, ".a"))));
+        if file_exists(p1) { return p1; }
+        str p2 = str_concat(dir, str_concat(sep, str_concat(lib, ".lib")));
+        if file_exists(p2) { return p2; }
+        str p3 = str_concat(dir, str_concat(sep, str_concat(lib, ".a")));
+        if file_exists(p3) { return p3; }
+        str p4 = str_concat(dir, str_concat(sep, str_concat(lib, ".o")));
+        if file_exists(p4) { return p4; }
+        str p5 = str_concat(dir, str_concat(sep, str_concat(lib, ".obj")));
+        if file_exists(p5) { return p5; }
+        i += 1;
+    }
+    return "";
+}
+
+fn lnk_aa_append_code(*u8 src, int n) => int {
+    int base = x_align_up(aa_code_len, 4);
+    while aa_code_len < base { aa_emit_u32(0); }
+    int need = aa_code_len + n;
+    if need > aa_code_cap {
+        int ncap = if aa_code_cap == 0 { 4096 } else { aa_code_cap };
+        while ncap < need { ncap = ncap * 2; }
+        aa_code = realloc_bytes(aa_code, ncap);
+        aa_code_cap = ncap;
+    }
+    copy_bytes(lnk_ptr_add(aa_code, aa_code_len), src, n);
+    aa_code_len += n;
+    return base;
+}
+
+fn lnk_aa_append_rodata(*u8 src, int n) => int {
+    int base = x_align_up(aa_rodata_len, 8);
+    int need = base + n;
+    if need > aa_rodata_cap {
+        int ncap = if aa_rodata_cap == 0 { 1024 } else { aa_rodata_cap };
+        while ncap < need { ncap = ncap * 2; }
+        aa_rodata = realloc_bytes(aa_rodata, ncap);
+        aa_rodata_cap = ncap;
+    }
+    while aa_rodata_len < base { aa_rodata[aa_rodata_len] = 0; aa_rodata_len += 1; }
+    if n > 0 {
+        copy_bytes(lnk_ptr_add(aa_rodata, aa_rodata_len), src, n);
+        aa_rodata_len += n;
+    }
+    return base;
+}
+
+fn lnk_xa_append_code(*u8 src, int n) => int {
+    int base = x_align_up(xa_code_len, 16);
+    xin_code_grow((base - xa_code_len) + n);
+    while xa_code_len < base { xa_code[xa_code_len] = 0x90; xa_code_len += 1; }
+    if n > 0 {
+        copy_bytes(lnk_ptr_add(xa_code, xa_code_len), src, n);
+        xa_code_len += n;
+    }
+    return base;
+}
+
+fn lnk_xa_append_rodata(*u8 src, int n) => int {
+    int base = x_align_up(xa_rodata_len, 8);
+    xin_rodata_grow((base - xa_rodata_len) + n);
+    while xa_rodata_len < base { xa_rodata[xa_rodata_len] = 0; xa_rodata_len += 1; }
+    if n > 0 {
+        copy_bytes(lnk_ptr_add(xa_rodata, xa_rodata_len), src, n);
+        xa_rodata_len += n;
+    }
+    return base;
+}
+
+fn lnk_xa_append_data(*u8 src, int n) => int {
+    int base = x_align_up(xa_data_len, 8);
+    xin_data_grow((base - xa_data_len) + n);
+    while xa_data_len < base { xa_data[xa_data_len] = 0; xa_data_len += 1; }
+    if n > 0 {
+        copy_bytes(lnk_ptr_add(xa_data, xa_data_len), src, n);
+        xa_data_len += n;
+    }
+    return base;
+}
+
+// =========================================================================
+// Shared Linker Symbol Table (merged globals + pending call sites)
+// =========================================================================
+
+*str g_lnk_sym_name = null;
+*int g_lnk_sym_off = null;
+int g_lnk_sym_len = 0;
+int g_lnk_sym_cap = 0;
+
+*str g_lnk_pend_name = null;
+*int g_lnk_pend_off = null;
+int g_lnk_pend_len = 0;
+int g_lnk_pend_cap = 0;
+
+fn lnk_reset() => void {
+    g_lnk_sym_len = 0;
+    g_lnk_pend_len = 0;
+}
+
+fn lnk_find_sym(str name) => int {
+    int i = 0;
+    while i < g_lnk_sym_len {
+        if g_lnk_sym_name[i] == name { return g_lnk_sym_off[i]; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn lnk_add_sym(str name, int off) => bool {
+    if lnk_find_sym(name) >= 0 {
+        diag_error("E0410", str_concat("duplicate strong symbol ", name), 0, 0);
+        return false;
+    }
+    if g_lnk_sym_len >= g_lnk_sym_cap {
+        int ncap = if g_lnk_sym_cap == 0 { 32 } else { g_lnk_sym_cap * 2 };
+        g_lnk_sym_name = realloc_bytes(g_lnk_sym_name as *u8, ncap * sizeof(str)) as *str;
+        g_lnk_sym_off = realloc_bytes(g_lnk_sym_off as *u8, ncap * 8) as *int;
+        g_lnk_sym_cap = ncap;
+    }
+    g_lnk_sym_name[g_lnk_sym_len] = name;
+    g_lnk_sym_off[g_lnk_sym_len] = off;
+    g_lnk_sym_len += 1;
+    return true;
+}
+
+fn lnk_add_pend(str name, int off) => void {
+    if g_lnk_pend_len >= g_lnk_pend_cap {
+        int ncap = if g_lnk_pend_cap == 0 { 32 } else { g_lnk_pend_cap * 2 };
+        g_lnk_pend_name = realloc_bytes(g_lnk_pend_name as *u8, ncap * sizeof(str)) as *str;
+        g_lnk_pend_off = realloc_bytes(g_lnk_pend_off as *u8, ncap * 8) as *int;
+        g_lnk_pend_cap = ncap;
+    }
+    g_lnk_pend_name[g_lnk_pend_len] = name;
+    g_lnk_pend_off[g_lnk_pend_len] = off;
+    g_lnk_pend_len += 1;
+}
+
+// =========================================================================
+// Object Merging per Format
+// =========================================================================
+
+fn lnk_merge_macho_arm64_obj(*u8 b, int blen) => bool {
+    if blen < 32 || lnk_u32(b, 0) != 0xFEEDFACF || lnk_u32(b, 12) != 1 {
+        diag_error("E0400", "invalid Mach-O ARM64 object file", 0, 0);
+        return false;
+    }
+    int ncmds = lnk_u32(b, 16);
+    int off = 32;
+    int text_foff = 0; int text_sz = 0; int text_vm = 0; int text_si = 0;
+    int reloff = 0; int nreloc = 0;
+    int ro_foff = 0; int ro_sz = 0; int ro_vm = 0; int ro_si = 0;
+    int da_foff = 0; int da_sz = 0; int da_vm = 0; int da_si = 0;
+    int symoff = 0; int nsyms = 0; int stroff = 0; int strsz = 0;
+
+    int ci = 0;
+    while ci < ncmds {
+        if off + 8 > blen { break; }
+        int cmd = lnk_u32(b, off);
+        int cmdsz = lnk_u32(b, off + 4);
+        if cmd == 0x19 && off + 72 <= blen {
+            int nsects = lnk_u32(b, off + 64);
+            int soff = off + 72;
+            int si = 0;
+            while si < nsects {
+                if soff + 80 > blen { break; }
+                str sname = lnk_cstr_max(b, soff, 16);
+                str seg = lnk_cstr_max(b, soff + 16, 16);
+                int vm = lnk_u64(b, soff + 32);
+                int sz = lnk_u64(b, soff + 40);
+                int foff = lnk_u32(b, soff + 48);
+                if sname == "__text" && seg == "__TEXT" {
+                    text_foff = foff; text_sz = sz; text_vm = vm; text_si = si + 1;
+                    reloff = lnk_u32(b, soff + 56);
+                    nreloc = lnk_u32(b, soff + 60);
+                } else if (sname == "__const" || sname == "__cstring") && seg == "__TEXT" {
+                    ro_foff = foff; ro_sz = sz; ro_vm = vm; ro_si = si + 1;
+                } else if sname == "__data" && seg == "__DATA" {
+                    da_foff = foff; da_sz = sz; da_vm = vm; da_si = si + 1;
+                }
+                soff += 80;
+                si += 1;
+            }
+        } else if cmd == 0x02 && off + 24 <= blen {
+            symoff = lnk_u32(b, off + 8);
+            nsyms = lnk_u32(b, off + 12);
+            stroff = lnk_u32(b, off + 16);
+            strsz = lnk_u32(b, off + 20);
+        }
+        off += cmdsz;
+        ci += 1;
+    }
+
+    int text_base = lnk_aa_append_code(lnk_ptr_add(b, text_foff), text_sz);
+    int ro_base = if ro_sz > 0 { lnk_aa_append_rodata(lnk_ptr_add(b, ro_foff), ro_sz) } else { aa_rodata_len };
+    int da_base = x_align_up(aa_data_size, 8);
+    aa_data_size = da_base + da_sz;
+
+    // Parse symbols
+    *str s_name = realloc_bytes(null, (nsyms + 1) * sizeof(str)) as *str;
+    *int s_type = realloc_bytes(null, (nsyms + 1) * 8) as *int;
+    *int s_sect = realloc_bytes(null, (nsyms + 1) * 8) as *int;
+    *int s_val = realloc_bytes(null, (nsyms + 1) * 8) as *int;
+    int i = 0;
+    while i < nsyms {
+        int p = symoff + i * 16;
+        int strx = lnk_u32(b, p);
+        int nt = b[p + 4] as int;
+        int ns = b[p + 5] as int;
+        int nv = lnk_u64(b, p + 8);
+        str raw = lnk_cstr(lnk_ptr_add(b, stroff), strsz, strx);
+        str nm = lnk_strip_leading_us(raw);
+        s_name[i] = nm;
+        s_type[i] = nt;
+        s_sect[i] = ns;
+        s_val[i] = nv;
+        if (nt & 0x0E) == 0x0E && (nt & 1) != 0 && ns == text_si {
+            if !lnk_add_sym(nm, text_base + (nv - text_vm)) {
+                free(s_name as *u8); free(s_type as *u8); free(s_sect as *u8); free(s_val as *u8);
+                return false;
+            }
+        }
+        i += 1;
+    }
+
+    // Apply relocations
+    int addend = 0;
+    i = 0;
+    while i < nreloc {
+        int p = reloff + i * 8;
+        int r_addr = lnk_i32(b, p);
+        int r_info = lnk_u32(b, p + 4);
+        int r_sym = r_info & 0x00FFFFFF;
+        int r_ext = (r_info >> 27) & 1;
+        int r_type = (r_info >> 28) & 15;
+        i += 1;
+        if r_type == 10 {
+            int raw = r_info & 0x00FFFFFF;
+            if raw >= 8388608 { raw -= 16777216; }
+            addend = raw;
+            continue;
+        }
+        int abs_off = text_base + r_addr;
+        if r_type == 2 && r_ext == 1 && r_sym < nsyms {
+            lnk_add_pend(s_name[r_sym], abs_off);
+        } else if (r_type == 3 || r_type == 4) && r_ext == 1 && r_sym < nsyms {
+            int rk = if r_type == 3 { ARK_ADRP } else { ARK_ADD12 };
+            int ns = s_sect[r_sym];
+            int nv = s_val[r_sym];
+            if ns == text_si {
+                aa_add_reloc(abs_off, AREL_CODE, text_base + (nv - text_vm) + addend, rk);
+            } else if ns == ro_si {
+                aa_add_reloc(abs_off, AREL_RODATA, ro_base + (nv - ro_vm) + addend, rk);
+            } else if ns == da_si {
+                aa_add_reloc(abs_off, AREL_DATA, da_base + (nv - da_vm) + addend, rk);
+            }
+        }
+        addend = 0;
+    }
+
+    free(s_name as *u8);
+    free(s_type as *u8);
+    free(s_sect as *u8);
+    free(s_val as *u8);
+    return true;
+}
+
+fn lnk_merge_elf64_x64_obj(*u8 b, int blen) => bool {
+    if blen < 64 || b[0] != 0x7F || b[1] != 69 || b[2] != 76 || b[3] != 70 || lnk_u16(b, 16) != 1 {
+        diag_error("E0400", "invalid ELF64 x86-64 object file", 0, 0);
+        return false;
+    }
+    int shoff = lnk_u64(b, 40);
+    int shent = lnk_u16(b, 58);
+    int shnum = lnk_u16(b, 60);
+    int shstrndx = lnk_u16(b, 62);
+    int shstr_hdr = shoff + shstrndx * shent;
+    int shstr_off = lnk_u64(b, shstr_hdr + 24);
+    int shstr_sz = lnk_u64(b, shstr_hdr + 32);
+
+    int t_off = 0; int t_sz = 0; int t_sh = 0;
+    int r_off = 0; int r_sz = 0; int r_sh = 0;
+    int d_off = 0; int d_sz = 0; int d_sh = 0;
+    int rela_off = 0; int rela_sz = 0;
+    int sym_off = 0; int sym_sz = 0;
+    int str_off = 0; int str_sz = 0;
+
+    int i = 0;
+    while i < shnum {
+        int p = shoff + i * shent;
+        str nm = lnk_cstr(lnk_ptr_add(b, shstr_off), shstr_sz, lnk_u32(b, p));
+        int foff = lnk_u64(b, p + 24);
+        int fsz = lnk_u64(b, p + 32);
+        if nm == ".text" { t_off = foff; t_sz = fsz; t_sh = i; }
+        else if nm == ".rodata" { r_off = foff; r_sz = fsz; r_sh = i; }
+        else if nm == ".data" { d_off = foff; d_sz = fsz; d_sh = i; }
+        else if nm == ".rela.text" { rela_off = foff; rela_sz = fsz; }
+        else if nm == ".symtab" { sym_off = foff; sym_sz = fsz; }
+        else if nm == ".strtab" { str_off = foff; str_sz = fsz; }
+        i += 1;
+    }
+
+    int text_base = lnk_xa_append_code(lnk_ptr_add(b, t_off), t_sz);
+    int ro_base = lnk_xa_append_rodata(lnk_ptr_add(b, r_off), r_sz);
+    int da_base = lnk_xa_append_data(lnk_ptr_add(b, d_off), d_sz);
+
+    int nsyms = sym_sz / 24;
+    *str s_name = realloc_bytes(null, (nsyms + 1) * sizeof(str)) as *str;
+    *int s_sh = realloc_bytes(null, (nsyms + 1) * 8) as *int;
+    *int s_val = realloc_bytes(null, (nsyms + 1) * 8) as *int;
+    i = 0;
+    while i < nsyms {
+        int p = sym_off + i * 24;
+        str nm = lnk_cstr(lnk_ptr_add(b, str_off), str_sz, lnk_u32(b, p));
+        int info = b[p + 4] as int;
+        int sh = lnk_u16(b, p + 6);
+        int sval = lnk_u64(b, p + 8);
+        s_name[i] = nm;
+        s_sh[i] = sh;
+        s_val[i] = sval;
+        if (info >> 4) == 1 && sh == t_sh && nm.len > 0 {
+            if !lnk_add_sym(nm, text_base + sval) {
+                free(s_name as *u8); free(s_sh as *u8); free(s_val as *u8);
+                return false;
+            }
+        }
+        i += 1;
+    }
+
+    int nrela = rela_sz / 24;
+    i = 0;
+    while i < nrela {
+        int p = rela_off + i * 24;
+        int roff = lnk_u64(b, p);
+        int rinfo = lnk_u64(b, p + 8);
+        int radd = lnk_u64(b, p + 16);
+        int rsym = (rinfo >> 32) & 0xFFFFFFFF;
+        int rtype = rinfo & 0xFFFFFFFF;
+        i += 1;
+        if (rtype != 2 && rtype != 4) || rsym >= nsyms { continue; }
+        int abs_off = text_base + roff;
+        int sh = s_sh[rsym];
+        int addend = radd + 4;
+        if sh == 0 {
+            lnk_add_pend(s_name[rsym], abs_off);
+        } else if sh == r_sh {
+            xin_reloc_push(abs_off, XREL_RODATA, ro_base + s_val[rsym] + addend);
+        } else if sh == d_sh {
+            xin_reloc_push(abs_off, XREL_DATA, da_base + s_val[rsym] + addend);
+        } else if sh == t_sh {
+            int target = text_base + s_val[rsym] + addend;
+            xin_patch_i32(abs_off, target - (abs_off + 4));
+        }
+    }
+
+    free(s_name as *u8);
+    free(s_sh as *u8);
+    free(s_val as *u8);
+    return true;
+}
+
+fn lnk_merge_coff_x64_obj(*u8 b, int blen) => bool {
+    if blen < 20 || lnk_u16(b, 0) != 0x8664 {
+        diag_error("E0400", "invalid COFF x86-64 object file", 0, 0);
+        return false;
+    }
+    int nsects = lnk_u16(b, 2);
+    int symoff = lnk_u32(b, 8);
+    int nsyms = lnk_u32(b, 12);
+    int stroff = symoff + nsyms * 18;
+    int strsz = if stroff < blen { blen - stroff } else { 0 };
+
+    int t_off = 0; int t_sz = 0; int t_si = 0; int t_reloff = 0; int t_nrel = 0;
+    int r_off = 0; int r_sz = 0; int r_si = 0;
+    int d_off = 0; int d_sz = 0; int d_si = 0;
+
+    int i = 0;
+    while i < nsects {
+        int p = 20 + i * 40;
+        str nm = lnk_cstr_max(b, p, 8);
+        int rsz = lnk_u32(b, p + 16);
+        int rptr = lnk_u32(b, p + 20);
+        if nm == ".text" {
+            t_off = rptr; t_sz = rsz; t_si = i + 1;
+            t_reloff = lnk_u32(b, p + 24);
+            t_nrel = lnk_u16(b, p + 32);
+        } else if nm == ".rdata" {
+            r_off = rptr; r_sz = rsz; r_si = i + 1;
+        } else if nm == ".data" {
+            d_off = rptr; d_sz = rsz; d_si = i + 1;
+        }
+        i += 1;
+    }
+
+    int text_base = lnk_xa_append_code(lnk_ptr_add(b, t_off), t_sz);
+    int ro_base = lnk_xa_append_rodata(lnk_ptr_add(b, r_off), r_sz);
+    int da_base = lnk_xa_append_data(lnk_ptr_add(b, d_off), d_sz);
+
+    *str s_name = realloc_bytes(null, (nsyms + 1) * sizeof(str)) as *str;
+    *int s_sect = realloc_bytes(null, (nsyms + 1) * 8) as *int;
+    *int s_val = realloc_bytes(null, (nsyms + 1) * 8) as *int;
+    i = 0;
+    while i < nsyms {
+        int p = symoff + i * 18;
+        str nm = if lnk_u32(b, p) == 0 {
+            lnk_cstr(lnk_ptr_add(b, stroff), strsz, lnk_u32(b, p + 4))
+        } else {
+            lnk_cstr_max(b, p, 8)
+        };
+        int sval = lnk_u32(b, p + 8);
+        int sect = lnk_u16(b, p + 12);
+        int storage = b[p + 16] as int;
+        int aux = b[p + 17] as int;
+        s_name[i] = nm;
+        s_sect[i] = sect;
+        s_val[i] = sval;
+        if storage == 2 && sect == t_si {
+            if !lnk_add_sym(nm, text_base + sval) {
+                free(s_name as *u8); free(s_sect as *u8); free(s_val as *u8);
+                return false;
+            }
+        }
+        i += 1 + aux;
+    }
+
+    i = 0;
+    while i < t_nrel {
+        int p = t_reloff + i * 10;
+        int vaddr = lnk_u32(b, p);
+        int sidx = lnk_u32(b, p + 4);
+        int rtype = lnk_u16(b, p + 8);
+        i += 1;
+        if rtype != 4 || sidx >= nsyms { continue; }
+        int abs_off = text_base + vaddr;
+        int addend = lnk_i32(lnk_ptr_add(b, t_off), vaddr);
+        int sect = s_sect[sidx];
+        if sect == 0 {
+            lnk_add_pend(s_name[sidx], abs_off);
+        } else if sect == r_si {
+            xin_reloc_push(abs_off, XREL_RODATA, ro_base + s_val[sidx] + addend);
+        } else if sect == d_si {
+            xin_reloc_push(abs_off, XREL_DATA, da_base + s_val[sidx] + addend);
+        } else if sect == t_si {
+            int target = text_base + s_val[sidx] + addend;
+            xin_patch_i32(abs_off, target - (abs_off + 4));
+        }
+    }
+
+    free(s_name as *u8);
+    free(s_sect as *u8);
+    free(s_val as *u8);
+    return true;
+}
+
+// =========================================================================
+// Public Static Link Entry Points
+// =========================================================================
+
+fn lnk_process_file(str path, int target) => bool {
+    str content = read_file(path);
+    *u8 b = content.ptr;
+    int blen = content.len;
+    bool is_ar = blen >= 8 && str_from_parts(b, 8) == "!<arch>\n";
+    if !is_ar {
+        if target == XTARGET_MACOS_ARM64 { return lnk_merge_macho_arm64_obj(b, blen); }
+        if target == XTARGET_WINDOWS { return lnk_merge_coff_x64_obj(b, blen); }
+        return lnk_merge_elf64_x64_obj(b, blen);
+    }
+    int pos = 8;
+    while pos + 60 <= blen {
+        str mname = lnk_cstr_max(b, pos, 16);
+        int msz = lnk_parse_dec(b, pos + 48, 10);
+        int body = pos + 60;
+        int end = if body + msz > blen { blen } else { body + msz };
+        bool skip = false;
+        if mname.len > 0 && mname[0] == 47 { skip = true; } // '/' or '//'
+        if mname.len >= 9 && str_from_parts(mname.ptr, 9) == "__.SYMDEF" { skip = true; }
+        int payload = body;
+        if !skip && mname.len >= 3 && mname[0] == 35 && mname[1] == 49 && mname[2] == 47 {
+            int nlen = lnk_parse_dec(b, pos + 3, 13);
+            if body + nlen <= end {
+                if nlen >= 9 && str_from_parts(lnk_ptr_add(b, body), 9) == "__.SYMDEF" {
+                    skip = true;
+                }
+                payload = body + nlen;
+            }
+        }
+        if !skip && end > payload {
+            bool ok = if target == XTARGET_MACOS_ARM64 {
+                lnk_merge_macho_arm64_obj(lnk_ptr_add(b, payload), end - payload)
+            } else if target == XTARGET_WINDOWS {
+                lnk_merge_coff_x64_obj(lnk_ptr_add(b, payload), end - payload)
+            } else {
+                lnk_merge_elf64_x64_obj(lnk_ptr_add(b, payload), end - payload)
+            };
+            if !ok { return false; }
+        }
+        pos = x_align_up(end, 2);
+    }
+    return true;
+}
+
+fn lnk_link_static(int target) => bool {
+    if g_obj_ext_len == 0 { return true; }
+    lnk_reset();
+    int i = 0;
+    while i < g_obj_exp_len {
+        if !lnk_add_sym(g_obj_exp_name[i], g_obj_exp_off[i]) { return false; }
+        i += 1;
+    }
+    i = 0;
+    while i < g_obj_ext_len {
+        lnk_add_pend(g_obj_ext_name[i], g_obj_ext_off[i]);
+        i += 1;
+    }
+
+    // Collect combined lib list: @extern("c") link libs + CLI -l libs
+    *str libs = realloc_bytes(null, (g_link_libs_len + g_cli_link_libs_len + 1) * sizeof(str)) as *str;
+    int nlibs = 0;
+    i = 0;
+    while i < g_link_libs_len { libs[nlibs] = g_link_libs[i]; nlibs += 1; i += 1; }
+    i = 0;
+    while i < g_cli_link_libs_len {
+        str l = g_cli_link_libs[i];
+        bool dup = false;
+        int j = 0;
+        while j < nlibs { if libs[j] == l { dup = true; break; } j += 1; }
+        if !dup { libs[nlibs] = l; nlibs += 1; }
+        i += 1;
+    }
+
+    i = 0;
+    while i < nlibs {
+        str path = lnk_find_lib_file(libs[i]);
+        if path.len == 0 {
+            free(libs as *u8);
+            diag_error("E0401", str_concat("cannot find library ", libs[i]), 0, 0);
+            return false;
+        }
+        if !lnk_process_file(path, target) {
+            free(libs as *u8);
+            return false;
+        }
+        i += 1;
+    }
+    free(libs as *u8);
+
+    // Patch all pending external calls
+    i = 0;
+    while i < g_lnk_pend_len {
+        str nm = g_lnk_pend_name[i];
+        int coff = g_lnk_pend_off[i];
+        int toff = lnk_find_sym(nm);
+        if toff < 0 {
+            diag_error("E0401", str_concat("unresolved external symbol ", nm), 0, 0);
+            return false;
+        }
+        if target == XTARGET_MACOS_ARM64 {
+            int disp = (toff - coff) / 4;
+            int insn = 0x94000000 | (disp & 0x03FFFFFF);
+            int x = xu32(insn);
+            aa_code[coff] = (x & 255) as u8;
+            aa_code[coff + 1] = ((x >> 8) & 255) as u8;
+            aa_code[coff + 2] = ((x >> 16) & 255) as u8;
+            aa_code[coff + 3] = ((x >> 24) & 255) as u8;
+        } else {
+            xin_patch_i32(coff, toff - (coff + 4));
+        }
+        i += 1;
+    }
+    return true;
+}

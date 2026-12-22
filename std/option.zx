@@ -1,0 +1,46 @@
+// Zynx Standard Library: Generic Option (`import "std/option";`).
+// Monomorphized optional value type `Option<T>` with helper functions.
+
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+
+pub fn option_is_some<T>(Option<T> opt) => bool {
+    return match opt {
+        Some(v) => true,
+        None => false,
+    };
+}
+
+pub fn option_is_none<T>(Option<T> opt) => bool {
+    return !option_is_some(opt);
+}
+
+pub fn option_unwrap_or<T>(Option<T> opt, T fallback) => T {
+    return match opt {
+        Some(v) => v,
+        None => fallback,
+    };
+}
+
+// --- Phase A camelCase helpers (locked decision #1: Option<T> ergonomics) ---
+
+/// Returns `true` when `opt` contains `Option::Some`.
+pub fn isSome<T>(Option<T> opt) => bool {
+    return match opt {
+        Some(v) => true,
+        None => false,
+    };
+}
+
+/// Returns `true` when `opt` is `Option::None`.
+pub fn isNone<T>(Option<T> opt) => bool => !isSome(opt);
+
+/// Returns the contained value or `fallback` when `opt` is `Option::None`.
+pub fn unwrapOr<T>(Option<T> opt, T fallback) => T {
+    return match opt {
+        Some(v) => v,
+        None => fallback,
+    };
+}

@@ -1,0 +1,67 @@
+// Zynx Standard Library: Generic Growable Vector (`import "std/vec";`).
+// Monomorphized RAII container `Vec<T>` backed by heap-allocated contiguous storage.
+
+import "std/mem";
+import "std/option";
+
+pub class Vec<T> {
+    private *T data;
+    private int count;
+    private int cap;
+
+    pub Vec() {
+        this.data = null;
+        this.count = 0;
+        this.cap = 0;
+    }
+
+    ~Vec() {
+        if this.data != null {
+            free(this.data as *u8);
+            this.data = null;
+        }
+        this.count = 0;
+        this.cap = 0;
+    }
+
+    pub fn push(T item) => void {
+        if this.count >= this.cap {
+            int ncap = if this.cap == 0 { 8 } else { this.cap * 2 };
+            this.data = realloc_bytes(this.data as *u8, ncap * sizeof(T)) as *T;
+            this.cap = ncap;
+        }
+        this.data[this.count] = item;
+        this.count += 1;
+    }
+
+    pub fn pop() => Option<T> {
+        if this.count == 0 {
+            return Option::None;
+        }
+        this.count -= 1;
+        return Option::Some(this.data[this.count]);
+    }
+
+    pub fn get(int idx) => Option<T> {
+        if idx < 0 || idx >= this.count {
+            return Option::None;
+        }
+        return Option::Some(this.data[idx]);
+    }
+
+    pub fn set(int idx, T item) => bool {
+        if idx < 0 || idx >= this.count {
+            return false;
+        }
+        this.data[idx] = item;
+        return true;
+    }
+
+    pub fn len() => int => this.count;
+
+    pub fn is_empty() => bool => this.count == 0;
+
+    pub fn clear() => void {
+        this.count = 0;
+    }
+}

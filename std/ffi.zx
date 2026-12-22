@@ -1,0 +1,108 @@
+//! Dynamic library loading and C ABI trampoline (`import "std/ffi";`).
+//! Exposes standard C integer/pointer type aliases (built on Phase B fixed-width types)
+//! and cross-platform `dl_open` / `dl_sym` / `dl_close` / `ffi_call6` primitives.
+//!
+//! Supported backends:
+//! - Windows x64: `kernel32.dll` (`LoadLibraryW` / `GetProcAddress` / `FreeLibrary`) + Win64 ABI.
+//! - macOS ARM64: `libSystem` (`dlopen` / `dlsym` / `dlclose`) + AAPCS64 ABI.
+//! - Linux x64 (static ELF64): `ffi_call6` works on in-process pointers; `dl_open` returns `null`.
+
+import "std/mem";
+
+/// Byte size of standard C `int` (32-bit signed) on supported 64-bit targets.
+pub val int C_INT_SIZE = 4;
+/// Byte size of standard C `size_t` on supported 64-bit targets.
+pub val int C_SIZE_T_BYTES = 8;
+/// Byte size of standard C `char`.
+pub val int C_CHAR_SIZE = 1;
+
+/// Loads a shared library by path or system name (e.g. `"ws2_32.dll"` on Windows).
+///
+/// # ABI
+/// - Platform runtime binding (`LoadLibraryW` on Windows x64, `dlopen` on macOS ARM64).
+///
+/// # Safety
+/// - Loading untrusted libraries executes their initializer routines.
+@extern("native") fn dl_open(str path) => *u8;
+
+/// Resolves an exported symbol `name` inside a library handle returned by `dl_open`.
+///
+/// # ABI
+/// - Platform runtime binding (`GetProcAddress` on Windows x64, `dlsym` on macOS ARM64).
+///
+/// # Safety
+/// - `handle` must be a valid non-null handle returned by `dl_open`.
+@extern("native") fn dl_sym(*u8 handle, str name) => *u8;
+
+/// Releases a library handle obtained from `dl_open`.
+///
+/// # ABI
+/// - Platform runtime binding (`FreeLibrary` on Windows x64, `dlclose` on macOS ARM64).
+///
+/// # Safety
+/// - Calling any function pointer obtained from `handle` after closing is undefined behavior.
+@extern("native") fn dl_close(*u8 handle) => bool;
+
+/// Invokes a C ABI function pointer with up to 6 integer/pointer arguments.
+///
+/// # ABI
+/// - Uses Win64 (`RCX, RDX, R8, R9, [rsp+32], [rsp+40]`), SysV (`RDI, RSI, RDX, RCX, R8, R9`),
+///   or ARM64 AAPCS64 (`X0..X5`) calling convention matching the target platform.
+///
+/// # Safety
+/// - `fnPtr` must be non-null and match the exact C function signature and argument widths.
+@extern("native") fn ffi_call6(*u8 fnPtr, int a0, int a1, int a2, int a3, int a4, int a5) => int;
+
+/// Convenience wrapper for loading a dynamic library (`camelCase` L2 alias).
+///
+/// # Safety
+/// - Loading untrusted libraries executes their initializer routines.
+pub fn openLib(str path) => *u8 => dl_open(path);
+
+/// Convenience wrapper for resolving an exported symbol (`camelCase` L2 alias).
+///
+/// # Safety
+/// - `handle` must be a valid handle returned by `openLib`.
+pub fn loadSym(*u8 handle, str name) => *u8 => dl_sym(handle, name);
+
+/// Convenience wrapper for closing a dynamic library (`camelCase` L2 alias).
+///
+/// # Safety
+/// - Do not invoke resolved symbols after closing `handle`.
+pub fn closeLib(*u8 handle) => bool => dl_close(handle);
+
+/// Calls a 0-argument C function pointer.
+///
+/// # Safety
+/// - `fnPtr` must be non-null and accept no arguments.
+pub fn ffiCall0(*u8 fnPtr) => int => ffi_call6(fnPtr, 0, 0, 0, 0, 0, 0);
+
+/// Calls a 1-argument C function pointer.
+///
+/// # Safety
+/// - `fnPtr` must match the C callee signature.
+pub fn ffiCall1(*u8 fnPtr, int a0) => int => ffi_call6(fnPtr, a0, 0, 0, 0, 0, 0);
+
+/// Calls a 2-argument C function pointer.
+///
+/// # Safety
+/// - `fnPtr` must match the C callee signature.
+pub fn ffiCall2(*u8 fnPtr, int a0, int a1) => int => ffi_call6(fnPtr, a0, a1, 0, 0, 0, 0);
+
+/// Calls a 3-argument C function pointer.
+///
+/// # Safety
+/// - `fnPtr` must match the C callee signature.
+pub fn ffiCall3(*u8 fnPtr, int a0, int a1, int a2) => int => ffi_call6(fnPtr, a0, a1, a2, 0, 0, 0);
+
+/// Calls a 4-argument C function pointer.
+///
+/// # Safety
+/// - `fnPtr` must match the C callee signature.
+pub fn ffiCall4(*u8 fnPtr, int a0, int a1, int a2, int a3) => int => ffi_call6(fnPtr, a0, a1, a2, a3, 0, 0);
+
+/// Calls a 5-argument C function pointer.
+///
+/// # Safety
+/// - `fnPtr` must match the C callee signature.
+pub fn ffiCall5(*u8 fnPtr, int a0, int a1, int a2, int a3, int a4) => int => ffi_call6(fnPtr, a0, a1, a2, a3, a4, 0);

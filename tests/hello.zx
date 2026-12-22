@@ -1,0 +1,8 @@
+// Zynx Hello World example using `std/console` and `printf`.
+
+import "std/console";
+
+fn main() => int {
+    printf("Hello, Zynx!\n");
+    return 0;
+}

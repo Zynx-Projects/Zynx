@@ -1,0 +1,776 @@
+import "./macho";
+import "./codegen_arm64";
+
+// =========================================================================
+// Relocatable Object Writer (Mach-O ARM64 .o, ELF64 x86-64 .o, COFF .obj),
+// Deterministic Static Archiver (.a / .lib), and C99 Header Generator.
+// =========================================================================
+
+fn ow_push_fixed(*XByteBuf b, str s, int width) => void {
+    int i = 0;
+    while i < width {
+        if i < s.len {
+            xb_push(b, s[i]);
+        } else {
+            xb_push(b, 0);
+        }
+        i += 1;
+    }
+}
+
+fn ow_push_raw(*XByteBuf b, *u8 ptr, int n) => void {
+    int i = 0;
+    while i < n {
+        xb_push(b, ptr[i]);
+        i += 1;
+    }
+}
+
+fn ow_push_zeros(*XByteBuf b, int n) => void {
+    int i = 0;
+    while i < n {
+        xb_push(b, 0);
+        i += 1;
+    }
+}
+
+fn ow_pad_to(*XByteBuf b, int target) => void {
+    while b.len < target {
+        xb_push(b, 0);
+    }
+}
+
+fn ow_strtab_add(*XByteBuf st, str s) => int {
+    int off = st.len;
+    int i = 0;
+    while i < s.len {
+        xb_push(st, s[i]);
+        i += 1;
+    }
+    xb_push(st, 0);
+    return off;
+}
+
+fn ow_push_u32_be(*XByteBuf b, int v) => void {
+    int x = xu32(v);
+    xb_push(b, ((x >> 24) & 255) as u8);
+    xb_push(b, ((x >> 16) & 255) as u8);
+    xb_push(b, ((x >> 8) & 255) as u8);
+    xb_push(b, (x & 255) as u8);
+}
+
+// =========================================================================
+// 1. Mach-O 64-bit ARM64 Relocatable Object (`MH_OBJECT` .o)
+// =========================================================================
+
+fn ow_emit_macho_arm64_obj() => XByteBuf {
+    int text_len = aa_code_len;
+    int rodata_len = if aa_rodata_len == 0 { 1 } else { aa_rodata_len };
+    int data_len = if aa_data_size == 0 { 1 } else { aa_data_size };
+
+    int text_addr = 0;
+    int rodata_addr = x_align_up(text_len, 8);
+    int data_addr = x_align_up(rodata_addr + rodata_len, 8);
+
+    XByteBuf strtab = xb_new();
+    xb_push(&strtab, 0);
+
+    // Collect unique extern names
+    *str ext_names = realloc_bytes(null, (g_obj_ext_len + 1) * sizeof(str)) as *str;
+    int ext_n = 0;
+    int i = 0;
+    while i < g_obj_ext_len {
+        str nm = g_obj_ext_name[i];
+        bool seen = false;
+        int j = 0;
+        while j < ext_n {
+            if ext_names[j] == nm { seen = true; break; }
+            j += 1;
+        }
+        if !seen {
+            ext_names[ext_n] = nm;
+            ext_n += 1;
+        }
+        i += 1;
+    }
+
+    // Build symbol table entries (16 bytes each)
+    XByteBuf symtab = xb_new();
+    int nsyms = 0;
+    // 0: ___zynx_text
+    xb_push_u32(&symtab, ow_strtab_add(&strtab, "___zynx_text"));
+    xb_push(&symtab, 0x0E);
+    xb_push(&symtab, 1);
+    xb_push_u16(&symtab, 0);
+    xb_push_u64(&symtab, text_addr);
+    nsyms += 1;
+    // 1: ___zynx_rodata
+    xb_push_u32(&symtab, ow_strtab_add(&strtab, "___zynx_rodata"));
+    xb_push(&symtab, 0x0E);
+    xb_push(&symtab, 2);
+    xb_push_u16(&symtab, 0);
+    xb_push_u64(&symtab, rodata_addr);
+    nsyms += 1;
+    // 2: ___zynx_data
+    xb_push_u32(&symtab, ow_strtab_add(&strtab, "___zynx_data"));
+    xb_push(&symtab, 0x0E);
+    xb_push(&symtab, 3);
+    xb_push_u16(&symtab, 0);
+    xb_push_u64(&symtab, data_addr);
+    nsyms += 1;
+
+    i = 0;
+    while i < g_obj_exp_len {
+        str mname = str_concat("_", g_obj_exp_name[i]);
+        xb_push_u32(&symtab, ow_strtab_add(&strtab, mname));
+        xb_push(&symtab, 0x0F);
+        xb_push(&symtab, 1);
+        xb_push_u16(&symtab, 0);
+        xb_push_u64(&symtab, g_obj_exp_off[i]);
+        nsyms += 1;
+        i += 1;
+    }
+
+    int ext_sym_base = nsyms;
+    i = 0;
+    while i < ext_n {
+        str mname = str_concat("_", ext_names[i]);
+        xb_push_u32(&symtab, ow_strtab_add(&strtab, mname));
+        xb_push(&symtab, 0x01);
+        xb_push(&symtab, 0);
+        xb_push_u16(&symtab, 0);
+        xb_push_u64(&symtab, 0);
+        nsyms += 1;
+        i += 1;
+    }
+
+    // Build relocations (8 bytes each)
+    XByteBuf rels = xb_new();
+    int nreloc = 0;
+    i = 0;
+    while i < aa_relocs_len {
+        int coff = aa_relocs[i];
+        int tk = aa_relocs[i + 1];
+        int toff = aa_relocs[i + 2];
+        int rk = aa_relocs[i + 3];
+        i += 4;
+        int sym_idx = -1;
+        if tk == AREL_CODE { sym_idx = 0; }
+        else if tk == AREL_RODATA { sym_idx = 1; }
+        else if tk == AREL_DATA { sym_idx = 2; }
+        else { continue; }
+        int rtype = -1;
+        int pcrel = 0;
+        if rk == ARK_ADRP { rtype = 3; pcrel = 1; }
+        else if rk == ARK_ADD12 { rtype = 4; pcrel = 0; }
+        else { continue; }
+        if toff != 0 {
+            int add_info = (toff & 0x00FFFFFF) | (2 << 25) | (10 << 28);
+            xb_push_u32(&rels, coff);
+            xb_push_u32(&rels, add_info);
+            nreloc += 1;
+        }
+        int info = (sym_idx & 0x00FFFFFF) | (pcrel << 24) | (2 << 25) | (1 << 27) | (rtype << 28);
+        xb_push_u32(&rels, coff);
+        xb_push_u32(&rels, info);
+        nreloc += 1;
+    }
+    i = 0;
+    while i < g_obj_ext_len {
+        str nm = g_obj_ext_name[i];
+        int coff = g_obj_ext_off[i];
+        int pos = 0;
+        while pos < ext_n {
+            if ext_names[pos] == nm { break; }
+            pos += 1;
+        }
+        int sym_idx = ext_sym_base + pos;
+        int info = (sym_idx & 0x00FFFFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28);
+        xb_push_u32(&rels, coff);
+        xb_push_u32(&rels, info);
+        nreloc += 1;
+        i += 1;
+    }
+    free(ext_names as *u8);
+
+    int sizeofcmds = 72 + 3 * 80 + 24;
+    int data_start = x_align_up(32 + sizeofcmds, 8);
+    int text_fileoff = data_start;
+    int rodata_fileoff = x_align_up(text_fileoff + text_len, 8);
+    int data_fileoff = x_align_up(rodata_fileoff + rodata_len, 8);
+    int seg_filesize = (data_fileoff + data_len) - data_start;
+    int reloc_fileoff = x_align_up(data_fileoff + data_len, 8);
+    int sym_fileoff = x_align_up(reloc_fileoff + rels.len, 8);
+    int str_fileoff = sym_fileoff + symtab.len;
+
+    XByteBuf out = xb_new();
+    // mach_header_64
+    xb_push_u32(&out, 0xFEEDFACF);
+    xb_push_u32(&out, 0x0100000C);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 1); // MH_OBJECT
+    xb_push_u32(&out, 2); // ncmds
+    xb_push_u32(&out, sizeofcmds);
+    xb_push_u32(&out, 0x2000);
+    xb_push_u32(&out, 0);
+
+    // LC_SEGMENT_64
+    xb_push_u32(&out, 0x19);
+    xb_push_u32(&out, 72 + 3 * 80);
+    ow_push_fixed(&out, "", 16);
+    xb_push_u64(&out, 0);
+    xb_push_u64(&out, seg_filesize);
+    xb_push_u64(&out, data_start);
+    xb_push_u64(&out, seg_filesize);
+    xb_push_u32(&out, 7);
+    xb_push_u32(&out, 7);
+    xb_push_u32(&out, 3);
+    xb_push_u32(&out, 0);
+
+    // __TEXT,__text
+    ow_push_fixed(&out, "__text", 16);
+    ow_push_fixed(&out, "__TEXT", 16);
+    xb_push_u64(&out, text_addr);
+    xb_push_u64(&out, text_len);
+    xb_push_u32(&out, text_fileoff);
+    xb_push_u32(&out, 2);
+    xb_push_u32(&out, if nreloc == 0 { 0 } else { reloc_fileoff });
+    xb_push_u32(&out, nreloc);
+    xb_push_u32(&out, 0x80000400);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+
+    // __TEXT,__const
+    ow_push_fixed(&out, "__const", 16);
+    ow_push_fixed(&out, "__TEXT", 16);
+    xb_push_u64(&out, rodata_addr);
+    xb_push_u64(&out, rodata_len);
+    xb_push_u32(&out, rodata_fileoff);
+    xb_push_u32(&out, 3);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+
+    // __DATA,__data
+    ow_push_fixed(&out, "__data", 16);
+    ow_push_fixed(&out, "__DATA", 16);
+    xb_push_u64(&out, data_addr);
+    xb_push_u64(&out, data_len);
+    xb_push_u32(&out, data_fileoff);
+    xb_push_u32(&out, 3);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+
+    // LC_SYMTAB
+    xb_push_u32(&out, 0x02);
+    xb_push_u32(&out, 24);
+    xb_push_u32(&out, sym_fileoff);
+    xb_push_u32(&out, nsyms);
+    xb_push_u32(&out, str_fileoff);
+    xb_push_u32(&out, strtab.len);
+
+    ow_pad_to(&out, text_fileoff);
+    ow_push_raw(&out, aa_code, text_len);
+    ow_pad_to(&out, rodata_fileoff);
+    if aa_rodata_len == 0 { xb_push(&out, 0); } else { ow_push_raw(&out, aa_rodata, aa_rodata_len); }
+    ow_pad_to(&out, data_fileoff);
+    ow_push_zeros(&out, data_len);
+    ow_pad_to(&out, reloc_fileoff);
+    ow_push_raw(&out, rels.data, rels.len);
+    ow_pad_to(&out, sym_fileoff);
+    ow_push_raw(&out, symtab.data, symtab.len);
+    ow_push_raw(&out, strtab.data, strtab.len);
+
+    sb_free_xb(&rels);
+    sb_free_xb(&symtab);
+    sb_free_xb(&strtab);
+    return out;
+}
+
+// =========================================================================
+// 2. ELF64 x86-64 Relocatable Object (`ET_REL` .o)
+// =========================================================================
+
+fn ow_elf_shdr(*XByteBuf out, int name, int shtype, int flags, int off, int sz, int sh_link, int info, int align, int entsz) => void {
+    xb_push_u32(out, name);
+    xb_push_u32(out, shtype);
+    xb_push_u64(out, flags);
+    xb_push_u64(out, 0);
+    xb_push_u64(out, off);
+    xb_push_u64(out, sz);
+    xb_push_u32(out, sh_link);
+    xb_push_u32(out, info);
+    xb_push_u64(out, align);
+    xb_push_u64(out, entsz);
+}
+
+fn ow_emit_elf64_x64_obj() => XByteBuf {
+    XByteBuf shstr = xb_new();
+    xb_push(&shstr, 0);
+    int sh_text = ow_strtab_add(&shstr, ".text");
+    int sh_rodata = ow_strtab_add(&shstr, ".rodata");
+    int sh_data = ow_strtab_add(&shstr, ".data");
+    int sh_rela = ow_strtab_add(&shstr, ".rela.text");
+    int sh_sym = ow_strtab_add(&shstr, ".symtab");
+    int sh_str = ow_strtab_add(&shstr, ".strtab");
+    int sh_shstr = ow_strtab_add(&shstr, ".shstrtab");
+
+    XByteBuf strtab = xb_new();
+    xb_push(&strtab, 0);
+
+    *str ext_names = realloc_bytes(null, (g_obj_ext_len + 1) * sizeof(str)) as *str;
+    int ext_n = 0;
+    int i = 0;
+    while i < g_obj_ext_len {
+        str nm = g_obj_ext_name[i];
+        bool seen = false;
+        int j = 0;
+        while j < ext_n {
+            if ext_names[j] == nm { seen = true; break; }
+            j += 1;
+        }
+        if !seen { ext_names[ext_n] = nm; ext_n += 1; }
+        i += 1;
+    }
+
+    XByteBuf symtab = xb_new();
+    // 0: NULL
+    ow_push_zeros(&symtab, 24);
+    // 1..3: SECTION .text, .rodata, .data
+    int si = 1;
+    while si <= 3 {
+        xb_push_u32(&symtab, 0);
+        xb_push(&symtab, 3);
+        xb_push(&symtab, 0);
+        xb_push_u16(&symtab, si);
+        xb_push_u64(&symtab, 0);
+        xb_push_u64(&symtab, 0);
+        si += 1;
+    }
+    int first_global = 4;
+    i = 0;
+    while i < g_obj_exp_len {
+        xb_push_u32(&symtab, ow_strtab_add(&strtab, g_obj_exp_name[i]));
+        xb_push(&symtab, 18); // STB_GLOBAL | STT_FUNC
+        xb_push(&symtab, 0);
+        xb_push_u16(&symtab, 1);
+        xb_push_u64(&symtab, g_obj_exp_off[i]);
+        xb_push_u64(&symtab, 0);
+        i += 1;
+    }
+    int ext_sym_base = 4 + g_obj_exp_len;
+    i = 0;
+    while i < ext_n {
+        xb_push_u32(&symtab, ow_strtab_add(&strtab, ext_names[i]));
+        xb_push(&symtab, 16); // STB_GLOBAL | STT_NOTYPE
+        xb_push(&symtab, 0);
+        xb_push_u16(&symtab, 0);
+        xb_push_u64(&symtab, 0);
+        xb_push_u64(&symtab, 0);
+        i += 1;
+    }
+
+    XByteBuf rela = xb_new();
+    i = 0;
+    while i < xa_relocs_len {
+        int coff = xa_relocs[i];
+        int tk = xa_relocs[i + 1];
+        int toff = xa_relocs[i + 2];
+        i += 3;
+        int sidx = -1;
+        if tk == XREL_RODATA { sidx = 2; }
+        else if tk == XREL_DATA { sidx = 3; }
+        else { continue; }
+        xb_push_u64(&rela, coff);
+        xb_push_u64(&rela, (sidx << 32) | 2);
+        xb_push_u64(&rela, toff - 4);
+    }
+    i = 0;
+    while i < g_obj_ext_len {
+        str nm = g_obj_ext_name[i];
+        int coff = g_obj_ext_off[i];
+        int pos = 0;
+        while pos < ext_n {
+            if ext_names[pos] == nm { break; }
+            pos += 1;
+        }
+        int sidx = ext_sym_base + pos;
+        xb_push_u64(&rela, coff);
+        xb_push_u64(&rela, (sidx << 32) | 4);
+        xb_push_u64(&rela, -4);
+        i += 1;
+    }
+    free(ext_names as *u8);
+
+    int text_off = 64;
+    int rodata_off = x_align_up(text_off + xa_code_len, 8);
+    int data_off = x_align_up(rodata_off + xa_rodata_len, 8);
+    int rela_off = x_align_up(data_off + xa_data_len, 8);
+    int sym_off = x_align_up(rela_off + rela.len, 8);
+    int str_off = sym_off + symtab.len;
+    int shstr_off = str_off + strtab.len;
+    int shdr_off = x_align_up(shstr_off + shstr.len, 8);
+
+    XByteBuf out = xb_new();
+    xb_push(&out, 0x7F); xb_push(&out, 69); xb_push(&out, 76); xb_push(&out, 70);
+    xb_push(&out, 2); xb_push(&out, 1); xb_push(&out, 1); xb_push(&out, 0);
+    ow_push_zeros(&out, 8);
+    xb_push_u16(&out, 1);  // ET_REL
+    xb_push_u16(&out, 62); // EM_X86_64
+    xb_push_u32(&out, 1);
+    xb_push_u64(&out, 0);
+    xb_push_u64(&out, 0);
+    xb_push_u64(&out, shdr_off);
+    xb_push_u32(&out, 0);
+    xb_push_u16(&out, 64);
+    xb_push_u16(&out, 0);
+    xb_push_u16(&out, 0);
+    xb_push_u16(&out, 64);
+    xb_push_u16(&out, 8);
+    xb_push_u16(&out, 7);
+
+    ow_pad_to(&out, text_off);
+    ow_push_raw(&out, xa_code, xa_code_len);
+    ow_pad_to(&out, rodata_off);
+    ow_push_raw(&out, xa_rodata, xa_rodata_len);
+    ow_pad_to(&out, data_off);
+    ow_push_raw(&out, xa_data, xa_data_len);
+    ow_pad_to(&out, rela_off);
+    ow_push_raw(&out, rela.data, rela.len);
+    ow_pad_to(&out, sym_off);
+    ow_push_raw(&out, symtab.data, symtab.len);
+    ow_push_raw(&out, strtab.data, strtab.len);
+    ow_push_raw(&out, shstr.data, shstr.len);
+    ow_pad_to(&out, shdr_off);
+
+    ow_elf_shdr(&out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    ow_elf_shdr(&out, sh_text, 1, 6, text_off, xa_code_len, 0, 0, 16, 0);
+    ow_elf_shdr(&out, sh_rodata, 1, 2, rodata_off, xa_rodata_len, 0, 0, 8, 0);
+    ow_elf_shdr(&out, sh_data, 1, 3, data_off, xa_data_len, 0, 0, 8, 0);
+    ow_elf_shdr(&out, sh_rela, 4, 0, rela_off, rela.len, 5, 1, 8, 24);
+    ow_elf_shdr(&out, sh_sym, 2, 0, sym_off, symtab.len, 6, first_global, 8, 24);
+    ow_elf_shdr(&out, sh_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0);
+    ow_elf_shdr(&out, sh_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0);
+
+    sb_free_xb(&rela);
+    sb_free_xb(&symtab);
+    sb_free_xb(&strtab);
+    sb_free_xb(&shstr);
+    return out;
+}
+
+// =========================================================================
+// 3. Windows COFF x86-64 Relocatable Object (.obj)
+// =========================================================================
+
+fn ow_coff_push_sym(*XByteBuf syms, *XByteBuf strtab, str name, int sym_val, int sect, int ty, int storage) => void {
+    if name.len <= 8 {
+        ow_push_fixed(syms, name, 8);
+    } else {
+        int off = ow_strtab_add(strtab, name);
+        xb_push_u32(syms, 0);
+        xb_push_u32(syms, off);
+    }
+    xb_push_u32(syms, sym_val);
+    xb_push_u16(syms, sect);
+    xb_push_u16(syms, ty);
+    xb_push(syms, storage as u8);
+    xb_push(syms, 0);
+}
+
+fn ow_emit_coff_x64_obj() => XByteBuf {
+    XByteBuf text = xb_new();
+    ow_push_raw(&text, xa_code, xa_code_len);
+
+    XByteBuf strtab = xb_new();
+    xb_push_u32(&strtab, 4);
+
+    *str ext_names = realloc_bytes(null, (g_obj_ext_len + 1) * sizeof(str)) as *str;
+    int ext_n = 0;
+    int i = 0;
+    while i < g_obj_ext_len {
+        str nm = g_obj_ext_name[i];
+        bool seen = false;
+        int j = 0;
+        while j < ext_n {
+            if ext_names[j] == nm { seen = true; break; }
+            j += 1;
+        }
+        if !seen { ext_names[ext_n] = nm; ext_n += 1; }
+        i += 1;
+    }
+
+    XByteBuf syms = xb_new();
+    ow_coff_push_sym(&syms, &strtab, ".text", 0, 1, 0, 3);
+    ow_coff_push_sym(&syms, &strtab, ".rdata", 0, 2, 0, 3);
+    ow_coff_push_sym(&syms, &strtab, ".data", 0, 3, 0, 3);
+    int nsyms = 3;
+
+    i = 0;
+    while i < g_obj_exp_len {
+        ow_coff_push_sym(&syms, &strtab, g_obj_exp_name[i], g_obj_exp_off[i], 1, 0x20, 2);
+        nsyms += 1;
+        i += 1;
+    }
+    int ext_sym_base = nsyms;
+    i = 0;
+    while i < ext_n {
+        ow_coff_push_sym(&syms, &strtab, ext_names[i], 0, 0, 0x20, 2);
+        nsyms += 1;
+        i += 1;
+    }
+
+    XByteBuf rels = xb_new();
+    int nrel = 0;
+    i = 0;
+    while i < xa_relocs_len {
+        int coff = xa_relocs[i];
+        int tk = xa_relocs[i + 1];
+        int toff = xa_relocs[i + 2];
+        i += 3;
+        int sidx = -1;
+        if tk == XREL_RODATA { sidx = 1; }
+        else if tk == XREL_DATA { sidx = 2; }
+        else { continue; }
+        if coff + 4 <= text.len {
+            xb_put_u32(&text, coff, xu32(toff));
+        }
+        xb_push_u32(&rels, coff);
+        xb_push_u32(&rels, sidx);
+        xb_push_u16(&rels, 4);
+        nrel += 1;
+    }
+    i = 0;
+    while i < g_obj_ext_len {
+        str nm = g_obj_ext_name[i];
+        int coff = g_obj_ext_off[i];
+        int pos = 0;
+        while pos < ext_n {
+            if ext_names[pos] == nm { break; }
+            pos += 1;
+        }
+        xb_push_u32(&rels, coff);
+        xb_push_u32(&rels, ext_sym_base + pos);
+        xb_push_u16(&rels, 4);
+        nrel += 1;
+        i += 1;
+    }
+    free(ext_names as *u8);
+    xb_put_u32(&strtab, 0, strtab.len);
+
+    int text_off = 20 + 3 * 40;
+    int reloc_off = text_off + text.len;
+    int rdata_off = x_align_up(reloc_off + rels.len, 4);
+    int data_off = x_align_up(rdata_off + xa_rodata_len, 4);
+    int symtab_off = x_align_up(data_off + xa_data_len, 4);
+
+    XByteBuf out = xb_new();
+    xb_push_u16(&out, 0x8664);
+    xb_push_u16(&out, 3);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, symtab_off);
+    xb_push_u32(&out, nsyms);
+    xb_push_u16(&out, 0);
+    xb_push_u16(&out, 0);
+
+    // .text
+    ow_push_fixed(&out, ".text", 8);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, text.len);
+    xb_push_u32(&out, text_off);
+    xb_push_u32(&out, if nrel == 0 { 0 } else { reloc_off });
+    xb_push_u32(&out, 0);
+    xb_push_u16(&out, nrel);
+    xb_push_u16(&out, 0);
+    xb_push_u32(&out, 0x60500020);
+
+    // .rdata
+    ow_push_fixed(&out, ".rdata", 8);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, xa_rodata_len);
+    xb_push_u32(&out, if xa_rodata_len == 0 { 0 } else { rdata_off });
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u16(&out, 0);
+    xb_push_u16(&out, 0);
+    xb_push_u32(&out, 0x40400040);
+
+    // .data
+    ow_push_fixed(&out, ".data", 8);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, xa_data_len);
+    xb_push_u32(&out, if xa_data_len == 0 { 0 } else { data_off });
+    xb_push_u32(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u16(&out, 0);
+    xb_push_u16(&out, 0);
+    xb_push_u32(&out, 0xC0400040);
+
+    ow_push_raw(&out, text.data, text.len);
+    ow_push_raw(&out, rels.data, rels.len);
+    ow_pad_to(&out, rdata_off);
+    ow_push_raw(&out, xa_rodata, xa_rodata_len);
+    ow_pad_to(&out, data_off);
+    ow_push_raw(&out, xa_data, xa_data_len);
+    ow_pad_to(&out, symtab_off);
+    ow_push_raw(&out, syms.data, syms.len);
+    ow_push_raw(&out, strtab.data, strtab.len);
+
+    sb_free_xb(&text);
+    sb_free_xb(&rels);
+    sb_free_xb(&syms);
+    sb_free_xb(&strtab);
+    return out;
+}
+
+// =========================================================================
+// 4. Deterministic Static Archive (`!<arch>\n` .a / .lib)
+// =========================================================================
+
+fn ow_push_ar_hdr(*XByteBuf out, str name, int size) => void {
+    int base = out.len;
+    int i = 0;
+    while i < 60 {
+        xb_push(out, 32); // space
+        i += 1;
+    }
+    int nlen = if name.len > 16 { 16 } else { name.len };
+    i = 0;
+    while i < nlen { out.data[base + i] = name[i]; i += 1; }
+    out.data[base + 16] = 48; // '0'
+    out.data[base + 28] = 48; // '0'
+    out.data[base + 34] = 48; // '0'
+    str mode = "100644";
+    i = 0;
+    while i < 6 { out.data[base + 40 + i] = mode[i]; i += 1; }
+    str szs = int_to_str(size);
+    int slen = if szs.len > 10 { 10 } else { szs.len };
+    i = 0;
+    while i < slen { out.data[base + 48 + i] = szs[i]; i += 1; }
+    out.data[base + 58] = 96; // '`'
+    out.data[base + 59] = 10; // '\n'
+}
+
+fn ow_emit_static_archive(str member_name, *XByteBuf obj, bool macho_underscore) => XByteBuf {
+    XByteBuf out = xb_new();
+    str magic = "!<arch>\n";
+    int i = 0;
+    while i < magic.len { xb_push(&out, magic[i]); i += 1; }
+
+    if g_obj_exp_len > 0 {
+        XByteBuf snames = xb_new();
+        i = 0;
+        while i < g_obj_exp_len {
+            if macho_underscore { xb_push(&snames, 95); } // '_'
+            str s = g_obj_exp_name[i];
+            int k = 0;
+            while k < s.len { xb_push(&snames, s[k]); k += 1; }
+            xb_push(&snames, 0);
+            i += 1;
+        }
+        int body_len = 4 + g_obj_exp_len * 4 + snames.len;
+        int padded = x_align_up(body_len, 2);
+        int mem_off = 8 + 60 + padded;
+        ow_push_ar_hdr(&out, "/", body_len);
+        ow_push_u32_be(&out, g_obj_exp_len);
+        i = 0;
+        while i < g_obj_exp_len {
+            ow_push_u32_be(&out, mem_off);
+            i += 1;
+        }
+        ow_push_raw(&out, snames.data, snames.len);
+        if body_len % 2 == 1 { xb_push(&out, 10); }
+        sb_free_xb(&snames);
+    }
+
+    ow_push_ar_hdr(&out, str_concat(member_name, "/"), obj.len);
+    ow_push_raw(&out, obj.data, obj.len);
+    if obj.len % 2 == 1 { xb_push(&out, 10); }
+    return out;
+}
+
+// =========================================================================
+// 5. C99 Header Generator (`--emit-header`)
+// =========================================================================
+
+fn ow_ty_to_c(int ty_id) => str {
+    if ty_id < 0 { return "void"; }
+    int k = g_types[ty_id].kind;
+    if k == TY_VOID { return "void"; }
+    if k == TY_INT { return "int64_t"; }
+    if k == TY_U8 { return "uint8_t"; }
+    if k == TY_FLOAT { return "double"; }
+    if k == TY_BOOL { return "bool"; }
+    if k == TY_PTR {
+        int inner = g_types[ty_id].inner;
+        if inner >= 0 && g_types[inner].kind == TY_VOID { return "void*"; }
+        return str_concat(ow_ty_to_c(inner), "*");
+    }
+    return "void*";
+}
+
+fn ow_emit_c_header(str hname) => str {
+    StrBuf sb = sb_new();
+    StrBuf g = sb_new();
+    sb_push(&g, "ZYNX_");
+    int i = 0;
+    while i < hname.len {
+        u8 c = hname[i];
+        if c >= 97 && c <= 122 {
+            sb_push_byte(&g, (c as int - 32) as u8);
+        } else if (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+            sb_push_byte(&g, c);
+        } else {
+            sb_push_byte(&g, 95);
+        }
+        i += 1;
+    }
+    str guard = sb_as_str(&g);
+    sb_push(&sb, "/* Auto-generated by zynxc (--emit-header). Do not edit. */\n#ifndef ");
+    sb_push(&sb, guard);
+    sb_push(&sb, "\n#define ");
+    sb_push(&sb, guard);
+    sb_push(&sb, "\n\n#include <stdint.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    i = 0;
+    while i < g_fns_len {
+        FnInfo f = g_fns[i];
+        if f.kind == FN_NORMAL && f.abi == "c" {
+            sb_push(&sb, ow_ty_to_c(f.ret_ty));
+            sb_push(&sb, " ");
+            sb_push(&sb, f.name);
+            sb_push(&sb, "(");
+            if f.params_len == 0 {
+                sb_push(&sb, "void");
+            } else {
+                int k = 0;
+                while k < f.params_len {
+                    if k > 0 { sb_push(&sb, ", "); }
+                    int pid = g_ints[f.params_start + k];
+                    sb_push(&sb, ow_ty_to_c(g_params[pid].ty));
+                    sb_push(&sb, " ");
+                    sb_push(&sb, g_params[pid].name);
+                    k += 1;
+                }
+            }
+            sb_push(&sb, ");\n");
+        }
+        i += 1;
+    }
+    sb_push(&sb, "\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* ");
+    sb_push(&sb, guard);
+    sb_push(&sb, " */\n");
+    str res = sb_as_str(&sb);
+    sb_free(&g);
+    return res;
+}

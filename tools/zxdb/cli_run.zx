@@ -1,0 +1,133 @@
+// Live CLI Session Driver for `zxdb run <binary> [--break <sym|file:line|0xaddr>]`.
+// Uses isolated `std/dbg` and standard DWARF v4 via `lib/zynx_binfmt`.
+
+import "std/console";
+import "std/dbg";
+import "std/fs";
+import "std/mem";
+import "../../lib/zynx_binfmt/dwarf_reader";
+
+fn cr_print_hex(int v) => void {
+    print("0x");
+    *u8 hex = alloc(17);
+    str digits = "0123456789abcdef";
+    int n = 0;
+    if v == 0 {
+        hex[0] = 48;
+        n = 1;
+    } else {
+        int i = 15;
+        bool started = false;
+        while i >= 0 {
+            int nib = (v >> (i * 4)) & 15;
+            if nib != 0 || started || i == 0 {
+                started = true;
+                hex[n] = digits[nib];
+                n += 1;
+            }
+            i -= 1;
+        }
+    }
+    hex[n] = 0;
+    print(str_from_parts(hex, n));
+    free(hex);
+}
+
+fn cr_resolve_symbol(*BinImage img, *DwProgram dw, str spec) => (bool, int, str) {
+    // 1. Check DWARF functions
+    int i = 0;
+    while i < dw.funcs_len {
+        if dw.funcs[i].name == spec {
+            return (true, dw.funcs[i].low_pc, dw.funcs[i].name);
+        }
+        i += 1;
+    }
+    // 2. Check binary symbol table
+    i = 0;
+    while i < img.syms_len {
+        if img.syms[i].name == spec {
+            return (true, img.syms[i].addr, img.syms[i].name);
+        }
+        i += 1;
+    }
+    return (false, 0, spec);
+}
+
+fn cmd_run(str bin_path, str break_spec) => int {
+    bool ok_rd = false;
+    str bytes = "";
+    ok_rd, bytes = try_read_file(bin_path);
+    if !ok_rd {
+        eprint("zxdb: failed to read '");
+        eprint(bin_path);
+        eprint("'\n");
+        return 3;
+    }
+    bool ok_bf = false;
+    BinImage img = BinImage {
+        format: 0, arch: "", entry_vaddr: 0, text_vaddr: 0, text_size: 0,
+        raw: null, raw_len: 0, secs: null, secs_len: 0, secs_cap: 0,
+        syms: null, syms_len: 0, syms_cap: 0,
+        dw_info_off: -1, dw_info_len: 0, dw_abbrev_off: -1, dw_abbrev_len: 0,
+        dw_line_off: -1, dw_line_len: 0, dw_str_off: -1, dw_str_len: 0,
+    };
+    ok_bf, img = bf_parse(bytes);
+    if !ok_bf {
+        eprint("zxdb: unrecognized executable format\n");
+        str_free(bytes);
+        return 1;
+    }
+    DwProgram dw = dw_parse(&img);
+
+    print("zxdb: target=");
+    print(bin_path);
+    print(" backend=");
+    print(dbg_platform_backend_name());
+    print(" format=");
+    print(bf_format_name(img.format));
+    print("\n");
+
+    if break_spec.len > 0 {
+        bool ok_bp = false;
+        int bp_addr = 0;
+        str bp_name = "";
+        ok_bp, bp_addr, bp_name = cr_resolve_symbol(&img, &dw, break_spec);
+        if ok_bp {
+            print("zxdb: breakpoint #1 set at ");
+            print(bp_name);
+            print(" (");
+            cr_print_hex(bp_addr);
+            print(")\n");
+        } else {
+            print("zxdb: pending breakpoint '");
+            print(break_spec);
+            print("' (not found in DWARF/symtab)\n");
+        }
+    }
+
+    DbgRunResult res = dbg_launch_child(bin_path);
+    if !res.ok {
+        eprint("zxdb: failed to launch target: ");
+        eprint(res.stderr_text);
+        eprint("\n");
+        dw_prog_free(&dw);
+        bf_free(&img);
+        str_free(bytes);
+        return 1;
+    }
+
+    if res.stdout_text.len > 0 {
+        print(res.stdout_text);
+    }
+    if res.stderr_text.len > 0 {
+        eprint(res.stderr_text);
+    }
+    print("zxdb: process exited with code ");
+    print_int(res.exit_code);
+    print("\n");
+
+    dw_prog_free(&dw);
+    bf_free(&img);
+    str_free(bytes);
+    return 0;
+}

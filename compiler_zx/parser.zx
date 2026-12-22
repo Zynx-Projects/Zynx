@@ -1,0 +1,2574 @@
+import "./ast";
+
+// =========================================================================
+// Section 5: Recursive-Descent + Pratt Parser
+// =========================================================================
+
+int g_pos = 0;
+int g_gt_pending = 0;
+bool g_allow_struct_lit = true;
+bool g_silent_speculate = false;
+
+fn cur_tok() => Token {
+    if g_gt_pending > 0 {
+        Token gt = g_toks[g_pos - 1];
+        gt.kind = TK_GT;
+        gt.text = ">";
+        return gt;
+    }
+    if g_pos >= g_tok_len {
+        return g_toks[g_tok_len - 1];
+    }
+    return g_toks[g_pos];
+}
+
+fn peek_kind(int offset) => int {
+    int idx = g_pos + offset;
+    if idx >= g_tok_len {
+        return TK_EOF;
+    }
+    return g_toks[idx].kind;
+}
+
+fn at(int kind) => bool {
+    return cur_tok().kind == kind;
+}
+
+fn bump() => Token {
+    if g_gt_pending > 0 {
+        g_gt_pending -= 1;
+        Token gt = g_toks[g_pos - 1];
+        gt.kind = TK_GT;
+        gt.text = ">";
+        return gt;
+    }
+    Token t = cur_tok();
+    if t.kind != TK_EOF {
+        g_pos += 1;
+    }
+    return t;
+}
+
+fn at_gt_close() => bool {
+    if g_gt_pending > 0 { return true; }
+    return at(TK_GT) || at(TK_GTGT);
+}
+
+fn consume_gt_close() => bool {
+    if g_gt_pending > 0 {
+        g_gt_pending -= 1;
+        return true;
+    }
+    if at(TK_GT) {
+        bump();
+        return true;
+    }
+    if at(TK_GTGT) {
+        bump();
+        g_gt_pending = 1;
+        return true;
+    }
+    return false;
+}
+
+fn parse_err(str code, str msg) => void {
+    if g_silent_speculate {
+        return;
+    }
+    Token t = cur_tok();
+    diag_error(code, msg, t.line, t.col);
+}
+
+fn expect(int kind, str desc) => bool {
+    if at(kind) {
+        bump();
+        return true;
+    }
+    parse_err("E0100", str_concat("expected ", desc));
+    return false;
+}
+
+fn expect_ident() => (bool, str, int, int) {
+    Token t = cur_tok();
+    if t.kind == TK_IDENT {
+        bump();
+        return (true, t.text, t.line, t.col);
+    }
+    parse_err("E0101", "expected identifier");
+    return (false, "", t.line, t.col);
+}
+
+fn parse_type() => int {
+    Token t = cur_tok();
+    if t.kind == TK_INT_TY { bump(); return make_prim_ty(TY_INT, t.line, t.col); }
+    if t.kind == TK_U8_TY { bump(); return make_prim_ty(TY_U8, t.line, t.col); }
+    if t.kind == TK_FLOAT_TY { bump(); return make_prim_ty(TY_FLOAT, t.line, t.col); }
+    if t.kind == TK_BOOL_TY { bump(); return make_prim_ty(TY_BOOL, t.line, t.col); }
+    if t.kind == TK_STR_TY { bump(); return make_prim_ty(TY_STR, t.line, t.col); }
+    if t.kind == TK_VOID_TY { bump(); return make_prim_ty(TY_VOID, t.line, t.col); }
+    if t.kind == TK_ANY_TY { bump(); return make_prim_ty(TY_ANY, t.line, t.col); }
+    if (t.kind == TK_FN || (t.kind == TK_IDENT && t.text == "Fn")) && peek_kind(1) == TK_LPAREN {
+        int ty_kind = if t.kind == TK_FN { TY_FN } else { TY_CLOSURE };
+        bump(); // fn / Fn
+        bump(); // (
+        IntBuf buf = ib_new();
+        if !at(TK_RPAREN) {
+            int first = parse_type();
+            if first < 0 { ib_free(&buf); return -1; }
+            ib_push(&buf, first);
+            while at(TK_COMMA) {
+                bump();
+                if at(TK_RPAREN) { break; }
+                int next_ty = parse_type();
+                if next_ty < 0 { ib_free(&buf); return -1; }
+                ib_push(&buf, next_ty);
+            }
+        }
+        if !expect(TK_RPAREN, "')' after function parameter types") { ib_free(&buf); return -1; }
+        start, n = ib_commit(&buf);
+        if !expect(TK_FATARROW, "'=>' in function type") { return -1; }
+        int ret = parse_type();
+        if ret < 0 { return -1; }
+        return add_type(TypeNode {
+            kind: ty_kind,
+            name: "",
+            inner: ret,
+            list_start: start,
+            list_len: n,
+            line: t.line,
+            col: t.col,
+        });
+    }
+    if t.kind == TK_IDENT {
+        bump();
+        if at(TK_LT) {
+            int saved = g_pos;
+            int saved_gt = g_gt_pending;
+            bool prev = g_silent_speculate;
+            g_silent_speculate = true;
+            bump(); // <
+            IntBuf args = ib_new();
+            bool ok = true;
+            while !at_gt_close() && !at(TK_EOF) {
+                int arg_ty = parse_type();
+                if arg_ty < 0 { ok = false; break; }
+                ib_push(&args, arg_ty);
+                if at(TK_COMMA) {
+                    bump();
+                    if at_gt_close() { break; }
+                    continue;
+                }
+                break;
+            }
+            if ok && args.len > 0 && at_gt_close() {
+                consume_gt_close(); // >
+                g_silent_speculate = prev;
+                a_start, a_len = ib_commit(&args);
+                return add_type(TypeNode {
+                    kind: TY_GENERIC,
+                    name: t.text,
+                    inner: -1,
+                    list_start: a_start,
+                    list_len: a_len,
+                    line: t.line,
+                    col: t.col,
+                });
+            }
+            ib_free(&args);
+            g_pos = saved;
+            g_gt_pending = saved_gt;
+            g_silent_speculate = prev;
+        }
+        return add_type(TypeNode {
+            kind: TY_NAMED,
+            name: t.text,
+            inner: -1,
+            list_start: 0,
+            list_len: 0,
+            line: t.line,
+            col: t.col,
+        });
+    }
+    if t.kind == TK_STAR {
+        bump();
+        int inner = parse_type();
+        if inner < 0 { return -1; }
+        return add_type(TypeNode {
+            kind: TY_PTR,
+            name: "",
+            inner: inner,
+            list_start: 0,
+            list_len: 0,
+            line: t.line,
+            col: t.col,
+        });
+    }
+    if t.kind == TK_LBRACKET {
+        bump();
+        if !expect(TK_RBRACKET, "']' in slice type") { return -1; }
+        int inner = parse_type();
+        if inner < 0 { return -1; }
+        return add_type(TypeNode {
+            kind: TY_SLICE,
+            name: "",
+            inner: inner,
+            list_start: 0,
+            list_len: 0,
+            line: t.line,
+            col: t.col,
+        });
+    }
+    if t.kind == TK_LPAREN {
+        bump();
+        if at(TK_RPAREN) {
+            bump();
+            if !expect(TK_FATARROW, "'=>' after '()'") { return -1; }
+            int ret = parse_type();
+            if ret < 0 { return -1; }
+            return add_type(TypeNode {
+                kind: TY_FN,
+                name: "",
+                inner: ret,
+                list_start: 0,
+                list_len: 0,
+                line: t.line,
+                col: t.col,
+            });
+        }
+        IntBuf buf = ib_new();
+        int first = parse_type();
+        if first < 0 { ib_free(&buf); return -1; }
+        ib_push(&buf, first);
+        while at(TK_COMMA) {
+            bump();
+            int next_ty = parse_type();
+            if next_ty < 0 { ib_free(&buf); return -1; }
+            ib_push(&buf, next_ty);
+        }
+        if !expect(TK_RPAREN, "')' after type list") { ib_free(&buf); return -1; }
+        start, n = ib_commit(&buf);
+        if at(TK_FATARROW) {
+            bump();
+            int ret = parse_type();
+            if ret < 0 { return -1; }
+            return add_type(TypeNode {
+                kind: TY_FN,
+                name: "",
+                inner: ret,
+                list_start: start,
+                list_len: n,
+                line: t.line,
+                col: t.col,
+            });
+        }
+        if n >= 2 {
+            return add_type(TypeNode {
+                kind: TY_TUPLE,
+                name: "",
+                inner: -1,
+                list_start: start,
+                list_len: n,
+                line: t.line,
+                col: t.col,
+            });
+        }
+        parse_err("E0102", "expected '=>' after single parenthesized type");
+        return -1;
+    }
+    parse_err("E0102", "expected a type");
+    return -1;
+}
+
+// Parse a type that stops before `=>` for top-level `(T1, T2)` tuple returns
+// when backtracking on `fn f() => (int, bool) => (1, true);`.
+fn parse_non_fn_return_type() => int {
+    Token t = cur_tok();
+    if t.kind == TK_STAR {
+        bump();
+        int inner = parse_non_fn_return_type();
+        if inner < 0 { return -1; }
+        return add_type(TypeNode {
+            kind: TY_PTR,
+            name: "",
+            inner: inner,
+            list_start: 0,
+            list_len: 0,
+            line: t.line,
+            col: t.col,
+        });
+    }
+    if t.kind == TK_LBRACKET {
+        bump();
+        if !expect(TK_RBRACKET, "']'") { return -1; }
+        int inner = parse_non_fn_return_type();
+        if inner < 0 { return -1; }
+        return add_type(TypeNode {
+            kind: TY_SLICE,
+            name: "",
+            inner: inner,
+            list_start: 0,
+            list_len: 0,
+            line: t.line,
+            col: t.col,
+        });
+    }
+    if t.kind == TK_LPAREN {
+        bump();
+        IntBuf buf = ib_new();
+        int first = parse_type();
+        if first < 0 { ib_free(&buf); return -1; }
+        ib_push(&buf, first);
+        while at(TK_COMMA) {
+            bump();
+            int next_ty = parse_type();
+            if next_ty < 0 { ib_free(&buf); return -1; }
+            ib_push(&buf, next_ty);
+        }
+        if !expect(TK_RPAREN, "')'") { ib_free(&buf); return -1; }
+        start, n = ib_commit(&buf);
+        if n >= 2 {
+            return add_type(TypeNode {
+                kind: TY_TUPLE,
+                name: "",
+                inner: -1,
+                list_start: start,
+                list_len: n,
+                line: t.line,
+                col: t.col,
+            });
+        }
+        return -1;
+    }
+    return parse_type();
+}
+
+fn parse_type_params() => (bool, int, int) {
+    if !at(TK_LT) {
+        return (true, 0, 0);
+    }
+    bump(); // <
+    int start = g_strs_len;
+    int count = 0;
+    while !at(TK_GT) {
+        ok, name, nl, nc = expect_ident();
+        if !ok { return (false, 0, 0); }
+        // Check duplicate type param
+        int k = 0;
+        while k < count {
+            if g_strs[start + k] == name {
+                diag_error("E0100", str_concat("duplicate type parameter ", name), nl, nc);
+                return (false, 0, 0);
+            }
+            k += 1;
+        }
+        pool_push_str(name);
+        count += 1;
+        if at(TK_COMMA) {
+            bump();
+            if at(TK_GT) { break; }
+        } else {
+            break;
+        }
+    }
+    if count == 0 {
+        parse_err("E0100", "generic parameter list cannot be empty");
+        return (false, 0, 0);
+    }
+    if !expect(TK_GT, "'>' after generic parameters") {
+        return (false, 0, 0);
+    }
+    return (true, start, count);
+}
+
+fn is_valid_eu_code(str code) => bool {
+    if code.len != 5 || code[0] != 69 || code[1] != 85 {
+        return false;
+    }
+    int i = 2;
+    while i < 5 {
+        u8 c = code[i];
+        bool is_hex = (c >= 48 && c <= 57) || (c >= 65 && c <= 70);
+        if !is_hex {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn parse_param_list() => (bool, int, int) {
+    if !expect(TK_LPAREN, "'('") { return (false, 0, 0); }
+    IntBuf buf = ib_new();
+    int p_index = 0;
+    if !at(TK_RPAREN) {
+        while true {
+            int is_var = 0;
+            int is_ext = 0;
+            if at(TK_ELLIPSIS) {
+                bump();
+                is_var = 1;
+            } else if p_index == 0 && at(TK_THIS) {
+                bump();
+                is_ext = 1;
+            }
+            int pty = parse_type();
+            if pty < 0 { ib_free(&buf); return (false, 0, 0); }
+            ok, pname, pline, pcol = expect_ident();
+            if !ok { ib_free(&buf); return (false, 0, 0); }
+            int def_expr = -1;
+            if at(TK_EQ) {
+                if is_var == 1 {
+                    ib_free(&buf);
+                    parse_err("E0100", "variadic parameter cannot have a default value");
+                    return (false, 0, 0);
+                }
+                bump();
+                def_expr = parse_expr();
+                if def_expr < 0 { ib_free(&buf); return (false, 0, 0); }
+            }
+            int pid = add_param(ParamNode {
+                name: pname,
+                ty: pty,
+                is_variadic: is_var,
+                line: pline,
+                col: pcol,
+                sym_id: -1,
+            });
+            g_param_defaults[pid] = def_expr;
+            g_param_is_ext[pid] = is_ext;
+            ib_push(&buf, pid);
+            p_index += 1;
+            if is_var == 1 && at(TK_COMMA) {
+                ib_free(&buf);
+                parse_err("E0100", "variadic parameter must be the last parameter");
+                return (false, 0, 0);
+            }
+            if at(TK_COMMA) {
+                bump();
+                continue;
+            }
+            break;
+        }
+    }
+    if !expect(TK_RPAREN, "')'") { ib_free(&buf); return (false, 0, 0); }
+    start, n = ib_commit(&buf);
+    return (true, start, n);
+}
+
+fn is_struct_literal_lookahead() => bool {
+    if !at(TK_LBRACE) {
+        return false;
+    }
+    int k1 = peek_kind(1);
+    int k2 = peek_kind(2);
+    if k1 == TK_RBRACE {
+        return true;
+    }
+    if k1 == TK_IDENT && k2 == TK_COLON {
+        int idx = g_pos + 3;
+        int depth = 1;
+        while idx < g_tok_len {
+            int k = g_toks[idx].kind;
+            if k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACKET {
+                depth += 1;
+            } else if k == TK_RBRACE {
+                depth -= 1;
+                if depth == 0 { return true; }
+            } else if k == TK_RPAREN || k == TK_RBRACKET {
+                if depth > 1 { depth -= 1; }
+            } else if k == TK_COMMA && depth == 1 {
+                return true;
+            } else if k == TK_SEMI && depth == 1 {
+                return false;
+            } else if k == TK_EOF {
+                return false;
+            }
+            idx += 1;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn parse_ret_and_body(bool is_lambda) => (bool, int, int, int) {
+    // Allow direct `{ block }` with omitted `=> Type`.
+    if at(TK_LBRACE) {
+        int blk = parse_block();
+        if blk < 0 { return (false, -1, 0, -1); }
+        return (true, -1, 0, blk);
+    }
+
+    if !expect(TK_FATARROW, "expected '{' or '=>'") {
+        return (false, -1, 0, -1);
+    }
+
+    int saved_pos = g_pos;
+    int saved_types = g_types_len;
+    int saved_ints = g_ints_len;
+    bool prev_silent = g_silent_speculate;
+    g_silent_speculate = true;
+    int ret_ty = parse_type();
+    g_silent_speculate = prev_silent;
+
+    if ret_ty >= 0 {
+        if at(TK_FATARROW) {
+            bump();
+            if at(TK_LBRACE) {
+                int blk = parse_block();
+                if blk < 0 { return (false, -1, 0, -1); }
+                return (true, ret_ty, 0, blk);
+            }
+            int body_expr = parse_expr();
+            if body_expr < 0 { return (false, -1, 1, -1); }
+            if !is_lambda {
+                if !expect(TK_SEMI, "';' after expression function body") {
+                    return (false, -1, 1, -1);
+                }
+            }
+            return (true, ret_ty, 1, body_expr);
+        }
+        if at(TK_LBRACE) {
+            bool looks_lit = (g_types[ret_ty].kind == TY_NAMED || g_types[ret_ty].kind == TY_GENERIC) && is_struct_literal_lookahead();
+            if !looks_lit {
+                int blk = parse_block();
+                if blk < 0 { return (false, -1, 0, -1); }
+                return (true, ret_ty, 0, blk);
+            }
+        } else if !is_lambda && at(TK_SEMI) && g_types[ret_ty].kind != TY_NAMED && g_types[ret_ty].kind != TY_GENERIC {
+            parse_err("E0106", "expected a function/lambda body (`{` or `=>`)");
+            return (false, -1, 0, -1);
+        }
+    }
+
+    // Backtrack: try tuple / pointer / slice return type followed by `=>` or `{`.
+    g_pos = saved_pos;
+    g_types_len = saved_types;
+    g_ints_len = saved_ints;
+    g_silent_speculate = true;
+    int ret2 = parse_non_fn_return_type();
+    g_silent_speculate = prev_silent;
+    if ret2 >= 0 && (at(TK_LBRACE) || at(TK_FATARROW)) {
+        if at(TK_LBRACE) {
+            int blk = parse_block();
+            if blk < 0 { return (false, -1, 0, -1); }
+            return (true, ret2, 0, blk);
+        }
+        bump();
+        if at(TK_LBRACE) {
+            int blk = parse_block();
+            if blk < 0 { return (false, -1, 0, -1); }
+            return (true, ret2, 0, blk);
+        }
+        int body_expr = parse_expr();
+        if body_expr < 0 { return (false, -1, 1, -1); }
+        if !is_lambda {
+            if !expect(TK_SEMI, "';' after expression function body") {
+                return (false, -1, 1, -1);
+            }
+        }
+        return (true, ret2, 1, body_expr);
+    }
+
+    // Fall back to omitted return type with expression body (`=> Expr`).
+    g_pos = saved_pos;
+    g_types_len = saved_types;
+    g_ints_len = saved_ints;
+    int body_expr = parse_expr();
+    if body_expr < 0 { return (false, -1, 1, -1); }
+    if !is_lambda {
+        if !expect(TK_SEMI, "';' after expression function body") {
+            return (false, -1, 1, -1);
+        }
+    }
+    return (true, -1, 1, body_expr);
+}
+
+fn try_parse_typed_decl() => (bool, int, str, int, int) {
+    int saved = g_pos;
+    int saved_gt = g_gt_pending;
+    bool prev = g_silent_speculate;
+    g_silent_speculate = true;
+    int ty = parse_type();
+    g_silent_speculate = prev;
+    if ty < 0 {
+        g_pos = saved;
+        g_gt_pending = saved_gt;
+        return (false, -1, "", 0, 0);
+    }
+    if cur_tok().kind != TK_IDENT || peek_kind(1) != TK_EQ {
+        g_pos = saved;
+        g_gt_pending = saved_gt;
+        return (false, -1, "", 0, 0);
+    }
+    Token id_tok = bump();
+    return (true, ty, id_tok.text, id_tok.line, id_tok.col);
+}
+
+fn is_block_like_expr(int expr_id) => bool {
+    int k = g_exprs[expr_id].kind;
+    return k == EX_IF || k == EX_MATCH || k == EX_BLOCK;
+}
+
+fn cur_assign_op() => int {
+    int k = cur_tok().kind;
+    if k == TK_EQ || k == TK_PLUSEQ || k == TK_MINUSEQ || k == TK_STAREQ || k == TK_SLASHEQ
+        || k == TK_PERCENTEQ || k == TK_AMPEQ || k == TK_PIPEEQ || k == TK_CARETEQ
+        || k == TK_LTLTEQ || k == TK_GTGTEQ {
+        return k;
+    }
+    return -1;
+}
+
+fn parse_block() => int {
+    Token start = cur_tok();
+    if !expect(TK_LBRACE, "'{'") { return -1; }
+    IntBuf stmts = ib_new();
+    int tail = -1;
+
+    while !at(TK_RBRACE) {
+        if at(TK_EOF) {
+            ib_free(&stmts);
+            parse_err("E0105", "unexpected end of file in block");
+            return -1;
+        }
+        ok, is_tail, id = parse_block_entry();
+        if !ok {
+            ib_free(&stmts);
+            return -1;
+        }
+        if is_tail {
+            if !at(TK_RBRACE) {
+                ib_free(&stmts);
+                parse_err("E0100", "expected '}' after block tail expression");
+                return -1;
+            }
+            tail = id;
+            break;
+        }
+        ib_push(&stmts, id);
+    }
+
+    bump(); // }
+    s_start, s_len = ib_commit(&stmts);
+    return add_block(BlockNode {
+        stmts_start: s_start,
+        stmts_len: s_len,
+        tail_expr: tail,
+        line: start.line,
+        col: start.col,
+    });
+}
+
+fn try_parse_for_range_header() => (bool, int, int, str, int, int) {
+    int saved = g_pos;
+    int is_val = 0;
+    if at(TK_VAL) {
+        bump();
+        is_val = 1;
+    }
+
+    // Case 1: `[val] IDENT :` (inferred element type)
+    if cur_tok().kind == TK_IDENT && peek_kind(1) == TK_COLON {
+        Token nt = bump();
+        return (true, is_val, -1, nt.text, nt.line, nt.col);
+    }
+
+    // Case 2: `[val] Type IDENT :` (explicit element type)
+    bool prev_silent = g_silent_speculate;
+    g_silent_speculate = true;
+    int ty = parse_type();
+    g_silent_speculate = prev_silent;
+    if ty >= 0 && cur_tok().kind == TK_IDENT && peek_kind(1) == TK_COLON {
+        Token nt = bump();
+        return (true, is_val, ty, nt.text, nt.line, nt.col);
+    }
+
+    g_pos = saved;
+    return (false, 0, -1, "", 0, 0);
+}
+
+fn parse_for_clause(bool allow_decl) => int {
+    Token t = cur_tok();
+    if allow_decl && t.kind == TK_VAL {
+        bump();
+        int ty = -1;
+        str name = "";
+        int nline = t.line;
+        int ncol = t.col;
+        tok_ok, parsed_ty, parsed_name, pline, pcol = try_parse_typed_decl();
+        if tok_ok {
+            ty = parsed_ty;
+            name = parsed_name;
+            nline = pline;
+            ncol = pcol;
+        } else {
+            ok, id_name, iline, icol = expect_ident();
+            if !ok { return -1; }
+            name = id_name;
+            nline = iline;
+            ncol = icol;
+        }
+        if !expect(TK_EQ, "'='") { return -1; }
+        int init = parse_expr();
+        if init < 0 { return -1; }
+        StmtNode s = new_stmt(ST_LET, nline, ncol);
+        s.name = name;
+        s.a = ty;
+        s.b = init;
+        s.c = 1;
+        return add_stmt(s);
+    }
+    if allow_decl {
+        typed_ok, dty, dname, dline, dcol = try_parse_typed_decl();
+        if typed_ok {
+            if !expect(TK_EQ, "'='") { return -1; }
+            int init = parse_expr();
+            if init < 0 { return -1; }
+            StmtNode s = new_stmt(ST_LET, dline, dcol);
+            s.name = dname;
+            s.a = dty;
+            s.b = init;
+            s.c = 0;
+            return add_stmt(s);
+        }
+    }
+    int expr = parse_expr();
+    if expr < 0 { return -1; }
+    int aop = cur_assign_op();
+    if aop >= 0 {
+        bump();
+        int val_expr = parse_expr();
+        if val_expr < 0 { return -1; }
+        StmtNode s = new_stmt(ST_ASSIGN, t.line, t.col);
+        s.a = expr;
+        s.b = aop;
+        s.c = val_expr;
+        return add_stmt(s);
+    }
+    StmtNode s = new_stmt(ST_EXPR, t.line, t.col);
+    s.a = expr;
+    return add_stmt(s);
+}
+
+fn parse_for_stmt() => int {
+    Token start = bump(); // for
+    bool has_parens = false;
+    if at(TK_LPAREN) {
+        bump();
+        has_parens = true;
+    }
+    bool prev_sl = g_allow_struct_lit;
+    g_allow_struct_lit = has_parens;
+
+    rok, r_val, r_ty, r_name, r_line, r_col = try_parse_for_range_header();
+    if rok {
+        if !expect(TK_COLON, "':' in range-based for") { g_allow_struct_lit = prev_sl; return -1; }
+        int iter_expr = parse_expr();
+        if iter_expr < 0 { g_allow_struct_lit = prev_sl; return -1; }
+        if has_parens {
+            if !expect(TK_RPAREN, "')' after for header") { g_allow_struct_lit = prev_sl; return -1; }
+        }
+        g_allow_struct_lit = prev_sl;
+        int body = parse_block();
+        if body < 0 { return -1; }
+        StmtNode s = new_stmt(ST_FOR_RANGE, start.line, start.col);
+        s.name = r_name;
+        s.a = r_ty;
+        s.b = iter_expr;
+        s.c = r_val;
+        s.d = body;
+        return add_stmt(s);
+    }
+
+    int init_s = -1;
+    if !at(TK_SEMI) {
+        init_s = parse_for_clause(true);
+        if init_s < 0 { g_allow_struct_lit = prev_sl; return -1; }
+    }
+    if !expect(TK_SEMI, "';' after for initializer") { g_allow_struct_lit = prev_sl; return -1; }
+
+    int cond_e = -1;
+    if !at(TK_SEMI) {
+        cond_e = parse_expr();
+        if cond_e < 0 { g_allow_struct_lit = prev_sl; return -1; }
+    }
+    if !expect(TK_SEMI, "';' after for condition") { g_allow_struct_lit = prev_sl; return -1; }
+
+    int step_s = -1;
+    bool step_empty = if has_parens { at(TK_RPAREN) } else { at(TK_LBRACE) };
+    if !step_empty {
+        step_s = parse_for_clause(false);
+        if step_s < 0 { g_allow_struct_lit = prev_sl; return -1; }
+    }
+    if has_parens {
+        if !expect(TK_RPAREN, "')' after for header") { g_allow_struct_lit = prev_sl; return -1; }
+    }
+    g_allow_struct_lit = prev_sl;
+
+    int body = parse_block();
+    if body < 0 { return -1; }
+    StmtNode s = new_stmt(ST_FOR_C, start.line, start.col);
+    s.a = init_s;
+    s.b = cond_e;
+    s.c = step_s;
+    s.d = body;
+    return add_stmt(s);
+}
+
+fn parse_block_entry() => (bool, bool, int) {
+    Token t = cur_tok();
+    if t.kind == TK_VAL {
+        bump();
+        if at(TK_LPAREN) {
+            bump();
+            IntBuf names = ib_new();
+            while true {
+                nok, id_name, il, ic = expect_ident();
+                if !nok { ib_free(&names); return (false, false, -1); }
+                ExprNode ne = new_expr(EX_IDENT, il, ic);
+                ne.sval = id_name;
+                ib_push(&names, add_expr(ne));
+                if at(TK_COMMA) {
+                    bump();
+                    continue;
+                }
+                break;
+            }
+            if !expect(TK_RPAREN, "')'") { ib_free(&names); return (false, false, -1); }
+            if names.len < 2 {
+                ib_free(&names);
+                parse_err("E0100", "tuple destructuring requires at least two names");
+                return (false, false, -1);
+            }
+            if !expect(TK_EQ, "'='") { ib_free(&names); return (false, false, -1); }
+            int init = parse_expr();
+            if init < 0 { ib_free(&names); return (false, false, -1); }
+            if !expect(TK_SEMI, "';'") { ib_free(&names); return (false, false, -1); }
+            n_start, n_len = ib_commit(&names);
+            StmtNode ms = new_stmt(ST_MULTI, t.line, t.col);
+            ms.a = init;
+            ms.c = 1; // immutable `val` destructuring binding
+            ms.list_start = n_start;
+            ms.list_len = n_len;
+            return (true, false, add_stmt(ms));
+        }
+        int ty = -1;
+        str name = "";
+        int nline = t.line;
+        int ncol = t.col;
+        tok_ok, parsed_ty, parsed_name, pline, pcol = try_parse_typed_decl();
+        if tok_ok {
+            ty = parsed_ty;
+            name = parsed_name;
+            nline = pline;
+            ncol = pcol;
+        } else {
+            ok, id_name, iline, icol = expect_ident();
+            if !ok { return (false, false, -1); }
+            name = id_name;
+            nline = iline;
+            ncol = icol;
+        }
+        if !expect(TK_EQ, "'='") { return (false, false, -1); }
+        int init = parse_expr();
+        if init < 0 { return (false, false, -1); }
+        if !expect(TK_SEMI, "';'") { return (false, false, -1); }
+        StmtNode s = new_stmt(ST_LET, nline, ncol);
+        s.name = name;
+        s.a = ty;
+        s.b = init;
+        s.c = 1;
+        return (true, false, add_stmt(s));
+    }
+
+    if t.kind == TK_LOOP {
+        bump();
+        int body = parse_block();
+        if body < 0 { return (false, false, -1); }
+        StmtNode s = new_stmt(ST_LOOP, t.line, t.col);
+        s.a = body;
+        return (true, false, add_stmt(s));
+    }
+
+    if t.kind == TK_WHILE {
+        bump();
+        bool prev = g_allow_struct_lit;
+        g_allow_struct_lit = false;
+        int cond = parse_expr();
+        g_allow_struct_lit = prev;
+        if cond < 0 { return (false, false, -1); }
+        int body = parse_block();
+        if body < 0 { return (false, false, -1); }
+        StmtNode s = new_stmt(ST_WHILE, t.line, t.col);
+        s.a = cond;
+        s.b = body;
+        return (true, false, add_stmt(s));
+    }
+
+    if t.kind == TK_FOR {
+        int fs = parse_for_stmt();
+        if fs < 0 { return (false, false, -1); }
+        return (true, false, fs);
+    }
+
+    if t.kind == TK_GOTO {
+        bump();
+        ok, lname, lline, lcol = expect_ident();
+        if !ok { return (false, false, -1); }
+        if !expect(TK_SEMI, "';' after goto label") { return (false, false, -1); }
+        StmtNode s = new_stmt(ST_GOTO, t.line, t.col);
+        s.name = lname;
+        return (true, false, add_stmt(s));
+    }
+
+    if t.kind == TK_IDENT && peek_kind(1) == TK_COLON {
+        bump();
+        bump();
+        StmtNode s = new_stmt(ST_LABEL, t.line, t.col);
+        s.name = t.text;
+        return (true, false, add_stmt(s));
+    }
+
+    if t.kind == TK_DEFER {
+        bump();
+        int expr = parse_expr();
+        if expr < 0 { return (false, false, -1); }
+        if !expect(TK_SEMI, "';' after defer") { return (false, false, -1); }
+        StmtNode s = new_stmt(ST_DEFER, t.line, t.col);
+        s.a = expr;
+        return (true, false, add_stmt(s));
+    }
+
+    if t.kind == TK_DELETE {
+        bump();
+        int expr = parse_expr();
+        if expr < 0 { return (false, false, -1); }
+        if !expect(TK_SEMI, "';' after delete") { return (false, false, -1); }
+        StmtNode s = new_stmt(ST_DELETE, t.line, t.col);
+        s.a = expr;
+        return (true, false, add_stmt(s));
+    }
+
+    if t.kind == TK_RETURN {
+        bump();
+        int expr = -1;
+        if !at(TK_SEMI) {
+            expr = parse_expr();
+            if expr < 0 { return (false, false, -1); }
+        }
+        if !expect(TK_SEMI, "';' after return") { return (false, false, -1); }
+        StmtNode s = new_stmt(ST_RETURN, t.line, t.col);
+        s.a = expr;
+        return (true, false, add_stmt(s));
+    }
+
+    if t.kind == TK_BREAK {
+        bump();
+        if !expect(TK_SEMI, "';' after break") { return (false, false, -1); }
+        return (true, false, add_stmt(new_stmt(ST_BREAK, t.line, t.col)));
+    }
+
+    if t.kind == TK_CONTINUE {
+        bump();
+        if !expect(TK_SEMI, "';' after continue") { return (false, false, -1); }
+        return (true, false, add_stmt(new_stmt(ST_CONTINUE, t.line, t.col)));
+    }
+
+    if t.kind == TK_IF || t.kind == TK_MATCH || t.kind == TK_LBRACE {
+        int expr = -1;
+        if t.kind == TK_IF {
+            expr = parse_if_expr();
+        } else if t.kind == TK_MATCH {
+            expr = parse_match_expr();
+        } else {
+            int blk = parse_block();
+            if blk < 0 { return (false, false, -1); }
+            ExprNode be = new_expr(EX_BLOCK, t.line, t.col);
+            be.a = blk;
+            expr = add_expr(be);
+        }
+        if expr < 0 { return (false, false, -1); }
+        if at(TK_SEMI) {
+            bump();
+            StmtNode s = new_stmt(ST_EXPR, t.line, t.col);
+            s.a = expr;
+            return (true, false, add_stmt(s));
+        }
+        if at(TK_RBRACE) {
+            return (true, true, expr);
+        }
+        StmtNode s = new_stmt(ST_EXPR, t.line, t.col);
+        s.a = expr;
+        return (true, false, add_stmt(s));
+    }
+
+    // Explicit typed declaration: Type IDENT = Expr;
+    typed_ok, dty, dname, dline, dcol = try_parse_typed_decl();
+    if typed_ok {
+        if !expect(TK_EQ, "'='") { return (false, false, -1); }
+        int init = parse_expr();
+        if init < 0 { return (false, false, -1); }
+        if !expect(TK_SEMI, "';'") { return (false, false, -1); }
+        StmtNode s = new_stmt(ST_LET, dline, dcol);
+        s.name = dname;
+        s.a = dty;
+        s.b = init;
+        s.c = 0;
+        return (true, false, add_stmt(s));
+    }
+
+    // Multi-assignment: IDENT, IDENT, ... = Expr;
+    if t.kind == TK_IDENT && peek_kind(1) == TK_COMMA {
+        int saved = g_pos;
+        IntBuf names = ib_new();
+        bool multi_ok = true;
+        while true {
+            if cur_tok().kind != TK_IDENT {
+                multi_ok = false;
+                break;
+            }
+            Token id_tok = cur_tok();
+            ExprNode id_node = new_expr(EX_IDENT, id_tok.line, id_tok.col);
+            id_node.sval = id_tok.text;
+            ib_push(&names, add_expr(id_node));
+            bump();
+            if at(TK_COMMA) {
+                bump();
+                continue;
+            }
+            break;
+        }
+        if multi_ok && names.len >= 2 && at(TK_EQ) {
+            bump();
+            int val_expr = parse_expr();
+            if val_expr < 0 { ib_free(&names); return (false, false, -1); }
+            if !expect(TK_SEMI, "';'") { ib_free(&names); return (false, false, -1); }
+            n_start, n_len = ib_commit(&names);
+            StmtNode s = new_stmt(ST_MULTI, t.line, t.col);
+            s.a = val_expr;
+            s.list_start = n_start;
+            s.list_len = n_len;
+            return (true, false, add_stmt(s));
+        }
+        ib_free(&names);
+        g_pos = saved;
+    }
+
+    // Expression or Assignment or Tail
+    int expr = parse_expr();
+    if expr < 0 { return (false, false, -1); }
+
+    int aop = cur_assign_op();
+    if aop >= 0 {
+        bump();
+        int val_expr = parse_expr();
+        if val_expr < 0 { return (false, false, -1); }
+        if !expect(TK_SEMI, "';' after assignment") { return (false, false, -1); }
+        StmtNode s = new_stmt(ST_ASSIGN, t.line, t.col);
+        s.a = expr;
+        s.b = aop;
+        s.c = val_expr;
+        return (true, false, add_stmt(s));
+    }
+
+    if at(TK_SEMI) {
+        bump();
+        StmtNode s = new_stmt(ST_EXPR, t.line, t.col);
+        s.a = expr;
+        return (true, false, add_stmt(s));
+    }
+
+    if at(TK_RBRACE) {
+        return (true, true, expr);
+    }
+
+    if is_block_like_expr(expr) {
+        StmtNode s = new_stmt(ST_EXPR, t.line, t.col);
+        s.a = expr;
+        return (true, false, add_stmt(s));
+    }
+
+    parse_err("E0100", "expected ';' or '}' after expression");
+    return (false, false, -1);
+}
+
+fn bin_prec(int k) => int {
+    if k == TK_PIPEPIPE { return 1; }
+    if k == TK_AMPAMP { return 2; }
+    if k == TK_PIPE { return 3; }
+    if k == TK_CARET { return 4; }
+    if k == TK_AMP { return 5; }
+    if k == TK_EQEQ || k == TK_NOTEQ { return 6; }
+    if k == TK_LT || k == TK_LTEQ || k == TK_GT || k == TK_GTEQ { return 7; }
+    if k == TK_LTLT || k == TK_GTGT { return 8; }
+    if k == TK_PLUS || k == TK_MINUS { return 9; }
+    if k == TK_STAR || k == TK_SLASH || k == TK_PERCENT { return 10; }
+    return 0;
+}
+
+fn parse_expr() => int {
+    return parse_binary(1);
+}
+
+fn parse_binary(int min_prec) => int {
+    int lhs = parse_cast();
+    if lhs < 0 { return -1; }
+
+    while true {
+        int op = cur_tok().kind;
+        int prec = bin_prec(op);
+        if prec < min_prec {
+            break;
+        }
+        Token op_tok = bump();
+        int rhs = parse_binary(prec + 1);
+        if rhs < 0 { return -1; }
+        ExprNode e = new_expr(EX_BINARY, op_tok.line, op_tok.col);
+        e.a = op;
+        e.b = lhs;
+        e.c = rhs;
+        lhs = add_expr(e);
+    }
+    return lhs;
+}
+
+fn parse_cast() => int {
+    int expr = parse_unary();
+    if expr < 0 { return -1; }
+    while at(TK_AS) || at(TK_IS) {
+        Token t = bump();
+        int ty = parse_type();
+        if ty < 0 { return -1; }
+        int k = if t.kind == TK_AS { EX_CAST } else { EX_IS };
+        ExprNode e = new_expr(k, t.line, t.col);
+        e.a = expr;
+        e.b = ty;
+        expr = add_expr(e);
+    }
+    return expr;
+}
+
+fn parse_unary() => int {
+    Token t = cur_tok();
+    if t.kind == TK_BANG || t.kind == TK_TILDE || t.kind == TK_MINUS || t.kind == TK_STAR || t.kind == TK_AMP || t.kind == TK_PLUSPLUS || t.kind == TK_MINUSMINUS {
+        bump();
+        int inner = parse_unary();
+        if inner < 0 { return -1; }
+        ExprNode e = new_expr(EX_UNARY, t.line, t.col);
+        e.a = t.kind;
+        e.b = inner;
+        return add_expr(e);
+    }
+    if t.kind == TK_TRY {
+        bump();
+        int inner = parse_unary();
+        if inner < 0 { return -1; }
+        ExprNode e = new_expr(EX_TRY, t.line, t.col);
+        e.a = inner;
+        return add_expr(e);
+    }
+    if t.kind == TK_SIZEOF {
+        bump();
+        if !expect(TK_LPAREN, "'(' after sizeof") { return -1; }
+        int ty = parse_type();
+        if ty < 0 { return -1; }
+        if !expect(TK_RPAREN, "')' after sizeof type") { return -1; }
+        ExprNode e = new_expr(EX_SIZEOF, t.line, t.col);
+        e.a = ty;
+        return add_expr(e);
+    }
+    return parse_postfix();
+}
+
+fn parse_postfix() => int {
+    int expr = parse_primary();
+    if expr < 0 { return -1; }
+
+    while true {
+        Token t = cur_tok();
+        int ta_start = 0;
+        int ta_len = 0;
+        bool parsed_call_with_ta = false;
+        if t.kind == TK_LT {
+            int sp_pos = g_pos;
+            int sp_gt = g_gt_pending;
+            int sp_types = g_types_len;
+            int sp_ints = g_ints_len;
+            bool sp_sil = g_silent_speculate;
+            g_silent_speculate = true;
+            bump(); // <
+            IntBuf tbuf = ib_new();
+            bool ta_ok = true;
+            if at_gt_close() {
+                ta_ok = false;
+            } else {
+                while true {
+                    int tty = parse_type();
+                    if tty < 0 { ta_ok = false; break; }
+                    ib_push(&tbuf, tty);
+                    if at(TK_COMMA) {
+                        bump();
+                        if at_gt_close() { break; }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if ta_ok && at_gt_close() {
+                consume_gt_close();
+                if at(TK_LPAREN) {
+                    ta_start, ta_len = ib_commit(&tbuf);
+                    parsed_call_with_ta = true;
+                }
+            }
+            g_silent_speculate = sp_sil;
+            if !parsed_call_with_ta {
+                ib_free(&tbuf);
+                g_pos = sp_pos;
+                g_gt_pending = sp_gt;
+                g_types_len = sp_types;
+                g_ints_len = sp_ints;
+                break;
+            }
+        }
+        if t.kind == TK_LPAREN || parsed_call_with_ta {
+            Token lp = cur_tok();
+            bump();
+            IntBuf args = ib_new();
+            bool prev = g_allow_struct_lit;
+            g_allow_struct_lit = true;
+            if !at(TK_RPAREN) {
+                while true {
+                    str arg_name = "";
+                    if at(TK_IDENT) && peek_kind(1) == TK_COLON {
+                        arg_name = cur_tok().text;
+                        bump();
+                        bump();
+                    }
+                    int arg = parse_expr();
+                    if arg < 0 { g_allow_struct_lit = prev; ib_free(&args); return -1; }
+                    if arg_name.len > 0 {
+                        g_expr_arg_names[arg] = arg_name;
+                    }
+                    ib_push(&args, arg);
+                    if at(TK_COMMA) {
+                        bump();
+                        continue;
+                    }
+                    break;
+                }
+            }
+            g_allow_struct_lit = prev;
+            if !expect(TK_RPAREN, "')' after arguments") { ib_free(&args); return -1; }
+            a_start, a_len = ib_commit(&args);
+            ExprNode e = new_expr(EX_CALL, lp.line, lp.col);
+            e.a = expr;
+            e.list_start = a_start;
+            e.list_len = a_len;
+            e.type_args_start = ta_start;
+            e.type_args_len = ta_len;
+            expr = add_expr(e);
+        } else if t.kind == TK_BANG && peek_kind(1) == TK_BANG {
+            Token bt = cur_tok();
+            bump();
+            bump();
+            ExprNode ue = new_expr(EX_UNWRAP, bt.line, bt.col);
+            ue.a = expr;
+            expr = add_expr(ue);
+        } else if t.kind == TK_LBRACKET {
+            bump();
+            bool prev = g_allow_struct_lit;
+            g_allow_struct_lit = true;
+            int idx = parse_expr();
+            g_allow_struct_lit = prev;
+            if idx < 0 { return -1; }
+            if !expect(TK_RBRACKET, "']' after index") { return -1; }
+            ExprNode e = new_expr(EX_INDEX, t.line, t.col);
+            e.a = expr;
+            e.b = idx;
+            expr = add_expr(e);
+        } else if t.kind == TK_DOT {
+            bump();
+            ok, fname, fline, fcol = expect_ident();
+            if !ok { return -1; }
+            ExprNode e = new_expr(EX_FIELD, fline, fcol);
+            e.a = expr;
+            e.sval = fname;
+            expr = add_expr(e);
+        } else if t.kind == TK_PLUSPLUS || t.kind == TK_MINUSMINUS {
+            bump();
+            ExprNode e = new_expr(EX_UNARY, t.line, t.col);
+            e.a = if t.kind == TK_PLUSPLUS { UN_POST_INC } else { UN_POST_DEC };
+            e.b = expr;
+            expr = add_expr(e);
+        } else {
+            break;
+        }
+    }
+    return expr;
+}
+
+fn parse_primary() => int {
+    Token t = cur_tok();
+    if t.kind == TK_INT {
+        bump();
+        ExprNode e = new_expr(EX_INT, t.line, t.col);
+        e.ival = t.ival;
+        e.sval = t.text;
+        return add_expr(e);
+    }
+    if t.kind == TK_FLOAT {
+        bump();
+        ExprNode e = new_expr(EX_FLOAT, t.line, t.col);
+        e.sval = t.text;
+        return add_expr(e);
+    }
+    if t.kind == TK_STR {
+        bump();
+        ExprNode e = new_expr(EX_STR, t.line, t.col);
+        e.sval = t.text;
+        return add_expr(e);
+    }
+    if t.kind == TK_TRUE || t.kind == TK_FALSE {
+        bump();
+        ExprNode e = new_expr(EX_BOOL, t.line, t.col);
+        e.ival = if t.kind == TK_TRUE { 1 } else { 0 };
+        return add_expr(e);
+    }
+    if t.kind == TK_NULL {
+        bump();
+        return add_expr(new_expr(EX_NULL, t.line, t.col));
+    }
+    if t.kind == TK_THIS {
+        bump();
+        return add_expr(new_expr(EX_THIS, t.line, t.col));
+    }
+    if t.kind == TK_SUPER {
+        bump();
+        return add_expr(new_expr(EX_SUPER, t.line, t.col));
+    }
+    if t.kind == TK_NEW {
+        bump();
+        ok, cname, cline, ccol = expect_ident();
+        if !ok { return -1; }
+        IntBuf targs = ib_new();
+        if at(TK_LT) {
+            bump();
+            while !at_gt_close() && !at(TK_EOF) {
+                int ty = parse_type();
+                if ty < 0 { ib_free(&targs); return -1; }
+                ib_push(&targs, ty);
+                if at(TK_COMMA) {
+                    bump();
+                    if at_gt_close() { break; }
+                    continue;
+                }
+                break;
+            }
+            if !consume_gt_close() { ib_free(&targs); parse_err("E0100", "expected '>' after generic arguments"); return -1; }
+        }
+        ta_start, ta_len = ib_commit(&targs);
+        if !expect(TK_LPAREN, "'(' after class name in `new`") { return -1; }
+        IntBuf args = ib_new();
+        bool prev = g_allow_struct_lit;
+        g_allow_struct_lit = true;
+        if !at(TK_RPAREN) {
+            while true {
+                int arg = parse_expr();
+                if arg < 0 { g_allow_struct_lit = prev; ib_free(&args); return -1; }
+                ib_push(&args, arg);
+                if at(TK_COMMA) {
+                    bump();
+                    if at(TK_RPAREN) { break; }
+                    continue;
+                }
+                break;
+            }
+        }
+        g_allow_struct_lit = prev;
+        if !expect(TK_RPAREN, "')' after `new` arguments") { ib_free(&args); return -1; }
+        a_start, a_len = ib_commit(&args);
+        ExprNode e = new_expr(EX_NEW, t.line, t.col);
+        e.sval = cname;
+        e.list_start = a_start;
+        e.list_len = a_len;
+        e.type_args_start = ta_start;
+        e.type_args_len = ta_len;
+        return add_expr(e);
+    }
+    if t.kind == TK_IDENT {
+        bump();
+        int pta_start = 0;
+        int pta_len = 0;
+        if at(TK_LT) {
+            int sp_pos = g_pos;
+            int sp_gt = g_gt_pending;
+            int sp_types = g_types_len;
+            int sp_ints = g_ints_len;
+            bool sp_sil = g_silent_speculate;
+            g_silent_speculate = true;
+            bump(); // <
+            IntBuf tbuf = ib_new();
+            bool ta_ok = true;
+            if at_gt_close() {
+                ta_ok = false;
+            } else {
+                while true {
+                    int tty = parse_type();
+                    if tty < 0 { ta_ok = false; break; }
+                    ib_push(&tbuf, tty);
+                    if at(TK_COMMA) {
+                        bump();
+                        if at_gt_close() { break; }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            bool matched_ta = false;
+            if ta_ok && at_gt_close() {
+                consume_gt_close();
+                if at(TK_COLONCOLON) || (at(TK_LBRACE) && g_allow_struct_lit) {
+                    pta_start, pta_len = ib_commit(&tbuf);
+                    matched_ta = true;
+                }
+            }
+            g_silent_speculate = sp_sil;
+            if !matched_ta {
+                ib_free(&tbuf);
+                g_pos = sp_pos;
+                g_gt_pending = sp_gt;
+                g_types_len = sp_types;
+                g_ints_len = sp_ints;
+            }
+        }
+        if at(TK_COLONCOLON) {
+            bump();
+            ok, vname, vline, vcol = expect_ident();
+            if !ok { return -1; }
+            IntBuf args = ib_new();
+            int has_parens = 0;
+            if at(TK_LPAREN) {
+                has_parens = 1;
+                bump();
+                bool prev = g_allow_struct_lit;
+                g_allow_struct_lit = true;
+                if !at(TK_RPAREN) {
+                    while true {
+                        int arg = parse_expr();
+                        if arg < 0 { g_allow_struct_lit = prev; ib_free(&args); return -1; }
+                        ib_push(&args, arg);
+                        if at(TK_COMMA) {
+                            bump();
+                            if at(TK_RPAREN) { break; }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                g_allow_struct_lit = prev;
+                if !expect(TK_RPAREN, "')' after enum/static arguments") { ib_free(&args); return -1; }
+            }
+            a_start, a_len = ib_commit(&args);
+            ExprNode e = new_expr(EX_ENUM, t.line, t.col);
+            e.sval = t.text;
+            e.sval2 = vname;
+            e.ival = has_parens;
+            e.list_start = a_start;
+            e.list_len = a_len;
+            e.type_args_start = pta_start;
+            e.type_args_len = pta_len;
+            return add_expr(e);
+        }
+        if at(TK_LBRACE) && g_allow_struct_lit {
+            bump();
+            IntBuf finits = ib_new();
+            bool prev = g_allow_struct_lit;
+            g_allow_struct_lit = true;
+            if !at(TK_RBRACE) {
+                while true {
+                    ok, fname, fline, fcol = expect_ident();
+                    if !ok { g_allow_struct_lit = prev; ib_free(&finits); return -1; }
+                    if !expect(TK_COLON, "':' after field name") {
+                        g_allow_struct_lit = prev;
+                        ib_free(&finits);
+                        return -1;
+                    }
+                    int val_expr = parse_expr();
+                    if val_expr < 0 { g_allow_struct_lit = prev; ib_free(&finits); return -1; }
+                    int fid = add_finit(FieldInitNode {
+                        name: fname,
+                        expr_id: val_expr,
+                        line: fline,
+                        col: fcol,
+                    });
+                    ib_push(&finits, fid);
+                    if at(TK_COMMA) {
+                        bump();
+                        if at(TK_RBRACE) { break; }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            g_allow_struct_lit = prev;
+            if !expect(TK_RBRACE, "'}' after struct literal") { ib_free(&finits); return -1; }
+            f_start, f_len = ib_commit(&finits);
+            ExprNode e = new_expr(EX_STRUCT, t.line, t.col);
+            e.sval = t.text;
+            e.list_start = f_start;
+            e.list_len = f_len;
+            e.type_args_start = pta_start;
+            e.type_args_len = pta_len;
+            return add_expr(e);
+        }
+        ExprNode e = new_expr(EX_IDENT, t.line, t.col);
+        e.sval = t.text;
+        return add_expr(e);
+    }
+    if t.kind == TK_LPAREN {
+        return parse_paren_or_lambda();
+    }
+    if t.kind == TK_LBRACE {
+        int blk = parse_block();
+        if blk < 0 { return -1; }
+        ExprNode e = new_expr(EX_BLOCK, t.line, t.col);
+        e.a = blk;
+        return add_expr(e);
+    }
+    if t.kind == TK_IF {
+        return parse_if_expr();
+    }
+    if t.kind == TK_MATCH {
+        return parse_match_expr();
+    }
+    if t.kind == TK_LBRACKET {
+        bump();
+        IntBuf items = ib_new();
+        bool prev = g_allow_struct_lit;
+        g_allow_struct_lit = true;
+        if !at(TK_RBRACKET) {
+            while true {
+                int item = parse_expr();
+                if item < 0 { g_allow_struct_lit = prev; ib_free(&items); return -1; }
+                ib_push(&items, item);
+                if at(TK_COMMA) {
+                    bump();
+                    if at(TK_RBRACKET) { break; }
+                    continue;
+                }
+                break;
+            }
+        }
+        g_allow_struct_lit = prev;
+        if !expect(TK_RBRACKET, "']' after slice elements") { ib_free(&items); return -1; }
+        i_start, i_len = ib_commit(&items);
+        ExprNode e = new_expr(EX_SLICE, t.line, t.col);
+        e.list_start = i_start;
+        e.list_len = i_len;
+        return add_expr(e);
+    }
+
+    parse_err("E0103", "expected an expression");
+    return -1;
+}
+
+fn parse_paren_or_lambda() => int {
+    Token start = cur_tok();
+    int saved = g_pos;
+    bool prev_silent = g_silent_speculate;
+    g_silent_speculate = true;
+    pok, p_start, p_len = parse_param_list();
+    g_silent_speculate = prev_silent;
+
+    if pok && (at(TK_FATARROW) || at(TK_LBRACE)) {
+        bok, ret_ty, body_is_expr, body_id = parse_ret_and_body(true);
+        if !bok { return -1; }
+        ExprNode e = new_expr(EX_LAMBDA, start.line, start.col);
+        e.a = ret_ty;
+        e.b = body_id;
+        e.c = body_is_expr;
+        e.list_start = p_start;
+        e.list_len = p_len;
+        return add_expr(e);
+    }
+
+    g_pos = saved;
+    bump(); // (
+    bool prev = g_allow_struct_lit;
+    g_allow_struct_lit = true;
+    int first = parse_expr();
+    if first < 0 { g_allow_struct_lit = prev; return -1; }
+    if at(TK_COMMA) {
+        IntBuf items = ib_new();
+        ib_push(&items, first);
+        while at(TK_COMMA) {
+            bump();
+            if at(TK_RPAREN) { break; }
+            int it = parse_expr();
+            if it < 0 { g_allow_struct_lit = prev; ib_free(&items); return -1; }
+            ib_push(&items, it);
+        }
+        g_allow_struct_lit = prev;
+        if !expect(TK_RPAREN, "')' after tuple") { ib_free(&items); return -1; }
+        t_start, t_len = ib_commit(&items);
+        ExprNode e = new_expr(EX_TUPLE, start.line, start.col);
+        e.list_start = t_start;
+        e.list_len = t_len;
+        return add_expr(e);
+    }
+    g_allow_struct_lit = prev;
+    if !expect(TK_RPAREN, "')' after expression") { return -1; }
+    return first;
+}
+
+fn parse_if_expr() => int {
+    Token t = bump(); // if
+    bool prev = g_allow_struct_lit;
+    g_allow_struct_lit = false;
+    int cond = parse_expr();
+    g_allow_struct_lit = prev;
+    if cond < 0 { return -1; }
+    int then_blk = parse_block();
+    if then_blk < 0 { return -1; }
+
+    int else_id = -1;
+    int else_is_if = -1;
+    if at(TK_ELSE) {
+        bump();
+        if at(TK_IF) {
+            else_id = parse_if_expr();
+            if else_id < 0 { return -1; }
+            else_is_if = 1;
+        } else {
+            else_id = parse_block();
+            if else_id < 0 { return -1; }
+            else_is_if = 0;
+        }
+    }
+    ExprNode e = new_expr(EX_IF, t.line, t.col);
+    e.a = cond;
+    e.b = then_blk;
+    e.c = else_id;
+    e.d = else_is_if;
+    return add_expr(e);
+}
+
+fn parse_match_expr() => int {
+    Token t = bump(); // match
+    bool prev = g_allow_struct_lit;
+    g_allow_struct_lit = false;
+    int scrut = parse_expr();
+    g_allow_struct_lit = prev;
+    if scrut < 0 { return -1; }
+    if !expect(TK_LBRACE, "'{' after match scrutinee") { return -1; }
+
+    IntBuf arms = ib_new();
+    while !at(TK_RBRACE) {
+        if at(TK_EOF) {
+            ib_free(&arms);
+            parse_err("E0105", "unexpected EOF in match");
+            return -1;
+        }
+        Token pt = cur_tok();
+        int pkind = PAT_WILD;
+        str pname = "";
+        str pbind = "";
+        int pival = 0;
+        int pty = -1;
+
+        // Speculate `<Type> <IDENT> =>` for typed binding pattern (e.g. `str s => ...`).
+        bool matched_typed = false;
+        int pat_saved_pos = g_pos;
+        int pat_saved_gt = g_gt_pending;
+        int pat_saved_types = g_types_len;
+        int pat_saved_ints = g_ints_len;
+        bool pat_prev_sil = g_silent_speculate;
+        g_silent_speculate = true;
+        int cand_ty = parse_type();
+        if cand_ty >= 0 && at(TK_IDENT) && peek_kind(1) == TK_FATARROW {
+            Token btok = bump();
+            pkind = PAT_TYPED_BIND;
+            pbind = btok.text;
+            pty = cand_ty;
+            matched_typed = true;
+        }
+        g_silent_speculate = pat_prev_sil;
+        if !matched_typed {
+            g_pos = pat_saved_pos;
+            g_gt_pending = pat_saved_gt;
+            g_types_len = pat_saved_types;
+            g_ints_len = pat_saved_ints;
+        }
+
+        if matched_typed {
+            // already parsed `<Type> <IDENT>`
+        } else if pt.kind == TK_IDENT && pt.text == "_" {
+            bump();
+            pkind = PAT_WILD;
+        } else if pt.kind == TK_IDENT {
+            bump();
+            pname = pt.text;
+            if at(TK_LPAREN) {
+                bump();
+                ok, bname, bline, bcol = expect_ident();
+                if !ok { ib_free(&arms); return -1; }
+                if !expect(TK_RPAREN, "')'") { ib_free(&arms); return -1; }
+                pkind = PAT_VARIANT;
+                pbind = bname;
+            } else {
+                pkind = PAT_BIND;
+            }
+        } else if pt.kind == TK_INT {
+            bump();
+            pkind = PAT_INT;
+            pival = pt.ival;
+            pname = pt.text;
+        } else if pt.kind == TK_FLOAT {
+            bump();
+            pkind = PAT_FLOAT;
+            pname = pt.text;
+        } else if pt.kind == TK_TRUE || pt.kind == TK_FALSE {
+            bump();
+            pkind = PAT_BOOL;
+            pival = if pt.kind == TK_TRUE { 1 } else { 0 };
+        } else if pt.kind == TK_STR {
+            bump();
+            pkind = PAT_STR;
+            pname = pt.text;
+        } else if pt.kind == TK_NULL {
+            bump();
+            pkind = PAT_NULL;
+        } else {
+            ib_free(&arms);
+            parse_err("E0104", "expected pattern");
+            return -1;
+        }
+
+        if !expect(TK_FATARROW, "'=>' after pattern") { ib_free(&arms); return -1; }
+        bool prev2 = g_allow_struct_lit;
+        g_allow_struct_lit = true;
+        int body = parse_expr();
+        g_allow_struct_lit = prev2;
+        if body < 0 { ib_free(&arms); return -1; }
+
+        int aid = add_arm(ArmNode {
+            pat_kind: pkind,
+            pat_name: pname,
+            pat_bind: pbind,
+            pat_ival: pival,
+            pat_ty: pty,
+            body_expr: body,
+            line: pt.line,
+            col: pt.col,
+            res_kind: 0,
+            res_enum_id: -1,
+            res_vidx: -1,
+            res_sym_id: -1,
+            res_ty: -1,
+        });
+        ib_push(&arms, aid);
+        if at(TK_COMMA) {
+            bump();
+        }
+    }
+    bump(); // }
+    a_start, a_len = ib_commit(&arms);
+    ExprNode e = new_expr(EX_MATCH, t.line, t.col);
+    e.a = scrut;
+    e.list_start = a_start;
+    e.list_len = a_len;
+    return add_expr(e);
+}
+
+fn parse_reset_arenas() => void {
+    g_items_len = 0;
+    g_types_len = 0;
+    g_params_len = 0;
+    g_fields_len = 0;
+    g_variants_len = 0;
+    g_finits_len = 0;
+    g_arms_len = 0;
+    g_blocks_len = 0;
+    g_stmts_len = 0;
+    g_exprs_len = 0;
+    g_ints_len = 0;
+    g_strs_len = 0;
+}
+
+fn parse_program() => bool {
+    parse_reset_arenas();
+    return parse_append_items();
+}
+
+fn parse_interface_item(int vis) => bool {
+    Token start = cur_tok();
+    bump(); // interface
+    nok, iname, iline, icol = expect_ident();
+    if !nok { return false; }
+    int p_start = g_strs_len;
+    int p_len = 0;
+    if at(TK_COLON) {
+        bump();
+        while true {
+            pok, pname, pl, pc = expect_ident();
+            if !pok { return false; }
+            pool_push_str(pname);
+            p_len += 1;
+            if at(TK_COMMA) { bump(); continue; }
+            break;
+        }
+    }
+    if !expect(TK_LBRACE, "'{' after interface header") { return false; }
+    IntBuf mbuf = ib_new();
+    while !at(TK_RBRACE) {
+        if at(TK_EOF) { ib_free(&mbuf); parse_err("E0105", "unexpected EOF in interface"); return false; }
+        if !expect(TK_FN, "'fn' in interface body") { ib_free(&mbuf); return false; }
+        mok, mname, mline, mcol = expect_ident();
+        if !mok { ib_free(&mbuf); return false; }
+        ppok, mp_start, mp_len = parse_param_list();
+        if !ppok { ib_free(&mbuf); return false; }
+        int ret_ty = -1;
+        if at(TK_FATARROW) {
+            bump();
+            ret_ty = parse_type();
+            if ret_ty < 0 { ib_free(&mbuf); return false; }
+        }
+        if !expect(TK_SEMI, "';' after interface method signature") { ib_free(&mbuf); return false; }
+        int mid = add_imethod(IfaceMethodNode {
+            name: mname,
+            params_start: mp_start,
+            params_len: mp_len,
+            ret_ty: ret_ty,
+            line: mline,
+            col: mcol,
+        });
+        ib_push(&mbuf, mid);
+    }
+    bump(); // }
+    m_start, m_len = ib_commit(&mbuf);
+    int did = add_idecl(IfaceDeclNode {
+        vis: vis,
+        name: iname,
+        parents_start: p_start,
+        parents_len: p_len,
+        methods_start: m_start,
+        methods_len: m_len,
+        line: iline,
+        col: icol,
+    });
+    add_item(ItemNode {
+        kind: IT_INTERFACE,
+        name: iname,
+        abi: "",
+        is_val: vis,
+        ty: -1,
+        body_is_expr: 0,
+        body_id: did,
+        list_start: 0,
+        list_len: 0,
+        line: start.line,
+        col: start.col,
+        sem_id: -1,
+        tp_start: 0,
+        tp_len: 0,
+    });
+    return true;
+}
+
+fn parse_class_item(int vis) => bool {
+    Token start = cur_tok();
+    bump(); // class
+    nok, cname, cline, ccol = expect_ident();
+    if !nok { return false; }
+    tpok, tp_start, tp_len = parse_type_params();
+    if !tpok { return false; }
+    int b_start = g_strs_len;
+    int b_len = 0;
+    if at(TK_COLON) {
+        bump();
+        while true {
+            bok, bname, bl, bc = expect_ident();
+            if !bok { return false; }
+            pool_push_str(bname);
+            b_len += 1;
+            if at(TK_COMMA) { bump(); continue; }
+            break;
+        }
+    }
+    if !expect(TK_LBRACE, "'{' after class header") { return false; }
+    IntBuf fbuf = ib_new();
+    IntBuf mbuf = ib_new();
+    int has_ctor = 0;
+    int ctor_vis = VIS_PRIVATE;
+    int ctor_params_start = 0;
+    int ctor_params_len = 0;
+    int ctor_has_super = 0;
+    int ctor_super_args_start = 0;
+    int ctor_super_args_len = 0;
+    int ctor_body_block = -1;
+    int ctor_line = 0;
+    int ctor_col = 0;
+    int has_dtor = 0;
+    int dtor_vis = VIS_PRIVATE;
+    int dtor_body_block = -1;
+    int dtor_line = 0;
+    int dtor_col = 0;
+
+    while !at(TK_RBRACE) {
+        if at(TK_EOF) {
+            ib_free(&fbuf);
+            ib_free(&mbuf);
+            parse_err("E0105", "unexpected EOF in class");
+            return false;
+        }
+        Token mstart = cur_tok();
+        int mvis = VIS_PRIVATE;
+        if at(TK_PUB) { bump(); mvis = VIS_PUB; }
+        else if at(TK_PROTECTED) { bump(); mvis = VIS_PROTECTED; }
+        else if at(TK_PRIVATE) { bump(); mvis = VIS_PRIVATE; }
+
+        // Destructor: `~ClassName() { ... }`
+        if at(TK_TILDE) {
+            bump();
+            dok, dname, dl, dc = expect_ident();
+            if !dok { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            if dname != cname {
+                ib_free(&fbuf);
+                ib_free(&mbuf);
+                diag_error("E0100", str_concat("destructor name must match class ", cname), dl, dc);
+                return false;
+            }
+            if !expect(TK_LPAREN, "'(' after destructor name") { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            if !expect(TK_RPAREN, "')' after destructor parameters") { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            bool prev = g_allow_struct_lit;
+            g_allow_struct_lit = true;
+            int blk = parse_block();
+            g_allow_struct_lit = prev;
+            if blk < 0 { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            has_dtor = 1;
+            dtor_vis = mvis;
+            dtor_body_block = blk;
+            dtor_line = mstart.line;
+            dtor_col = mstart.col;
+            continue;
+        }
+
+        // Constructor: `ClassName(params) [: super(args)] { ... }`
+        if cur_tok().kind == TK_IDENT && cur_tok().text == cname && peek_kind(1) == TK_LPAREN {
+            bump(); // class name
+            cpok, cp_start, cp_len = parse_param_list();
+            if !cpok { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            int c_has_super = 0;
+            int c_sa_start = 0;
+            int c_sa_len = 0;
+            if at(TK_COLON) {
+                bump();
+                if !expect(TK_SUPER, "'super' in constructor initializer") { ib_free(&fbuf); ib_free(&mbuf); return false; }
+                if !expect(TK_LPAREN, "'(' after super") { ib_free(&fbuf); ib_free(&mbuf); return false; }
+                IntBuf sabuf = ib_new();
+                bool prev = g_allow_struct_lit;
+                g_allow_struct_lit = true;
+                if !at(TK_RPAREN) {
+                    while true {
+                        int arg = parse_expr();
+                        if arg < 0 { g_allow_struct_lit = prev; ib_free(&sabuf); ib_free(&fbuf); ib_free(&mbuf); return false; }
+                        ib_push(&sabuf, arg);
+                        if at(TK_COMMA) {
+                            bump();
+                            if at(TK_RPAREN) { break; }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                g_allow_struct_lit = prev;
+                if !expect(TK_RPAREN, "')' after super arguments") { ib_free(&sabuf); ib_free(&fbuf); ib_free(&mbuf); return false; }
+                c_sa_start, c_sa_len = ib_commit(&sabuf);
+                c_has_super = 1;
+            }
+            bool prev = g_allow_struct_lit;
+            g_allow_struct_lit = true;
+            int blk = parse_block();
+            g_allow_struct_lit = prev;
+            if blk < 0 { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            has_ctor = 1;
+            ctor_vis = mvis;
+            ctor_params_start = cp_start;
+            ctor_params_len = cp_len;
+            ctor_has_super = c_has_super;
+            ctor_super_args_start = c_sa_start;
+            ctor_super_args_len = c_sa_len;
+            ctor_body_block = blk;
+            ctor_line = mstart.line;
+            ctor_col = mstart.col;
+            continue;
+        }
+
+        int is_static = 0;
+        if at(TK_STATIC) { bump(); is_static = 1; }
+        int is_virtual = 0;
+        if at(TK_VIRTUAL) { bump(); is_virtual = 1; }
+        int is_override = 0;
+        if at(TK_OVERRIDE) { bump(); is_override = 1; }
+
+        if at(TK_FN) {
+            bump();
+            mnok, mname, mline, mcol = expect_ident();
+            if !mnok { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            mtpok, mtp_start, mtp_len = parse_type_params();
+            if !mtpok { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            mpok, mp_start, mp_len = parse_param_list();
+            if !mpok { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            mbok, mret_ty, mbody_is_expr, mbody_id = parse_ret_and_body(false);
+            if !mbok { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            int mid = add_cmethod(ClassMethodNode {
+                vis: mvis,
+                is_static: is_static,
+                is_virtual: is_virtual,
+                is_override: is_override,
+                name: mname,
+                ret_ty: mret_ty,
+                body_is_expr: mbody_is_expr,
+                body_id: mbody_id,
+                params_start: mp_start,
+                params_len: mp_len,
+                tp_start: mtp_start,
+                tp_len: mtp_len,
+                line: mline,
+                col: mcol,
+            });
+            ib_push(&mbuf, mid);
+            continue;
+        }
+
+        if is_virtual != 0 || is_override != 0 {
+            ib_free(&fbuf);
+            ib_free(&mbuf);
+            parse_err("E0100", "expected 'fn' after 'virtual'/'override'");
+            return false;
+        }
+
+        int is_val = 0;
+        if at(TK_VAL) { bump(); is_val = 1; }
+        int fty = parse_type();
+        if fty < 0 { ib_free(&fbuf); ib_free(&mbuf); return false; }
+        fok, fname, fline, fcol = expect_ident();
+        if !fok { ib_free(&fbuf); ib_free(&mbuf); return false; }
+        int init_expr = -1;
+        if at(TK_EQ) {
+            bump();
+            init_expr = parse_expr();
+            if init_expr < 0 { ib_free(&fbuf); ib_free(&mbuf); return false; }
+        }
+        if !expect(TK_SEMI, "';' after class field") { ib_free(&fbuf); ib_free(&mbuf); return false; }
+        int fid = add_cfield(ClassFieldNode {
+            vis: mvis,
+            is_static: is_static,
+            is_val: is_val,
+            name: fname,
+            ty: fty,
+            init_expr: init_expr,
+            line: fline,
+            col: fcol,
+        });
+        ib_push(&fbuf, fid);
+    }
+    bump(); // }
+    f_start, f_len = ib_commit(&fbuf);
+    m_start, m_len = ib_commit(&mbuf);
+    int did = add_cdecl(ClassDeclNode {
+        vis: vis,
+        name: cname,
+        tp_start: tp_start,
+        tp_len: tp_len,
+        bases_start: b_start,
+        bases_len: b_len,
+        fields_start: f_start,
+        fields_len: f_len,
+        methods_start: m_start,
+        methods_len: m_len,
+        has_ctor: has_ctor,
+        ctor_vis: ctor_vis,
+        ctor_params_start: ctor_params_start,
+        ctor_params_len: ctor_params_len,
+        ctor_has_super: ctor_has_super,
+        ctor_super_args_start: ctor_super_args_start,
+        ctor_super_args_len: ctor_super_args_len,
+        ctor_body_block: ctor_body_block,
+        ctor_line: ctor_line,
+        ctor_col: ctor_col,
+        has_dtor: has_dtor,
+        dtor_vis: dtor_vis,
+        dtor_body_block: dtor_body_block,
+        dtor_line: dtor_line,
+        dtor_col: dtor_col,
+        line: cline,
+        col: ccol,
+    });
+    add_item(ItemNode {
+        kind: IT_CLASS,
+        name: cname,
+        abi: "",
+        is_val: vis,
+        ty: -1,
+        body_is_expr: 0,
+        body_id: did,
+        list_start: 0,
+        list_len: 0,
+        line: start.line,
+        col: start.col,
+        sem_id: -1,
+        tp_start: tp_start,
+        tp_len: tp_len,
+    });
+    return true;
+}
+
+fn parse_append_items() => bool {
+    g_pos = 0;
+    g_gt_pending = 0;
+    while !at(TK_EOF) {
+        int item_vis = VIS_PRIVATE;
+        if at(TK_PUB) {
+            bump();
+            item_vis = VIS_PUB;
+        }
+        Token t = cur_tok();
+        if t.kind == TK_CLASS {
+            if !parse_class_item(item_vis) { return false; }
+        } else if t.kind == TK_INTERFACE {
+            if !parse_interface_item(item_vis) { return false; }
+        } else if t.kind == TK_IMPORT {
+            bump();
+            Token ptok = cur_tok();
+            if ptok.kind != TK_STR {
+                parse_err("E0100", "expected import path string literal");
+                return false;
+            }
+            bump();
+            if !expect(TK_SEMI, "';'") { return false; }
+            add_item(ItemNode {
+                kind: IT_IMPORT,
+                name: ptok.text,
+                abi: "",
+                is_val: 0,
+                ty: -1,
+                body_is_expr: 0,
+                body_id: -1,
+                list_start: 0,
+                list_len: 0,
+                line: t.line,
+                col: t.col,
+                sem_id: -1,
+                tp_start: 0,
+                tp_len: 0,
+            });
+        } else if t.kind == TK_LINK {
+            bump();
+            Token ltok = cur_tok();
+            if ltok.kind != TK_STR {
+                parse_err("E0100", "expected library name string literal after link");
+                return false;
+            }
+            bump();
+            if !expect(TK_SEMI, "';'") { return false; }
+            add_item(ItemNode {
+                kind: IT_LINK,
+                name: ltok.text,
+                abi: "c",
+                is_val: 0,
+                ty: -1,
+                body_is_expr: 0,
+                body_id: -1,
+                list_start: 0,
+                list_len: 0,
+                line: t.line,
+                col: t.col,
+                sem_id: -1,
+                tp_start: 0,
+                tp_len: 0,
+            });
+        } else if t.kind == TK_AT {
+            bump();
+            ok, attr_kw, el, ec = expect_ident();
+            if !ok || (attr_kw != "extern" && attr_kw != "export" && attr_kw != "repr" && attr_kw != "error") {
+                parse_err("E0100", "expected 'extern', 'export', 'repr', or 'error' after '@'");
+                return false;
+            }
+            if attr_kw == "error" {
+                if !expect(TK_LPAREN, "'('") { return false; }
+                Token ctok = cur_tok();
+                if ctok.kind != TK_STR || !is_valid_eu_code(ctok.text) {
+                    parse_err("E0100", "expected user error code string matching EU + 3 uppercase hex digits (e.g. \"EU0A3\")");
+                    return false;
+                }
+                bump();
+                if !expect(TK_COMMA, "','") { return false; }
+                Token mtok = cur_tok();
+                if mtok.kind != TK_STR {
+                    parse_err("E0100", "expected diagnostic message string literal");
+                    return false;
+                }
+                bump();
+                if !expect(TK_RPAREN, "')'") { return false; }
+                if at(TK_SEMI) { bump(); }
+                add_item(ItemNode {
+                    kind: IT_ERROR,
+                    name: mtok.text,
+                    abi: ctok.text,
+                    is_val: 0,
+                    ty: -1,
+                    body_is_expr: 0,
+                    body_id: -1,
+                    list_start: 0,
+                    list_len: 0,
+                    line: el,
+                    col: ec,
+                    sem_id: -1,
+                    tp_start: 0,
+                    tp_len: 0,
+                });
+                continue;
+            }
+            if attr_kw == "repr" {
+                if !expect(TK_LPAREN, "'('") { return false; }
+                rok, rname, rl, rc = expect_ident();
+                if !rok || rname != "C" {
+                    parse_err("E0100", "expected 'C' inside @repr(...)");
+                    return false;
+                }
+                if !expect(TK_RPAREN, "')'") { return false; }
+                if at(TK_PUB) || at(TK_PRIVATE) || at(TK_PROTECTED) { bump(); }
+                if !expect(TK_STRUCT, "'struct'") { return false; }
+                nok, sname, sline, scol = expect_ident();
+                if !nok { return false; }
+                stp_ok, stp_start, stp_len = parse_type_params();
+                if !stp_ok { return false; }
+                if !expect(TK_LBRACE, "'{'") { return false; }
+                IntBuf fbuf = ib_new();
+                while !at(TK_RBRACE) {
+                    if at(TK_EOF) { ib_free(&fbuf); parse_err("E0105", "unexpected EOF in struct"); return false; }
+                    int fty = parse_type();
+                    if fty < 0 { ib_free(&fbuf); return false; }
+                    fok, fname, fline, fcol = expect_ident();
+                    if !fok { ib_free(&fbuf); return false; }
+                    if !expect(TK_SEMI, "';'") { ib_free(&fbuf); return false; }
+                    int fid = add_field(FieldNode { name: fname, ty: fty, line: fline, col: fcol });
+                    ib_push(&fbuf, fid);
+                }
+                bump();
+                f_start, f_len = ib_commit(&fbuf);
+                add_item(ItemNode {
+                    kind: IT_STRUCT,
+                    name: sname,
+                    abi: "C",
+                    is_val: 0,
+                    ty: -1,
+                    body_is_expr: 0,
+                    body_id: -1,
+                    list_start: f_start,
+                    list_len: f_len,
+                    line: sline,
+                    col: scol,
+                    sem_id: -1,
+                    tp_start: stp_start,
+                    tp_len: stp_len,
+                });
+                continue;
+            }
+            if !expect(TK_LPAREN, "'('") { return false; }
+            Token abi_tok = cur_tok();
+            if abi_tok.kind != TK_STR {
+                parse_err("E0100", "expected ABI string literal");
+                return false;
+            }
+            bump();
+            if !expect(TK_RPAREN, "')'") { return false; }
+            if attr_kw == "export" {
+                if at(TK_PUB) { bump(); }
+                if !expect(TK_FN, "'fn'") { return false; }
+                nok, fname, fline, fcol = expect_ident();
+                if !nok { return false; }
+                tok_tp, tp_start, tp_len = parse_type_params();
+                if !tok_tp { return false; }
+                pok, p_start, p_len = parse_param_list();
+                if !pok { return false; }
+                bok, ret_ty, body_is_expr, body_id = parse_ret_and_body(false);
+                if !bok { return false; }
+                add_item(ItemNode {
+                    kind: IT_FN,
+                    name: fname,
+                    abi: abi_tok.text,
+                    is_val: 0,
+                    ty: ret_ty,
+                    body_is_expr: body_is_expr,
+                    body_id: body_id,
+                    list_start: p_start,
+                    list_len: p_len,
+                    line: fline,
+                    col: fcol,
+                    sem_id: -1,
+                    tp_start: tp_start,
+                    tp_len: tp_len,
+                });
+            } else if at(TK_LINK) {
+                bump();
+                Token ltok = cur_tok();
+                if ltok.kind != TK_STR {
+                    parse_err("E0100", "expected library name string literal after link");
+                    return false;
+                }
+                bump();
+                add_item(ItemNode {
+                    kind: IT_LINK,
+                    name: ltok.text,
+                    abi: abi_tok.text,
+                    is_val: 0,
+                    ty: -1,
+                    body_is_expr: 0,
+                    body_id: -1,
+                    list_start: 0,
+                    list_len: 0,
+                    line: el,
+                    col: ec,
+                    sem_id: -1,
+                    tp_start: 0,
+                    tp_len: 0,
+                });
+                if at(TK_FN) {
+                    bump();
+                    nok, fname, fline, fcol = expect_ident();
+                    if !nok { return false; }
+                    pok, p_start, p_len = parse_param_list();
+                    if !pok { return false; }
+                    int ret_ty = -1;
+                    if at(TK_FATARROW) {
+                        bump();
+                        ret_ty = parse_type();
+                        if ret_ty < 0 { return false; }
+                    } else {
+                        ret_ty = add_type(TypeNode { kind: TY_VOID, name: "void", inner: -1, list_start: 0, list_len: 0, line: fline, col: fcol });
+                    }
+                    if !expect(TK_SEMI, "';'") { return false; }
+                    add_item(ItemNode {
+                        kind: IT_EXTERN,
+                        name: fname,
+                        abi: abi_tok.text,
+                        is_val: 0,
+                        ty: ret_ty,
+                        body_is_expr: 0,
+                        body_id: -1,
+                        list_start: p_start,
+                        list_len: p_len,
+                        line: fline,
+                        col: fcol,
+                        sem_id: -1,
+                        tp_start: 0,
+                        tp_len: 0,
+                    });
+                } else {
+                    if !expect(TK_SEMI, "';'") { return false; }
+                }
+            } else {
+                if !expect(TK_FN, "'fn' or 'link'") { return false; }
+                nok, fname, fline, fcol = expect_ident();
+                if !nok { return false; }
+                pok, p_start, p_len = parse_param_list();
+                if !pok { return false; }
+                int ret_ty = -1;
+                if at(TK_FATARROW) {
+                    bump();
+                    ret_ty = parse_type();
+                    if ret_ty < 0 { return false; }
+                }
+                if !expect(TK_SEMI, "';'") { return false; }
+                add_item(ItemNode {
+                    kind: IT_EXTERN,
+                    name: fname,
+                    abi: abi_tok.text,
+                    is_val: 0,
+                    ty: ret_ty,
+                    body_is_expr: 0,
+                    body_id: -1,
+                    list_start: p_start,
+                    list_len: p_len,
+                    line: fline,
+                    col: fcol,
+                    sem_id: -1,
+                    tp_start: 0,
+                    tp_len: 0,
+                });
+            }
+        } else if t.kind == TK_FN {
+            bump();
+            nok, fname, fline, fcol = expect_ident();
+            if !nok { return false; }
+            tok_tp, tp_start, tp_len = parse_type_params();
+            if !tok_tp { return false; }
+            pok, p_start, p_len = parse_param_list();
+            if !pok { return false; }
+            bok, ret_ty, body_is_expr, body_id = parse_ret_and_body(false);
+            if !bok { return false; }
+            add_item(ItemNode {
+                kind: IT_FN,
+                name: fname,
+                abi: "",
+                is_val: 0,
+                ty: ret_ty,
+                body_is_expr: body_is_expr,
+                body_id: body_id,
+                list_start: p_start,
+                list_len: p_len,
+                line: fline,
+                col: fcol,
+                sem_id: -1,
+                tp_start: tp_start,
+                tp_len: tp_len,
+            });
+        } else if t.kind == TK_STRUCT {
+            bump();
+            nok, sname, sline, scol = expect_ident();
+            if !nok { return false; }
+            stp_ok, stp_start, stp_len = parse_type_params();
+            if !stp_ok { return false; }
+            if !expect(TK_LBRACE, "'{'") { return false; }
+            IntBuf fbuf = ib_new();
+            while !at(TK_RBRACE) {
+                if at(TK_EOF) { ib_free(&fbuf); parse_err("E0105", "unexpected EOF in struct"); return false; }
+                int fty = parse_type();
+                if fty < 0 { ib_free(&fbuf); return false; }
+                fok, fname, fline, fcol = expect_ident();
+                if !fok { ib_free(&fbuf); return false; }
+                if !expect(TK_SEMI, "';'") { ib_free(&fbuf); return false; }
+                int fid = add_field(FieldNode { name: fname, ty: fty, line: fline, col: fcol });
+                ib_push(&fbuf, fid);
+            }
+            bump(); // }
+            f_start, f_len = ib_commit(&fbuf);
+            add_item(ItemNode {
+                kind: IT_STRUCT,
+                name: sname,
+                abi: "",
+                is_val: 0,
+                ty: -1,
+                body_is_expr: 0,
+                body_id: -1,
+                list_start: f_start,
+                list_len: f_len,
+                line: sline,
+                col: scol,
+                sem_id: -1,
+                tp_start: stp_start,
+                tp_len: stp_len,
+            });
+        } else if t.kind == TK_ENUM {
+            bump();
+            nok, ename, eline, ecol = expect_ident();
+            if !nok { return false; }
+            etp_ok, etp_start, etp_len = parse_type_params();
+            if !etp_ok { return false; }
+            if !expect(TK_LBRACE, "'{'") { return false; }
+            IntBuf vbuf = ib_new();
+            int tag = 0;
+            while !at(TK_RBRACE) {
+                if at(TK_EOF) { ib_free(&vbuf); parse_err("E0105", "unexpected EOF in enum"); return false; }
+                vok, vname, vline, vcol = expect_ident();
+                if !vok { ib_free(&vbuf); return false; }
+                int pty = -1;
+                if at(TK_LPAREN) {
+                    bump();
+                    pty = parse_type();
+                    if pty < 0 { ib_free(&vbuf); return false; }
+                    if !expect(TK_RPAREN, "')'") { ib_free(&vbuf); return false; }
+                }
+                int vid = add_variant(VariantNode {
+                    name: vname,
+                    payload_ty: pty,
+                    tag: tag,
+                    line: vline,
+                    col: vcol,
+                });
+                ib_push(&vbuf, vid);
+                tag += 1;
+                if at(TK_COMMA) {
+                    bump();
+                } else {
+                    break;
+                }
+            }
+            if !expect(TK_RBRACE, "'}'") { ib_free(&vbuf); return false; }
+            v_start, v_len = ib_commit(&vbuf);
+            add_item(ItemNode {
+                kind: IT_ENUM,
+                name: ename,
+                abi: "",
+                is_val: 0,
+                ty: -1,
+                body_is_expr: 0,
+                body_id: -1,
+                list_start: v_start,
+                list_len: v_len,
+                line: eline,
+                col: ecol,
+                sem_id: -1,
+                tp_start: etp_start,
+                tp_len: etp_len,
+            });
+        } else {
+            // Global variable declaration
+            int is_val = 0;
+            int gty = -1;
+            str gname = "";
+            int gline = t.line;
+            int gcol = t.col;
+            if t.kind == TK_VAL {
+                is_val = 1;
+                bump();
+                tok_ok, parsed_ty, parsed_name, pline, pcol = try_parse_typed_decl();
+                if tok_ok {
+                    gty = parsed_ty;
+                    gname = parsed_name;
+                    gline = pline;
+                    gcol = pcol;
+                } else {
+                    nok, n_name, nl, nc = expect_ident();
+                    if !nok { return false; }
+                    gname = n_name;
+                    gline = nl;
+                    gcol = nc;
+                }
+            } else {
+                gty = parse_type();
+                if gty < 0 { return false; }
+                nok, n_name, nl, nc = expect_ident();
+                if !nok { return false; }
+                gname = n_name;
+                gline = nl;
+                gcol = nc;
+            }
+            if !expect(TK_EQ, "'='") { return false; }
+            int init = parse_expr();
+            if init < 0 { return false; }
+            if !expect(TK_SEMI, "';'") { return false; }
+            add_item(ItemNode {
+                kind: IT_GLOBAL,
+                name: gname,
+                abi: "",
+                is_val: is_val,
+                ty: gty,
+                body_is_expr: 1,
+                body_id: init,
+                list_start: 0,
+                list_len: 0,
+                line: gline,
+                col: gcol,
+                sem_id: -1,
+                tp_start: 0,
+                tp_len: 0,
+            });
+        }
+    }
+    return g_had_error == 0;
+}
+

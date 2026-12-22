@@ -1,0 +1,135 @@
+import "std/console";
+import "std/dir";
+import "std/fs";
+import "std/mem";
+import "std/os";
+import "std/process";
+import "std/time";
+
+// Joins `base` and `name` with `sep` (unless `base` already ends in `/` or `\`).
+// Always returns a newly allocated, NUL-terminated `str` owned by the caller.
+fn join_path_sep(str base, str name, u8 sep) => str {
+    if base.len <= 0 {
+        *u8 copy = alloc(name.len + 1);
+        copy_bytes(copy, name.ptr, name.len);
+        copy[name.len] = 0;
+        return str_from_parts(copy, name.len);
+    }
+    u8 last = base[base.len - 1];
+    bool need_sep = last != 47 && last != 92;
+    int total = base.len + (if need_sep { 1 } else { 0 }) + name.len;
+    *u8 buf = alloc(total + 1);
+    copy_bytes(buf, base.ptr, base.len);
+    int pos = base.len;
+    if need_sep {
+        buf[pos] = sep;
+        pos += 1;
+    }
+    copy_bytes(&buf[pos], name.ptr, name.len);
+    buf[total] = 0;
+    return str_from_parts(buf, total);
+}
+
+fn main() => int {
+    int t0 = clock_monotonic_ns();
+    int acc = 0;
+    int i = 0;
+    while i < 10000 {
+        acc += (i ^ 0x5A) & 15;
+        i += 1;
+    }
+    int t1 = clock_monotonic_ns();
+    bool mono_ok = t0 > 0 && t1 >= t0 && acc > 0;
+
+    bool cwd_ok = false;
+    str cwd = str_from_parts(null, 0);
+    cwd_ok, cwd = getcwd();
+    bool cwd_nonempty = cwd_ok && cwd.len > 0;
+
+    int os = os_id();
+    u8 sep = if os == OS_WINDOWS { 92 } else { 47 };
+    str nested_rel = if os == OS_WINDOWS { "a\\b" } else { "a/b" };
+    // Avoid hardcoding `C:\Windows\Temp`: prefer `TEMP`/`TMP` on Windows and fall back
+    // to a subdirectory under `cwd` when unset or unwritable (e.g. restricted sandboxes).
+    str env_tmp = if os == OS_WINDOWS {
+        str t = env_get("TEMP");
+        if t.len == 0 {
+            t = env_get("TMP");
+        }
+        t
+    } else {
+        "/tmp"
+    };
+    bool tried_cwd = os == OS_WINDOWS && env_tmp.len == 0;
+    str tmp_base = if env_tmp.len > 0 {
+        env_tmp
+    } else if cwd_nonempty {
+        cwd
+    } else {
+        "."
+    };
+    str root = join_path_sep(tmp_base, "zynx_diff_006", sep);
+    str nested = join_path_sep(root, nested_rel, sep);
+    str fpath = join_path_sep(nested, "hi.txt", sep);
+
+    if is_dir(root) {
+        remove_dir_all(root);
+    }
+    bool mk_ok = mkdir_all(nested);
+    if !mk_ok && !tried_cwd && os == OS_WINDOWS {
+        if is_dir(root) {
+            remove_dir_all(root);
+        }
+        str_free(fpath);
+        str_free(nested);
+        str_free(root);
+        str fallback_base = if cwd_nonempty { cwd } else { "." };
+        root = join_path_sep(fallback_base, "zynx_diff_006", sep);
+        nested = join_path_sep(root, nested_rel, sep);
+        fpath = join_path_sep(nested, "hi.txt", sep);
+        if is_dir(root) {
+            remove_dir_all(root);
+        }
+        mk_ok = mkdir_all(nested);
+    }
+
+    if cwd_ok {
+        str_free(cwd);
+    }
+    bool wr_ok = write_file(fpath, "zynx");
+    bool d_ok = is_dir(nested) && is_file(fpath) && !is_dir(fpath);
+
+    bool rd_ok = false;
+    DirEntries ents = DirEntries { data: null, len: 0, cap: 0 };
+    rd_ok, ents = read_dir(nested);
+    bool found_hi = rd_ok && ents.len == 1 && ents.data[0] == "hi.txt";
+    dir_entries_free(&ents);
+
+    bool rm_ok = remove_dir_all(root) && !is_dir(root);
+    str_free(fpath);
+    str_free(nested);
+    str_free(root);
+
+    str cmd = if os == OS_WINDOWS {
+        "cmd /c echo cap_ok"
+    } else {
+        "/bin/sh -c 'printf cap_ok'"
+    };
+    int rc = -1;
+    str out = str_from_parts(null, 0);
+    str err = str_from_parts(null, 0);
+    rc, out, err = run_capture(cmd);
+    bool cap_ok = rc == 0 && out.len >= 6 && out[0] == 99 && out[5] == 107;
+    str_free(out);
+    str_free(err);
+
+    print_bool(mono_ok);
+    print(":");
+    print_bool(cwd_nonempty);
+    print(":");
+    print_bool(mk_ok && wr_ok && d_ok && found_hi && rm_ok);
+    print(":");
+    print_bool(cap_ok);
+    print("\n");
+    return 0;
+}

@@ -1,0 +1,53 @@
+//! Zynx Standard Library: Convenience I/O facade (`import "std/io";`).
+//! Re-exports console I/O and file I/O primitives, and provides L2 `Result`-based
+//! convenience wrappers backed by RAII `String` buffers.
+
+import "std/console";
+import "std/fs";
+import "std/mem";
+import "std/result";
+import "std/string";
+
+/// Reads an entire UTF-8 file into an owning RAII `String` buffer `out`.
+/// Composes `try_read_file` and `str_free` so callers never manage raw string ownership.
+///
+/// # Parameters
+/// - `path`: file path to read.
+/// - `out`: destination owning `String` populated via `adoptOwned` on success.
+///
+/// # Returns
+/// - `Result::Ok(byteCount)` on success, or `Result::Err(IoError::NotFound)` on failure.
+///
+/// # Safety
+/// - `out` must be a valid non-null pointer to an initialized `String`.
+pub fn readTextInto(str path, *String out) => Result<int, IoError> {
+    ok, content = try_read_file(path);
+    if !ok {
+        return Result::Err(IoError::NotFound);
+    }
+    int n = content.len;
+    out.adoptOwned(content);
+    return Result::Ok(n);
+}
+
+/// Writes `content` to `path`, creating or truncating the file.
+///
+/// # Returns
+/// - `Result::Ok(content.len)` on success, or `Result::Err(IoError::Other(...))` on failure.
+pub fn writeText(str path, str content) => Result<int, IoError> {
+    if !write_file(path, content) {
+        return Result::Err(IoError::Other("failed to write file"));
+    }
+    return Result::Ok(content.len);
+}
+
+/// Appends `content` to `path`, creating the file if it does not yet exist.
+///
+/// # Returns
+/// - `Result::Ok(content.len)` on success, or `Result::Err(IoError::Other(...))` on failure.
+pub fn appendText(str path, str content) => Result<int, IoError> {
+    if !append_file(path, content) {
+        return Result::Err(IoError::Other("failed to append file"));
+    }
+    return Result::Ok(content.len);
+}

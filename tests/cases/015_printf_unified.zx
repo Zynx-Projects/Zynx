@@ -1,0 +1,36 @@
+import "std/console";
+
+val str GLOBAL_FMT = "global:{tag}={valNum%04d}\n";
+
+fn main() => int {
+    str name = "Ada";
+    str tag = "id";
+    int valNum = 7;
+    float score = 3.14159;
+    i32 fixedI = -42;
+    f32 fixedF = 2.5;
+    int neg = -1;
+    int sample = 123;
+    *int p = &sample;
+
+    // 1. Named interpolation + escaped braces + positional + `{%.2}` + `{score%.2}`
+    printf("{name}{{key}}: {} -> {%.2} ({score%.2})\n", 95, score);
+
+    // 2. Compile-time constant `val str` format strings (global and local)
+    printf(GLOBAL_FMT);
+    val str LOCAL_FMT = "local:%s=%.1f%%\n";
+    printf(LOCAL_FMT, name, 98.76);
+
+    // 3. C `%` specifiers
+    printf("d=%+d i=%i u=%u x=%#x X=%04X o=%#o c=%c b=%b s=[%-5s] p=%p\n",
+           fixedI, 12, neg, 255, 255, 8, 65, true, "hi", p);
+    printf("f=%.2f g=%g f32=%.2f round=%.0f zero=%.2f\n",
+           score, 3.1000, fixedF, 3.9, 3.1);
+
+    // 4. Plain runtime 1-arg string prints literally without parsing `{` or `%`
+    str raw = "{literal} 100% raw";
+    printf(raw);
+    println("");
+
+    return 0;
+}
