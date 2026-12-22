@@ -257,6 +257,7 @@ DBG_SAMPLE_WIN="$VERIFY_DIR/dbg_sample_win.exe"
 PATH="" "$STAGE2_EXE" build -g --std-dir "$STD_DIR" --target macos-arm64 "$REPO_ROOT/tests/cases/003_struct_ptr.zx" -o "$DBG_SAMPLE_MAC"
 chmod +x "$DBG_SAMPLE_MAC"
 PATH="" "$STAGE2_EXE" build -g --std-dir "$STD_DIR" --target linux-x64 "$REPO_ROOT/tests/cases/003_struct_ptr.zx" -o "$DBG_SAMPLE_LIN"
+chmod +x "$DBG_SAMPLE_LIN"
 PATH="" "$STAGE2_EXE" build -g --std-dir "$STD_DIR" --target windows-x64 "$REPO_ROOT/tests/cases/003_struct_ptr.zx" -o "$DBG_SAMPLE_WIN"
 INSPECT_MAC="$("$ZXDB_STAGE2_EXE" inspect "$DBG_SAMPLE_MAC")"
 SYMS_LIN="$("$ZXDB_STAGE2_EXE" symbols "$DBG_SAMPLE_LIN")"
@@ -268,8 +269,13 @@ case "$INSPECT_WIN" in *"PE32+ (DWARF-in-PE)"*) ;; *) echo "zxdb inspect failed 
 MAIN_ADDR="$(printf '%s\n' "$SYMS_MAC" | awk '$3=="main"{print $1; exit}')"
 A2L_MAC="$("$ZXDB_STAGE2_EXE" addr2line "$DBG_SAMPLE_MAC" "$MAIN_ADDR")"
 case "$A2L_MAC" in *"003_struct_ptr.zx"*) ;; *) echo "zxdb addr2line failed on Mach-O: $A2L_MAC" >&2; exit 1 ;; esac
-RUN_MAC="$("$ZXDB_STAGE2_EXE" run "$DBG_SAMPLE_MAC" --break sum_list)"
-case "$RUN_MAC" in *"breakpoint #1 set at sum_list"*"process exited with code 0"*) ;; *) echo "zxdb run failed: $RUN_MAC" >&2; exit 1 ;; esac
+if [ "$TARGET" = "macos-arm64" ]; then
+    DBG_RUN_SAMPLE="$DBG_SAMPLE_MAC"
+else
+    DBG_RUN_SAMPLE="$DBG_SAMPLE_LIN"
+fi
+RUN_HOST="$("$ZXDB_STAGE2_EXE" run "$DBG_RUN_SAMPLE" --break sum_list)"
+case "$RUN_HOST" in *"breakpoint #1 set at sum_list"*"process exited with code 0"*) ;; *) echo "zxdb run failed: $RUN_HOST" >&2; exit 1 ;; esac
 rm -f "$DBG_SAMPLE_MAC" "$DBG_SAMPLE_LIN" "$DBG_SAMPLE_WIN"
 echo "  [PASS] zxdb inspect/symbols/addr2line/run across Mach-O, ELF64, and DWARF-in-PE"
 PROF_TRACE="$VERIFY_DIR/sample.zprof"
