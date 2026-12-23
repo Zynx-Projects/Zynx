@@ -43,6 +43,7 @@ jobs:
             echo "error: LICENSE-APACHE SHA-256 mismatch: $actual_apache" >&2
             exit 1
           fi
+          python3 -c "import yaml; [yaml.safe_load(open(p, encoding='utf-8')) for p in ('.github/workflows/ci.yml', '.github/workflows/release.yml', '.github/workflows/verify-and-package.yml')]"
 
       - name: Check SemVer consistency & resolve release version
         id: ver
@@ -64,217 +65,21 @@ jobs:
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           LOCK_VER="$(awk -F= '/^stage0_version/{gsub(/[ \t]+/,"",$2);print $2}' bootstrap/bootstrap.lock)"
-          echo "stage0_base_url=https://github.com/Zynx-Projects/Zynx/releases/download/stage0-v${LOCK_VER}" >> "$GITHUB_OUTPUT"
+          echo "stage0_base_url=https://github.com/${{ github.repository }}/releases/download/stage0-v${LOCK_VER}" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: $ver (stage0-v${LOCK_VER})"
 
-  build-packages:
-    name: Build & Package (${{ matrix.label }})
+  build-and-verify:
+    name: Full CI Verification & Release Packaging
     needs: validate
-    runs-on: ${{ matrix.os }}
-    env:
-      ZYNX_STAGE0_BASE_URL: ${{ needs.validate.outputs.stage0_base_url }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: windows-x64
-            os: windows-latest
-            is_windows: true
-            is_linux: false
-            is_macos: false
-          - label: linux-x64
-            os: ubuntu-latest
-            is_windows: false
-            is_linux: true
-            is_macos: false
-          - label: macos-arm64
-            os: macos-latest
-            is_windows: false
-            is_linux: false
-            is_macos: true
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Rust-free self-hosted bootstrap (Windows x64)
-        if: matrix.is_windows
-        shell: pwsh
-        run: |
-          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\.cargo' }) -join ';'
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap_selfhosted.ps1
-
-      - name: Rust-free self-hosted bootstrap (POSIX)
-        if: ${{ !matrix.is_windows }}
-        shell: bash
-        run: |
-          PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.cargo' | paste -sd ':' -)"
-          export PATH
-          if [ -d bootstrap/stage0 ]; then chmod +x bootstrap/stage0/*; fi
-          bash scripts/bootstrap_selfhosted.sh
-
-      - name: Create Windows portable archive & stage0 binary
-        if: matrix.is_windows
-        shell: pwsh
-        run: |
-          $ver = "${{ needs.validate.outputs.version }}"
-          $name = "zynx-$ver-${{ matrix.label }}"
-          $pkg = "release/$name"
-          New-Item -ItemType Directory -Force -Path "$pkg/std" | Out-Null
-          foreach ($t in @("zynxc","zxtest","zxfmt","zxdoc","zxdb","zxprof")) {
-            Copy-Item "target/bootstrap-native/$t.exe" "$pkg/$t.exe"
-          }
-          Copy-Item "target/bootstrap-native/zynxc.exe" "release/stage0-zynxc-${{ matrix.label }}.exe"
-          Copy-Item "bootstrap/bootstrap.lock" "$pkg/bootstrap.lock"
-          Copy-Item "std/*.zx" "$pkg/std/"
-          Copy-Item "std/std.zm" "$pkg/std/"
-          Copy-Item "README.md","README.en.md","LICENSE","LICENSE-MIT","LICENSE-APACHE" "$pkg/"
-          Compress-Archive -Path "$pkg/*" -DestinationPath "release/$name.zip" -Force
-
-      - name: Build & smoke-test Windows NSIS installer
-        if: matrix.is_windows
-        shell: pwsh
-        run: |
-          $ver = "${{ needs.validate.outputs.version }}"
-          if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") -and -not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
-            choco install nsis -y --no-progress
-          }
-          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build_nsis.ps1 -Version $ver -OutDir release
-          $setup = (Resolve-Path "release/zynx-$ver-windows-x64-setup.exe").Path
-          $tmpInst = Join-Path $env:RUNNER_TEMP "zynx-nsis-smoke"
-          Remove-Item -Recurse -Force $tmpInst -ErrorAction SilentlyContinue
-          Start-Process -FilePath $setup -ArgumentList "/CurrentUser","/S","/D=$tmpInst" -Wait -NoNewWindow
-          foreach ($t in @("zynxc","zxtest","zxfmt","zxdoc","zxdb","zxprof")) {
-            if (-not (Test-Path "$tmpInst\bin\$t.exe")) { throw "missing installed $t.exe" }
-          }
-          if (Test-Path "$tmpInst\bin\zxpkg.exe") { throw "zxpkg.exe must not be installed by default" }
-          if (-not (Test-Path "$tmpInst\std\std.zm")) { throw "missing installed std/std.zm" }
-          if (-not (Test-Path "$tmpInst\LICENSE")) { throw "missing installed LICENSE" }
-          $userKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey("Environment", $false)
-          $uPath = [string]$userKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-          $uStd = [string]$userKey.GetValue("ZYNX_STD_DIR", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-          $userKey.Dispose()
-          if ($uPath -notlike "*$tmpInst\bin*") { throw "user PATH missing $tmpInst\bin" }
-          if ($uStd -ne "$tmpInst\std") { throw "unexpected ZYNX_STD_DIR: $uStd" }
-          $work = Join-Path $env:RUNNER_TEMP "zynx-smoke-work"
-          New-Item -ItemType Directory -Force -Path $work | Out-Null
-          Copy-Item "tests/hello.zx" "$work\hello.zx"
-          $env:PATH = "$tmpInst\bin;$env:SystemRoot\System32"
-          $env:ZYNX_STD_DIR = "$tmpInst\std"
-          Push-Location $work
-          cmd /c "zynxc build hello.zx -o hello.exe && hello.exe" | Tee-Object -Variable out
-          Pop-Location
-          if (($out -join "`n").Trim() -ne "Hello, Zynx!") { throw "unexpected cmd smoke output: $out" }
-          Start-Process -FilePath "$tmpInst\uninstall.exe" -ArgumentList "/S" -Wait -NoNewWindow
-          $deadline = (Get-Date).AddSeconds(20)
-          while ((Get-Date) -lt $deadline -and (Test-Path "$tmpInst\bin\zynxc.exe")) {
-            Start-Sleep -Milliseconds 500
-          }
-          if (Test-Path "$tmpInst\bin\zynxc.exe") { throw "uninstall left zynxc.exe behind" }
-
-      - name: Create POSIX portable archive & stage0 binary
-        if: ${{ !matrix.is_windows }}
-        shell: bash
-        run: |
-          ver="${{ needs.validate.outputs.version }}"
-          name="zynx-${ver}-${{ matrix.label }}"
-          pkg="release/$name"
-          mkdir -p "$pkg/std"
-          for t in zynxc zxtest zxfmt zxdoc zxdb zxprof; do
-            install -m 0755 "target/bootstrap-native/$t" "$pkg/$t"
-          done
-          install -m 0755 "target/bootstrap-native/zynxc" "release/stage0-zynxc-${{ matrix.label }}"
-          install -m 0644 bootstrap/bootstrap.lock "$pkg/bootstrap.lock"
-          install -m 0644 std/*.zx std/std.zm "$pkg/std/"
-          install -m 0644 README.md README.en.md LICENSE LICENSE-MIT LICENSE-APACHE "$pkg/"
-          tar -C release -czf "release/$name.tar.gz" "$name"
-
-      - name: Build & verify Linux .deb and .rpm packages
-        if: matrix.is_linux
-        shell: bash
-        run: |
-          repo_root="$PWD"
-          ver="${{ needs.validate.outputs.version }}"
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends rpm
-          bash packaging/linux/build_deb.sh --version "$ver" --out-dir release
-          bash packaging/linux/build_rpm.sh --version "$ver" --out-dir release
-          deb_file="$(ls release/zynx_*_amd64.deb)"
-          rpm_file="$(ls release/zynx-*.x86_64.rpm)"
-          dpkg-deb --info "$deb_file"
-          dpkg-deb --contents "$deb_file"
-          dpkg --compare-versions "0.2.3~rc.1" lt "0.2.3"
-          rpm -qip "$rpm_file"
-          rpm -qpl "$rpm_file"
-          rpm -qpR "$rpm_file"
-          orig_sha="$(sha256sum target/bootstrap-native/zynxc | cut -d' ' -f1)"
-          deb_tmp="$(mktemp -d)"
-          dpkg-deb -x "$deb_file" "$deb_tmp"
-          deb_sha="$(sha256sum "$deb_tmp/usr/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
-          rm -rf "$deb_tmp"
-          if [ "$orig_sha" != "$deb_sha" ]; then
-            echo "error: .deb zynxc SHA-256 mismatch (stripped?)" >&2
-            exit 1
-          fi
-          rpm_tmp="$(mktemp -d)"
-          (cd "$rpm_tmp" && rpm2cpio "$repo_root/$rpm_file" | cpio -idmu --quiet)
-          rpm_sha="$(sha256sum "$rpm_tmp/usr/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
-          rm -rf "$rpm_tmp"
-          if [ "$orig_sha" != "$rpm_sha" ]; then
-            echo "error: .rpm zynxc SHA-256 mismatch (stripped?)" >&2
-            exit 1
-          fi
-          sudo dpkg -i "$deb_file"
-          out="$(cd /tmp && zynxc build "$repo_root/tests/hello.zx" -o /tmp/hello_deb && /tmp/hello_deb)"
-          rm -f /tmp/hello_deb
-          if [ "$out" != "Hello, Zynx!" ]; then
-            echo "error: unexpected .deb smoke output: $out" >&2
-            exit 1
-          fi
-          sudo dpkg -r zynx
-
-      - name: Build & smoke-test macOS .pkg installer
-        if: matrix.is_macos
-        shell: bash
-        run: |
-          repo_root="$PWD"
-          ver="${{ needs.validate.outputs.version }}"
-          bash packaging/macos/build_pkg.sh --version "$ver" --out-dir release
-          pkg_file="release/zynx-${ver}-macos-arm64.pkg"
-          pkgutil --payload-files "$pkg_file"
-          orig_sha="$(shasum -a 256 target/bootstrap-native/zynxc | cut -d' ' -f1)"
-          exp_tmp="$(mktemp -d)"
-          pkgutil --expand-full "$pkg_file" "$exp_tmp/expanded"
-          pkg_sha="$(shasum -a 256 "$exp_tmp/expanded/zynx-component.pkg/Payload/usr/local/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
-          rm -rf "$exp_tmp"
-          if [ "$orig_sha" != "$pkg_sha" ]; then
-            echo "error: .pkg zynxc SHA-256 mismatch (modified/resigned?)" >&2
-            exit 1
-          fi
-          sudo installer -pkg "$pkg_file" -target /
-          out="$(cd /tmp && zynxc build "$repo_root/tests/hello.zx" -o /tmp/hello_pkg && /tmp/hello_pkg)"
-          rm -f /tmp/hello_pkg
-          if [ "$out" != "Hello, Zynx!" ]; then
-            echo "error: unexpected .pkg smoke output: $out" >&2
-            exit 1
-          fi
-          sudo /usr/local/lib/zynx/uninstall.sh
-
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-${{ matrix.label }}
-          path: |
-            release/*.zip
-            release/*.tar.gz
-            release/*.exe
-            release/*.pkg
-            release/*.deb
-            release/*.rpm
-            release/stage0-zynxc-*
+    uses: ./.github/workflows/verify-and-package.yml
+    with:
+      version: ${{ needs.validate.outputs.version }}
+      stage0_base_url: ${{ needs.validate.outputs.stage0_base_url }}
+      upload_artifacts: true
 
   publish:
     name: Publish GitHub Release & Checksums
-    needs: [validate, build-packages]
+    needs: [validate, build-and-verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
