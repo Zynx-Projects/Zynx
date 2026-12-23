@@ -62,10 +62,18 @@ try {
 
         if (-not [string]::IsNullOrWhiteSpace($BinDir)) {
             $normTarget = Normalize-PathEntry $BinDir
-            $rawPath = [string]$envKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $rawVal = $envKey.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $origKind = if ($null -ne $rawVal) { $envKey.GetValueKind("Path") } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+            $rawPath = if ($null -ne $rawVal) { [string]$rawVal } else { "" }
+            $hasTrailingSemi = $rawPath.EndsWith(";")
             $entries = @()
             if (-not [string]::IsNullOrEmpty($rawPath)) {
-                $entries = @($rawPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                $parts = @($rawPath -split ';')
+                if ($hasTrailingSemi -and $parts.Count -gt 0 -and $parts[$parts.Count - 1] -eq "") {
+                    $entries = if ($parts.Count -gt 1) { @($parts[0..($parts.Count - 2)]) } else { @() }
+                } else {
+                    $entries = $parts
+                }
             }
 
             if ($Action -eq "add") {
@@ -79,7 +87,8 @@ try {
                 if (-not $exists) {
                     $entries += $BinDir.TrimEnd('\')
                     $newPath = ($entries -join ';')
-                    $envKey.SetValue("Path", $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                    if ($hasTrailingSemi) { $newPath += ";" }
+                    $envKey.SetValue("Path", $newPath, $origKind)
                     $changed = $true
                 }
             } else {
@@ -93,7 +102,8 @@ try {
                 }
                 if ($changed) {
                     $newPath = ($filtered -join ';')
-                    $envKey.SetValue("Path", $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                    if ($hasTrailingSemi) { $newPath += ";" }
+                    $envKey.SetValue("Path", $newPath, $origKind)
                 }
             }
         }

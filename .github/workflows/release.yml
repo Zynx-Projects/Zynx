@@ -165,7 +165,10 @@ jobs:
           Pop-Location
           if (($out -join "`n").Trim() -ne "Hello, Zynx!") { throw "unexpected cmd smoke output: $out" }
           Start-Process -FilePath "$tmpInst\uninstall.exe" -ArgumentList "/S" -Wait -NoNewWindow
-          Start-Sleep -Seconds 2
+          $deadline = (Get-Date).AddSeconds(20)
+          while ((Get-Date) -lt $deadline -and (Test-Path "$tmpInst\bin\zynxc.exe")) {
+            Start-Sleep -Milliseconds 500
+          }
           if (Test-Path "$tmpInst\bin\zynxc.exe") { throw "uninstall left zynxc.exe behind" }
 
       - name: Create POSIX portable archive & stage0 binary

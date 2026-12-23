@@ -23,6 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - Fixed x64 IEEE-754 `ucomisd` `NaN` comparisons (`==`, `!=`, `<`, `<=`) in `compiler_zx/native/codegen_x64.zx` and added `XCC_P`/`XCC_NP`/`xin_setcc_reg` in `x64_asm.zx`, resolving `tests/cases/022_string_utils.zx` exit `19`.
+- Hardened Windows NSIS installer (`packaging/windows/zynx.nsi` & `update_env.ps1`): strip trailing slashes on `$INSTDIR` and uninstall registry comparisons, remove unsafe `AllUsers` uninstall fallback, relaunch uninstaller via `"$EXEPATH"`, add `SetErrorLevel 0` after `runas` relaunch, drop redundant `$AddToPath`/`$SetStdDir` resets, log `update_env.ps1` failures via `DetailPrint`, write decimal KB `EstimatedSize`, use `Delete "$INSTDIR\std\*"` to match installation, and preserve trailing semicolons / registry value kind / empty segments when adding and removing `PATH` entries.
 
 ### Known Issues
 - `zynxc build --emit=zp` / `zxpkg pack` currently hits `E0402` on files pulling in `std/console` (e.g., `tests/hello.zx`); pure library modules pack cleanly.

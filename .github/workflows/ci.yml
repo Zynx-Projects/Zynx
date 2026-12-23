@@ -258,13 +258,21 @@ jobs:
           }
           $up = Start-Process -FilePath "$tmpInst\uninstall.exe" -ArgumentList "/S" -Wait -PassThru -NoNewWindow
           if ($up.ExitCode -ne 0) { throw "NSIS uninstall failed with exit $($up.ExitCode)" }
-          Start-Sleep -Seconds 2
-          if (Test-Path "$tmpInst\bin\zynxc.exe") { throw "uninstall left zynxc.exe behind" }
-          $ek = $base.OpenSubKey("Environment", $false)
-          $afterPath = $ek.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-          $ek.Dispose()
+          $deadline = (Get-Date).AddSeconds(20)
+          $afterPath = $null
+          $afterKind = $null
+          while ((Get-Date) -lt $deadline) {
+            $ek = $base.OpenSubKey("Environment", $false)
+            $afterPath = $ek.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $afterKind = if ($null -ne $afterPath) { $ek.GetValueKind("Path") } else { $null }
+            $ek.Dispose()
+            if (-not (Test-Path "$tmpInst\bin\zynxc.exe") -and $afterPath -eq $origPath) { break }
+            Start-Sleep -Milliseconds 500
+          }
           $base.Dispose()
-          if ($afterPath -ne $origPath) { throw "user PATH not restored cleanly after uninstall" }
+          if (Test-Path "$tmpInst\bin\zynxc.exe") { throw "uninstall left zynxc.exe behind" }
+          if ($null -ne $origKind -and $afterKind -ne $origKind) { throw "user PATH registry kind changed after uninstall: $origKind -> $afterKind" }
+          if ($afterPath -ne $origPath) { throw "user PATH not restored cleanly after uninstall`norig ='$origPath'`nafter='$afterPath'" }
 
       - name: Run Rust-free self-hosted bootstrap & stdlib checks (POSIX)
         if: ${{ !matrix.is_windows }}

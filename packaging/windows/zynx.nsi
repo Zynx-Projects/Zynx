@@ -132,6 +132,31 @@ LangString SecPathDesc ${LANG_SIMPCHINESE} "安全追加 $INSTDIR\bin 到 PATH�
 LangString SecStdDirDesc ${LANG_ENGLISH} "Sets ZYNX_STD_DIR to $INSTDIR\std so bare 'zynxc' works in cmd.exe. Note: explicit --std-dir still takes precedence; dev checkouts should pass --std-dir std. Planned to be retired automatically in 0.3.0."
 LangString SecStdDirDesc ${LANG_SIMPCHINESE} "将 ZYNX_STD_DIR 设为 $INSTDIR\std，使 cmd.exe 裸命令 zynxc 可直接定位标准库。注：源码树便携开发版请传 --std-dir std；计划在 0.3.0 解析真实可执行路径后自动清理。"
 
+!macro DefineStripTrailingSlash fnName
+Function ${fnName}
+  Exch $R1
+  Push $R2
+  Push $R3
+  ${Do}
+    StrLen $R2 $R1
+    ${If} $R2 <= 3
+      ${ExitDo}
+    ${EndIf}
+    IntOp $R2 $R2 - 1
+    StrCpy $R3 $R1 1 $R2
+    ${If} $R3 != "\"
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $R1 $R1 $R2
+  ${Loop}
+  Pop $R3
+  Pop $R2
+  Exch $R1
+FunctionEnd
+!macroend
+!insertmacro DefineStripTrailingSlash "StripTrailingSlash"
+!insertmacro DefineStripTrailingSlash "un.StripTrailingSlash"
+
 Function SetDefaultInstDir
   ${If} $HasCustomDir == "1"
     Return
@@ -176,6 +201,9 @@ Function .onInit
 
   StrCpy $HasCustomDir "0"
   ${If} $INSTDIR != ""
+    Push $INSTDIR
+    Call StripTrailingSlash
+    Pop $INSTDIR
     StrCpy $HasCustomDir "1"
   ${EndIf}
 
@@ -210,9 +238,7 @@ Function .onInit
   ClearErrors
   ${GetOptions} $CliParams "/CurrentUser" $CliOptVal
   ${IfNot} ${Errors}
-    StrCpy $AddToPath "0"
-  StrCpy $SetStdDir "0"
-  StrCpy $InstallMode "CurrentUser"
+    StrCpy $InstallMode "CurrentUser"
   ${EndIf}
 
   ClearErrors
@@ -238,6 +264,7 @@ Function .onInit
         MessageBox MB_OK|MB_ICONEXCLAMATION "$(ModeAdminFailed)"
         Abort
       ${EndIf}
+      SetErrorLevel 0
       Quit
     ${EndIf}
   ${EndIf}
@@ -290,12 +317,11 @@ Function InstallModePageLeave
         MessageBox MB_OK|MB_ICONEXCLAMATION "$(ModeAdminFailed)"
         Abort
       ${EndIf}
+      SetErrorLevel 0
       Quit
     ${EndIf}
   ${Else}
-    StrCpy $AddToPath "0"
-  StrCpy $SetStdDir "0"
-  StrCpy $InstallMode "CurrentUser"
+    StrCpy $InstallMode "CurrentUser"
   ${EndIf}
   Call ApplyInstallContext
 FunctionEnd
@@ -326,7 +352,6 @@ Section "$(SecCoreName)" SecCore
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
-  IntFmt $0 "0x%08X" $0
 
   ${If} $InstallMode == "AllUsers"
     WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME} ${VERSION}"
@@ -387,6 +412,7 @@ Section "-ApplyEnvironment"
     Pop $0
     Pop $1
     ${If} $0 != "0"
+      DetailPrint "update_env.ps1 failed ($0): $1"
       ${IfNot} ${Silent}
         MessageBox MB_OK|MB_ICONEXCLAMATION "$(ErrEnvUpdate)"
       ${EndIf}
@@ -429,15 +455,22 @@ Function un.onInit
   StrCpy $UninstMode "CurrentUser"
   ReadRegStr $0 HKLM "${UNINSTALL_KEY}" "InstallLocation"
   ReadRegStr $1 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  Push $0
+  Call un.StripTrailingSlash
+  Pop $0
+  Push $1
+  Call un.StripTrailingSlash
+  Pop $1
+  Push $EXEDIR
+  Call un.StripTrailingSlash
+  Pop $2
 
   ${If} $0 != ""
-  ${AndIf} $0 == $EXEDIR
+  ${AndIf} $0 == $2
     StrCpy $UninstMode "AllUsers"
   ${ElseIf} $1 != ""
-  ${AndIf} $1 == $EXEDIR
+  ${AndIf} $1 == $2
     StrCpy $UninstMode "CurrentUser"
-  ${ElseIf} $0 != ""
-    StrCpy $UninstMode "AllUsers"
   ${EndIf}
 
   ${If} $UninstMode == "AllUsers"
@@ -453,11 +486,12 @@ Function un.onInit
         Abort
       ${EndIf}
       ClearErrors
-      ExecShell "runas" "$INSTDIR\uninstall.exe" "/ELEVATED"
+      ExecShell "runas" "$EXEPATH" "/ELEVATED"
       ${If} ${Errors}
         MessageBox MB_OK|MB_ICONEXCLAMATION "$(ModeUninstAdminFailed)"
         Abort
       ${EndIf}
+      SetErrorLevel 0
       Quit
     ${EndIf}
   ${Else}
@@ -498,6 +532,9 @@ Section "Uninstall"
       nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\update_env.ps1" -Action remove -Scope $EnvScope $BinDirArg $StdDirArg'
       Pop $0
       Pop $1
+      ${If} $0 != "0"
+        DetailPrint "update_env.ps1 remove failed ($0): $1"
+      ${EndIf}
     skip_env_cleanup:
   ${EndIf}
 
@@ -510,8 +547,7 @@ Section "Uninstall"
   Delete "$INSTDIR\bin\zxpkg.exe"
   RMDir "$INSTDIR\bin"
 
-  Delete "$INSTDIR\std\*.zx"
-  Delete "$INSTDIR\std\std.zm"
+  Delete "$INSTDIR\std\*"
   RMDir "$INSTDIR\std"
 
   Delete "$INSTDIR\bootstrap.lock"
