@@ -1,4 +1,4 @@
-import "std/time";
+@extern("native") fn clock_monotonic_ns() => int;
 import "./sema";
 import "./module";
 import "./native";
@@ -13,12 +13,12 @@ str g_cli_emit_header = "";
 // =========================================================================
 
 fn print_usage() => void {
-    print("zynxc 0.2.3 - Zynx native compiler\n\n");
+    print("zynxc 0.5.0 - Zynx native compiler\n\n");
     print("Usage:\n");
     print("  zynxc lex <file.zx>\n");
     print("  zynxc parse <file.zx>\n");
-    print("  zynxc build <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-g|--debug] [--timings] [-o <exe>]\n");
-    print("  zynxc run <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-g|--debug] [--timings]\n");
+    print("  zynxc build <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [--strict] [--no-dep-lock] [-g|--debug] [--timings] [-o <exe>]\n");
+    print("  zynxc run <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [--no-dep-lock] [-g|--debug] [--timings]\n");
     print("  zynxc --help\n");
     print("  zynxc --version\n");
 }
@@ -92,6 +92,7 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
     if !load_program_with_imports(entry_path) {
         return (1, xb_new());
     }
+    mod_populate_rel_paths();
     int t1 = if want_clock { clock_monotonic_ns() } else { 0 };
     g_require_main = g_cli_emit_kind == 0;
     if !sema_analyze() {
@@ -265,7 +266,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zynxc 0.2.3\n");
+        print("zynxc 0.5.0\n");
         return 0;
     }
 
@@ -379,6 +380,9 @@ fn main() => int {
                 g_cli_unchecked = true;
             } else if a == "--strict" {
                 g_cli_strict = true;
+            } else if a == "--no-dep-lock" {
+                g_cli_no_dep_lock = true;
+                eprint("warning: --no-dep-lock disables @dep identity hash verification; never use in CI or release builds\n");
             } else if a == "--profile" {
                 i += 1;
                 if i >= argc { eprint("error: '--profile' requires a trace path\n"); return 2; }
@@ -489,6 +493,7 @@ fn main() => int {
         g_cli_profile_out = "";
         g_cli_unchecked = false;
         g_cli_strict = false;
+        g_cli_no_dep_lock = false;
         g_dwarf_enabled = false;
         g_cli_emit_kind = 0;
         g_cli_emit_header = "";
@@ -508,6 +513,9 @@ fn main() => int {
                 target_name = arg_get(i);
             } else if a == "--timings" {
                 g_cli_timings = true;
+            } else if a == "--no-dep-lock" {
+                g_cli_no_dep_lock = true;
+                eprint("warning: --no-dep-lock disables @dep identity hash verification; never use in CI or release builds\n");
             } else if a == "-g" || a == "--debug" {
                 g_dwarf_enabled = true;
             } else if a == "-L" {

@@ -1,0 +1,494 @@
+//! Zynx Standard Library: General-Purpose PRNG & Device Entropy (`import "std/rand";`).
+//!
+//! Provides two distinct randomness tiers:
+//! 1. **Fast non-cryptographic PRNGs** (`SplitMix64` and `Xoshiro256**` via `Rng`):
+//!    deterministic across Windows x64, Linux x64, and macOS ARM64, suitable for
+//!    simulations, games, tests, and randomized algorithms.
+//!    **NOT cryptographically secure** — never use `Rng` / `SplitMix64` for keys,
+//!    tokens, nonces, salts, or passwords.
+//! 2. **Device true random source** (`deviceRandomBytes`, `deviceRandomBytesOrPanic`,
+//!    `deviceRandomU64`, `deviceRandomIntRange`, `deviceEntropySource`, `rngFromDevice`):
+//!    delegates directly to `std/entropy`'s OS hardware-seeded entropy pool
+//!    (`BCryptGenRandom` on Windows, `SYS_getrandom` with `/dev/urandom` fallback
+//!    on Linux, `arc4random_buf` on macOS). Never falls back to weak PRNGs.
+//!
+//! Note: raw CPU instructions (`RDRAND`/`RDSEED`/`RNDR`) are not emitted directly
+//! because Zynx has no inline assembly and Apple M1 lacks guaranteed `RNDR`.
+
+import "std/entropy";
+import "std/mem";
+import "std/option";
+import "std/result";
+import "std/sync";
+
+val int RAND_MIN_I64 = 1 << 63;
+
+/// Error variants returned by `std/rand` operations.
+pub enum RandError {
+    InvalidRange,
+    SeedFailed(EntropyError),
+}
+
+// =========================================================================
+// Internal 64-bit unsigned shift/compare helpers (domain: 1 <= n <= 63)
+// =========================================================================
+
+fn randLshr64(int x, int n) => int {
+    // Domain: 1 <= n <= 63.
+    int mask = (1 << (64 - n)) - 1;
+    return (x >> n) & mask;
+}
+
+fn randRotl64(int x, int n) => int {
+    // Domain: 1 <= n <= 63.
+    return (x << n) | randLshr64(x, 64 - n);
+}
+
+fn randUlt64(int a, int b) => bool => (a ^ RAND_MIN_I64) < (b ^ RAND_MIN_I64);
+
+fn randPow2Mask(int maxVal) => int {
+    int m = maxVal;
+    m = m | randLshr64(m, 1);
+    m = m | randLshr64(m, 2);
+    m = m | randLshr64(m, 4);
+    m = m | randLshr64(m, 8);
+    m = m | randLshr64(m, 16);
+    m = m | randLshr64(m, 32);
+    return m;
+}
+
+// =========================================================================
+// SplitMix64 (deterministic seed expander / lightweight non-crypto PRNG)
+// =========================================================================
+
+/// Non-cryptographic SplitMix64 generator state (64-bit).
+pub struct SplitMix64 {
+    int state;
+}
+
+/// Creates a new `SplitMix64` initialized with `seed`.
+pub fn splitMix64New(int seed) => SplitMix64 => SplitMix64 { state: seed };
+
+/// Advances `s` and returns the next 64-bit pseudo-random word (non-cryptographic).
+///
+/// # Safety
+/// - `s` must be a valid non-null pointer to a `SplitMix64`.
+pub fn splitMix64Next(*SplitMix64 s) => int {
+    s.state = s.state + 0x9e3779b97f4a7c15;
+    int z = s.state;
+    z = (z ^ randLshr64(z, 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ randLshr64(z, 27)) * 0x94d049bb133111eb;
+    return z ^ randLshr64(z, 31);
+}
+
+// =========================================================================
+// Xoshiro256** (`Rng`) — fast, deterministic, non-cryptographic PRNG
+// =========================================================================
+
+/// Fast deterministic `Xoshiro256**` PRNG (32-byte inline state, period `2^256 - 1`).
+/// **NOT cryptographically secure** — use `deviceRandom*` or `std/entropy` for secrets.
+pub class Rng {
+    private int s0;
+    private int s1;
+    private int s2;
+    private int s3;
+
+    /// Constructs an `Rng` directly from four state words. Prefer `rngFromSeed`,
+    /// `rngFromState` (rejects all-zero state), or `rngFromDevice`.
+    pub Rng(int s0, int s1, int s2, int s3) {
+        this.s0 = s0;
+        this.s1 = s1;
+        this.s2 = s2;
+        this.s3 = s3;
+    }
+
+    /// Generates and returns the next 64-bit pseudo-random word.
+    pub fn nextU64() => int {
+        int result = randRotl64(this.s1 * 5, 7) * 9;
+        int t = this.s1 << 17;
+        this.s2 = this.s2 ^ this.s0;
+        this.s3 = this.s3 ^ this.s1;
+        this.s1 = this.s1 ^ this.s2;
+        this.s0 = this.s0 ^ this.s3;
+        this.s2 = this.s2 ^ t;
+        this.s3 = randRotl64(this.s3, 45);
+        return result;
+    }
+
+    /// Generates a uniformly distributed boolean using the highest bit of `nextU64()`.
+    pub fn nextBool() => bool => (this.nextU64() & RAND_MIN_I64) != 0;
+
+    /// Generates a uniformly distributed `float` in `[0.0, 1.0)` with 53 bits of precision.
+    pub fn nextFloat() => float {
+        int mant = randLshr64(this.nextU64(), 11);
+        return (mant as float) * (1.0 / 9007199254740992.0);
+    }
+
+    /// Generates a uniformly distributed `float` in `[lo, hi)`.
+    /// Returns `Err(RandError::InvalidRange)` if `lo >= hi`.
+    pub fn nextFloatRange(float lo, float hi) => Result<float, RandError> {
+        if lo >= hi {
+            return Result::Err(RandError::InvalidRange);
+        }
+        return Result::Ok(lo + (hi - lo) * this.nextFloat());
+    }
+
+    /// Generates an unbiased integer in `[0, bound)` using power-of-two mask rejection sampling.
+    /// Returns `Err(RandError::InvalidRange)` if `bound <= 0`.
+    pub fn nextIntBound(int bound) => Result<int, RandError> {
+        if bound <= 0 {
+            return Result::Err(RandError::InvalidRange);
+        }
+        if bound == 1 {
+            return Result::Ok(0);
+        }
+        int mask = randPow2Mask(bound - 1);
+        while true {
+            int cand = this.nextU64() & mask;
+            if randUlt64(cand, bound) {
+                return Result::Ok(cand);
+            }
+        }
+        return Result::Ok(0);
+    }
+
+    /// Generates an unbiased integer in `[lo, hi)` (supports negative and wide ranges).
+    /// Returns `Err(RandError::InvalidRange)` if `lo >= hi`.
+    pub fn nextIntRange(int lo, int hi) => Result<int, RandError> {
+        if lo >= hi {
+            return Result::Err(RandError::InvalidRange);
+        }
+        int span = hi - lo;
+        if span == 1 {
+            return Result::Ok(lo);
+        }
+        int mask = randPow2Mask(span - 1);
+        while true {
+            int cand = this.nextU64() & mask;
+            if randUlt64(cand, span) {
+                return Result::Ok(lo + cand);
+            }
+        }
+        return Result::Ok(lo);
+    }
+
+    /// Fills `len` bytes at `out` with non-cryptographic pseudo-random bytes.
+    ///
+    /// # Safety
+    /// - `out` must expose at least `len` writable bytes.
+    pub fn fillBytesRaw(*u8 out, int len) => void {
+        if out == null || len <= 0 {
+            return;
+        }
+        int off = 0;
+        while off < len {
+            int w = this.nextU64();
+            int take = len - off;
+            if take > 8 { take = 8; }
+            int i = 0;
+            while i < take {
+                if i == 0 {
+                    out[off] = (w & 255) as u8;
+                }else {
+                    out[off + i] = (randLshr64(w, i << 3) & 255) as u8;
+                }
+                i += 1;
+            }
+            off += take;
+        }
+    }
+
+    /// Fills `out` with non-cryptographic pseudo-random bytes.
+    pub fn fillBytes([]u8 out) => void {
+        if out.len == 0 {
+            return;
+        }
+        this.fillBytesRaw(&out[0], out.len);
+    }
+
+    /// Advances the generator state by `2^128` steps (official `Xoshiro256**` jump polynomial)
+    /// to derive independent non-overlapping streams for concurrent workers.
+    pub fn jump() => void {
+        int j0 = 0x180ec6d33cfd0aba;
+        int j1 = 0xd5a61266f0c9392c;
+        int j2 = 0xa9582618e03fc9aa;
+        int j3 = 0x39abdc4529b1661c;
+        int a0 = 0;
+        int a1 = 0;
+        int a2 = 0;
+        int a3 = 0;
+        int wi = 0;
+        while wi < 4 {
+            int jw = if wi == 0 { j0 }else if wi == 1 { j1 }else if wi == 2 { j2 }else { j3 };
+            int b = 0;
+            while b < 64 {
+                int bit = if b == 0 { jw & 1 }else { randLshr64(jw, b) & 1 };
+                if bit != 0 {
+                    a0 = a0 ^ this.s0;
+                    a1 = a1 ^ this.s1;
+                    a2 = a2 ^ this.s2;
+                    a3 = a3 ^ this.s3;
+                }
+                this.nextU64();
+                b += 1;
+            }
+            wi += 1;
+        }
+        this.s0 = a0;
+        this.s1 = a1;
+        this.s2 = a2;
+        this.s3 = a3;
+    }
+}
+
+/// Creates a deterministic `Rng` seeded from a single 64-bit integer via `SplitMix64`.
+/// Always yields a non-zero state even when `seed == 0`.
+pub fn rngFromSeed(int seed) => Rng {
+    SplitMix64 sm = splitMix64New(seed);
+    int s0 = splitMix64Next(&sm);
+    int s1 = splitMix64Next(&sm);
+    int s2 = splitMix64Next(&sm);
+    int s3 = splitMix64Next(&sm);
+    if (s0 | s1 | s2 | s3) == 0 {
+        s0 = 1;
+    }
+    return Rng(s0, s1, s2, s3);
+}
+
+/// Creates an `Rng` from explicit 256-bit state words, rejecting the all-zero state.
+pub fn rngFromState(int s0, int s1, int s2, int s3) => Result<Rng, RandError> {
+    if (s0 | s1 | s2 | s3) == 0 {
+        return Result::Err(RandError::InvalidRange);
+    }
+    return Result::Ok(Rng(s0, s1, s2, s3));
+}
+
+// =========================================================================
+// Device true random source (OS hardware-seeded entropy via std/entropy)
+// =========================================================================
+
+/// Returns a stable identifier for the active device entropy backend on this host.
+/// Example values: `"windows:bcrypt-BCryptGenRandom"`, `"linux:getrandom"`,
+/// `"linux:dev-urandom"`, `"macos:libSystem-arc4random_buf"`.
+pub fn deviceEntropySource() => str => entropyBackendName();
+
+/// Fills `out` directly from the current device's OS hardware-seeded entropy pool.
+/// Never falls back to a weak PRNG.
+///
+/// # Safety
+/// - Callers MUST check the returned `Result` and never continue using `out` on error.
+pub fn deviceRandomBytes([]u8 out) => Result<int, RandError> {
+    match entropyBytes(out) {
+        Ok(n) => { return Result::Ok(n); },
+        Err(e) => { return Result::Err(RandError::SeedFailed(e)); },
+    }
+}
+
+/// Fills `out` directly from the device entropy pool or calls `std/os::panic` on failure.
+///
+/// # Traps
+/// - Terminates with exit code `1` if the OS entropy source fails.
+pub fn deviceRandomBytesOrPanic([]u8 out) => void {
+    entropyBytesOrPanic(out);
+}
+
+/// Reads a single 64-bit integer directly from the current device's OS entropy pool.
+pub fn deviceRandomU64() => Result<int, RandError> {
+    match entropyU64() {
+        Ok(v) => { return Result::Ok(v); },
+        Err(e) => { return Result::Err(RandError::SeedFailed(e)); },
+    }
+}
+
+/// Draws an unbiased integer in `[lo, hi)` directly from the current device's OS entropy pool.
+pub fn deviceRandomIntRange(int lo, int hi) => Result<int, RandError> {
+    if lo >= hi {
+        return Result::Err(RandError::InvalidRange);
+    }
+    int span = hi - lo;
+    if span == 1 {
+        return Result::Ok(lo);
+    }
+    int mask = randPow2Mask(span - 1);
+    while true {
+        int raw = 0;
+        match entropyU64() {
+            Ok(v) => { raw = v; },
+            Err(e) => { return Result::Err(RandError::SeedFailed(e)); },
+        }
+        int cand = raw & mask;
+        if randUlt64(cand, span) {
+            return Result::Ok(lo + cand);
+        }
+    }
+    return Result::Ok(lo);
+}
+
+/// Creates a `Xoshiro256**` `Rng` seeded with 256 bits from the device OS entropy pool.
+/// Never falls back to a timestamp or weak seed on failure.
+pub fn rngFromDevice() => Result<Rng, RandError> {
+    *u8 raw = allocZeroed<u8>(32);
+    if raw == null {
+        return Result::Err(RandError::SeedFailed(EntropyError::OutOfMemory));
+    }
+    match entropyBytesRaw(raw, 32) {
+        Ok(n) => {},
+        Err(e) => {
+            zeroSensitiveRaw(raw, 32);
+            free(raw);
+            return Result::Err(RandError::SeedFailed(e));
+        },
+    }
+    int s0 = 0; int s1 = 0; int s2 = 0; int s3 = 0;
+    int wi = 0;
+    while wi < 4 {
+        int o = wi << 3;
+        int w = (raw[o] as int)
+        | ((raw[o + 1] as int) << 8)
+        | ((raw[o + 2] as int) << 16)
+        | ((raw[o + 3] as int) << 24)
+        | ((raw[o + 4] as int) << 32)
+        | ((raw[o + 5] as int) << 40)
+        | ((raw[o + 6] as int) << 48)
+        | ((raw[o + 7] as int) << 56);
+        if wi == 0 { s0 = w; }
+        else if wi == 1 { s1 = w; }
+        else if wi == 2 { s2 = w; }
+        else { s3 = w; }
+        wi += 1;
+    }
+    zeroSensitiveRaw(raw, 32);
+    free(raw);
+    if (s0 | s1 | s2 | s3) == 0 {
+        s0 = 1;
+    }
+    return Result::Ok(Rng(s0, s1, s2, s3));
+}
+
+/// Alias for `rngFromDevice()` that seeds an `Rng` from the OS entropy pool.
+pub fn rngFromOs() => Result<Rng, RandError> => rngFromDevice();
+
+// =========================================================================
+// Generic collection helpers (Fisher-Yates shuffle & uniform choice)
+// =========================================================================
+
+/// Performs an unbiased in-place Fisher-Yates shuffle on `len` elements at `arr`.
+///
+/// # Safety
+/// - `rng` must be non-null; `arr` must expose at least `len` elements.
+pub fn shuffleRaw<T>(*Rng rng, *T arr, int len) => void {
+    if rng == null || arr == null || len <= 1 {
+        return;
+    }
+    int i = len - 1;
+    while i > 0 {
+        int j = 0;
+        match rng.nextIntBound(i + 1) {
+            Ok(v) => { j = v; },
+            Err(e) => { return; },
+        }
+        T tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+        i -= 1;
+    }
+}
+
+/// Performs an unbiased in-place Fisher-Yates shuffle on slice `items`.
+///
+/// # Safety
+/// - `rng` must be a valid non-null pointer to an `Rng`.
+pub fn shuffleSlice<T>(*Rng rng, []T items) => void {
+    if rng == null || items.len <= 1 {
+        return;
+    }
+    shuffleRaw<T>(rng,&items[0], items.len);
+}
+
+/// Returns a uniformly chosen element from `items`, or `Option::None` if empty.
+///
+/// # Safety
+/// - `rng` must be a valid non-null pointer to an `Rng`.
+pub fn choose<T>(*Rng rng, []T items) => Option<T> {
+    if rng == null || items.len <= 0 {
+        return Option::None;
+    }
+    match rng.nextIntBound(items.len) {
+        Ok(idx) => { return Option::Some(items[idx]); },
+        Err(e) => { return Option::None; },
+    }
+}
+
+// =========================================================================
+// Thread-safe lazily OS-seeded default non-crypto RNG convenience API
+// =========================================================================
+
+Mutex gRandMu = Mutex { state: 0 };
+bool gRandReady = false;
+Rng gDefaultRng = Rng(1, 0, 0, 0);
+
+fn randEnsureDefault() => Result<int, RandError> {
+    if gRandReady {
+        return Result::Ok(1);
+    }
+    match rngFromDevice() {
+        Ok(r) => {
+            gDefaultRng = r;
+            gRandReady = true;
+            return Result::Ok(1);
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    }
+}
+
+/// Returns a 64-bit word from the global lazily OS-seeded non-cryptographic `Rng`.
+pub fn randU64() => Result<int, RandError> {
+    Lock _guard = Lock(&gRandMu);
+    match randEnsureDefault() {
+        Ok(x) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    return Result::Ok(gDefaultRng.nextU64());
+}
+
+/// Returns a boolean from the global lazily OS-seeded non-cryptographic `Rng`.
+pub fn randBool() => Result<bool, RandError> {
+    Lock _guard = Lock(&gRandMu);
+    match randEnsureDefault() {
+        Ok(x) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    return Result::Ok(gDefaultRng.nextBool());
+}
+
+/// Returns a `float` in `[0.0, 1.0)` from the global lazily OS-seeded non-cryptographic `Rng`.
+pub fn randFloat() => Result<float, RandError> {
+    Lock _guard = Lock(&gRandMu);
+    match randEnsureDefault() {
+        Ok(x) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    return Result::Ok(gDefaultRng.nextFloat());
+}
+
+/// Returns an unbiased integer in `[0, bound)` from the global lazily OS-seeded `Rng`.
+pub fn randIntBound(int bound) => Result<int, RandError> {
+    Lock _guard = Lock(&gRandMu);
+    match randEnsureDefault() {
+        Ok(x) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    return gDefaultRng.nextIntBound(bound);
+}
+
+/// Returns an unbiased integer in `[lo, hi)` from the global lazily OS-seeded `Rng`.
+pub fn randIntRange(int lo, int hi) => Result<int, RandError> {
+    Lock _guard = Lock(&gRandMu);
+    match randEnsureDefault() {
+        Ok(x) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    return gDefaultRng.nextIntRange(lo, hi);
+}

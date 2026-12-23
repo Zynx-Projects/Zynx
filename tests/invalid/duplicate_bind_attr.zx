@@ -1,0 +1,5 @@
+@bind("std/math")
+@bind("std/string")
+fn f() => int => 0;
+
+fn main() => int => f();

@@ -1,0 +1,8 @@
+import "../cases/mod_q/a" as a;
+import "../cases/mod_q/b" as b;
+
+fn main() => int {
+    // Only `a` defines `pick(str)`, but overload sets do NOT cross modules,
+    // so unqualified `pick("hi")` must still be rejected as ambiguous.
+    return pick("hi");
+}

@@ -1,0 +1,11 @@
+pub val int TAG = 200;
+
+pub fn sha256(str s) => int {
+    return 2000 + s.len;
+}
+
+pub fn pick(int x) => int => x + 2;
+
+pub fn id<T>(T v) => T => v;
+
+pub fn onlyB(int x) => int => x * 3;

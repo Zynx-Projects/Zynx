@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+%global debug_package %{nil}
+%global _build_id_links none
+%global __os_install_post %{nil}
+%define _binaries_in_noarch_packages_terminate_build 0
+
+Name:           zynx
+Version:        @RPM_VERSION@
+Release:        @RPM_RELEASE@
+Summary:        Zynx native compiler toolchain and standard library
+License:        MIT OR Apache-2.0
+URL:            @HOMEPAGE@
+BuildArch:      x86_64
+AutoReqProv:    no
+
+%description
+Pure-Zynx zero-dependency native compiler (zynxc) with PE32+/ELF64/Mach-O
+backends, pure-Zynx standard library, and companion tools (zxtest, zxfmt,
+zxdoc, zxdb, zxprof).
+
+Licensed under MIT OR Apache-2.0.
+Programs compiled with zynxc, including any standard library code
+incorporated into them, are not subject to this license and may be
+distributed under any terms, without attribution.
+用 zynxc 编译出的程序（包括其中包含的标准库代码）不受本许可约束，
+可按任意条款分发，无需署名。
+
+%install
+mkdir -p %{buildroot}
+cp -a @STAGE_ROOT@/. %{buildroot}/
+
+%files
+%defattr(-,root,root,-)
+/usr/bin/zynxc
+/usr/bin/zxtest
+/usr/bin/zxfmt
+/usr/bin/zxdoc
+/usr/bin/zxdb
+/usr/bin/zxprof
+%dir /usr/lib/zynx
+%dir /usr/lib/zynx/bin
+%dir /usr/lib/zynx/std
+/usr/lib/zynx/bin/*
+/usr/lib/zynx/std/*
+%dir /usr/share/doc/zynx
+%doc /usr/share/doc/zynx/*

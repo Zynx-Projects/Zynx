@@ -3,11 +3,17 @@
 //! and cross-platform `dl_open` / `dl_sym` / `dl_close` / `ffi_call6` primitives.
 //!
 //! Supported backends:
-//! - Windows x64: `kernel32.dll` (`LoadLibraryW` / `GetProcAddress` / `FreeLibrary`) + Win64 ABI.
-//! - macOS ARM64: `libSystem` (`dlopen` / `dlsym` / `dlclose`) + AAPCS64 ABI.
-//! - Linux x64 (static ELF64): `ffi_call6` works on in-process pointers; `dl_open` returns `null`.
+//! - Windows x64: `kernel32.dll` (`LoadLibraryW` / `GetProcAddress` / `FreeLibrary`) + Win64 ABI; failures record `GetLastError()`.
+//! - macOS ARM64: `libSystem` (`dlopen` / `dlsym` / `dlclose` / `dlerror`) + AAPCS64 ABI; failures capture `dlerror()`.
+//! - Linux x64 (static ELF64): `ffi_call6` works on in-process pointers; `dl_open`/`dl_sym` return `null` and populate `dl_error()` with the static-ELF64 reason.
+//!
+//! Thread safety:
+//! - `dl_error()` / `lastDlError()` read a **process-global static slot** and are **NOT thread-safe**.
+//!   Read immediately on the same thread after `dl_open`/`dl_sym` returns `null`, or serialize concurrent
+//!   calls with an external `Mutex`.
 
 import "std/mem";
+import "std/result";
 
 /// Byte size of standard C `int` (32-bit signed) on supported 64-bit targets.
 pub val int C_INT_SIZE = 4;
@@ -17,6 +23,11 @@ pub val int C_SIZE_T_BYTES = 8;
 pub val int C_CHAR_SIZE = 1;
 
 /// Loads a shared library by path or system name (e.g. `"ws2_32.dll"` on Windows).
+/// Returns `null` on failure; call `dl_error()` immediately on the same thread for the reason.
+/// Prefer `openLibResult` for new code.
+///
+/// # Why Raw Pointer Primitive Is Retained
+/// - Zero-overhead low-level ABI primitive used by `std/net`, `std/entropy`, and frozen `std/crypto`.
 ///
 /// # ABI
 /// - Platform runtime binding (`LoadLibraryW` on Windows x64, `dlopen` on macOS ARM64).
@@ -26,6 +37,11 @@ pub val int C_CHAR_SIZE = 1;
 @extern("native") fn dl_open(str path) => *u8;
 
 /// Resolves an exported symbol `name` inside a library handle returned by `dl_open`.
+/// Returns `null` on failure; call `dl_error()` immediately on the same thread for the reason.
+/// Prefer `loadSymResult` for new code.
+///
+/// # Why Raw Pointer Primitive Is Retained
+/// - Zero-overhead low-level ABI primitive used by `std/net`, `std/entropy`, and frozen `std/crypto`.
 ///
 /// # ABI
 /// - Platform runtime binding (`GetProcAddress` on Windows x64, `dlsym` on macOS ARM64).
@@ -33,6 +49,15 @@ pub val int C_CHAR_SIZE = 1;
 /// # Safety
 /// - `handle` must be a valid non-null handle returned by `dl_open`.
 @extern("native") fn dl_sym(*u8 handle, str name) => *u8;
+
+/// Returns the error description from the most recent failed `dl_open` or `dl_sym` call.
+/// Returns `""` after a successful `dl_open`/`dl_sym` or before any failure.
+///
+/// # Thread Safety
+/// - Backed by a **process-global static slot** and is **NOT thread-safe**.
+///   Must be called immediately on the same thread after failure; concurrent dynamic
+///   loading requires caller-side synchronization.
+@extern("native") fn dl_error() => str;
 
 /// Releases a library handle obtained from `dl_open`.
 ///
@@ -70,6 +95,44 @@ pub fn loadSym(*u8 handle, str name) => *u8 => dl_sym(handle, name);
 /// # Safety
 /// - Do not invoke resolved symbols after closing `handle`.
 pub fn closeLib(*u8 handle) => bool => dl_close(handle);
+
+/// Returns the error message from the most recent failed `dl_open`/`dl_sym` call.
+/// **NOT thread-safe** (reads a process-global static slot); read immediately after failure.
+pub fn lastDlError() => str => dl_error();
+
+/// Loads a shared library and returns `Err(reason)` instead of bare `null` on failure.
+/// **NOT thread-safe** with concurrent `dl_open`/`dl_sym` calls (reads process-global `dl_error()`).
+///
+/// # Safety
+/// - Loading untrusted libraries executes their initializer routines.
+pub fn openLibResult(str path) => Result<*u8, str> {
+    *u8 h = dl_open(path);
+    if h == null {
+        str msg = dl_error();
+        if msg.len == 0 {
+            return Result::Err("dl_open failed (unknown error)");
+        }
+        return Result::Err(msg);
+    }
+    return Result::Ok(h);
+}
+
+/// Resolves an exported symbol and returns `Err(reason)` instead of bare `null` on failure.
+/// **NOT thread-safe** with concurrent `dl_open`/`dl_sym` calls (reads process-global `dl_error()`).
+///
+/// # Safety
+/// - `handle` must be a valid non-null handle returned by `openLib` / `openLibResult`.
+pub fn loadSymResult(*u8 handle, str name) => Result<*u8, str> {
+    *u8 sym = dl_sym(handle, name);
+    if sym == null {
+        str msg = dl_error();
+        if msg.len == 0 {
+            return Result::Err("dl_sym failed (unknown error)");
+        }
+        return Result::Err(msg);
+    }
+    return Result::Ok(sym);
+}
 
 /// Calls a 0-argument C function pointer.
 ///

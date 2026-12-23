@@ -1,0 +1,52 @@
+import "std/console";
+
+val u8 G_CH = 'Z';
+val int G_MIN = -9223372036854775808;
+
+fn classify(u8 ch) => int {
+    return match ch {
+        'a' => 1,
+        '\n' => 2,
+        '\x41' => 3,
+        '\'' => 4,
+        _ => 0,
+    };
+}
+
+fn checkMin(int v) => int {
+    return match v {
+        -9223372036854775808 => 7,
+        _ => 0,
+    };
+}
+
+fn main() => int {
+    int b1 = 0b1010_0101;
+    int b2 = 0B1111;
+    int o1 = 0o755;
+    int o2 = 0O10_0;
+    u8 ch1 = 'a';
+    int chInt = 'A';
+    u8 chNl = '\n';
+    u8 chNull = '\0';
+    u8 chHex = '\x7f';
+    u8 chEsc = '\\';
+    int minV = -9223372036854775808;
+    int maxV = 9223372036854775807;
+    int mask64 = 0x8000000000000000;
+    int bmask = 0b1000000000000000000000000000000000000000000000000000000000000000;
+    int omask = 0o1000000000000000000000;
+    int oall = 0o1777777777777777777777;
+
+    if b1 != 165 || b2 != 15 { return 1; }
+    if o1 != 493 || o2 != 64 { return 2; }
+    if ch1 != 97 || chInt != 65 || chNl != 10 || chNull != 0 || chHex != 127 || chEsc != 92 { return 3; }
+    if G_CH != 90 || G_MIN != minV { return 4; }
+    if minV != mask64 || minV != bmask || minV != omask { return 5; }
+    if maxV + 1 != minV { return 6; }
+    if oall != -1 { return 7; }
+    if classify('a') != 1 || classify('\n') != 2 || classify('A') != 3 || classify('\'') != 4 || classify('x') != 0 { return 8; }
+    if checkMin(minV) != 7 { return 9; }
+    println("M2_LITERALS_OK");
+    return 0;
+}

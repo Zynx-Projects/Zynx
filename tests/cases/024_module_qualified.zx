@@ -1,0 +1,44 @@
+import "std/console";
+import "std/crypto" as crypto;
+import "std/math";
+import "std/mem";
+import "./mod_q/a" as a;
+import "./mod_q/b" as b;
+
+fn main() => int {
+    // Explicit aliases disambiguate identical functions, constants, and overloads.
+    int ra = a::sha256("hi");
+    int rb = b::sha256("hi");
+    if ra != 1002 || rb != 2002 { return 1; }
+    if a::TAG != 100 || b::TAG != 200 { return 2; }
+
+    // Disambiguate `std/crypto::sha256` against user module `a::sha256`.
+    *u8 digest = allocZeroed<u8>(32);
+    []u8 empty = sliceFromParts<u8>(null, 0);
+    []u8 outSl = sliceFromParts<u8>(digest, 32);
+    bool cryptoOk = match crypto::sha256(empty, outSl) {
+        Ok(n) => n == 32 && digest[0] == 0xE3 && digest[1] == 0xB0,
+        Err(e) => false,
+    };
+    free(digest);
+    if !cryptoOk { return 8; }
+
+    // Overload sets live strictly within each module.
+    if a::pick(5) != 6 || a::pick("abc") != 13 || b::pick(5) != 7 { return 3; }
+
+    // Module-qualified generic call.
+    if a::id<int>(42) != 42 || b::id<int>(99) != 99 { return 4; }
+
+    // Default alias from last path segment (`std/math` -> `math`).
+    if math::floor(3.9) != 3.0 { return 5; }
+
+    // Unqualified call remains valid when globally unambiguous.
+    if onlyB(7) != 21 { return 6; }
+
+    // Internal unqualified call inside `a` stays bound to `a`.
+    if a::helper("xyz") != 1103 { return 7; }
+
+    defer a::noop();
+    println("module_qualified: OK");
+    return 0;
+}

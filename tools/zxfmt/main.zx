@@ -21,6 +21,7 @@
 //   zxfmt --check <file.zx>   # exit 0 if already formatted, 1 if diff
 
 import "std/console";
+import "std/dir";
 import "std/fs";
 import "std/mem";
 import "std/os";
@@ -92,14 +93,14 @@ fn fb_free(*FmtBuf b) => void {
 }
 
 fn is_word_tok(int k) => bool {
-    if k == TK_IDENT || k == TK_INT || k == TK_FLOAT || k == TK_STR { return true; }
+    if k == TK_IDENT || k == TK_INT || k == TK_FLOAT || k == TK_STR || k == TK_CHAR { return true; }
     if k >= TK_FN && k <= TK_ANY_TY { return true; }
-    if k >= TK_CLASS && k <= TK_LINK { return true; }
+    if k >= TK_CLASS && k <= TK_TRY { return true; }
     return false;
 }
 
 fn is_expr_end_tok(int k) => bool {
-    return k == TK_IDENT || k == TK_INT || k == TK_FLOAT || k == TK_STR
+    return k == TK_IDENT || k == TK_INT || k == TK_FLOAT || k == TK_STR || k == TK_CHAR
     || k == TK_TRUE || k == TK_FALSE || k == TK_NULL || k == TK_THIS || k == TK_SUPER
     || k == TK_RPAREN || k == TK_RBRACKET;
 }
@@ -615,55 +616,94 @@ fn format_source(str src) => (bool, str) {
 }
 
 fn print_usage() => void {
-    println("zxfmt 0.2.3 - Pure Zynx CST-based source formatter");
+    println("zxfmt 0.5.0 - Pure Zynx CST-based source formatter");
     println("");
     println("Usage:");
-    println("  zxfmt <file.zx>           Format and print to stdout");
-    println("  zxfmt --write <file.zx>   Format file in-place");
-    println("  zxfmt --check <file.zx>   Check formatting (exit 0=clean, 1=diff)");
-    println("  zxfmt --verify <file.zx>  Verify lossless CST, idempotence, and comment preservation");
+    println("  zxfmt <path...>                     Format file(s) and print to stdout");
+    println("  zxfmt --write <path...>             Format file(s) in-place");
+    println("  zxfmt --check <path...>             Check formatting (exit 0=clean, 1=diff)");
+    println("  zxfmt --verify <path...>            Verify lossless CST, idempotence, and comments");
+    println("  zxfmt --recursive (-r) <dir...>     Recursively process all .zx files in directories");
 }
 
-fn main() => int {
-    int argc = arg_count();
-    if argc < 2 {
-        print_usage();
-        return 2;
+struct FmtPathList {
+    *str data;
+    int len;
+    int cap;
+}
+
+fn fpl_new() => FmtPathList {
+    return FmtPathList { data: null, len: 0, cap: 0 };
+}
+
+fn fpl_push(*FmtPathList list, str p) => void {
+    if list.len >= list.cap {
+        int ncap = if list.cap == 0 { 16 }else { list.cap * 2 };
+        list.data = realloc_bytes(list.data as *u8, ncap * sizeof(str)) as *str;
+        list.cap = ncap;
     }
+    list.data[list.len] = p;
+    list.len += 1;
+}
 
-    bool mode_write = false;
-    bool mode_check = false;
-    bool mode_verify = false;
-    str path = "";
+fn fpl_free(*FmtPathList list) => void {
+    if list.data != null {
+        free(list.data as *u8);
+        list.data = null;
+    }
+    list.len = 0;
+    list.cap = 0;
+}
 
-    int i = 1;
-    while i < argc {
-        str a = arg_get(i);
-        if a == "-h" || a == "--help" {
-            print_usage();
-            return 0;
-        }else if a == "--write" || a == "-w" {
-            mode_write = true;
-        }else if a == "--check" || a == "-c" {
-            mode_check = true;
-        }else if a == "--verify" {
-            mode_verify = true;
-        }else if path.len == 0 {
-            path = a;
-        }else {
-            eprint("error: unexpected argument '");
-            eprint(a);
-            eprintln("'");
-            return 2;
+fn fmt_is_zx_file(str p) => bool {
+    return p.len >= 3 && p[p.len - 3] == 46 && p[p.len - 2] == 122 && p[p.len - 1] == 120;
+}
+
+fn fmt_join_path(str base, str name) => str {
+    if base.len == 0 || base == "." {
+        return name;
+    }
+    FmtBuf b = fb_new();
+    fb_push_str(&b, base);
+    u8 last = base[base.len - 1];
+    if last != 47 && last != 92 {
+        fb_push_byte(&b, 47);
+    }
+    fb_push_str(&b, name);
+    return str_from_parts(b.data, b.len);
+}
+
+fn fmt_collect_dir(str dir_path, *FmtPathList out, *int err_count) => void {
+    Result<DirEntries, IoError> r = dir_list(dir_path);
+    match r {
+        Ok(entries) => {
+            int i = 0;
+            while i < entries.len {
+                str name = entries.data[i];
+                if name != "." && name != ".." {
+                    str full = fmt_join_path(dir_path, name);
+                    if !is_symlink(full) {
+                        if is_dir(full) {
+                            fmt_collect_dir(full, out, err_count);
+                        }else if is_file(full) && fmt_is_zx_file(full) {
+                            fpl_push(out, full);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            dir_entries_free(&entries);
         }
-        i += 1;
+        Err(_e) => {
+            eprint("error: failed to list directory '");
+            eprint(dir_path);
+            eprintln("'");
+            *err_count += 1;
+        }
     }
+}
 
-    if path.len == 0 {
-        eprintln("error: missing source file path");
-        return 2;
-    }
-
+fn fmt_process_one(str path, bool mode_write, bool mode_check, bool mode_verify) => int {
     ok_rd, src = try_read_file(path);
     if !ok_rd {
         eprint("error: failed to read '");
@@ -684,7 +724,6 @@ fn main() => int {
 
     if mode_verify {
         // 1) Lossless CST round-trip (modulo optional UTF-8 BOM)
-
         str recon = cst_reconstruct();
         int src_off = if src.len >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 { 3 }else { 0 };
         str src_nobom = str_from_parts(&src.ptr[src_off], src.len - src_off);
@@ -701,7 +740,6 @@ fn main() => int {
         int orig_comments = cst_comment_count();
 
         // 2) Idempotence: format(format(x)) == format(x)
-
         ok_f2, fmt2 = format_source(fmt1);
         if !ok_f2 || fmt1 != fmt2 {
             eprint("verify failed (not idempotent): ");
@@ -713,7 +751,6 @@ fn main() => int {
         }
 
         // 3) Comment preservation count
-
         int fmt_comments = cst_comment_count();
         if fmt_comments != orig_comments {
             eprint("verify failed (comment count changed): ");
@@ -762,4 +799,83 @@ fn main() => int {
     str_free(fmt1);
     str_free(src);
     return 0;
+}
+
+fn main() => int {
+    int argc = arg_count();
+    if argc < 2 {
+        print_usage();
+        return 2;
+    }
+
+    bool mode_write = false;
+    bool mode_check = false;
+    bool mode_verify = false;
+    bool mode_recursive = false;
+    FmtPathList inputs = fpl_new();
+
+    int i = 1;
+    while i < argc {
+        str a = arg_get(i);
+        if a == "-h" || a == "--help" {
+            fpl_free(&inputs);
+            print_usage();
+            return 0;
+        }else if a == "--write" || a == "-w" {
+            mode_write = true;
+        }else if a == "--check" || a == "-c" {
+            mode_check = true;
+        }else if a == "--verify" {
+            mode_verify = true;
+        }else if a == "--recursive" || a == "-r" {
+            mode_recursive = true;
+        }else {
+            fpl_push(&inputs, a);
+        }
+        i += 1;
+    }
+
+    if inputs.len == 0 {
+        fpl_free(&inputs);
+        eprintln("error: missing source file path");
+        return 2;
+    }
+
+    FmtPathList files = fpl_new();
+    int collect_errs = 0;
+    int worst_rc = 0;
+    int k = 0;
+    while k < inputs.len {
+        str p = inputs.data[k];
+        if is_dir(p) {
+            if !mode_recursive {
+                eprint("error: '");
+                eprint(p);
+                eprintln("' is a directory (use --recursive / -r)");
+                fpl_free(&files);
+                fpl_free(&inputs);
+                return 2;
+            }
+            fmt_collect_dir(p,&files,&collect_errs);
+        }else {
+            fpl_push(&files, p);
+        }
+        k += 1;
+    }
+    fpl_free(&inputs);
+
+    if collect_errs > 0 {
+        worst_rc = 3;
+    }
+
+    int fi = 0;
+    while fi < files.len {
+        int rc = fmt_process_one(files.data[fi], mode_write, mode_check, mode_verify);
+        if rc > worst_rc {
+            worst_rc = rc;
+        }
+        fi += 1;
+    }
+    fpl_free(&files);
+    return worst_rc;
 }

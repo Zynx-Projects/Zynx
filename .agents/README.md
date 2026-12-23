@@ -11,7 +11,6 @@
 | [`skills/zynx-versioning/SKILL.md`](skills/zynx-versioning/SKILL.md) | **当前** | Skill：SemVer 校验、升版提醒、自定义版本审查与 `check_version.{ps1,sh}` |
 | [`skills/zynx-release/SKILL.md`](skills/zynx-release/SKILL.md) | **当前** | Skill：五阶段发布（`Nightly`/`Alpha`/`Beta`/`RC`/`R`）、冻结门禁与无历史发布分支 |
 | [`skills/zynx-seed-compat/SKILL.md`](skills/zynx-seed-compat/SKILL.md) | **当前** | Skill：每大版本 `bootstrap/seed-compat/v<MAJOR>/` 应急兼容桥接与 DDC 复核 |
-| [`skills/zynx-privacy-audit/SKILL.md`](skills/zynx-privacy-audit/SKILL.md) | **当前** | Skill：隐私泄露、内网链接、凭据、本机路径与 Git 元数据审查（`check_privacy.{ps1,sh}`） |
 | [`docs/project-plan.md`](docs/project-plan.md) | 历史存档 | 早期 v0.1 Rust + C99 阶段的原始项目计划摘要；已被当前文档取代 |
 | [`docs/multi-agent-plan.md`](docs/multi-agent-plan.md) | 历史存档 | Task 3–5 的多 Agent 分工与交接协议存档；已被当前文档取代 |
 

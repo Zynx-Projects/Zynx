@@ -1,0 +1,17 @@
+Package: zynx
+Version: @DEB_VERSION@
+Section: devel
+Priority: optional
+Architecture: amd64
+Installed-Size: @INSTALLED_SIZE@
+Maintainer: @MAINTAINER@
+Homepage: @HOMEPAGE@
+Description: Zynx native compiler toolchain and standard library
+ Pure-Zynx zero-dependency native compiler (zynxc) with PE32+/ELF64/Mach-O
+ backends, pure-Zynx standard library, and companion tools (zxtest, zxfmt,
+ zxdoc, zxdb, zxprof).
+ .
+ Dual-licensed under MIT OR Apache-2.0.
+ Programs compiled with zynxc, including any standard library code
+ incorporated into them, are not subject to this license and may be
+ distributed under any terms, without attribution.

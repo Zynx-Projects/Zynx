@@ -1,6 +1,6 @@
 # 模块加载器、`.zm` 清单与跨文档仲裁规范（SSOT）
 
-本文件是 Zynx `v0.2.3` 标准库查找路径、`.zm` 清单语义、`std_hash` 信任边界与跨文档一致性的**单一事实来源（Single Source of Truth）**。若其他文档的表述与本文件冲突，以本文件及 `compiler_zx/module.zx` / `scripts/bootstrap_selfhosted.sh` 的实际行为为准；修改加载规则时只修改本文件与实现/测试。
+本文件是 Zynx `v0.5.0` 标准库查找路径、`.zm` 清单语义、`std_hash` 信任边界与跨文档一致性的**单一事实来源（Single Source of Truth）**。若其他文档的表述与本文件冲突，以本文件及 `compiler_zx/module.zx` / `scripts/bootstrap_selfhosted.sh` 的实际行为为准；修改加载规则时只修改本文件与实现/测试。
 
 ## 1. 跨文档权威索引
 
@@ -51,7 +51,7 @@
 | 指令 | 适用文件 | 语义 |
 | --- | --- | --- |
 | `module IDENT;` | 全部 `.zm` | 声明模块/包名 |
-| `version STRING;` | 全部 `.zm` | 声明版本号（如 `"0.2.3"`） |
+| `version STRING;` | 全部 `.zm` | 声明版本号（如 `"0.5.0"`） |
 | `entry STRING;` | `zynx.zm` | 声明默认入口文件（相对清单目录） |
 | `std STRING;` | `zynx.zm` | 指定项目级标准库目录（第 3 级优先级） |
 | `dep IDENT STRING;` | `zynx.zm` | 注册本地依赖别名 `dep foo "../foo";` |

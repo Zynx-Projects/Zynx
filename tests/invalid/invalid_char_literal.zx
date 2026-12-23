@@ -1,0 +1,4 @@
+fn main() => int {
+    u8 c = 'ab';
+    return c as int;
+}

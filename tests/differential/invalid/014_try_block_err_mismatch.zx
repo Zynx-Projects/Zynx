@@ -1,0 +1,11 @@
+import "std/result";
+
+fn sub() => Result<int, IoError> => Result::Ok(1);
+
+fn main() => int {
+    Result<int, str> r = try {
+        int v = try sub();
+        v
+    };
+    return result_unwrap_or(r, 0);
+}

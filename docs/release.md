@@ -92,7 +92,7 @@ git push origin vX.Y.Z
 
 ## 3. 每大版本 `Zynx-Seed` 应急兼容策略
 
-归档种子仓库 `Zynx-Seed`（固定于 `source_commit = 77e879d6ebcd53347ad10c2ceb7338aed5ed1623`）冻结了早期语言子集。随着 `Zynx` 演进，日常 `compiler_zx/` 与 `std/` 会逐步超出种子能力。
+归档种子仓库 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)（固定于 `source_commit = 77e879d6ebcd53347ad10c2ceb7338aed5ed1623`）冻结了早期语言子集。随着 `Zynx` 演进，日常 `compiler_zx/` 与 `std/` 会逐步超出种子能力。
 
 为保留独立于 `stage0` 的**应急重建与双链复核（DDC）能力**：
 

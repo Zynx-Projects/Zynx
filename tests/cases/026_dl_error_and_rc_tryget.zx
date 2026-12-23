@@ -1,0 +1,29 @@
+import "std/console";
+import "std/ffi";
+import "std/option";
+import "std/rc";
+import "std/result";
+
+fn main() => int {
+    Result<*u8, str> r = openLibResult("definitely_nonexistent_zynx_lib_026");
+    match r {
+        Ok(_h) => { return 1; }
+        Err(msg) => {
+            if msg.len == 0 { return 2; }
+        }
+    }
+    if dl_error().len == 0 { return 3; }
+
+    Rc<int> rc = Rc<int>(rcNewBox<int>(123));
+    match rc.tryGet() {
+        Some(p) => { if *p != 123 { return 4; } }
+        None => { return 5; }
+    }
+    Arc<int> ac = Arc<int>(arcNewBox<int>(456));
+    match ac.tryGet() {
+        Some(p) => { if *p != 456 { return 6; } }
+        None => { return 7; }
+    }
+    println("dl_error_and_rc_tryget: OK");
+    return 0;
+}

@@ -115,7 +115,8 @@ fn xm_import_name(int idx) => str {
     if idx == 34 { return "_pthread_join"; }
     if idx == 35 { return "_dlopen"; }
     if idx == 36 { return "_dlsym"; }
-    return "_dlclose";
+    if idx == 37 { return "_dlclose"; }
+    return "_dlerror";
 }
 
 fn xm_build_chained_fixups(int imp_count, int data_seg_off, int data_pages, int seg_count) => XByteBuf {
@@ -204,7 +205,7 @@ fn xmacho_emit(int unused_opt) => XByteBuf {
     int rodata_vaddr = XMO_TEXT_VMADDR + rodata_file_off;
     int text_seg_size = x_align_up(rodata_file_off + rodata.len, XMO_PAGE_SIZE);
 
-    int imp_count = 38;
+    int imp_count = 39;
     int data_seg_file_off = text_seg_size;
     int data_seg_vaddr = XMO_TEXT_VMADDR + data_seg_file_off;
     int got_size = x_align_up(imp_count * 8, 8);

@@ -1,0 +1,4 @@
+@dep("missing_dep_pkg")
+fn needMissing() => int => 1;
+
+fn main() => int => needMissing();

@@ -1,6 +1,14 @@
-//! Zynx Standard Library: Scalar Math, Complex Numbers & RAII Matrix (`import "std/math";`).
-//! Pure-Zynx numerical building blocks that do not rely on operator overloading
-//! or unimplemented `@operator` attributes.
+//! Zynx Standard Library: Scalar Math & Transcendental Functions (`import "std/math";`).
+//! Pure-Zynx IEEE-754 double-precision math primitives with FDLIBM minimax kernels.
+//! `Complex` and `Matrix` are **deprecated (v0.6)** and scheduled to move out into
+//! the standalone `zx-matrix` package in v0.7; no scalar math function depends on them.
+//!
+//! Measured worst-case ULP bounds against C `libm` (verified on macOS ARM64; see `docs/stdlib.md`):
+//! - `floor`, `ceil`, `round`, `fmod`, `isnan`, `isinf`: exact (0 ULP).
+//! - `exp`, `log`, `log2`, `atan`, `atan2`: <= 1 ULP on finite normal domains.
+//! - `sin`, `cos`: <= 1 ULP; `tan`: <= 3 ULP for `|x| <= 1e6` (3-part `pi/2` range reduction).
+//! - `pow`: exact for small integer exponents (`|y| <= 1048576`) via squaring; <= 13 ULP on
+//!   general tested finite positive bases (error scales with `|y * log(x)|`).
 
 import "std/mem";
 
@@ -87,7 +95,603 @@ pub fn powInt(int base, int exp) => int {
     return result;
 }
 
+// =========================================================================
+// IEEE-754 bit helpers and classification (`isnan` / `isinf`)
+// =========================================================================
+
+val int MATH_SIGN_MASK = 1 << 63;
+val int MATH_MAG_MASK = 0x7FFFFFFFFFFFFFFF;
+val int MATH_EXP_MASK = 0x7FF0000000000000;
+val int MATH_FRAC_MASK = 0x000FFFFFFFFFFFFF;
+val int MATH_INF_BITS = 0x7FF0000000000000;
+val int MATH_QNAN_BITS = 0x7FF8000000000000;
+
+fn mathToBits(float x) => int {
+    float v = x;
+    return *(&v as *int);
+}
+
+fn mathFromBits(int b) => float {
+    int v = b;
+    return *(&v as *float);
+}
+
+fn mathNaN() => float => mathFromBits(MATH_QNAN_BITS);
+
+fn mathInf() => float => mathFromBits(MATH_INF_BITS);
+
+fn mathCopysign(float mag, float sign) => float {
+    int mb = mathToBits(mag) & MATH_MAG_MASK;
+    int sb = mathToBits(sign) & MATH_SIGN_MASK;
+    return mathFromBits(mb | sb);
+}
+
+fn mathIsFinite(float x) => bool => (mathToBits(x) & MATH_EXP_MASK) != MATH_EXP_MASK;
+
+fn mathLdexp(float x, int expIn) => float {
+    int bits = mathToBits(x);
+    int sign = bits & MATH_SIGN_MASK;
+    int mag = bits & MATH_MAG_MASK;
+    if mag == 0 || (mag & MATH_EXP_MASK) == MATH_EXP_MASK {
+        return x;
+    }
+    int k = (mag >> 52) & 0x7FF;
+    if k == 0 {
+        // Normalize subnormal input by multiplying by 2^54.
+        float scaled = x * mathFromBits(0x4350000000000000);
+        bits = mathToBits(scaled);
+        sign = bits & MATH_SIGN_MASK;
+        mag = bits & MATH_MAG_MASK;
+        k = ((mag >> 52) & 0x7FF) - 54;
+    }
+    k = k + expIn;
+    if k > 2046 {
+        return mathFromBits(sign | MATH_INF_BITS);
+    }
+    if k > 0 {
+        return mathFromBits(sign | (k << 52) | (mag & MATH_FRAC_MASK));
+    }
+    if k <= -54 {
+        return mathFromBits(sign);
+    }
+    k = k + 54;
+    float sub = mathFromBits(sign | (k << 52) | (mag & MATH_FRAC_MASK));
+    return sub * mathFromBits(0x3C90000000000000);
+}
+
+/// Returns `true` if `x` is IEEE-754 `NaN`.
+pub fn isnan(float x) => bool {
+    int mag = mathToBits(x) & MATH_MAG_MASK;
+    return mag > MATH_EXP_MASK;
+}
+
+/// Returns `true` if `x` is `+Inf` or `-Inf`.
+pub fn isinf(float x) => bool {
+    int mag = mathToBits(x) & MATH_MAG_MASK;
+    return mag == MATH_EXP_MASK;
+}
+
+// =========================================================================
+// Rounding and floating-point remainder (exact, 0 ULP)
+// =========================================================================
+
+/// Returns the largest integer value less than or equal to `x` (0 ULP).
+/// Preserves the sign of `-0.0` and propagates `NaN` / `±Inf`.
+pub fn floor(float x) => float {
+    float two52 = mathFromBits(0x4330000000000000);
+    if !mathIsFinite(x) || absFloat(x) >= two52 || x == 0.0 {
+        return x;
+    }
+    int t = x as int;
+    float tf = t as float;
+    if tf > x {
+        return tf - 1.0;
+    }
+    return tf;
+}
+
+/// Returns the smallest integer value greater than or equal to `x` (0 ULP).
+/// Preserves `-0.0` for values in `(-1.0, 0.0]` and propagates `NaN` / `±Inf`.
+pub fn ceil(float x) => float {
+    float two52 = mathFromBits(0x4330000000000000);
+    if !mathIsFinite(x) || absFloat(x) >= two52 || x == 0.0 {
+        return x;
+    }
+    int t = x as int;
+    float tf = t as float;
+    if tf < x {
+        return tf + 1.0;
+    }
+    if tf == 0.0 && (mathToBits(x) & MATH_SIGN_MASK) != 0 {
+        return mathFromBits(MATH_SIGN_MASK);
+    }
+    return tf;
+}
+
+/// Rounds `x` to the nearest integer, rounding halfway cases away from zero (0 ULP).
+/// Preserves the sign of `-0.0` and propagates `NaN` / `±Inf`.
+pub fn round(float x) => float {
+    float two52 = mathFromBits(0x4330000000000000);
+    if !mathIsFinite(x) || absFloat(x) >= two52 || x == 0.0 {
+        return x;
+    }
+    float ax = absFloat(x);
+    int t = ax as int;
+    float tf = t as float;
+    float frac = ax - tf;
+    float res = if frac >= 0.5 { tf + 1.0 } else { tf };
+    return mathCopysign(res, x);
+}
+
+/// Computes the IEEE-754 floating-point remainder of `x / y` with the sign of `x` (0 ULP).
+/// Uses binary exponent reduction so large `|x / y|` ratios do not overflow or lose precision.
+pub fn fmod(float x, float y) => float {
+    if isnan(x) || isnan(y) || isinf(x) || y == 0.0 {
+        return mathNaN();
+    }
+    if isinf(y) || x == 0.0 {
+        return x;
+    }
+    int sx = mathToBits(x) & MATH_SIGN_MASK;
+    int hx = mathToBits(x) & MATH_MAG_MASK;
+    int hy = mathToBits(y) & MATH_MAG_MASK;
+    if hx < hy {
+        return x;
+    }
+    if hx == hy {
+        return mathFromBits(sx);
+    }
+    float ax = mathFromBits(hx);
+    float ay = mathFromBits(hy);
+    int ex = (hx >> 52) & 0x7FF;
+    int ey = (hy >> 52) & 0x7FF;
+    if ex == 0 {
+        float tax = ax * mathFromBits(0x4350000000000000);
+        ex = ((mathToBits(tax) >> 52) & 0x7FF) - 54;
+    }
+    if ey == 0 {
+        float tay = ay * mathFromBits(0x4350000000000000);
+        ey = ((mathToBits(tay) >> 52) & 0x7FF) - 54;
+    }
+    int diff = ex - ey;
+    while diff > 0 {
+        float sy = mathLdexp(ay, diff);
+        if ax >= sy {
+            ax = ax - sy;
+            if ax == 0.0 {
+                return mathFromBits(sx);
+            }
+        }
+        diff -= 1;
+    }
+    if ax >= ay {
+        ax = ax - ay;
+    }
+    return mathFromBits(sx | (mathToBits(ax) & MATH_MAG_MASK));
+}
+
+// =========================================================================
+// Exponential, logarithmic, and power functions (FDLIBM minimax kernels)
+// =========================================================================
+
+/// Computes `e^x` using split `ln(2)` range reduction and a minimax rational kernel.
+/// Accuracy: <= 1 ULP on tested finite normal inputs; overflows to `+Inf` above ~`709.7827`
+/// and underflows smoothly through subnormals to `+0.0` below ~`-745.1332`.
+pub fn exp(float x) => float {
+    if isnan(x) { return x; }
+    float overflow = mathFromBits(0x40862E42FEFA39EF);  //  709.782712893384
+    float underflow = mathFromBits(0xC0874910D52D3051); // -745.1332191019412
+    if x > overflow { return mathInf(); }
+    if x < underflow { return 0.0; }
+    if absFloat(x) < mathFromBits(0x3E30000000000000) {
+        return 1.0 + x;
+    }
+    float ln2Hi = mathFromBits(0x3FE62E42FF000000);
+    float ln2Lo = mathFromBits(0xBDC718432A1B0E26);
+    float invLn2 = mathFromBits(0x3FF71547652B82FE);
+    float half = if x >= 0.0 { 0.5 } else { -0.5 };
+    int k = (x * invLn2 + half) as int;
+    float kf = k as float;
+    float hi = x - kf * ln2Hi;
+    float lo = kf * ln2Lo;
+    float r = hi - lo;
+    float z = r * r;
+    float p1 = mathFromBits(0x3FC555555555553E);
+    float p2 = mathFromBits(0xBF66C16C16BEBD93);
+    float p3 = mathFromBits(0x3F11566AAF25DE2C);
+    float p4 = mathFromBits(0xBEBBBD41C5D26BF1);
+    float p5 = mathFromBits(0x3E66376972BEA4D0);
+    float c = r - z * (p1 + z * (p2 + z * (p3 + z * (p4 + z * p5))));
+    float y = 1.0 - (((r * c) / (c - 2.0) + lo) - hi);
+    return mathLdexp(y, k);
+}
+
+fn mathLogKernel(float m, *float fOut) => float {
+    float f = m - 1.0;
+    *fOut = f;
+    float s = f / (2.0 + f);
+    float z = s * s;
+    float w = z * z;
+    float l1 = mathFromBits(0x3FE5555555555593);
+    float l2 = mathFromBits(0x3FD999999997FA04);
+    float l3 = mathFromBits(0x3FD2492494229359);
+    float l4 = mathFromBits(0x3FCC71C51D8E78AF);
+    float l5 = mathFromBits(0x3FC7466496CB03DE);
+    float l6 = mathFromBits(0x3FC39A09D078C69F);
+    float l7 = mathFromBits(0x3FC2F112DF3E5244);
+    float t1 = w * (l2 + w * (l4 + w * l6));
+    float t2 = z * (l1 + w * (l3 + w * (l5 + w * l7)));
+    float hfsq = 0.5 * f * f;
+    return s * (hfsq + (t1 + t2)) - hfsq;
+}
+
+/// Computes the natural logarithm `ln(x)` using FDLIBM decomposition and minimax kernel.
+/// Accuracy: <= 1 ULP for tested `x > 0`. Returns `-Inf` for `±0.0`, `NaN` for `x < 0` or `NaN`,
+/// and `+Inf` for `+Inf`.
+pub fn log(float x) => float {
+    if isnan(x) || x < 0.0 { return mathNaN(); }
+    if x == 0.0 { return 0.0 - mathInf(); }
+    if isinf(x) { return x; }
+    if x == 1.0 { return 0.0; }
+    int k = 0;
+    float m = x;
+    int bits = mathToBits(m);
+    if ((bits >> 52) & 0x7FF) == 0 {
+        k = k - 54;
+        m = m * mathFromBits(0x4350000000000000);
+        bits = mathToBits(m);
+    }
+    int rawExp = (bits >> 52) & 0x7FF;
+    k = k + (rawExp - 1023);
+    m = mathFromBits(0x3FF0000000000000 | (bits & MATH_FRAC_MASK));
+    if m > mathFromBits(0x3FF6A09E667F3BCD) { // sqrt(2)
+        m = m * 0.5;
+        k += 1;
+    }
+    float f = 0.0;
+    float r = mathLogKernel(m, &f);
+    if k == 0 {
+        return f + r;
+    }
+    float ln2Hi = mathFromBits(0x3FE62E42FF000000);
+    float ln2Lo = mathFromBits(0xBDC718432A1B0E26);
+    float kf = k as float;
+    return kf * ln2Hi + ((r + kf * ln2Lo) + f);
+}
+
+/// Computes base-2 logarithm `log2(x)`. Returns exact integer values for exact powers of 2
+/// (0 ULP), and <= 1 ULP for tested positive finite inputs.
+pub fn log2(float x) => float {
+    if isnan(x) || x < 0.0 { return mathNaN(); }
+    if x == 0.0 { return 0.0 - mathInf(); }
+    if isinf(x) { return x; }
+    int k = 0;
+    float m = x;
+    int bits = mathToBits(m);
+    if ((bits >> 52) & 0x7FF) == 0 {
+        k = k - 54;
+        m = m * mathFromBits(0x4350000000000000);
+        bits = mathToBits(m);
+    }
+    int rawExp = (bits >> 52) & 0x7FF;
+    k = k + (rawExp - 1023);
+    int frac = bits & MATH_FRAC_MASK;
+    if frac == 0 {
+        return k as float;
+    }
+    m = mathFromBits(0x3FF0000000000000 | frac);
+    if m > mathFromBits(0x3FF6A09E667F3BCD) {
+        m = m * 0.5;
+        k += 1;
+    }
+    float f = 0.0;
+    float r = mathLogKernel(m, &f);
+    float invLn2Hi = mathFromBits(0x3FF7154765300000);
+    float invLn2Lo = mathFromBits(0xBDD1F407A220BC01);
+    float sHi = f + r;
+    float sLo = r - (sHi - f);
+    float t = sHi * invLn2Hi + (sHi * invLn2Lo + sLo * (invLn2Hi + invLn2Lo));
+    return (k as float) + t;
+}
+
+fn mathPowIntFast(float base, int n) => float {
+    float res = 1.0;
+    float b = base;
+    int e = n;
+    while e > 0 {
+        if (e & 1) != 0 {
+            res = res * b;
+        }
+        e = e >> 1;
+        if e > 0 {
+            b = b * b;
+        }
+    }
+    return res;
+}
+
+/// Raises `x` to the floating-point power `y` with IEEE-754 special-value semantics.
+/// Accuracy: exact for small integer exponents (`|y| <= 1048576`) via binary squaring;
+/// <= 13 ULP on general tested finite positive bases (`exp(y * log(x))`).
+pub fn pow(float x, float y) => float {
+    if y == 0.0 || x == 1.0 { return 1.0; }
+    if isnan(x) || isnan(y) { return mathNaN(); }
+    bool yIsInt = false;
+    bool yIsOdd = false;
+    if mathIsFinite(y) && floor(y) == y {
+        yIsInt = true;
+        if absFloat(y) < mathFromBits(0x4330000000000000) {
+            yIsOdd = (fmod(absFloat(y), 2.0) == 1.0);
+        }
+    }
+    if x == 0.0 {
+        if y < 0.0 {
+            return if yIsOdd { mathCopysign(mathInf(), x) } else { mathInf() };
+        }
+        return if yIsOdd { x } else { 0.0 };
+    }
+    if isinf(y) {
+        float ax = absFloat(x);
+        if ax == 1.0 { return 1.0; }
+        if (ax > 1.0) == (y > 0.0) { return mathInf(); }
+        return 0.0;
+    }
+    if isinf(x) {
+        if x > 0.0 {
+            return if y > 0.0 { mathInf() } else { 0.0 };
+        }
+        if y > 0.0 {
+            return if yIsOdd { 0.0 - mathInf() } else { mathInf() };
+        }
+        return if yIsOdd { mathFromBits(MATH_SIGN_MASK) } else { 0.0 };
+    }
+    float ax = absFloat(x);
+    float negSign = 1.0;
+    if x < 0.0 {
+        if !yIsInt { return mathNaN(); }
+        if yIsOdd { negSign = -1.0; }
+    }
+    if yIsInt && absFloat(y) <= 1048576.0 {
+        int yi = y as int;
+        if yi < 0 {
+            return negSign / mathPowIntFast(ax, 0 - yi);
+        }
+        return negSign * mathPowIntFast(ax, yi);
+    }
+    if y == 0.5 && ax > 0.0 {
+        return sqrtFloat(ax);
+    }
+    return negSign * exp(y * log(ax));
+}
+
+// =========================================================================
+// Trigonometric & inverse trigonometric functions (FDLIBM kernels)
+// =========================================================================
+
+fn mathKernelSin(float x, float y) => float {
+    float s1 = mathFromBits(0xBFC5555555555549);
+    float s2 = mathFromBits(0x3F8111111110F8A6);
+    float s3 = mathFromBits(0xBF2A01A019C161D5);
+    float s4 = mathFromBits(0x3EC71DE357B1FE7D);
+    float s5 = mathFromBits(0xBE5AE5E68A2B9CEB);
+    float s6 = mathFromBits(0x3DE5D93A5ACFD57C);
+    float z = x * x;
+    float v = z * x;
+    float r = s2 + z * (s3 + z * (s4 + z * (s5 + z * s6)));
+    return x - ((z * (0.5 * y - v * r) - y) - v * s1);
+}
+
+fn mathKernelCos(float x, float y) => float {
+    float c1 = mathFromBits(0x3FA555555555554C);
+    float c2 = mathFromBits(0xBF56C16C16C15177);
+    float c3 = mathFromBits(0x3EFA01A019CB1590);
+    float c4 = mathFromBits(0xBE927E4F809C52AD);
+    float c5 = mathFromBits(0x3E21EE9EBDB4B1C4);
+    float c6 = mathFromBits(0xBDA8FAE9BE8838D4);
+    float z = x * x;
+    float r = z * (c1 + z * (c2 + z * (c3 + z * (c4 + z * (c5 + z * c6)))));
+    float hz = 0.5 * z;
+    float w = 1.0 - hz;
+    return w + (((1.0 - w) - hz) + (z * r - x * y));
+}
+
+// Reduces `x` modulo `pi/2` into quadrant `n & 3` and `(hi, lo)` in `[-pi/4, pi/4]`.
+// Uses 3-part Cody-Waite `pi/2` (119 bits) for `|x| <= 1e6` and falls back to `fmod(x, 2*pi)`.
+fn mathRemPio2(float x, *float hiOut, *float loOut) => int {
+    float pio4 = mathFromBits(0x3FE921FB54442D18);
+    if absFloat(x) <= pio4 {
+        *hiOut = x;
+        *loOut = 0.0;
+        return 0;
+    }
+    float twoPi = mathFromBits(0x401921FB54442D18);
+    float rx = x;
+    if absFloat(rx) > 1000000.0 {
+        rx = fmod(rx, twoPi);
+    }
+    float invPio2 = mathFromBits(0x3FE45F306DC9C883);
+    float pio2_1 = mathFromBits(0x3FF921FB54400000);
+    float pio2_2 = mathFromBits(0x3DD0B4611A600000);
+    float pio2_3 = mathFromBits(0x3BA3198A2E037073);
+    float nF = round(rx * invPio2);
+    int n = nF as int;
+    float r1 = rx - nF * pio2_1;
+    float w = nF * pio2_2;
+    float r2 = r1 - w;
+    float err1 = (r1 - r2) - w;
+    float w2 = nF * pio2_3;
+    float hi = r2 - w2;
+    float lo = err1 - ((r2 - hi) - w2);
+    *hiOut = hi;
+    *loOut = lo;
+    return n & 3;
+}
+
+/// Computes `sin(x)` in radians using 3-part `pi/2` reduction and FDLIBM minimax kernels.
+/// Accuracy: <= 1 ULP for `|x| <= 1e6`; returns `NaN` for `±Inf` or `NaN`, preserving `-0.0`.
+pub fn sin(float x) => float {
+    if !mathIsFinite(x) { return mathNaN(); }
+    if x == 0.0 { return x; }
+    float hi = 0.0;
+    float lo = 0.0;
+    int q = mathRemPio2(x, &hi, &lo);
+    if q == 0 { return mathKernelSin(hi, lo); }
+    if q == 1 { return mathKernelCos(hi, lo); }
+    if q == 2 { return 0.0 - mathKernelSin(hi, lo); }
+    return 0.0 - mathKernelCos(hi, lo);
+}
+
+/// Computes `cos(x)` in radians using 3-part `pi/2` reduction and FDLIBM minimax kernels.
+/// Accuracy: <= 1 ULP for `|x| <= 1e6`; returns `NaN` for `±Inf` or `NaN`.
+pub fn cos(float x) => float {
+    if !mathIsFinite(x) { return mathNaN(); }
+    if x == 0.0 { return 1.0; }
+    float hi = 0.0;
+    float lo = 0.0;
+    int q = mathRemPio2(x, &hi, &lo);
+    if q == 0 { return mathKernelCos(hi, lo); }
+    if q == 1 { return 0.0 - mathKernelSin(hi, lo); }
+    if q == 2 { return 0.0 - mathKernelCos(hi, lo); }
+    return mathKernelSin(hi, lo);
+}
+
+/// Computes `tan(x)` in radians from reduced FDLIBM sine and cosine kernels.
+/// Accuracy: <= 3 ULP for `|x| <= 1e6` away from odd multiples of `pi/2`.
+pub fn tan(float x) => float {
+    if !mathIsFinite(x) { return mathNaN(); }
+    if x == 0.0 { return x; }
+    float hi = 0.0;
+    float lo = 0.0;
+    int q = mathRemPio2(x, &hi, &lo);
+    float s = mathKernelSin(hi, lo);
+    float c = mathKernelCos(hi, lo);
+    if (q & 1) == 0 {
+        return s / c;
+    }
+    return (0.0 - c) / s;
+}
+
+/// Computes the principal arctangent `atan(x)` in `[-pi/2, pi/2]` (FDLIBM 4-interval reduction).
+/// Accuracy: <= 1 ULP across the full finite and infinite IEEE-754 double range.
+pub fn atan(float x) => float {
+    if isnan(x) { return x; }
+    if x == 0.0 { return x; }
+    float ax = absFloat(x);
+    if isinf(x) {
+        return mathCopysign(mathFromBits(0x3FF921FB54442D18), x);
+    }
+    int id = -1;
+    float t = ax;
+    if ax < 0.4375 {
+        if ax < mathFromBits(0x3E20000000000000) {
+            return x;
+        }
+        id = -1;
+    } else if ax < 1.1875 {
+        if ax < 0.6875 {
+            id = 0;
+            t = (2.0 * ax - 1.0) / (2.0 + ax);
+        } else {
+            id = 1;
+            t = (ax - 1.0) / (ax + 1.0);
+        }
+    } else if ax < 2.4375 {
+        id = 2;
+        t = (ax - 1.5) / (1.0 + 1.5 * ax);
+    } else {
+        id = 3;
+        t = -1.0 / ax;
+    }
+    float z = t * t;
+    float w = z * z;
+    float at0 = mathFromBits(0x3FD555555555550D);
+    float at1 = mathFromBits(0xBFC999999998EBC4);
+    float at2 = mathFromBits(0x3FC24924920083FF);
+    float at3 = mathFromBits(0xBFBC71C6FE231671);
+    float at4 = mathFromBits(0x3FB745CDC54C206E);
+    float at5 = mathFromBits(0xBFB3B0F2AF749A6D);
+    float at6 = mathFromBits(0x3FB10D66A0D03D51);
+    float at7 = mathFromBits(0xBFADDE2D52DEFD9A);
+    float at8 = mathFromBits(0x3FA97B4B24760DEB);
+    float at9 = mathFromBits(0xBFA2B4442C6A6C2F);
+    float at10 = mathFromBits(0x3F90AD3AE322DA11);
+    float s1 = z * (at0 + w * (at2 + w * (at4 + w * (at6 + w * (at8 + w * at10)))));
+    float s2 = w * (at1 + w * (at3 + w * (at5 + w * (at7 + w * at9))));
+    if id < 0 {
+        return x - x * (s1 + s2);
+    }
+    float hi = 0.0;
+    float lo = 0.0;
+    if id == 0 {
+        hi = mathFromBits(0x3FDDAC670561BB4F);
+        lo = mathFromBits(0x3C7A2B7F222F65E2);
+    } else if id == 1 {
+        hi = mathFromBits(0x3FE921FB54442D18);
+        lo = mathFromBits(0x3C81A62633145C07);
+    } else if id == 2 {
+        hi = mathFromBits(0x3FEF730BD281F69B);
+        lo = mathFromBits(0x3C7007887AF0CBBD);
+    } else {
+        hi = mathFromBits(0x3FF921FB54442D18);
+        lo = mathFromBits(0x3C91A62633145C07);
+    }
+    float res = hi - ((t * (s1 + s2) - lo) - t);
+    return if x < 0.0 { 0.0 - res } else { res };
+}
+
+/// Computes the two-argument arctangent `atan2(y, x)` in `[-pi, pi]` with full IEEE-754
+/// quadrant and signed-zero/infinity handling. Accuracy: <= 1 ULP.
+pub fn atan2(float y, float x) => float {
+    if isnan(y) || isnan(x) { return mathNaN(); }
+    float piFull = mathFromBits(0x400921FB54442D18);
+    float piLo = mathFromBits(0x3CA1A62633145C07);
+    float pio2 = mathFromBits(0x3FF921FB54442D18);
+    float pio4 = mathFromBits(0x3FE921FB54442D18);
+    bool yNeg = (mathToBits(y) & MATH_SIGN_MASK) != 0;
+    bool xNeg = (mathToBits(x) & MATH_SIGN_MASK) != 0;
+    if isinf(y) {
+        if isinf(x) {
+            float ang = if xNeg { 3.0 * pio4 } else { pio4 };
+            return if yNeg { 0.0 - ang } else { ang };
+        }
+        return if yNeg { 0.0 - pio2 } else { pio2 };
+    }
+    if isinf(x) {
+        if xNeg {
+            return if yNeg { 0.0 - piFull } else { piFull };
+        }
+        return mathCopysign(0.0, y);
+    }
+    if x == 0.0 {
+        if y == 0.0 {
+            if xNeg {
+                return if yNeg { 0.0 - piFull } else { piFull };
+            }
+            return y;
+        }
+        return if yNeg { 0.0 - pio2 } else { pio2 };
+    }
+    if y == 0.0 {
+        if xNeg {
+            return if yNeg { 0.0 - piFull } else { piFull };
+        }
+        return y;
+    }
+    float z = absFloat(y) / absFloat(x);
+    float a = atan(z);
+    if xNeg {
+        float res = piFull - (a - piLo);
+        return if yNeg { 0.0 - res } else { res };
+    }
+    return if yNeg { 0.0 - a } else { a };
+}
+
+// =========================================================================
+// Deprecated numerical types (v0.6; scheduled to move to `zx-matrix` in v0.7)
+// =========================================================================
+
 /// Double-precision complex number (`re + im * i`).
+/// Deprecated (v0.6): scheduled to move to the `zx-matrix` package in v0.7.
 pub struct Complex {
     float re;
     float im;
@@ -136,6 +740,7 @@ pub fn complexAbsSq(Complex a) => float => a.re * a.re + a.im * a.im;
 pub fn complexAbs(Complex a) => float => sqrtFloat(complexAbsSq(a));
 
 /// Dense row-major `float` matrix with deterministic RAII storage.
+/// Deprecated (v0.6): scheduled to move to the `zx-matrix` package in v0.7.
 ///
 /// # Ownership
 /// - Owns its contiguous heap buffer; `~Matrix()` frees it on scope exit.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 name: CI
 
 on:
@@ -15,20 +16,54 @@ concurrency:
 
 jobs:
   lint:
-    name: Lockfile & Script Gate
+    name: Lockfile, Scripts, License & Version Gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Syntax-check POSIX bootstrap scripts & lockfile
+      - name: Syntax-check POSIX scripts, lockfile & version consistency
+        shell: bash
         run: |
-          bash -n scripts/bootstrap_selfhosted.sh
-          for key in stage0_version source_commit macos-arm64 linux-x64 windows-x64; do
+          bash -n scripts/bootstrap_selfhosted.sh scripts/export_seed_repo.sh \
+            packaging/linux/common.sh packaging/linux/build_deb.sh \
+            packaging/linux/build_rpm.sh packaging/macos/build_pkg.sh
+          for key in stage0_version source_commit macos-arm64 linux-x64 windows-x64 std_hash; do
             grep -q "^${key} =" bootstrap/bootstrap.lock
           done
+          bash .agents/skills/zynx-versioning/scripts/check_version.sh
+
+      - name: Syntax-check PowerShell scripts
+        shell: pwsh
+        run: |
+          foreach ($ps in @(
+            "scripts/bootstrap_selfhosted.ps1",
+            "packaging/windows/update_env.ps1",
+            "packaging/windows/build_nsis.ps1"
+          )) {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $ps).Path, [ref]$null, [ref]$errs)
+            if ($errs.Count -gt 0) {
+              throw "PowerShell syntax errors in ${ps}:`n$($errs | Out-String)"
+            }
+          }
+
+      - name: Verify dual-license files, SPDX & workflow YAML
+        shell: bash
+        run: |
+          for f in LICENSE LICENSE-MIT LICENSE-APACHE TRADEMARK.md CHANGELOG.md; do
+            test -f "$f"
+          done
+          grep -q "SPDX-License-Identifier: MIT OR Apache-2.0" LICENSE
+          grep -q "Programs compiled with zynxc, including any standard library code" LICENSE
+          actual_apache="$(sha256sum LICENSE-APACHE | cut -d' ' -f1)"
+          if [ "$actual_apache" != "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" ]; then
+            echo "error: LICENSE-APACHE SHA-256 mismatch: $actual_apache" >&2
+            exit 1
+          fi
+          python3 -c "import yaml; [yaml.safe_load(open(p, encoding='utf-8')) for p in ('.github/workflows/ci.yml', '.github/workflows/release.yml')]"
 
   bootstrap-no-rust:
-    name: Rust-Free Self-Hosted Bootstrap (${{ matrix.label }})
+    name: Self-Hosted Bootstrap, Stdlib & Installer Gate (${{ matrix.label }})
     needs: lint
     runs-on: ${{ matrix.os }}
     env:
@@ -40,28 +75,198 @@ jobs:
           - label: windows-x64
             os: windows-latest
             is_windows: true
+            is_linux: false
+            is_macos: false
           - label: linux-x64
             os: ubuntu-latest
             is_windows: false
+            is_linux: true
+            is_macos: false
           - label: macos-arm64
             os: macos-latest
             is_windows: false
+            is_linux: false
+            is_macos: true
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run Rust-free self-hosted bootstrap (Windows x64)
+      - name: Run Rust-free self-hosted bootstrap & stdlib checks (Windows x64)
         if: matrix.is_windows
         shell: pwsh
         run: |
           $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\.cargo' }) -join ';'
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap_selfhosted.ps1
-          & "target/bootstrap-native/zxtest.exe" --help
-          & "target/bootstrap-native/zynxc.exe" build "tests/hello.zx" -o "$env:RUNNER_TEMP/hello_norust.exe"
-          $out = (& "$env:RUNNER_TEMP/hello_norust.exe" | Out-String).Trim()
-          if ($out -ne "Hello, Zynx!") { throw "unexpected output: $out" }
+          foreach ($t in @("zynxc","zxtest","zxfmt","zxdoc","zxdb","zxprof","zxpkg")) {
+            if (-not (Test-Path "target/bootstrap-native/$t.exe")) { throw "missing $t.exe" }
+          }
+      - name: Run full toolchain tests (all 7 tools, Windows x64)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $bin = "target/bootstrap-native"
+          $tmp = Join-Path $env:RUNNER_TEMP "zynx-ci-tool-smoke"
+          Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            # zynxc
+            $zv = (& "$bin/zynxc.exe" --version | Out-String).Trim()
+            if ($zv -notmatch '^zynxc \d') { throw "zynxc --version failed: $zv" }
+            & "$bin/zynxc.exe" build "tests/hello.zx" -o "$tmp/hello_norust.exe"
+            if ($LASTEXITCODE -ne 0) { throw "zynxc build failed" }
+            $out = (& "$tmp/hello_norust.exe" | Out-String).Trim()
+            if ($out -ne "Hello, Zynx!") { throw "unexpected output: $out" }
+            $runOut = (& "$bin/zynxc.exe" run "tests/hello.zx" | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $runOut -ne "Hello, Zynx!") { throw "unexpected run output: $runOut" }
+            $strictSrc = "$tmp/strict_unwrap.zx"
+            "import `"std/option`";`nfn main() => int { Option<int> o = Option::Some(1); return o!! - 1; }`n" | Set-Content -Encoding UTF8 $strictSrc
+            $strictErr = (& "$bin/zynxc.exe" build --strict $strictSrc -o "$tmp/strict_unwrap.exe" 2>&1) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $strictErr -notmatch 'W0204') { throw "expected W0204 under --strict: $strictErr" }
+            $ndErr = (& "$bin/zynxc.exe" build --no-dep-lock "tests/hello.zx" -o "$tmp/nd.exe" 2>&1) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $ndErr -notmatch '--no-dep-lock') { throw "expected --no-dep-lock warning: $ndErr" }
 
-      - name: Run Rust-free self-hosted bootstrap (POSIX)
+            # zxtest (full suite already ran inside bootstrap_selfhosted.ps1)
+            & "$bin/zxtest.exe" --help
+            if ($LASTEXITCODE -ne 0) { throw "zxtest --help failed" }
+
+            # zxfmt (multi-path, --recursive, --verify)
+            & "$bin/zxfmt.exe" --verify tools/zxfmt/main.zx
+            if ($LASTEXITCODE -ne 0) { throw "zxfmt --verify failed on tools/zxfmt/main.zx" }
+            & "$bin/zxfmt.exe" --check std/crypto.zx std/rand.zx
+            if ($LASTEXITCODE -ne 0) { throw "zxfmt multi-path --check failed" }
+            $rDir = "$tmp/fmt_rec/sub"
+            New-Item -ItemType Directory -Force -Path $rDir | Out-Null
+            Copy-Item "tests/hello.zx" "$rDir/a.zx"
+            & "$bin/zxfmt.exe" "$tmp/fmt_rec" 2>$null
+            if ($LASTEXITCODE -ne 2) { throw "expected exit 2 for dir without --recursive, got $LASTEXITCODE" }
+            & "$bin/zxfmt.exe" --recursive --check "$tmp/fmt_rec"
+            if ($LASTEXITCODE -ne 0) { throw "zxfmt --recursive --check failed" }
+
+            # zxdoc (--deny-missing, --check-markers, -o, --symbol)
+            & "$bin/zxdoc.exe" --deny-missing std/crypto.zx
+            if ($LASTEXITCODE -ne 0) { throw "zxdoc --deny-missing failed on std/crypto.zx" }
+            & "$bin/zxdoc.exe" --deny-missing std/rand.zx
+            if ($LASTEXITCODE -ne 0) { throw "zxdoc --deny-missing failed on std/rand.zx" }
+            & "$bin/zxdoc.exe" --check-markers lib/zynx_syntax
+            if ($LASTEXITCODE -ne 0) { throw "zxdoc --check-markers failed on lib/zynx_syntax" }
+            & "$bin/zxdoc.exe" std/rc.zx -o "$tmp/docs" --format md
+            if ($LASTEXITCODE -ne 0 -or -not (Get-ChildItem "$tmp/docs" -File)) { throw "zxdoc -o failed" }
+            $symOut = (& "$bin/zxdoc.exe" std/rc.zx --symbol tryGet | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $symOut -notmatch 'tryGet') { throw "zxdoc --symbol failed: $symOut" }
+
+            # zxdb (--version, inspect, symbols, addr2line)
+            $dbgV = (& "$bin/zxdb.exe" --version | Out-String).Trim()
+            if ($dbgV -notmatch '^zxdb \d') { throw "zxdb --version failed: $dbgV" }
+            $dbgExe = "$tmp/dbg_win.exe"
+            & "$bin/zynxc.exe" build -g --target windows-x64 "tests/cases/003_struct_ptr.zx" -o $dbgExe
+            if ($LASTEXITCODE -ne 0) { throw "zynxc -g build failed" }
+            $insp = (& "$bin/zxdb.exe" inspect $dbgExe | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $insp -notmatch 'PE32\+ \(DWARF-in-PE\)') { throw "zxdb inspect failed" }
+            $syms = (& "$bin/zxdb.exe" symbols $dbgExe | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $syms -notmatch 'sum_list') { throw "zxdb symbols failed" }
+            $mainAddr = (($syms -split "`n") | Where-Object { $_ -match '\bmain\b' } | Select-Object -First 1) -replace '^\s*(\S+).*','$1'
+            $a2l = (& "$bin/zxdb.exe" addr2line $dbgExe $mainAddr | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $a2l -notmatch '003_struct_ptr\.zx') { throw "zxdb addr2line failed: $a2l" }
+
+            # zxprof (--version, chrome, flamegraph, summary)
+            $pfV = (& "$bin/zxprof.exe" --version | Out-String).Trim()
+            if ($pfV -notmatch '^zxprof \d') { throw "zxprof --version failed: $pfV" }
+            $pt = "$tmp/sample.zprof"
+            & "$bin/zynxc.exe" build --profile $pt "tests/cases/003_struct_ptr.zx" -o "$tmp/prof.exe"
+            if ($LASTEXITCODE -ne 0) { throw "zynxc --profile build failed" }
+            $pc = (& "$bin/zxprof.exe" chrome $pt | Out-String)
+            $pf = (& "$bin/zxprof.exe" flamegraph $pt | Out-String)
+            $ps = (& "$bin/zxprof.exe" summary $pt | Out-String)
+            if ($pc -notmatch '"traceEvents"' -or $pf -notmatch 'compile;sema' -or $ps -notmatch 'codegen') { throw "zxprof verification failed" }
+
+            # zxpkg (omitted from default user installs; still built & tested in CI)
+            $pkV = (& "$bin/zxpkg.exe" --version | Out-String).Trim()
+            if ($pkV -notmatch '^zxpkg \d') { throw "zxpkg --version failed: $pkV" }
+            $pd = "$tmp/pkg"
+            New-Item -ItemType Directory -Force -Path "$pd/deps/liba" | Out-Null
+            "fn helper() => int { return 7; }`n" | Set-Content -Encoding UTF8 "$pd/deps/liba/liba.zx"
+            "module app;`nversion `"0.1.0`";`nentry `"src/main.zx`";`ndep liba `"deps/liba`";`n" | Set-Content -Encoding UTF8 "$pd/zynx.zm"
+            & "$bin/zxpkg.exe" init demo --dir $pd | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "zxpkg init failed" }
+            $b1 = (& "$bin/zxpkg.exe" build --dir $pd --zynxc "$bin/zynxc.exe" --std-dir std | Out-String)
+            $b2 = (& "$bin/zxpkg.exe" build --dir $pd --zynxc "$bin/zynxc.exe" --std-dir std | Out-String)
+            if ($b1 -notmatch 'built' -or $b2 -notmatch 'cache hit') { throw "zxpkg build/cache failed: $b1 | $b2" }
+            & "$bin/zxpkg.exe" lock --dir $pd --lock "$pd/zynx.lock"
+            if ($LASTEXITCODE -ne 0) { throw "zxpkg lock failed" }
+            $lockTxt = Get-Content "$pd/zynx.lock" -Raw
+            if ($lockTxt -notmatch '^ZYNXLOCK2' -or $lockTxt -notmatch 'dep:liba=') { throw "bad ZYNXLOCK2: $lockTxt" }
+            $ver = (& "$bin/zxpkg.exe" verify --dir $pd --lock "$pd/zynx.lock" | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $ver -notmatch 'verified 1 artifact\(s\), 1 dep\(s\)') { throw "zxpkg verify failed: $ver" }
+            "fn helper() => int { return 99; }`n" | Set-Content -Encoding UTF8 "$pd/deps/liba/liba.zx"
+            & "$bin/zxpkg.exe" verify --dir $pd --lock "$pd/zynx.lock" 2>$null
+            if ($LASTEXITCODE -eq 0) { throw "zxpkg verify should have failed after tamper" }
+            "fn add(int a, int b) => int { return a + b; }`n" | Set-Content -Encoding UTF8 "$pd/lib.zx"
+            & "$bin/zxpkg.exe" pack "$pd/lib.zx" -o "$tmp/demo.zp" --zynxc "$bin/zynxc.exe" --std-dir std
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$tmp/demo.zp")) { throw "zxpkg pack failed" }
+          } finally {
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }
+
+      - name: Build & smoke-test Windows NSIS installer
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") -and -not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+          }
+          $pkgOut = Join-Path $env:RUNNER_TEMP "zynx-ci-pkg"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build_nsis.ps1 -OutDir $pkgOut
+          $setup = (Get-ChildItem "$pkgOut\zynx-*-windows-x64-setup.exe" | Select-Object -First 1).FullName
+          $tmpInst = Join-Path $env:RUNNER_TEMP "zynx-ci-nsis-inst"
+          Remove-Item -Recurse -Force $tmpInst -ErrorAction SilentlyContinue
+          $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryView]::Registry64)
+          $ek = $base.OpenSubKey("Environment", $false)
+          $origPath = $ek.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $origKind = if ($null -ne $origPath) { $ek.GetValueKind("Path") } else { $null }
+          $ek.Dispose()
+          $p = Start-Process -FilePath $setup -ArgumentList "/CurrentUser","/S","/D=$tmpInst" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "NSIS install failed with exit $($p.ExitCode)" }
+          foreach ($t in @("zynxc","zxtest","zxfmt","zxdoc","zxdb","zxprof")) {
+            if (-not (Test-Path "$tmpInst\bin\$t.exe")) { throw "missing installed $t.exe" }
+          }
+          if (Test-Path "$tmpInst\bin\zxpkg.exe") { throw "zxpkg.exe must not be installed by default" }
+          if (-not (Test-Path "$tmpInst\std\std.zm")) { throw "missing installed std/std.zm" }
+          if (-not (Test-Path "$tmpInst\LICENSE")) { throw "missing installed LICENSE" }
+          $ek = $base.OpenSubKey("Environment", $false)
+          $newPath = [string]$ek.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $newKind = $ek.GetValueKind("Path")
+          $newStd = [string]$ek.GetValue("ZYNX_STD_DIR", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $ek.Dispose()
+          if ($null -ne $origKind -and $newKind -ne $origKind) { throw "PATH registry kind changed: $origKind -> $newKind" }
+          if ($newPath -notlike "*$tmpInst\bin*") { throw "user PATH missing $tmpInst\bin" }
+          if ($newStd -ne "$tmpInst\std") { throw "unexpected ZYNX_STD_DIR: $newStd" }
+          $work = Join-Path $env:RUNNER_TEMP "zynx-ci-smoke-work"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          Copy-Item "tests/hello.zx" "$work\hello.zx"
+          $savedPath = $env:PATH
+          $savedStd = $env:ZYNX_STD_DIR
+          try {
+            $env:PATH = "$tmpInst\bin;$env:SystemRoot\System32"
+            $env:ZYNX_STD_DIR = "$tmpInst\std"
+            Push-Location $work
+            cmd /c "zynxc build hello.zx -o hello.exe && hello.exe" | Tee-Object -Variable out
+            Pop-Location
+            if (($out -join "`n").Trim() -ne "Hello, Zynx!") { throw "unexpected cmd smoke output: $out" }
+          } finally {
+            $env:PATH = $savedPath
+            $env:ZYNX_STD_DIR = $savedStd
+          }
+          $up = Start-Process -FilePath "$tmpInst\uninstall.exe" -ArgumentList "/S" -Wait -PassThru -NoNewWindow
+          if ($up.ExitCode -ne 0) { throw "NSIS uninstall failed with exit $($up.ExitCode)" }
+          Start-Sleep -Seconds 2
+          if (Test-Path "$tmpInst\bin\zynxc.exe") { throw "uninstall left zynxc.exe behind" }
+          $ek = $base.OpenSubKey("Environment", $false)
+          $afterPath = $ek.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $ek.Dispose()
+          $base.Dispose()
+          if ($afterPath -ne $origPath) { throw "user PATH not restored cleanly after uninstall" }
+
+      - name: Run Rust-free self-hosted bootstrap & stdlib checks (POSIX)
         if: ${{ !matrix.is_windows }}
         shell: bash
         run: |
@@ -69,10 +274,181 @@ jobs:
           export PATH
           if [ -d bootstrap/stage0 ]; then chmod +x bootstrap/stage0/*; fi
           bash scripts/bootstrap_selfhosted.sh
-          target/bootstrap-native/zxtest --help
-          target/bootstrap-native/zynxc build tests/hello.zx -o "$RUNNER_TEMP/hello_norust"
-          out="$("$RUNNER_TEMP/hello_norust")"
+      - name: Run full toolchain tests (all 7 tools, POSIX)
+        if: ${{ !matrix.is_windows }}
+        shell: bash
+        run: |
+          bin="target/bootstrap-native"
+          tmp="$RUNNER_TEMP/zynx-ci-tool-smoke"
+          rm -rf "$tmp"
+          mkdir -p "$tmp"
+          trap 'rm -rf "$tmp"' EXIT
+
+          # zynxc
+          "$bin/zynxc" --version | grep -qE '^zynxc [0-9]'
+          "$bin/zynxc" build tests/hello.zx -o "$tmp/hello_norust"
+          out="$("$tmp/hello_norust")"
           if [ "$out" != "Hello, Zynx!" ]; then
             echo "unexpected output: $out" >&2
             exit 1
           fi
+          run_out="$("$bin/zynxc" run tests/hello.zx)"
+          if [ "$run_out" != "Hello, Zynx!" ]; then
+            echo "unexpected run output: $run_out" >&2
+            exit 1
+          fi
+          printf 'import "std/option";\nfn main() => int { Option<int> o = Option::Some(1); return o!! - 1; }\n' > "$tmp/strict_unwrap.zx"
+          strict_err="$("$bin/zynxc" build --strict "$tmp/strict_unwrap.zx" -o "$tmp/strict_unwrap" 2>&1)"
+          printf '%s\n' "$strict_err" | grep -q 'W0204'
+          nd_err="$("$bin/zynxc" build --no-dep-lock tests/hello.zx -o "$tmp/nd" 2>&1)"
+          printf '%s\n' "$nd_err" | grep -q -- '--no-dep-lock'
+
+          # zxtest (full suite already ran inside bootstrap_selfhosted.sh)
+          "$bin/zxtest" --help
+
+          # zxfmt (multi-path, --recursive, --verify)
+          "$bin/zxfmt" --verify tools/zxfmt/main.zx
+          "$bin/zxfmt" --check std/crypto.zx std/rand.zx
+          mkdir -p "$tmp/fmt_rec/sub"
+          cp tests/hello.zx "$tmp/fmt_rec/sub/a.zx"
+          set +e
+          "$bin/zxfmt" "$tmp/fmt_rec" 2>/dev/null
+          dir_rc=$?
+          set -e
+          if [ "$dir_rc" -ne 2 ]; then
+            echo "expected exit 2 for dir without --recursive, got $dir_rc" >&2
+            exit 1
+          fi
+          "$bin/zxfmt" --recursive --check "$tmp/fmt_rec"
+
+          # zxdoc (--deny-missing, --check-markers, -o, --symbol)
+          "$bin/zxdoc" --deny-missing std/crypto.zx
+          "$bin/zxdoc" --deny-missing std/rand.zx
+          "$bin/zxdoc" --check-markers lib/zynx_syntax
+          "$bin/zxdoc" std/rc.zx -o "$tmp/docs" --format md
+          test -n "$(ls -A "$tmp/docs")"
+          "$bin/zxdoc" std/rc.zx --symbol tryGet | grep -q 'tryGet'
+
+          # zxdb (--version, inspect, symbols, addr2line, run)
+          "$bin/zxdb" --version | grep -qE '^zxdb [0-9]'
+          "$bin/zynxc" build -g tests/cases/003_struct_ptr.zx -o "$tmp/dbg_bin"
+          chmod +x "$tmp/dbg_bin"
+          "$bin/zxdb" inspect "$tmp/dbg_bin" | grep -q 'struct Node'
+          syms="$("$bin/zxdb" symbols "$tmp/dbg_bin")"
+          printf '%s\n' "$syms" | grep -q 'sum_list'
+          main_addr="$(printf '%s\n' "$syms" | awk '$3=="main"{print $1; exit}')"
+          "$bin/zxdb" addr2line "$tmp/dbg_bin" "$main_addr" | grep -q '003_struct_ptr.zx'
+          "$bin/zxdb" run "$tmp/dbg_bin" --break sum_list | grep -q 'process exited with code 0'
+
+          # zxprof (--version, chrome, flamegraph, summary)
+          "$bin/zxprof" --version | grep -qE '^zxprof [0-9]'
+          "$bin/zynxc" build --profile "$tmp/sample.zprof" tests/cases/003_struct_ptr.zx -o "$tmp/prof_bin"
+          "$bin/zxprof" chrome "$tmp/sample.zprof" | grep -q '"traceEvents"'
+          "$bin/zxprof" flamegraph "$tmp/sample.zprof" | grep -q 'compile;sema'
+          "$bin/zxprof" summary "$tmp/sample.zprof" | grep -q 'codegen'
+
+          # zxpkg (omitted from default user installs; still built & tested in CI)
+          "$bin/zxpkg" --version | grep -qE '^zxpkg [0-9]'
+          mkdir -p "$tmp/pkg/deps/liba"
+          printf 'fn helper() => int { return 7; }\n' > "$tmp/pkg/deps/liba/liba.zx"
+          printf 'module app;\nversion "0.1.0";\nentry "src/main.zx";\ndep liba "deps/liba";\n' > "$tmp/pkg/zynx.zm"
+          "$bin/zxpkg" init demo --dir "$tmp/pkg" >/dev/null
+          "$bin/zxpkg" build --dir "$tmp/pkg" --zynxc "$bin/zynxc" --std-dir std | grep -q 'built'
+          "$bin/zxpkg" build --dir "$tmp/pkg" --zynxc "$bin/zynxc" --std-dir std | grep -q 'cache hit'
+          "$bin/zxpkg" lock --dir "$tmp/pkg" --lock "$tmp/pkg/zynx.lock"
+          grep -q '^ZYNXLOCK2' "$tmp/pkg/zynx.lock"
+          grep -q '^dep:liba=' "$tmp/pkg/zynx.lock"
+          "$bin/zxpkg" verify --dir "$tmp/pkg" --lock "$tmp/pkg/zynx.lock" | grep -q 'verified 1 artifact(s), 1 dep(s)'
+          printf 'fn helper() => int { return 99; }\n' > "$tmp/pkg/deps/liba/liba.zx"
+          if "$bin/zxpkg" verify --dir "$tmp/pkg" --lock "$tmp/pkg/zynx.lock" 2>/dev/null; then
+            echo "error: zxpkg verify should have failed after tamper" >&2
+            exit 1
+          fi
+          printf 'fn add(int a, int b) => int { return a + b; }\n' > "$tmp/pkg/lib.zx"
+          "$bin/zxpkg" pack "$tmp/pkg/lib.zx" -o "$tmp/demo.zp" --zynxc "$bin/zynxc" --std-dir std
+          test -f "$tmp/demo.zp"
+
+      - name: Build & smoke-test Linux .deb and .rpm packages
+        if: matrix.is_linux
+        shell: bash
+        run: |
+          repo_root="$PWD"
+          pkg_out="$RUNNER_TEMP/zynx-ci-pkg"
+          mkdir -p "$pkg_out"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rpm
+          bash packaging/linux/build_deb.sh --out-dir "$pkg_out"
+          bash packaging/linux/build_rpm.sh --out-dir "$pkg_out"
+          deb_file="$(ls "$pkg_out"/zynx_*_amd64.deb)"
+          rpm_file="$(ls "$pkg_out"/zynx-*.x86_64.rpm)"
+          dpkg-deb --info "$deb_file"
+          dpkg-deb --contents "$deb_file"
+          dpkg --compare-versions "0.2.3~rc.1" lt "0.2.3"
+          rpm -qip "$rpm_file"
+          rpm -qpl "$rpm_file"
+          rpm -qpR "$rpm_file"
+          orig_sha="$(sha256sum target/bootstrap-native/zynxc | cut -d' ' -f1)"
+          deb_tmp="$(mktemp -d)"
+          dpkg-deb -x "$deb_file" "$deb_tmp"
+          if [ -e "$deb_tmp/usr/lib/zynx/bin/zxpkg" ] || [ -e "$deb_tmp/usr/bin/zxpkg" ]; then
+            echo "error: zxpkg must not be packaged in .deb by default" >&2
+            exit 1
+          fi
+          deb_sha="$(sha256sum "$deb_tmp/usr/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
+          rm -rf "$deb_tmp"
+          if [ "$orig_sha" != "$deb_sha" ]; then
+            echo "error: .deb zynxc SHA-256 mismatch (stripped?)" >&2
+            exit 1
+          fi
+          rpm_tmp="$(mktemp -d)"
+          (cd "$rpm_tmp" && rpm2cpio "$rpm_file" | cpio -idmu --quiet)
+          if [ -e "$rpm_tmp/usr/lib/zynx/bin/zxpkg" ] || [ -e "$rpm_tmp/usr/bin/zxpkg" ]; then
+            echo "error: zxpkg must not be packaged in .rpm by default" >&2
+            exit 1
+          fi
+          rpm_sha="$(sha256sum "$rpm_tmp/usr/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
+          rm -rf "$rpm_tmp"
+          if [ "$orig_sha" != "$rpm_sha" ]; then
+            echo "error: .rpm zynxc SHA-256 mismatch (stripped?)" >&2
+            exit 1
+          fi
+          sudo dpkg -i "$deb_file"
+          out="$(cd /tmp && zynxc build "$repo_root/tests/hello.zx" -o /tmp/hello_deb && /tmp/hello_deb)"
+          rm -f /tmp/hello_deb
+          if [ "$out" != "Hello, Zynx!" ]; then
+            echo "error: unexpected .deb smoke output: $out" >&2
+            exit 1
+          fi
+          sudo dpkg -r zynx
+
+      - name: Build & smoke-test macOS .pkg installer
+        if: matrix.is_macos
+        shell: bash
+        run: |
+          repo_root="$PWD"
+          pkg_out="$RUNNER_TEMP/zynx-ci-pkg"
+          mkdir -p "$pkg_out"
+          bash packaging/macos/build_pkg.sh --out-dir "$pkg_out"
+          pkg_file="$(ls "$pkg_out"/zynx-*-macos-arm64.pkg)"
+          pkgutil --payload-files "$pkg_file"
+          orig_sha="$(shasum -a 256 target/bootstrap-native/zynxc | cut -d' ' -f1)"
+          exp_tmp="$(mktemp -d)"
+          pkgutil --expand-full "$pkg_file" "$exp_tmp/expanded"
+          if [ -e "$exp_tmp/expanded/zynx-component.pkg/Payload/usr/local/lib/zynx/bin/zxpkg" ] || [ -e "$exp_tmp/expanded/zynx-component.pkg/Payload/usr/local/bin/zxpkg" ]; then
+            echo "error: zxpkg must not be packaged in .pkg by default" >&2
+            exit 1
+          fi
+          pkg_sha="$(shasum -a 256 "$exp_tmp/expanded/zynx-component.pkg/Payload/usr/local/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
+          rm -rf "$exp_tmp"
+          if [ "$orig_sha" != "$pkg_sha" ]; then
+            echo "error: .pkg zynxc SHA-256 mismatch (modified/resigned?)" >&2
+            exit 1
+          fi
+          sudo installer -pkg "$pkg_file" -target /
+          out="$(cd /tmp && zynxc build "$repo_root/tests/hello.zx" -o /tmp/hello_pkg && /tmp/hello_pkg)"
+          rm -f /tmp/hello_pkg
+          if [ "$out" != "Hello, Zynx!" ]; then
+            echo "error: unexpected .pkg smoke output: $out" >&2
+            exit 1
+          fi
+          sudo /usr/local/lib/zynx/uninstall.sh

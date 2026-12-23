@@ -1,0 +1,17 @@
+pub val int TAG = 100;
+
+pub fn sha256(str s) => int {
+    return 1000 + s.len;
+}
+
+pub fn pick(int x) => int => x + 1;
+pub fn pick(str s) => int => s.len + 10;
+
+pub fn id<T>(T v) => T => v;
+
+pub fn helper(str s) => int {
+    // Unqualified call inside module `a` resolves strictly inside module `a`.
+    return sha256(s) + TAG;
+}
+
+pub fn noop() => void {}

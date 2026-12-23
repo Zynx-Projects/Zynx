@@ -1,0 +1,4 @@
+@dep("local")
+fn f() => int => 0;
+
+fn main() => int => f();

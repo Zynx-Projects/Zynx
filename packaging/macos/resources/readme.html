@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>Zynx Installation Details</title>
+  <style>body { font-family: -apple-system, sans-serif; font-size: 13px; line-height: 1.5; } pre { background: #f4f4f4; padding: 8px; border-radius: 4px; }</style>
+</head>
+<body>
+  <h3>Install Layout</h3>
+  <ul>
+    <li>Toolchain &amp; stdlib: <code>/usr/local/lib/zynx/{bin,std}</code></li>
+    <li>Command wrappers on default <code>PATH</code>: <code>/usr/local/bin/{zynxc,zxtest,zxfmt,zxdoc,zxdb,zxprof}</code></li>
+    <li>Docs &amp; licenses: <code>/usr/local/lib/zynx/</code></li>
+  </ul>
+  <p><strong>Note on unsigned packages (Gatekeeper):</strong> If macOS blocks opening the downloaded <code>.pkg</code>, right-click the file and select <em>Open</em>, or clear the quarantine attribute before opening:</p>
+  <pre>xattr -d com.apple.quarantine zynx-@VERSION@-macos-arm64.pkg</pre>
+  <p>You can also install from Terminal:</p>
+  <pre>sudo installer -pkg zynx-@VERSION@-macos-arm64.pkg -target /</pre>
+  <p>The embedded Zynx Mach-O binaries preserve their built-in SHA-256 ad-hoc signatures untouched.</p>
+  <p><strong>PATH precedence:</strong> If you also keep a portable Zynx directory on <code>PATH</code>, whichever entry appears earlier takes precedence over <code>/usr/local/bin</code>.</p>
+  <p>Homepage: <a href="@HOMEPAGE@">@HOMEPAGE@</a></p>
+</body>
+</html>

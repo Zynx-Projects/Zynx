@@ -1,0 +1,44 @@
+import "std/console";
+
+fn absInt(int x) => int => 999;
+
+@dep("std/math")
+@bind("std/math")
+fn stdAbs(int x) => int => absInt(x);
+
+@bind("local")
+fn localAbs(int x) => int => absInt(x);
+
+@bind("nonexistent_optional_pkg")
+fn softFallback(int x) => int => absInt(x);
+
+@dep("nonexistent_hard_pkg")
+fn unusedUnavailable() => int => missingFn();
+
+@dep("std/math")
+@bind("std/math")
+fn closureAbs() => int {
+    Fn() => int f = () => int {
+        return absInt(-42);
+    };
+    return f();
+}
+
+@dep("std/math")
+@bind("std/math")
+fn genericAbs<T>(T dummy) => int {
+    if dummy == dummy {
+        return absInt(-7);
+    }
+    return 0;
+}
+
+fn main() => int {
+    if stdAbs(-5) != 5 { return 1; }
+    if localAbs(-5) != 999 { return 2; }
+    if softFallback(-5) != 999 { return 3; }
+    if closureAbs() != 42 { return 4; }
+    if genericAbs<int>(1) != 7 { return 5; }
+    println("dep_bind_optional: OK");
+    return 0;
+}

@@ -14,7 +14,7 @@
 
 | 原案主题 | 当前实现/文档 |
 | --- | --- |
-| Rust 种子编译器 `bootstrap_rs/`、C99 后端 `codegen_c.rs`、`runtime/` | 已迁出并归档到 `Zynx-Seed`；主仓库不再包含 Rust/C 实现 |
+| Rust 种子编译器 `bootstrap_rs/`、C99 后端 `codegen_c.rs`、`runtime/` | 已迁出并归档到 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)；主仓库不再包含 Rust/C 实现 |
 | 自举编译器 `compiler_zx/` | 现在是模块化纯 Zynx 原生编译器（`zynx.zm` + 管线模块 + `native/*`），实现见 [docs/design.md](../../docs/design.md) |
 | 原始 23 个关键字的语言规范 | 已扩展为 43 个；以 [docs/grammar.md](../../docs/grammar.md) 为唯一权威 |
 | 最初“单文件、无 import”的范围 | 已支持多文件 `import`、`.zm` 清单与外部 `std/`；规则以 [docs/module-loader.md](../../docs/module-loader.md) 为准 |

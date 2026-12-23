@@ -9,6 +9,7 @@ val int TK_IDENT = 1;
 val int TK_INT = 2;
 val int TK_FLOAT = 3;
 val int TK_STR = 4;
+val int TK_CHAR = 5;
 
 // Keywords (28)
 val int TK_FN = 10;
@@ -236,6 +237,7 @@ fn syn_tok_kind_name(int k) => str {
     if k == TK_INT { return "int_lit"; }
     if k == TK_FLOAT { return "float_lit"; }
     if k == TK_STR { return "str_lit"; }
+    if k == TK_CHAR { return "char_lit"; }
     if k == TK_IMPORT { return "import"; }
     if k == TK_FN { return "fn"; }
     if k == TK_STRUCT { return "struct"; }
@@ -544,10 +546,17 @@ fn syn_lex(str src, bool keep_trivia) => bool {
                 col += 2;
                 int val_acc = 0;
                 int digits = 0;
+                int nz_digits = 0;
                 while pos < n && (syn_is_hex(src[pos]) || src[pos] == 95) {
                     if src[pos] != 95 {
-                        val_acc = val_acc * 16 + syn_hex_val(src[pos]);
+                        int hv = syn_hex_val(src[pos]);
+                        if nz_digits > 0 && ((val_acc >> 60) & 15) != 0 {
+                            syn_set_err("E0005", "hex integer literal overflows 64-bit integer", sline, scol);
+                            return false;
+                        }
+                        val_acc = (val_acc << 4) | hv;
                         digits += 1;
+                        if hv != 0 || nz_digits > 0 { nz_digits += 1; }
                     }
                     pos += 1;
                     col += 1;
@@ -562,10 +571,88 @@ fn syn_lex(str src, bool keep_trivia) => bool {
                 continue;
             }
 
+            if c == 48 && pos + 1 < n && (src[pos + 1] == 98 || src[pos + 1] == 66) {
+                pos += 2;
+                col += 2;
+                int val_acc = 0;
+                int digits = 0;
+                int nz_bits = 0;
+                while pos < n && (src[pos] == 48 || src[pos] == 49 || src[pos] == 95) {
+                    if src[pos] != 95 {
+                        int bv = (src[pos] - 48) as int;
+                        if nz_bits >= 64 {
+                            syn_set_err("E0005", "binary integer literal overflows 64-bit integer", sline, scol);
+                            return false;
+                        }
+                        val_acc = (val_acc << 1) | bv;
+                        digits += 1;
+                        if bv != 0 || nz_bits > 0 { nz_bits += 1; }
+                    }
+                    pos += 1;
+                    col += 1;
+                }
+                if digits == 0 || (pos < n && (syn_is_digit(src[pos]) || syn_is_alpha(src[pos]))) {
+                    syn_set_err("E0005", "invalid binary integer literal", sline, scol);
+                    return false;
+                }
+                str raw = syn_slice(src, bstart, pos);
+                syn_tok_push(TK_INT, raw, raw, val_acc, sline, scol, bstart, pos, lead_start, llen);
+                lead_start = g_syn_trivia_len;
+                continue;
+            }
+
+            if c == 48 && pos + 1 < n && (src[pos + 1] == 111 || src[pos + 1] == 79) {
+                pos += 2;
+                col += 2;
+                int val_acc = 0;
+                int digits = 0;
+                bool oct_nz = false;
+                while pos < n && ((src[pos] >= 48 && src[pos] <= 55) || src[pos] == 95) {
+                    if src[pos] != 95 {
+                        int ov = (src[pos] - 48) as int;
+                        if oct_nz && ((val_acc >> 61) & 7) != 0 {
+                            syn_set_err("E0005", "octal integer literal overflows 64-bit integer", sline, scol);
+                            return false;
+                        }
+                        val_acc = (val_acc << 3) | ov;
+                        digits += 1;
+                        if ov != 0 { oct_nz = true; }
+                    }
+                    pos += 1;
+                    col += 1;
+                }
+                if digits == 0 || (pos < n && (syn_is_digit(src[pos]) || syn_is_alpha(src[pos]))) {
+                    syn_set_err("E0005", "invalid octal integer literal", sline, scol);
+                    return false;
+                }
+                str raw = syn_slice(src, bstart, pos);
+                syn_tok_push(TK_INT, raw, raw, val_acc, sline, scol, bstart, pos, lead_start, llen);
+                lead_start = g_syn_trivia_len;
+                continue;
+            }
+
             int val_acc = 0;
+            bool dec_overflow = false;
+            bool dec_is_pow2_63 = false;
             while pos < n && (syn_is_digit(src[pos]) || src[pos] == 95) {
                 if src[pos] != 95 {
-                    val_acc = val_acc * 10 + (src[pos] - 48) as int;
+                    int dv = (src[pos] - 48) as int;
+                    if dec_overflow || dec_is_pow2_63 {
+                        dec_overflow = true;
+                    } else if val_acc > 922337203685477580 {
+                        dec_overflow = true;
+                    } else if val_acc == 922337203685477580 {
+                        if dv == 8 {
+                            val_acc = 1 << 63;
+                            dec_is_pow2_63 = true;
+                        } else if dv > 8 {
+                            dec_overflow = true;
+                        } else {
+                            val_acc = val_acc * 10 + dv;
+                        }
+                    } else {
+                        val_acc = val_acc * 10 + dv;
+                    }
                 }
                 pos += 1;
                 col += 1;
@@ -599,8 +686,80 @@ fn syn_lex(str src, bool keep_trivia) => bool {
             if is_float {
                 syn_tok_push(TK_FLOAT, raw, raw, 0, sline, scol, bstart, pos, lead_start, llen);
             } else {
+                if dec_overflow {
+                    syn_set_err("E0005", "integer literal overflows 64-bit integer", sline, scol);
+                    return false;
+                }
                 syn_tok_push(TK_INT, raw, raw, val_acc, sline, scol, bstart, pos, lead_start, llen);
             }
+            lead_start = g_syn_trivia_len;
+            continue;
+        }
+
+        // Character literal (single ASCII byte or \xHH / control escape; no multi-byte or Unicode)
+        if c == 39 {
+            pos += 1;
+            col += 1;
+            if pos >= n || src[pos] == 10 || src[pos] == 13 {
+                syn_set_err("E0003", "unterminated character literal", sline, scol);
+                return false;
+            }
+            if src[pos] == 39 {
+                syn_set_err("E0004", "empty character literal", sline, scol);
+                return false;
+            }
+            int code_byte = 0;
+            u8 ch0 = src[pos];
+            if ch0 == 92 {
+                pos += 1;
+                col += 1;
+                if pos >= n || src[pos] == 10 || src[pos] == 13 {
+                    syn_set_err("E0003", "unterminated escape in character literal", sline, scol);
+                    return false;
+                }
+                u8 esc = src[pos];
+                pos += 1;
+                col += 1;
+                if esc == 110 { code_byte = 10; }
+                else if esc == 114 { code_byte = 13; }
+                else if esc == 116 { code_byte = 9; }
+                else if esc == 48 { code_byte = 0; }
+                else if esc == 92 { code_byte = 92; }
+                else if esc == 34 { code_byte = 34; }
+                else if esc == 39 { code_byte = 39; }
+                else if esc == 120 {
+                    if pos + 1 >= n || !syn_is_hex(src[pos]) || !syn_is_hex(src[pos + 1]) {
+                        syn_set_err("E0004", "invalid \\x escape in character literal", sline, scol);
+                        return false;
+                    }
+                    code_byte = syn_hex_val(src[pos]) * 16 + syn_hex_val(src[pos + 1]);
+                    pos += 2;
+                    col += 2;
+                } else {
+                    syn_set_err("E0004", "invalid character escape", sline, scol);
+                    return false;
+                }
+            } else {
+                if (ch0 as int) >= 128 {
+                    syn_set_err("E0004", "character literal must be a single ASCII byte or \\xHH escape", sline, scol);
+                    return false;
+                }
+                code_byte = ch0 as int;
+                pos += 1;
+                col += 1;
+            }
+            if pos >= n || src[pos] == 10 || src[pos] == 13 {
+                syn_set_err("E0003", "unterminated character literal", sline, scol);
+                return false;
+            }
+            if src[pos] != 39 {
+                syn_set_err("E0004", "character literal must contain exactly one byte", sline, scol);
+                return false;
+            }
+            pos += 1;
+            col += 1;
+            str raw = syn_slice(src, bstart, pos);
+            syn_tok_push(TK_CHAR, raw, raw, code_byte, sline, scol, bstart, pos, lead_start, llen);
             lead_start = g_syn_trivia_len;
             continue;
         }

@@ -17,7 +17,19 @@ val int ARCH_ARM64 = 2;
 @extern("native") fn arch_id() => int;
 @extern("native") fn run_cmd(str cmd) => int;
 @extern("native") fn exit_proc(int code) => void;
+/// Raw Linux x86-64 syscall trampoline (single canonical declaration for `std/`).
+///
+/// # ABI
+/// - Linux x86-64 `syscall` convention (`RAX = num`, `RDI, RSI, RDX, R10, R8, R9`).
+///
+/// # Safety
+/// - Only valid when `os_id() == OS_LINUX`.
+@extern("native") fn linux_syscall6(int num, int a0, int a1, int a2, int a3, int a4, int a5) => int;
 
+/// Terminates the process with `panic: <msg>` and exit code `1`.
+/// Note: compiler-inserted runtime safety traps (bounds, division by zero, integer overflow,
+/// `!!` on null/`None`) print `panic: <reason> at <relative-file>:<line>` (optional hex frame
+/// trace with `ZYNX_BACKTRACE=1`) and exit with code `101`. Neither path executes `defer` or destructors.
 fn panic(str msg) => void {
     eprint("panic: ");
     eprintln(msg);

@@ -1,0 +1,262 @@
+import "std/io";
+import "std/result";
+
+int g_step_calls = 0;
+
+struct Pair {
+    int a;
+    int b;
+}
+
+class Guard {
+    private str label;
+
+    pub Guard(str l) {
+        this.label = l;
+        printf("acquire:{}\n", l);
+    }
+
+    ~Guard() {
+        printf("drop:{}\n", this.label);
+    }
+}
+
+fn parse_pos(int x) => Result<int, str> {
+    g_step_calls += 1;
+    if x <= 0 {
+        return Result::Err("non-positive");
+    }
+    return Result::Ok(x * 10);
+}
+
+fn fail_code(int x) => Result<int, int> {
+    if x < 0 {
+        return Result::Err(x);
+    }
+    return Result::Ok(x + 1);
+}
+
+fn fallback_str(int code) => Result<int, str> {
+    if code == -9 {
+        return Result::Err("fatal-code");
+    }
+    return Result::Ok(-code * 100);
+}
+
+fn noop() => void {}
+
+fn check_nonzero(int x) => Result<void, str> {
+    if x == 0 {
+        return Result::Err("zero");
+    }
+    return Result::Ok(noop());
+}
+
+fn fmt_res_int(Result<int, str> r) => str {
+    return match r {
+        Ok(v) => "ok",
+        Err(e) => e,
+    };
+}
+
+fn test_defer_short_circuit() => void {
+    Guard g0 = Guard("outer");
+    defer printf("defer:outer\n");
+    Result<int, str> r = try {
+        Guard g1 = Guard("inner1");
+        defer printf("defer:inner1\n");
+        Guard g2 = Guard("inner2");
+        defer printf("defer:inner2\n");
+        int v = try parse_pos(-3);
+        printf("unreachable:{}\n", v);
+        v
+    };
+    printf("after_err={}\n", fmt_res_int(r));
+}
+
+fn test_defer_ok_and_nested_if(bool fail) => void {
+    Guard g0 = Guard("if_outer");
+    defer printf("defer:if_outer\n");
+    Result<int, str> r = try {
+        Guard g1 = Guard("if_g1");
+        defer printf("defer:if_g1\n");
+        int bonus = 0;
+        if fail {
+            Guard g2 = Guard("if_g2");
+            bonus = try parse_pos(-1);
+        }
+        bonus + 7
+    };
+    int val_out = result_unwrap_or(r, -1);
+    printf("if_res={} fail={}\n", val_out, result_is_err(r));
+}
+
+fn test_return_inside_try_block(bool early) => int {
+    Guard g0 = Guard("ret_outer");
+    defer printf("defer:ret_outer\n");
+    Result<int, str> r = try {
+        Guard g1 = Guard("ret_inner");
+        defer printf("defer:ret_inner\n");
+        if early {
+            return 99;
+        }
+        int v = try parse_pos(2);
+        v + 5
+    };
+    return result_unwrap_or(r, -1);
+}
+
+fn test_propagate_try_block(int x) => Result<int, str> {
+    int v = try try {
+        int a = try parse_pos(x);
+        a + 3
+    };
+    return Result::Ok(v * 2);
+}
+
+fn generic_try_add<T>(Result<int, T> a, Result<int, T> b) => Result<int, T> {
+    return try {
+        int x = try a;
+        int y = try b;
+        x + y
+    };
+}
+
+fn main() => int {
+    // 1. Basic Ok & Err short-circuit (second step skipped)
+    g_step_calls = 0;
+    Result<int, str> ok_r = try {
+        int a = try parse_pos(3);
+        int b = try parse_pos(4);
+        a + b
+    };
+    printf("ok={} calls={}\n", result_unwrap_or(ok_r, -1), g_step_calls);
+
+    g_step_calls = 0;
+    Result<int, str> err_r = try {
+        int a = try parse_pos(-2);
+        int b = try parse_pos(4);
+        a + b
+    };
+    printf("err={} calls={}\n", fmt_res_int(err_r), g_step_calls);
+
+    // 2. Type inference (val) without annotation
+    val inf_r = try {
+        int a = try parse_pos(5);
+        a + 1
+    };
+    printf("inf={}\n", result_unwrap_or(inf_r, -1));
+
+    // 3. Tail expression using `try`
+    Result<int, str> tail_try = try {
+        int a = try parse_pos(2);
+        try parse_pos(a / 10 + 1)
+    };
+    printf("tail_try={}\n", result_unwrap_or(tail_try, -1));
+
+    // 4. Expected Result type with no inner `try`, plus null tail & any boxing
+    Result<int, str> pure_ok = try {
+        42
+    };
+    printf("pure_ok={}\n", result_unwrap_or(pure_ok, -1));
+
+    Result<*int, str> null_ok = try {
+        null
+    };
+    printf("null_ok={}\n", result_is_ok(null_ok));
+
+    Result<any, str> any_ok = try {
+        77
+    };
+    int unboxed = match any_ok {
+        Ok(x) => match x {
+            int n => n,
+            _ => -1,
+        },
+        Err(e) => -2,
+    };
+    printf("any_ok={}\n", unboxed);
+
+    // 5. Nested try blocks with different error types
+    Result<int, str> nested_ok = try {
+        Result<int, int> inner = try {
+            int c = try fail_code(-4);
+            c
+        };
+        int v = match inner {
+            Ok(n) => n,
+            Err(code) => try fallback_str(code),
+        };
+        v + 1
+    };
+    printf("nested_ok={}\n", result_unwrap_or(nested_ok, -1));
+
+    Result<int, str> nested_err = try {
+        Result<int, int> inner = try {
+            int c = try fail_code(-9);
+            c
+        };
+        int v = match inner {
+            Ok(n) => n,
+            Err(code) => try fallback_str(code),
+        };
+        v + 1
+    };
+    printf("nested_err={}\n", fmt_res_int(nested_err));
+
+    // 6. try try { ... } propagating outer Result
+    printf("prop_ok={}\n", result_unwrap_or(test_propagate_try_block(2), -1));
+    printf("prop_err={}\n", fmt_res_int(test_propagate_try_block(-1)));
+
+    // 7. try block in match scrutinee (including struct literal inside body)
+    int m1 = match try {
+        int a = try parse_pos(6);
+        Pair { a: a, b: 2 }
+    } {
+        Ok(p) => p.a + p.b,
+        Err(e) => -1,
+    };
+    printf("match_pair={}\n", m1);
+
+    // 8. Reassignment aliasing dst with scrutinee/operand
+    Result<int, str> alias_r = Result::Ok(5);
+    alias_r = try {
+        int cur = match alias_r {
+            Ok(v) => v,
+            Err(e) => 0,
+        };
+        int a = try parse_pos(cur);
+        a + 1
+    };
+    printf("alias_ok={}\n", result_unwrap_or(alias_r, -1));
+
+    // 9. Standalone statement without semicolon (dst == 0)
+    g_step_calls = 0;
+    try {
+        int a = try parse_pos(-5);
+        int b = try parse_pos(1);
+        printf("unreachable_stmt={}\n", a + b);
+    }
+    printf("stmt_calls={}\n", g_step_calls);
+
+    // 10. Void tail try block
+    Result<void, str> v_ok = try {
+        try check_nonzero(1);
+    };
+    Result<void, str> v_err = try {
+        try check_nonzero(0);
+    };
+    printf("void_ok={} void_err={}\n", result_is_ok(v_ok), result_is_err(v_err));
+
+    // 11. Generic function with try block and inner try
+    Result<int, str> g_ok = generic_try_add(parse_pos(2), parse_pos(3));
+    Result<int, str> g_err = generic_try_add(parse_pos(2), parse_pos(-1));
+    printf("gen_ok={} gen_err={}\n", result_unwrap_or(g_ok, -1), fmt_res_int(g_err));
+
+    // 12. Defer & RAII scoping
+    test_defer_short_circuit();
+    test_defer_ok_and_nested_if(false);
+    test_defer_ok_and_nested_if(true);
+    printf("ret_early={}\n", test_return_inside_try_block(true));
+    return 0;
+}

@@ -7,7 +7,7 @@
 ## 归档范围
 
 - 原计划服务于语义分析、C99 代码生成、端到端测试与第二代自举。
-- 当时的所有权表覆盖 `bootstrap_rs/src/*.rs`、`runtime/zynx_rt.h`、`codegen_c.rs` 与 `compiler_zx/main.zx`；这些路径中的前几项已迁至 `Zynx-Seed`，`compiler_zx/` 则已是模块化原生编译器。
+- 当时的所有权表覆盖 `bootstrap_rs/src/*.rs`、`runtime/zynx_rt.h`、`codegen_c.rs` 与 `compiler_zx/main.zx`；这些路径中的前几项已迁至 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)，`compiler_zx/` 则已是模块化原生编译器。
 - 旧的验收命令（`cargo fmt`、`cargo clippy`、`cargo test`、`cc -fsyntax-only`、`scripts/bootstrap.ps1`）只适用于当时；当前验证入口是 `bash scripts/bootstrap_selfhosted.sh` 与 `target/bootstrap-native/zxtest`，见 [Agent.md](../../Agent.md)。
 
 ## 仍然有效的协作原则

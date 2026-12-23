@@ -1,0 +1,6 @@
+import "std/math";
+
+fn main() => int {
+    float x = std::floor(1.5);
+    return x as int;
+}

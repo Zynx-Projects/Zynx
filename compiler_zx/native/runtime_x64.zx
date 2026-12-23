@@ -102,12 +102,14 @@ int xrt_thread_join = -1;
 int xrt_dl_open = -1;
 int xrt_dl_sym = -1;
 int xrt_dl_close = -1;
+int xrt_dl_error = -1;
 int xrt_ffi_call6 = -1;
 int xrt_linux_syscall6 = -1;
 int xrt_str_concat_rt = -1;
 int xrt_panic_oob = -1;
 int xrt_panic_divzero = -1;
 int xrt_panic_overflow = -1;
+int xrt_panic_loc = -1;
 int xrt_cstr_copy = -1;
 int xrt_str_len = -1;
 int xrt_restore_console_cp = -1;
@@ -125,6 +127,9 @@ int xrt_ptrs_off = 0;
 int xrt_lens_off = 0;
 int xrt_linux_slab_cur = 0;
 int xrt_linux_slab_end = 0;
+int xrt_dl_err_ptr = 0;
+int xrt_dl_err_len = 0;
+int xrt_dl_err_buf = 0;
 
 fn xin_add_rodata_raw(str s) => int {
     int off = xa_rodata_len;
@@ -185,12 +190,14 @@ fn xrt_allocate() => void {
     xrt_dl_open = xin_new_label();
     xrt_dl_sym = xin_new_label();
     xrt_dl_close = xin_new_label();
+    xrt_dl_error = xin_new_label();
     xrt_ffi_call6 = xin_new_label();
     xrt_linux_syscall6 = xin_new_label();
     xrt_str_concat_rt = xin_new_label();
     xrt_panic_oob = xin_new_label();
     xrt_panic_divzero = xin_new_label();
     xrt_panic_overflow = xin_new_label();
+    xrt_panic_loc = xin_new_label();
     xrt_cstr_copy = xin_new_label();
     xrt_str_len = xin_new_label();
     xrt_restore_console_cp = xin_new_label();
@@ -241,6 +248,7 @@ fn xrt_lookup_extern(str name) => int {
     if name == "dl_open" { return xrt_dl_open; }
     if name == "dl_sym" { return xrt_dl_sym; }
     if name == "dl_close" { return xrt_dl_close; }
+    if name == "dl_error" { return xrt_dl_error; }
     if name == "ffi_call6" { return xrt_ffi_call6; }
     if name == "linux_syscall6" { return xrt_linux_syscall6; }
     return -1;
@@ -344,6 +352,9 @@ fn xrt_emit(int target, int init_globals_label, int main_label, bool main_return
     xrt_lens_off = xin_alloc_data(64 * 8, 8);
     xrt_linux_slab_cur = xin_alloc_data(8, 8);
     xrt_linux_slab_end = xin_alloc_data(8, 8);
+    xrt_dl_err_ptr = xin_alloc_data(8, 8);
+    xrt_dl_err_len = xin_alloc_data(8, 8);
+    xrt_dl_err_buf = xin_alloc_data(512, 8);
 
     xin_bind_label(xrt_entry_start);
     xrt_emit_entry(target, init_globals_label, main_label, main_returns_int);
@@ -3999,15 +4010,442 @@ fn xrt_emit_process_runtime(int target) => void {
     xin_call_label(xrt_exit_proc);
     xin_ret();
 
+    // Located runtime panic stub with optional frame-pointer backtrace (`ZYNX_BACKTRACE=1` or `full`).
+    // Calling convention: [rsp+0]=reason_id, [rsp+8]=file_ptr, [rsp+16]=file_len, [rsp+24]=line.
+    // Exits 101 without running `defer` or destructors.
+    str p_prefix = "panic: ";
+    int off_p_prefix = xin_add_rodata_raw(p_prefix);
+    str p_r0 = "index out of bounds";
+    int off_p_r0 = xin_add_rodata_raw(p_r0);
+    str p_r1 = "division by zero";
+    int off_p_r1 = xin_add_rodata_raw(p_r1);
+    str p_r2 = "integer overflow";
+    int off_p_r2 = xin_add_rodata_raw(p_r2);
+    str p_r3 = "unwrap on null pointer or slice";
+    int off_p_r3 = xin_add_rodata_raw(p_r3);
+    str p_r4 = "unwrap on None";
+    int off_p_r4 = xin_add_rodata_raw(p_r4);
+    str p_rdef = "runtime error";
+    int off_p_rdef = xin_add_rodata_raw(p_rdef);
+    str p_at = " at ";
+    int off_p_at = xin_add_rodata_raw(p_at);
+    str p_unk = "<unknown>";
+    int off_p_unk = xin_add_rodata_raw(p_unk);
+    str p_colon = ":";
+    int off_p_colon = xin_add_rodata_raw(p_colon);
+    str p_nl = "\n";
+    int off_p_nl = xin_add_rodata_raw(p_nl);
+    str p_bt_env = "ZYNX_BACKTRACE";
+    int off_p_bt_env = xin_add_rodata_raw(p_bt_env);
+    str p_bt_hdr = "backtrace:\n";
+    int off_p_bt_hdr = xin_add_rodata_raw(p_bt_hdr);
+    str p_bt_frm = "  #";
+    int off_p_bt_frm = xin_add_rodata_raw(p_bt_frm);
+    str p_bt_sep = ": 0x";
+    int off_p_bt_sep = xin_add_rodata_raw(p_bt_sep);
+    str p_hex = "0123456789abcdef";
+    int off_p_hex = xin_add_rodata_raw(p_hex);
+
+    xin_bind_label(xrt_panic_loc);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_add_ri32(XRSP, -128);
+    // [rbp-8]=orig_fp, [rbp-16]=frame_idx, [rbp-24]=cur_fp, [rbp-32]=ret_addr
+    // [rbp-48..rbp-33]=env sret, [rbp-80..rbp-49]=digit/hex scratch
+    xin_mov_rm64(XRAX, XRBP, 0);
+    xin_mov_mr64(XRBP, -8, XRAX);
+
+    // "panic: "
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_prefix);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(XRAX, p_prefix.len);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_eprint);
+
+    // Reason string
+    int pl_r1 = xin_new_label();
+    int pl_r2 = xin_new_label();
+    int pl_r3 = xin_new_label();
+    int pl_r4 = xin_new_label();
+    int pl_rdef = xin_new_label();
+    int pl_rsel_done = xin_new_label();
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_NE, pl_r1);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_r0);
+    xin_mov_ri64(XRCX, p_r0.len);
+    xin_jmp(pl_rsel_done);
+    xin_bind_label(pl_r1);
+    xin_cmp_ri32(XRAX, 1);
+    xin_jcc(XCC_NE, pl_r2);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_r1);
+    xin_mov_ri64(XRCX, p_r1.len);
+    xin_jmp(pl_rsel_done);
+    xin_bind_label(pl_r2);
+    xin_cmp_ri32(XRAX, 2);
+    xin_jcc(XCC_NE, pl_r3);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_r2);
+    xin_mov_ri64(XRCX, p_r2.len);
+    xin_jmp(pl_rsel_done);
+    xin_bind_label(pl_r3);
+    xin_cmp_ri32(XRAX, 3);
+    xin_jcc(XCC_NE, pl_r4);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_r3);
+    xin_mov_ri64(XRCX, p_r3.len);
+    xin_jmp(pl_rsel_done);
+    xin_bind_label(pl_r4);
+    xin_cmp_ri32(XRAX, 4);
+    xin_jcc(XCC_NE, pl_rdef);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_r4);
+    xin_mov_ri64(XRCX, p_r4.len);
+    xin_jmp(pl_rsel_done);
+    xin_bind_label(pl_rdef);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_rdef);
+    xin_mov_ri64(XRCX, p_rdef.len);
+    xin_bind_label(pl_rsel_done);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_mr64(XRSP, 8, XRCX);
+    xin_call_label(xrt_eprint);
+
+    // " at "
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_at);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(XRAX, p_at.len);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_eprint);
+
+    // File path or "<unknown>"
+    int pl_file_unk = xin_new_label();
+    int pl_file_done = xin_new_label();
+    xin_mov_rm64(XRAX, XRBP, 24);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_E, pl_file_unk);
+    xin_mov_rm64(XRCX, XRBP, 32);
+    xin_cmp_ri32(XRCX, 0);
+    xin_jcc(XCC_LE, pl_file_unk);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_mr64(XRSP, 8, XRCX);
+    xin_jmp(pl_file_done);
+    xin_bind_label(pl_file_unk);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_unk);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(XRAX, p_unk.len);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_bind_label(pl_file_done);
+    xin_call_label(xrt_eprint);
+
+    // ":"
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_colon);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(XRAX, p_colon.len);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_eprint);
+
+    // Line number (decimal, non-negative)
+    xin_mov_rm64(XRAX, XRBP, 40);
+    int pl_line_ok = xin_new_label();
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_GE, pl_line_ok);
+    xin_mov_ri64(XRAX, 0);
+    xin_bind_label(pl_line_ok);
+    xin_lea(XR8, XRBP, -49); // end pointer (exclusive = rbp-48)
+    xin_mov_ri64(XR9, 0);
+    xin_mov_ri64(XRCX, 10);
+    int pl_line_loop = xin_new_label();
+    xin_bind_label(pl_line_loop);
+    xin_xor_rr(XRDX, XRDX);
+    xin_div_r(XRCX);
+    xin_add_ri32(XRDX, 48);
+    xin_mov_mr8(XR8, 0, XRDX);
+    xin_add_ri32(XR8, -1);
+    xin_add_ri32(XR9, 1);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_NE, pl_line_loop);
+    xin_add_ri32(XR8, 1);
+    xin_mov_mr64(XRSP, 0, XR8);
+    xin_mov_mr64(XRSP, 8, XR9);
+    xin_call_label(xrt_eprint);
+
+    // "\n"
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_nl);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(XRAX, p_nl.len);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_eprint);
+
+    // Check ZYNX_BACKTRACE env var ("1" or "full")
+    int pl_bt_done = xin_new_label();
+    int pl_bt_go = xin_new_label();
+    xin_lea(XRAX, XRBP, -48);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_bt_env);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_mov_ri64(XRAX, p_bt_env.len);
+    xin_mov_mr64(XRSP, 16, XRAX);
+    xin_call_label(xrt_env_get);
+    xin_mov_rm64(XRCX, XRBP, -40); // len
+    xin_mov_rm64(XRAX, XRBP, -48); // ptr
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_E, pl_bt_done);
+    int pl_bt_chk_full = xin_new_label();
+    xin_cmp_ri32(XRCX, 1);
+    xin_jcc(XCC_NE, pl_bt_chk_full);
+    xin_movzx_rm8(XRDX, XRAX, 0);
+    xin_cmp_ri32(XRDX, 49); // '1'
+    xin_jcc(XCC_E, pl_bt_go);
+    xin_jmp(pl_bt_done);
+    xin_bind_label(pl_bt_chk_full);
+    xin_cmp_ri32(XRCX, 4);
+    xin_jcc(XCC_NE, pl_bt_done);
+    xin_movzx_rm8(XRDX, XRAX, 0);
+    xin_cmp_ri32(XRDX, 102); // 'f'
+    xin_jcc(XCC_NE, pl_bt_done);
+    xin_movzx_rm8(XRDX, XRAX, 1);
+    xin_cmp_ri32(XRDX, 117); // 'u'
+    xin_jcc(XCC_NE, pl_bt_done);
+    xin_movzx_rm8(XRDX, XRAX, 2);
+    xin_cmp_ri32(XRDX, 108); // 'l'
+    xin_jcc(XCC_NE, pl_bt_done);
+    xin_movzx_rm8(XRDX, XRAX, 3);
+    xin_cmp_ri32(XRDX, 108); // 'l'
+    xin_jcc(XCC_NE, pl_bt_done);
+
+    xin_bind_label(pl_bt_go);
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_bt_hdr);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(XRAX, p_bt_hdr.len);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_eprint);
+
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_mr64(XRBP, -16, XRAX);
+    xin_mov_rm64(XRAX, XRBP, -8);
+    xin_mov_mr64(XRBP, -24, XRAX);
+
+    int pl_bt_loop = xin_new_label();
+    xin_bind_label(pl_bt_loop);
+    xin_mov_rm64(XRAX, XRBP, -16);
+    xin_cmp_ri32(XRAX, 32);
+    xin_jcc(XCC_GE, pl_bt_done);
+    xin_mov_rm64(XRCX, XRBP, -24);
+    xin_cmp_ri32(XRCX, 0);
+    xin_jcc(XCC_E, pl_bt_done);
+    xin_mov_rr(XRAX, XRCX);
+    xin_and_ri32(XRAX, 7);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_NE, pl_bt_done);
+    xin_mov_rm64(XRAX, XRCX, 8); // return address
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_E, pl_bt_done);
+    xin_mov_mr64(XRBP, -32, XRAX);
+
+    // "  #"
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_bt_frm);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(XRAX, p_bt_frm.len);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_eprint);
+
+    // frame_idx (decimal)
+    xin_mov_rm64(XRAX, XRBP, -16);
+    xin_lea(XR8, XRBP, -49);
+    xin_mov_ri64(XR9, 0);
+    xin_mov_ri64(XRCX, 10);
+    int pl_fi_loop = xin_new_label();
+    xin_bind_label(pl_fi_loop);
+    xin_xor_rr(XRDX, XRDX);
+    xin_div_r(XRCX);
+    xin_add_ri32(XRDX, 48);
+    xin_mov_mr8(XR8, 0, XRDX);
+    xin_add_ri32(XR8, -1);
+    xin_add_ri32(XR9, 1);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_NE, pl_fi_loop);
+    xin_add_ri32(XR8, 1);
+    xin_mov_mr64(XRSP, 0, XR8);
+    xin_mov_mr64(XRSP, 8, XR9);
+    xin_call_label(xrt_eprint);
+
+    // ": 0x"
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_bt_sep);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(XRAX, p_bt_sep.len);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_eprint);
+
+    // 16 hex digits of ret_addr into [rbp-80..rbp-65]
+    xin_mov_rm64(XRAX, XRBP, -32);
+    xin_lea(XR8, XRBP, -65);
+    xin_lea_rip_reloc(XR9, XREL_RODATA, off_p_hex);
+    xin_mov_ri64(XR10, 16);
+    xin_mov_ri64(XRCX, 4);
+    int pl_hx_loop = xin_new_label();
+    xin_bind_label(pl_hx_loop);
+    xin_mov_rr(XRDX, XRAX);
+    xin_and_ri32(XRDX, 15);
+    xin_add_rr(XRDX, XR9);
+    xin_movzx_rm8(XRDX, XRDX, 0);
+    xin_mov_mr8(XR8, 0, XRDX);
+    xin_shr_cl(XRAX);
+    xin_add_ri32(XR8, -1);
+    xin_add_ri32(XR10, -1);
+    xin_cmp_ri32(XR10, 0);
+    xin_jcc(XCC_NE, pl_hx_loop);
+    xin_lea(XRAX, XRBP, -80);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(XRAX, 16);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_eprint);
+
+    // "\n"
+    xin_lea_rip_reloc(XRAX, XREL_RODATA, off_p_nl);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(XRAX, p_nl.len);
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_call_label(xrt_eprint);
+
+    // Advance frame pointer with strict monotonicity and 16 MiB span bound.
+    xin_mov_rm64(XRCX, XRBP, -24);
+    xin_mov_rm64(XRAX, XRCX, 0);
+    xin_cmp_rr(XRAX, XRCX);
+    xin_jcc(XCC_BE, pl_bt_done);
+    xin_mov_rr(XRDX, XRAX);
+    xin_sub_rr(XRDX, XRCX);
+    xin_cmp_ri32(XRDX, 16777216);
+    xin_jcc(XCC_A, pl_bt_done);
+    xin_mov_mr64(XRBP, -24, XRAX);
+    xin_mov_rm64(XRAX, XRBP, -16);
+    xin_add_ri32(XRAX, 1);
+    xin_mov_mr64(XRBP, -16, XRAX);
+    xin_jmp(pl_bt_loop);
+
+    xin_bind_label(pl_bt_done);
+    xin_mov_ri64(XRAX, 101);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_call_label(xrt_exit_proc);
+    xin_ret();
+
     // --- Phase D dynamic library & C ABI trampoline stubs ---
 
-    // dl_open(str path) => *u8  (Windows: LoadLibraryW; Linux static ELF64: null)
+    str dl_err_empty_path = "dl_open: empty library path";
+    int off_dl_err_empty_path = xin_add_rodata_raw(dl_err_empty_path);
+    str dl_err_win_open = "LoadLibraryW failed (win32 error ";
+    int off_dl_err_win_open = xin_add_rodata_raw(dl_err_win_open);
+    str dl_err_win_sym = "GetProcAddress failed (win32 error ";
+    int off_dl_err_win_sym = xin_add_rodata_raw(dl_err_win_sym);
+    str dl_err_null_handle = "dl_sym: null library handle";
+    int off_dl_err_null_handle = xin_add_rodata_raw(dl_err_null_handle);
+    str dl_err_bad_sym_len = "dl_sym: invalid symbol name length (must be 1..255)";
+    int off_dl_err_bad_sym_len = xin_add_rodata_raw(dl_err_bad_sym_len);
+    str dl_err_linux_open = "dynamic loading is unavailable in static Linux ELF64 binaries (use in-process ffi_call6 or linux_syscall6)";
+    int off_dl_err_linux_open = xin_add_rodata_raw(dl_err_linux_open);
+    str dl_err_linux_sym = "dynamic loading is unavailable in static Linux ELF64 binaries (invalid library handle)";
+    int off_dl_err_linux_sym = xin_add_rodata_raw(dl_err_linux_sym);
+
+    // Internal helper: format "<prefix><err_code>)" into xrt_dl_err_buf (Windows only).
+    // [rsp+0]=prefix_ptr, [rsp+8]=prefix_len, [rsp+16]=err_code
+    int lbl_fmt_win32_dl_err = xin_new_label();
+    if target == XTARGET_WINDOWS {
+        xin_bind_label(lbl_fmt_win32_dl_err);
+        xin_push(XRBP);
+        xin_mov_rr(XRBP, XRSP);
+        xin_add_ri32(XRSP, -48);
+        xin_lea_rip_reloc(XR8, XREL_DATA, xrt_dl_err_buf);
+        xin_mov_rm64(XR9, XRBP, 16);  // prefix_ptr
+        xin_mov_rm64(XRCX, XRBP, 24); // prefix_len
+        int fw_cap_ok = xin_new_label();
+        xin_cmp_ri32(XRCX, 400);
+        xin_jcc(XCC_LE, fw_cap_ok);
+        xin_mov_ri64(XRCX, 400);
+        xin_bind_label(fw_cap_ok);
+        xin_mov_ri64(XR10, 0);
+        int fw_cp = xin_new_label();
+        int fw_cp_done = xin_new_label();
+        xin_bind_label(fw_cp);
+        xin_cmp_rr(XR10, XRCX);
+        xin_jcc(XCC_GE, fw_cp_done);
+        xin_movzx_rm8(XRAX, XR9, 0);
+        xin_mov_mr8(XR8, 0, XRAX);
+        xin_add_ri32(XR9, 1);
+        xin_add_ri32(XR8, 1);
+        xin_add_ri32(XR10, 1);
+        xin_jmp(fw_cp);
+        xin_bind_label(fw_cp_done);
+        // Save output write cursor and total length so far in [rbp-8] / [rbp-16].
+        xin_mov_mr64(XRBP, -8, XR8);
+        xin_mov_mr64(XRBP, -16, XR10);
+        xin_mov_rm64(XRAX, XRBP, 32); // err_code
+        xin_lea(XR8, XRBP, -17);      // reverse digits buffer [rbp-48..-17]
+        xin_mov_ri64(XR9, 0);
+        xin_mov_ri64(XRCX, 10);
+        int fw_dloop = xin_new_label();
+        xin_bind_label(fw_dloop);
+        xin_xor_rr(XRDX, XRDX);
+        xin_div_r(XRCX);
+        xin_add_ri32(XRDX, 48);
+        xin_mov_mr8(XR8, 0, XRDX);
+        xin_add_ri32(XR8, -1);
+        xin_add_ri32(XR9, 1);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_NE, fw_dloop);
+        xin_add_ri32(XR8, 1);
+        xin_mov_rm64(XR10, XRBP, -8); // dst cursor
+        xin_mov_rm64(XR11, XRBP, -16);
+        int fw_out = xin_new_label();
+        int fw_out_done = xin_new_label();
+        xin_bind_label(fw_out);
+        xin_cmp_ri32(XR9, 0);
+        xin_jcc(XCC_LE, fw_out_done);
+        xin_movzx_rm8(XRAX, XR8, 0);
+        xin_mov_mr8(XR10, 0, XRAX);
+        xin_add_ri32(XR8, 1);
+        xin_add_ri32(XR10, 1);
+        xin_add_ri32(XR11, 1);
+        xin_add_ri32(XR9, -1);
+        xin_jmp(fw_out);
+        xin_bind_label(fw_out_done);
+        xin_mov_ri64(XRAX, 41); // ')'
+        xin_mov_mr8(XR10, 0, XRAX);
+        xin_add_ri32(XR11, 1);
+        xin_lea_rip_reloc(XRAX, XREL_DATA, xrt_dl_err_buf);
+        xin_mov_rip_data_r(xrt_dl_err_ptr, XRAX);
+        xin_mov_rip_data_r(xrt_dl_err_len, XR11);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+    }
+
+    // dl_error() => str  (process-global slot; NOT thread-safe; read immediately after failure)
+    xin_bind_label(xrt_dl_error);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_mov_rm64(XRAX, XRBP, 16); // sret
+    xin_mov_r_rip_data(XRCX, xrt_dl_err_len);
+    int dle_empty = xin_new_label();
+    int dle_done = xin_new_label();
+    xin_cmp_ri32(XRCX, 0);
+    xin_jcc(XCC_LE, dle_empty);
+    xin_mov_r_rip_data(XRDX, xrt_dl_err_ptr);
+    xin_mov_mr64(XRAX, 0, XRDX);
+    xin_mov_mr64(XRAX, 8, XRCX);
+    xin_jmp(dle_done);
+    xin_bind_label(dle_empty);
+    xin_mov_ri64(XRCX, 0);
+    xin_mov_mr64(XRAX, 0, XRCX);
+    xin_mov_mr64(XRAX, 8, XRCX);
+    xin_bind_label(dle_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // dl_open(str path) => *u8  (Windows: LoadLibraryW + GetLastError; Linux static ELF64: null + reason)
     xin_bind_label(xrt_dl_open);
     xin_push(XRBP);
     xin_mov_rr(XRBP, XRSP);
     if target == XTARGET_WINDOWS {
-        xin_add_ri32(XRSP, -48);
+        xin_add_ri32(XRSP, -64);
         int dl_open_null = xin_new_label();
+        int dl_open_ok = xin_new_label();
         xin_mov_rm64(XRAX, XRBP, 16);
         xin_cmp_ri32(XRAX, 0);
         xin_jcc(XCC_E, dl_open_null);
@@ -4021,6 +4459,27 @@ fn xrt_emit_process_runtime(int target) => void {
         xin_mov_rr(XRCX, XRAX);
         xin_call_iat(XIMP_LOAD_LIBRARY_W);
         xin_mov_mr64(XRBP, -16, XRAX);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_NE, dl_open_ok);
+        xin_call_iat(XIMP_GET_LAST_ERROR);
+        xin_mov_mr64(XRBP, -24, XRAX);
+        xin_mov_rm64(XRCX, XRBP, -8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_free);
+        xin_lea_rip_reloc(XRAX, XREL_RODATA, off_dl_err_win_open);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_ri64(XRAX, dl_err_win_open.len);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_mov_rm64(XRAX, XRBP, -24);
+        xin_mov_mr64(XRSP, 16, XRAX);
+        xin_call_label(lbl_fmt_win32_dl_err);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+        xin_bind_label(dl_open_ok);
+        xin_mov_ri64(XRCX, 0);
+        xin_mov_rip_data_r(xrt_dl_err_len, XRCX);
         xin_mov_rm64(XRCX, XRBP, -8);
         xin_mov_mr64(XRSP, 0, XRCX);
         xin_call_label(xrt_free);
@@ -4029,29 +4488,39 @@ fn xrt_emit_process_runtime(int target) => void {
         xin_pop(XRBP);
         xin_ret();
         xin_bind_label(dl_open_null);
+        xin_lea_rip_reloc(XRAX, XREL_RODATA, off_dl_err_empty_path);
+        xin_mov_rip_data_r(xrt_dl_err_ptr, XRAX);
+        xin_mov_ri64(XRAX, dl_err_empty_path.len);
+        xin_mov_rip_data_r(xrt_dl_err_len, XRAX);
         xin_mov_ri64(XRAX, 0);
     } else {
+        xin_lea_rip_reloc(XRAX, XREL_RODATA, off_dl_err_linux_open);
+        xin_mov_rip_data_r(xrt_dl_err_ptr, XRAX);
+        xin_mov_ri64(XRAX, dl_err_linux_open.len);
+        xin_mov_rip_data_r(xrt_dl_err_len, XRAX);
         xin_mov_ri64(XRAX, 0);
     }
     xin_mov_rr(XRSP, XRBP);
     xin_pop(XRBP);
     xin_ret();
 
-    // dl_sym(*u8 handle, str name) => *u8  (Windows: GetProcAddress with stack ASCII buffer)
+    // dl_sym(*u8 handle, str name) => *u8  (Windows: GetProcAddress + GetLastError)
     xin_bind_label(xrt_dl_sym);
     xin_push(XRBP);
     xin_mov_rr(XRBP, XRSP);
     if target == XTARGET_WINDOWS {
         xin_add_ri32(XRSP, -304); // 256B name buffer at [rbp-256] + 48B call/shadow space (16B aligned)
-        int dls_null = xin_new_label();
+        int dls_null_h = xin_new_label();
+        int dls_bad_len = xin_new_label();
+        int dls_ok = xin_new_label();
         xin_mov_rm64(XRAX, XRBP, 16);
         xin_cmp_ri32(XRAX, 0);
-        xin_jcc(XCC_E, dls_null);
+        xin_jcc(XCC_E, dls_null_h);
         xin_mov_rm64(XRCX, XRBP, 32); // name.len
         xin_cmp_ri32(XRCX, 0);
-        xin_jcc(XCC_LE, dls_null);
+        xin_jcc(XCC_LE, dls_bad_len);
         xin_cmp_ri32(XRCX, 255);
-        xin_jcc(XCC_G, dls_null);
+        xin_jcc(XCC_G, dls_bad_len);
         xin_mov_rm64(XR8, XRBP, 24); // name.ptr (caller-saved; preserve Win64 RSI/RDI)
         xin_lea(XR9, XRBP, -256);
         int dls_loop = xin_new_label();
@@ -4071,12 +4540,45 @@ fn xrt_emit_process_runtime(int target) => void {
         xin_mov_rm64(XRCX, XRBP, 16);
         xin_lea(XRDX, XRBP, -256);
         xin_call_iat(XIMP_GET_PROC_ADDRESS);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_NE, dls_ok);
+        xin_call_iat(XIMP_GET_LAST_ERROR);
+        xin_mov_mr64(XRSP, 16, XRAX);
+        xin_lea_rip_reloc(XRAX, XREL_RODATA, off_dl_err_win_sym);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_ri64(XRAX, dl_err_win_sym.len);
+        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_call_label(lbl_fmt_win32_dl_err);
+        xin_mov_ri64(XRAX, 0);
         xin_mov_rr(XRSP, XRBP);
         xin_pop(XRBP);
         xin_ret();
-        xin_bind_label(dls_null);
+        xin_bind_label(dls_ok);
+        xin_mov_ri64(XRCX, 0);
+        xin_mov_rip_data_r(xrt_dl_err_len, XRCX);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+        xin_bind_label(dls_null_h);
+        xin_lea_rip_reloc(XRAX, XREL_RODATA, off_dl_err_null_handle);
+        xin_mov_rip_data_r(xrt_dl_err_ptr, XRAX);
+        xin_mov_ri64(XRAX, dl_err_null_handle.len);
+        xin_mov_rip_data_r(xrt_dl_err_len, XRAX);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_rr(XRSP, XRBP);
+        xin_pop(XRBP);
+        xin_ret();
+        xin_bind_label(dls_bad_len);
+        xin_lea_rip_reloc(XRAX, XREL_RODATA, off_dl_err_bad_sym_len);
+        xin_mov_rip_data_r(xrt_dl_err_ptr, XRAX);
+        xin_mov_ri64(XRAX, dl_err_bad_sym_len.len);
+        xin_mov_rip_data_r(xrt_dl_err_len, XRAX);
         xin_mov_ri64(XRAX, 0);
     } else {
+        xin_lea_rip_reloc(XRAX, XREL_RODATA, off_dl_err_linux_sym);
+        xin_mov_rip_data_r(xrt_dl_err_ptr, XRAX);
+        xin_mov_ri64(XRAX, dl_err_linux_sym.len);
+        xin_mov_rip_data_r(xrt_dl_err_len, XRAX);
         xin_mov_ri64(XRAX, 0);
     }
     xin_mov_rr(XRSP, XRBP);

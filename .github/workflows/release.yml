@@ -1,17 +1,78 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 name: Release
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override without or with leading 'v' (default: compiler_zx/zynx.zm)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
+  validate:
+    name: Validate Scripts, Lockfile & Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      stage0_base_url: ${{ steps.ver.outputs.stage0_base_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax-check scripts & validate bootstrap.lock
+        shell: bash
+        run: |
+          bash -n scripts/bootstrap_selfhosted.sh scripts/export_seed_repo.sh \
+            packaging/linux/common.sh packaging/linux/build_deb.sh \
+            packaging/linux/build_rpm.sh packaging/macos/build_pkg.sh
+          for key in stage0_version source_commit macos-arm64 linux-x64 windows-x64 std_hash; do
+            grep -q "^${key} =" bootstrap/bootstrap.lock
+          done
+          for f in LICENSE LICENSE-MIT LICENSE-APACHE TRADEMARK.md CHANGELOG.md; do
+            test -f "$f"
+          done
+          grep -q "SPDX-License-Identifier: MIT OR Apache-2.0" LICENSE
+          actual_apache="$(sha256sum LICENSE-APACHE | cut -d' ' -f1)"
+          if [ "$actual_apache" != "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" ]; then
+            echo "error: LICENSE-APACHE SHA-256 mismatch: $actual_apache" >&2
+            exit 1
+          fi
+
+      - name: Check SemVer consistency & resolve release version
+        id: ver
+        shell: bash
+        run: |
+          bash .agents/skills/zynx-versioning/scripts/check_version.sh
+          manifest_ver="$(awk -F'"' '/version[[:space:]]+"/ { print $2; exit }' compiler_zx/zynx.zm)"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.version }}" ]; then
+            raw="${{ github.event.inputs.version }}"
+            ver="${raw#v}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+            if [ "$ver" != "$manifest_ver" ]; then
+              echo "error: tag '${GITHUB_REF_NAME}' ($ver) does not match manifest version '$manifest_ver'" >&2
+              exit 1
+            fi
+          else
+            ver="$manifest_ver"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          LOCK_VER="$(awk -F= '/^stage0_version/{gsub(/[ \t]+/,"",$2);print $2}' bootstrap/bootstrap.lock)"
+          echo "stage0_base_url=https://github.com/Zynx-Projects/Zynx/releases/download/stage0-v${LOCK_VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $ver (stage0-v${LOCK_VER})"
+
   build-packages:
-    name: Build Standalone Release (${{ matrix.label }})
+    name: Build & Package (${{ matrix.label }})
+    needs: validate
     runs-on: ${{ matrix.os }}
+    env:
+      ZYNX_STAGE0_BASE_URL: ${{ needs.validate.outputs.stage0_base_url }}
     strategy:
       fail-fast: false
       matrix:
@@ -19,114 +80,203 @@ jobs:
           - label: windows-x64
             os: windows-latest
             is_windows: true
+            is_linux: false
+            is_macos: false
           - label: linux-x64
             os: ubuntu-latest
             is_windows: false
+            is_linux: true
+            is_macos: false
           - label: macos-arm64
             os: macos-latest
             is_windows: false
+            is_linux: false
+            is_macos: true
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Verify tag is on main & matches manifest version
-        id: ver
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          git fetch --no-tags origin main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
-            echo "error: release tag '$TAG' ($GITHUB_SHA) is not on main; releases may only be tagged from main" >&2
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          bash .agents/skills/zynx-versioning/scripts/check_version.sh
-          LOCK_VER="$(awk -F= '/^stage0_version/{gsub(/[ \t]+/,"",$2);print $2}' bootstrap/bootstrap.lock)"
-          echo "stage0_base_url=https://github.com/${{ github.repository }}/releases/download/stage0-v${LOCK_VER}" >> "$GITHUB_OUTPUT"
-          MANIFEST_VER="$(sed -nE 's/.*version "([^"]+)";.*/\1/p' compiler_zx/zynx.zm | head -n1)"
-          if [ "$TAG" != "v${MANIFEST_VER}" ]; then
-            echo "error: release tag '$TAG' does not match compiler_zx/zynx.zm version 'v${MANIFEST_VER}'" >&2
-            exit 1
-          fi
-
-      - name: Bootstrap compiler & tools (Windows x64, Rust-free)
+      - name: Rust-free self-hosted bootstrap (Windows x64)
         if: matrix.is_windows
         shell: pwsh
-        env:
-          ZYNX_STAGE0_BASE_URL: ${{ steps.ver.outputs.stage0_base_url }}
         run: |
           $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '\.cargo' }) -join ';'
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap_selfhosted.ps1
-          & "target/bootstrap-native/zynxc.exe" build --std-dir std --target windows-x64 tools/zxprof/zxprof.zm -o target/bootstrap-native/zxprof.exe
-          if ($LASTEXITCODE -ne 0) { throw "failed to build zxprof.exe" }
-          & "target/bootstrap-native/zynxc.exe" build --std-dir std --target windows-x64 tools/zxpkg/zxpkg.zm -o target/bootstrap-native/zxpkg.exe
-          if ($LASTEXITCODE -ne 0) { throw "failed to build zxpkg.exe" }
 
-      - name: Bootstrap compiler & tools (POSIX, Rust-free)
+      - name: Rust-free self-hosted bootstrap (POSIX)
         if: ${{ !matrix.is_windows }}
         shell: bash
-        env:
-          ZYNX_STAGE0_BASE_URL: ${{ steps.ver.outputs.stage0_base_url }}
         run: |
           PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.cargo' | paste -sd ':' -)"
           export PATH
           if [ -d bootstrap/stage0 ]; then chmod +x bootstrap/stage0/*; fi
           bash scripts/bootstrap_selfhosted.sh
 
-      - name: Create Windows standalone archive
+      - name: Create Windows portable archive & stage0 binary
         if: matrix.is_windows
         shell: pwsh
         run: |
-          $name = "zynx-${{ steps.ver.outputs.tag }}-${{ matrix.label }}"
+          $ver = "${{ needs.validate.outputs.version }}"
+          $name = "zynx-$ver-${{ matrix.label }}"
           $pkg = "release/$name"
           New-Item -ItemType Directory -Force -Path "$pkg/std" | Out-Null
-          foreach ($tool in @("zynxc", "zxtest", "zxfmt", "zxdoc", "zxdb", "zxprof", "zxpkg")) {
-            Copy-Item "target/bootstrap-native/$tool.exe" "$pkg/$tool.exe"
+          foreach ($t in @("zynxc","zxtest","zxfmt","zxdoc","zxdb","zxprof")) {
+            Copy-Item "target/bootstrap-native/$t.exe" "$pkg/$t.exe"
           }
           Copy-Item "target/bootstrap-native/zynxc.exe" "release/stage0-zynxc-${{ matrix.label }}.exe"
           Copy-Item "bootstrap/bootstrap.lock" "$pkg/bootstrap.lock"
           Copy-Item "std/*.zx" "$pkg/std/"
           Copy-Item "std/std.zm" "$pkg/std/"
-          Copy-Item "README.md" "$pkg/README.md"
-          Copy-Item "README.en.md" "$pkg/README.en.md"
+          Copy-Item "README.md","README.en.md","LICENSE","LICENSE-MIT","LICENSE-APACHE" "$pkg/"
           Compress-Archive -Path "$pkg/*" -DestinationPath "release/$name.zip" -Force
 
-      - name: Create POSIX standalone archive
+      - name: Build & smoke-test Windows NSIS installer
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.validate.outputs.version }}"
+          if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") -and -not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+          }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build_nsis.ps1 -Version $ver -OutDir release
+          $setup = (Resolve-Path "release/zynx-$ver-windows-x64-setup.exe").Path
+          $tmpInst = Join-Path $env:RUNNER_TEMP "zynx-nsis-smoke"
+          Remove-Item -Recurse -Force $tmpInst -ErrorAction SilentlyContinue
+          Start-Process -FilePath $setup -ArgumentList "/CurrentUser","/S","/D=$tmpInst" -Wait -NoNewWindow
+          foreach ($t in @("zynxc","zxtest","zxfmt","zxdoc","zxdb","zxprof")) {
+            if (-not (Test-Path "$tmpInst\bin\$t.exe")) { throw "missing installed $t.exe" }
+          }
+          if (Test-Path "$tmpInst\bin\zxpkg.exe") { throw "zxpkg.exe must not be installed by default" }
+          if (-not (Test-Path "$tmpInst\std\std.zm")) { throw "missing installed std/std.zm" }
+          if (-not (Test-Path "$tmpInst\LICENSE")) { throw "missing installed LICENSE" }
+          $userKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey("Environment", $false)
+          $uPath = [string]$userKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $uStd = [string]$userKey.GetValue("ZYNX_STD_DIR", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $userKey.Dispose()
+          if ($uPath -notlike "*$tmpInst\bin*") { throw "user PATH missing $tmpInst\bin" }
+          if ($uStd -ne "$tmpInst\std") { throw "unexpected ZYNX_STD_DIR: $uStd" }
+          $work = Join-Path $env:RUNNER_TEMP "zynx-smoke-work"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          Copy-Item "tests/hello.zx" "$work\hello.zx"
+          $env:PATH = "$tmpInst\bin;$env:SystemRoot\System32"
+          $env:ZYNX_STD_DIR = "$tmpInst\std"
+          Push-Location $work
+          cmd /c "zynxc build hello.zx -o hello.exe && hello.exe" | Tee-Object -Variable out
+          Pop-Location
+          if (($out -join "`n").Trim() -ne "Hello, Zynx!") { throw "unexpected cmd smoke output: $out" }
+          Start-Process -FilePath "$tmpInst\uninstall.exe" -ArgumentList "/S" -Wait -NoNewWindow
+          Start-Sleep -Seconds 2
+          if (Test-Path "$tmpInst\bin\zynxc.exe") { throw "uninstall left zynxc.exe behind" }
+
+      - name: Create POSIX portable archive & stage0 binary
         if: ${{ !matrix.is_windows }}
         shell: bash
         run: |
-          name="zynx-${{ steps.ver.outputs.tag }}-${{ matrix.label }}"
+          ver="${{ needs.validate.outputs.version }}"
+          name="zynx-${ver}-${{ matrix.label }}"
           pkg="release/$name"
           mkdir -p "$pkg/std"
-          for tool in zynxc zxtest zxfmt zxdoc zxdb zxprof zxpkg; do
-            cp "target/bootstrap-native/$tool" "$pkg/$tool"
-            chmod +x "$pkg/$tool"
+          for t in zynxc zxtest zxfmt zxdoc zxdb zxprof; do
+            install -m 0755 "target/bootstrap-native/$t" "$pkg/$t"
           done
-          cp "target/bootstrap-native/zynxc" "release/stage0-zynxc-${{ matrix.label }}"
-          chmod +x "release/stage0-zynxc-${{ matrix.label }}"
-          cp "bootstrap/bootstrap.lock" "$pkg/bootstrap.lock"
-          cp std/*.zx std/std.zm "$pkg/std/"
-          cp "README.md" "$pkg/README.md"
-          cp "README.en.md" "$pkg/README.en.md"
+          install -m 0755 "target/bootstrap-native/zynxc" "release/stage0-zynxc-${{ matrix.label }}"
+          install -m 0644 bootstrap/bootstrap.lock "$pkg/bootstrap.lock"
+          install -m 0644 std/*.zx std/std.zm "$pkg/std/"
+          install -m 0644 README.md README.en.md LICENSE LICENSE-MIT LICENSE-APACHE "$pkg/"
           tar -C release -czf "release/$name.tar.gz" "$name"
 
-      - name: Upload release archive
+      - name: Build & verify Linux .deb and .rpm packages
+        if: matrix.is_linux
+        shell: bash
+        run: |
+          repo_root="$PWD"
+          ver="${{ needs.validate.outputs.version }}"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rpm
+          bash packaging/linux/build_deb.sh --version "$ver" --out-dir release
+          bash packaging/linux/build_rpm.sh --version "$ver" --out-dir release
+          deb_file="$(ls release/zynx_*_amd64.deb)"
+          rpm_file="$(ls release/zynx-*.x86_64.rpm)"
+          dpkg-deb --info "$deb_file"
+          dpkg-deb --contents "$deb_file"
+          dpkg --compare-versions "0.2.3~rc.1" lt "0.2.3"
+          rpm -qip "$rpm_file"
+          rpm -qpl "$rpm_file"
+          rpm -qpR "$rpm_file"
+          orig_sha="$(sha256sum target/bootstrap-native/zynxc | cut -d' ' -f1)"
+          deb_tmp="$(mktemp -d)"
+          dpkg-deb -x "$deb_file" "$deb_tmp"
+          deb_sha="$(sha256sum "$deb_tmp/usr/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
+          rm -rf "$deb_tmp"
+          if [ "$orig_sha" != "$deb_sha" ]; then
+            echo "error: .deb zynxc SHA-256 mismatch (stripped?)" >&2
+            exit 1
+          fi
+          rpm_tmp="$(mktemp -d)"
+          (cd "$rpm_tmp" && rpm2cpio "$repo_root/$rpm_file" | cpio -idmu --quiet)
+          rpm_sha="$(sha256sum "$rpm_tmp/usr/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
+          rm -rf "$rpm_tmp"
+          if [ "$orig_sha" != "$rpm_sha" ]; then
+            echo "error: .rpm zynxc SHA-256 mismatch (stripped?)" >&2
+            exit 1
+          fi
+          sudo dpkg -i "$deb_file"
+          out="$(cd /tmp && zynxc build "$repo_root/tests/hello.zx" -o /tmp/hello_deb && /tmp/hello_deb)"
+          rm -f /tmp/hello_deb
+          if [ "$out" != "Hello, Zynx!" ]; then
+            echo "error: unexpected .deb smoke output: $out" >&2
+            exit 1
+          fi
+          sudo dpkg -r zynx
+
+      - name: Build & smoke-test macOS .pkg installer
+        if: matrix.is_macos
+        shell: bash
+        run: |
+          repo_root="$PWD"
+          ver="${{ needs.validate.outputs.version }}"
+          bash packaging/macos/build_pkg.sh --version "$ver" --out-dir release
+          pkg_file="release/zynx-${ver}-macos-arm64.pkg"
+          pkgutil --payload-files "$pkg_file"
+          orig_sha="$(shasum -a 256 target/bootstrap-native/zynxc | cut -d' ' -f1)"
+          exp_tmp="$(mktemp -d)"
+          pkgutil --expand-full "$pkg_file" "$exp_tmp/expanded"
+          pkg_sha="$(shasum -a 256 "$exp_tmp/expanded/zynx-component.pkg/Payload/usr/local/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
+          rm -rf "$exp_tmp"
+          if [ "$orig_sha" != "$pkg_sha" ]; then
+            echo "error: .pkg zynxc SHA-256 mismatch (modified/resigned?)" >&2
+            exit 1
+          fi
+          sudo installer -pkg "$pkg_file" -target /
+          out="$(cd /tmp && zynxc build "$repo_root/tests/hello.zx" -o /tmp/hello_pkg && /tmp/hello_pkg)"
+          rm -f /tmp/hello_pkg
+          if [ "$out" != "Hello, Zynx!" ]; then
+            echo "error: unexpected .pkg smoke output: $out" >&2
+            exit 1
+          fi
+          sudo /usr/local/lib/zynx/uninstall.sh
+
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.label }}
           path: |
             release/*.zip
             release/*.tar.gz
+            release/*.exe
+            release/*.pkg
+            release/*.deb
+            release/*.rpm
             release/stage0-zynxc-*
 
   publish:
     name: Publish GitHub Release & Checksums
-    needs: build-packages
+    needs: [validate, build-packages]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all platform archives
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -136,17 +286,53 @@ jobs:
         shell: bash
         run: |
           cd release-assets
-          sha256sum * > SHA256SUMS.txt
+          LC_ALL=C sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+          ver = os.environ["RELEASE_VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pat = re.compile(rf"^## \[v?{re.escape(ver)}\](?:\s*-.*)?$", re.MULTILINE)
+          m = pat.search(text)
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
+          if m:
+              rest = text[m.end():]
+              nxt = re.search(r"^## \[", rest, re.MULTILINE)
+              section = rest[:nxt.start()].strip() if nxt else rest.strip()
+              if section:
+                  out.write_text(section + "\n", encoding="utf-8")
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                      fh.write("found=true\n")
+                  print(f"Extracted CHANGELOG.md notes for {ver} ({len(section)} chars)")
+                  raise SystemExit(0)
+          print(f"No non-empty CHANGELOG.md section found for {ver}; falling back to generated notes")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write("found=false\n")
+          PY
 
       - name: Upload combined release bundle
         uses: actions/upload-artifact@v4
         with:
-          name: zynxc-release-bundle
+          name: zynx-release-bundle
           path: release-assets/*
 
-      - name: Publish GitHub Release on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release on tag push (with CHANGELOG notes)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.found == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: true
+          files: release-assets/*
+
+      - name: Publish GitHub Release on tag push (generated notes fallback)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.found != 'true'
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

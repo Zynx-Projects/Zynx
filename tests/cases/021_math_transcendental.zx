@@ -1,0 +1,59 @@
+import "std/console";
+import "std/math";
+
+fn f2b(float x) => int {
+    float v = x;
+    return *(&v as *int);
+}
+
+fn b2f(int b) => float {
+    int v = b;
+    return *(&v as *float);
+}
+
+fn near(float a, float b, float tol) => bool => absFloat(a - b) <= tol;
+
+fn main() => int {
+    float nanV = 0.0 / 0.0;
+    float infV = 1.0 / 0.0;
+    float ninfV = -1.0 / 0.0;
+    float negZero = b2f(1 << 63);
+
+    if !isnan(nanV) || isnan(infV) || isnan(0.0) { return 1; }
+    if !isinf(infV) || !isinf(ninfV) || isinf(nanV) || isinf(1.0) { return 2; }
+
+    if floor(3.7) != 3.0 || floor(-3.7) != -4.0 || floor(-2.0) != -2.0 { return 3; }
+    if f2b(floor(negZero)) != (1 << 63) { return 4; }
+    if ceil(3.1) != 4.0 || ceil(-3.7) != -3.0 || ceil(2.0) != 2.0 { return 5; }
+    if f2b(ceil(-0.5)) != (1 << 63) { return 6; }
+    if round(2.5) != 3.0 || round(-2.5) != -3.0 || round(2.4) != 2.0 { return 7; }
+    if f2b(round(-0.4)) != (1 << 63) { return 8; }
+    if !near(fmod(5.5, 2.0), 1.5, 0.0) || !near(fmod(-5.5, 2.0), -1.5, 0.0) { return 9; }
+    if !isnan(fmod(1.0, 0.0)) || !isnan(fmod(infV, 2.0)) { return 10; }
+    if fmod(1e-300, 5e-324) != 0.0 { return 11; }
+
+    if !near(exp(0.0), 1.0, 0.0) || !near(exp(1.0), E, 1e-15) { return 12; }
+    if !near(exp(-707.74), 4.2896650036603555e-308, 1e-321) { return 13; }
+    if !isinf(exp(710.0)) || exp(-750.0) != 0.0 { return 14; }
+    if !near(log(1.0), 0.0, 0.0) || !near(log(E), 1.0, 1e-15) { return 15; }
+    if !isnan(log(-1.0)) || !isinf(log(0.0)) { return 16; }
+    if log2(1024.0) != 10.0 || log2(0.25) != -2.0 || !near(log2(3.0), 1.584962500721156, 1e-15) { return 17; }
+
+    if pow(2.0, 10.0) != 1024.0 || pow(2.0, -3.0) != 0.125 { return 18; }
+    if pow(-2.0, 3.0) != -8.0 || pow(-2.0, 2.0) != 4.0 || !isnan(pow(-2.0, 0.5)) { return 19; }
+    if pow(-1.0, infV) != 1.0 || pow(0.0, 0.0) != 1.0 { return 20; }
+    if !near(pow(10.0, -10.5), 3.1622776601683794e-11, 1e-24) { return 21; }
+
+    if !near(sin(0.0), 0.0, 0.0) || !near(sin(PI / 2.0), 1.0, 1e-15) || !near(sin(PI), 0.0, 1e-15) { return 22; }
+    if !near(cos(0.0), 1.0, 0.0) || !near(cos(PI), -1.0, 1e-15) || !near(cos(PI / 2.0), 0.0, 1e-15) { return 23; }
+    if !near(tan(PI / 4.0), 1.0, 1e-15) || !near(tan(-0.5), -0.5463024898437905, 1e-15) { return 24; }
+    if !near(sin(100000.0), 0.03574879797201651, 1e-15) { return 25; }
+    if !isnan(sin(infV)) || !isnan(cos(ninfV)) || !isnan(tan(nanV)) { return 26; }
+
+    if !near(atan(1.0), PI / 4.0, 1e-15) || !near(atan(-1.0), 0.0 - PI / 4.0, 1e-15) { return 27; }
+    if !near(atan(infV), PI / 2.0, 1e-15) || !near(atan2(-1.0, -1.0), -3.0 * PI / 4.0, 1e-15) { return 28; }
+    if !near(atan2(0.0, -0.0), PI, 1e-15) || !near(atan2(0.0, 0.0), 0.0, 0.0) { return 29; }
+
+    println("math_transcendental: OK");
+    return 0;
+}

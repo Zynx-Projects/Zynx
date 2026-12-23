@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Export a clean, standalone snapshot of the Rust seed compiler (`bootstrap_rs/`)
-# and differential oracle harness for archival in `Zynx-Seed`.
-# Set `ZYNX_SEED_REMOTE` in the environment to record an archive remote URL.
+# and differential oracle harness for archival in `Zynx-Seed`
+# (https://github.com/Zynx-Projects/Seed.git).
 #
 # This script ONLY writes to a local target directory; it NEVER runs `git push`.
 #
@@ -41,6 +42,43 @@ cp "$ROOT/Cargo.toml" "$OUT_DIR/Cargo.toml"
 if [ -f "$ROOT/Cargo.lock" ]; then
     cp "$ROOT/Cargo.lock" "$OUT_DIR/Cargo.lock"
 fi
+for lic in LICENSE-MIT LICENSE-APACHE; do
+    if [ -f "$ROOT/$lic" ]; then
+        cp "$ROOT/$lic" "$OUT_DIR/$lic"
+    fi
+done
+cat > "$OUT_DIR/LICENSE" <<'EOF'
+SPDX-License-Identifier: MIT OR Apache-2.0
+
+Copyright (c) 2026 Zynx-Projects, CreationWong, and contributors
+
+This project (the archived Zynx-Seed Rust bootstrap compiler and legacy C99
+runtime) is dual-licensed under either of:
+
+  * MIT License (see LICENSE-MIT)
+  * Apache License, Version 2.0 (see LICENSE-APACHE)
+
+at your option.
+
+Compiler Output Clarification:
+
+  Programs compiled with zynxc, including any standard library code
+  incorporated into them, are not subject to this license and may be
+  distributed under any terms, without attribution.
+
+---
+
+本项目（Zynx-Seed 归档 Rust 种子编译器及历史 C99 运行时）采用
+MIT OR Apache-2.0 双许可，你可以任选其一遵守：
+
+  * MIT 许可证：见 LICENSE-MIT
+  * Apache License 2.0：见 LICENSE-APACHE
+
+编译产物说明：
+
+  用 zynxc 编译出的程序（包括其中包含的标准库代码）不受本许可约束，
+  可按任意条款分发，无需署名。
+EOF
 cp -R "$ROOT/bootstrap_rs" "$OUT_DIR/bootstrap_rs"
 cp -R "$ROOT/runtime" "$OUT_DIR/runtime"
 cp -R "$ROOT/std" "$OUT_DIR/std"
@@ -50,7 +88,7 @@ cp "$ROOT/scripts/bootstrap_native.ps1" "$OUT_DIR/scripts/bootstrap_native.ps1"
 
 cat > "$OUT_DIR/SEED_PROVENANCE.txt" <<EOF
 upstream_repo = Zynx
-seed_remote   = ${ZYNX_SEED_REMOTE:-unconfigured}
+seed_remote   = https://github.com/Zynx-Projects/Seed.git
 source_commit = $SRC_COMMIT
 EOF
 
@@ -76,6 +114,22 @@ Zynx and act as an independent differential oracle against the self-hosted
 cargo test --workspace
 cargo build --release -p zynxc-seed
 ```
+
+## License
+
+`SPDX-License-Identifier: MIT OR Apache-2.0`
+
+Copyright (c) 2026 Zynx-Projects, CreationWong, and contributors
+
+Dual-licensed under either the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option (see [LICENSE](LICENSE)).
+
+Programs compiled with zynxc, including any standard library code
+incorporated into them, are not subject to this license and may be
+distributed under any terms, without attribution.
+
+用 zynxc 编译出的程序（包括其中包含的标准库代码）不受本许可约束，
+可按任意条款分发，无需署名。
 EOF
 
 echo "Export complete: $OUT_DIR"

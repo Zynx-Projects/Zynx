@@ -1,6 +1,271 @@
-// Zynx Standard Library: Monotonic Clock (`import "std/time";`).
-// Cross-platform native runtime bindings (Windows x64 / Linux x64 / macOS ARM64).
+//! Zynx Standard Library: Monotonic Clock, Wall Clock & UTC Formatting (`import "std/time";`).
+//! Cross-platform native runtime and OS bindings:
+//! - Monotonic clock: built-in `@extern("native") clock_monotonic_ns()`.
+//! - Wall clock (UTC): Linux x64 `SYS_clock_gettime(CLOCK_REALTIME)`,
+//!   macOS ARM64 `libSystem` `clock_gettime(CLOCK_REALTIME)`,
+//!   Windows x64 `kernel32.dll` `GetSystemTimeAsFileTime`.
 
-// Returns a monotonically increasing timestamp in nanoseconds from an unspecified
-// epoch. Useful for elapsed-time measurement (`t2 - t1`), `--timings`, and profiling.
+import "std/ffi";
+import "std/mem";
+import "std/os";
+import "std/sync";
+
+/// Returns a monotonically increasing timestamp in nanoseconds from an unspecified
+/// epoch. Useful for elapsed-time measurement (`t2 - t1`), `--timings`, and profiling.
+///
+/// # ABI
+/// - Built-in native runtime primitive on Windows x64, Linux x64, and macOS ARM64.
 @extern("native") fn clock_monotonic_ns() => int;
+
+/// Nanoseconds per second.
+pub val int NS_PER_SEC = 1000000000;
+/// Seconds per day.
+pub val int SECS_PER_DAY = 86400;
+
+val int TIME_LINUX_SYS_CLOCK_GETTIME = 228;
+val int TIME_CLOCK_REALTIME = 0;
+val int TIME_WIN_EPOCH_100NS = 116444736000000000;
+
+/// Returns a monotonically increasing timestamp in nanoseconds (`camelCase` alias for
+/// `clock_monotonic_ns`).
+pub fn monotonicNs() => int => clock_monotonic_ns();
+
+AtomicInt gTimeState = AtomicInt { value: 0 }; // 0=uninit, 1=initing, 2=ready, -1=failed
+*u8 gTimeLib = null;
+*u8 gTimeFn = null;
+
+fn timeEnsureInit() => bool {
+    int st = atomicLoad(&gTimeState);
+    if st == 2 { return true; }
+    if st == -1 { return false; }
+
+    int os = os_id();
+    if os == OS_LINUX {
+        atomicCompareExchange(&gTimeState, 0, 2);
+        return true;
+    }
+
+    if atomicCompareExchange(&gTimeState, 0, 1) {
+        if os == OS_MACOS {
+            *u8 lib = dl_open("/usr/lib/libSystem.B.dylib");
+            if lib == null {
+                atomicStore(&gTimeState, -1);
+                return false;
+            }
+            *u8 fnPtr = dl_sym(lib, "clock_gettime");
+            if fnPtr == null {
+                dl_close(lib);
+                atomicStore(&gTimeState, -1);
+                return false;
+            }
+            gTimeLib = lib;
+            gTimeFn = fnPtr;
+            atomicStore(&gTimeState, 2);
+            return true;
+        }
+        if os == OS_WINDOWS {
+            *u8 lib = dl_open("kernel32.dll");
+            if lib == null {
+                atomicStore(&gTimeState, -1);
+                return false;
+            }
+            *u8 fnPtr = dl_sym(lib, "GetSystemTimeAsFileTime");
+            if fnPtr == null {
+                dl_close(lib);
+                atomicStore(&gTimeState, -1);
+                return false;
+            }
+            gTimeLib = lib;
+            gTimeFn = fnPtr;
+            atomicStore(&gTimeState, 2);
+            return true;
+        }
+        atomicStore(&gTimeState, -1);
+        return false;
+    }
+
+    while atomicLoad(&gTimeState) == 1 {
+        sleep_ms(1);
+    }
+    return atomicLoad(&gTimeState) == 2;
+}
+
+fn timeReadUnixParts(*int secOut, *int nsecOut) => bool {
+    if !timeEnsureInit() {
+        return false;
+    }
+    int os = os_id();
+    if os == OS_LINUX {
+        *u8 ts = allocZeroed<u8>(16);
+        if ts == null { return false; }
+        int rc = linux_syscall6(TIME_LINUX_SYS_CLOCK_GETTIME, TIME_CLOCK_REALTIME, ts as int, 0, 0, 0, 0);
+        if rc != 0 {
+            free(ts);
+            return false;
+        }
+        *int fields = ts as *int;
+        *secOut = fields[0];
+        *nsecOut = fields[1];
+        free(ts);
+        return true;
+    }
+    if os == OS_MACOS {
+        *u8 ts = allocZeroed<u8>(16);
+        if ts == null { return false; }
+        int rc = ffiCall2(gTimeFn, TIME_CLOCK_REALTIME, ts as int);
+        if rc != 0 {
+            free(ts);
+            return false;
+        }
+        *int fields = ts as *int;
+        *secOut = fields[0];
+        *nsecOut = fields[1];
+        free(ts);
+        return true;
+    }
+    if os == OS_WINDOWS {
+        *u8 ft = allocZeroed<u8>(8);
+        if ft == null { return false; }
+        ffiCall1(gTimeFn, ft as int);
+        int ticks = *(ft as *int);
+        free(ft);
+        int unixTicks = ticks - TIME_WIN_EPOCH_100NS;
+        *secOut = unixTicks / 10000000;
+        *nsecOut = (unixTicks % 10000000) * 100;
+        return true;
+    }
+    return false;
+}
+
+/// Returns current UTC wall-clock time as whole seconds since Unix epoch (`1970-01-01T00:00:00Z`),
+/// or `-1` if the host clock is unavailable.
+pub fn wallClockUnixSec() => int {
+    int sec = 0;
+    int nsec = 0;
+    if !timeReadUnixParts(&sec, &nsec) {
+        return -1;
+    }
+    return sec;
+}
+
+/// Returns current UTC wall-clock time as nanoseconds since Unix epoch (valid through year 2262),
+/// or `-1` if the host clock is unavailable.
+pub fn wallClockNs() => int {
+    int sec = 0;
+    int nsec = 0;
+    if !timeReadUnixParts(&sec, &nsec) {
+        return -1;
+    }
+    return sec * NS_PER_SEC + nsec;
+}
+
+/// Decomposed UTC calendar date and time.
+pub struct DateTime {
+    int year;
+    int month;
+    int day;
+    int hour;
+    int minute;
+    int second;
+    int nanos;
+}
+
+/// Converts Unix epoch seconds (`unixSec`) and sub-second `nanos` (`0..999999999`) to UTC
+/// `DateTime` using Howard Hinnant's exact civil-from-days algorithm (handles leap years and
+/// dates before 1970 without OS `gmtime` ABI dependencies).
+pub fn unixToUtcDateTime(int unixSec, int nanos) => DateTime {
+    int days = unixSec / SECS_PER_DAY;
+    int sod = unixSec % SECS_PER_DAY;
+    if sod < 0 {
+        sod += SECS_PER_DAY;
+        days -= 1;
+    }
+    int hour = sod / 3600;
+    int rem = sod % 3600;
+    int minute = rem / 60;
+    int second = rem % 60;
+
+    int z = days + 719468;
+    int era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 };
+    int doe = z - era * 146097;
+    int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int y = yoe + era * 400;
+    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int mp = (5 * doy + 2) / 153;
+    int d = doy - (153 * mp + 2) / 5 + 1;
+    int m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    return DateTime {
+        year: y,
+        month: m,
+        day: d,
+        hour: hour,
+        minute: minute,
+        second: second,
+        nanos: nanos,
+    };
+}
+
+fn timeWriteDigits(*u8 buf, int pos, int value, int width) => void {
+    int v = if value < 0 { 0 - value } else { value };
+    int i = width - 1;
+    while i >= 0 {
+        buf[pos + i] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        i -= 1;
+    }
+}
+
+/// Formats `dt` as UTC RFC 3339 / ISO 8601 (`"YYYY-MM-DDTHH:MM:SSZ"`).
+///
+/// # Ownership
+/// - Returns heap-owned `str`; callers must release it with `str_free(res)`.
+pub fn formatRfc3339(DateTime dt) => str {
+    *u8 buf = alloc(21);
+    if buf == null {
+        return "";
+    }
+    timeWriteDigits(buf, 0, dt.year, 4);
+    buf[4] = 45;
+    timeWriteDigits(buf, 5, dt.month, 2);
+    buf[7] = 45;
+    timeWriteDigits(buf, 8, dt.day, 2);
+    buf[10] = 84;
+    timeWriteDigits(buf, 11, dt.hour, 2);
+    buf[13] = 58;
+    timeWriteDigits(buf, 14, dt.minute, 2);
+    buf[16] = 58;
+    timeWriteDigits(buf, 17, dt.second, 2);
+    buf[19] = 90;
+    buf[20] = 0;
+    return str_from_parts(buf, 20);
+}
+
+/// Formats `dt` as UTC RFC 3339 with nanosecond fraction (`"YYYY-MM-DDTHH:MM:SS.NNNNNNNNNZ"`).
+///
+/// # Ownership
+/// - Returns heap-owned `str`; callers must release it with `str_free(res)`.
+pub fn formatRfc3339Ns(DateTime dt) => str {
+    *u8 buf = alloc(31);
+    if buf == null {
+        return "";
+    }
+    timeWriteDigits(buf, 0, dt.year, 4);
+    buf[4] = 45;
+    timeWriteDigits(buf, 5, dt.month, 2);
+    buf[7] = 45;
+    timeWriteDigits(buf, 8, dt.day, 2);
+    buf[10] = 84;
+    timeWriteDigits(buf, 11, dt.hour, 2);
+    buf[13] = 58;
+    timeWriteDigits(buf, 14, dt.minute, 2);
+    buf[16] = 58;
+    timeWriteDigits(buf, 17, dt.second, 2);
+    buf[19] = 46;
+    timeWriteDigits(buf, 20, dt.nanos, 9);
+    buf[29] = 90;
+    buf[30] = 0;
+    return str_from_parts(buf, 30);
+}

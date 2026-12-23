@@ -74,6 +74,9 @@ pub class Arena {
     /// - `size`: byte count (`<= 0` returns `null`).
     /// - `align`: alignment in bytes (values `< 1` clamp to `1`).
     ///
+    /// # Why Raw Pointer Is Returned
+    /// - Bump-allocator primitive matching `std/mem::alloc`; `null` denotes `size <= 0`.
+    ///
     /// # Safety
     /// - Returned memory is uninitialized on macOS and invalidated by `reset()` or `~Arena()`.
     pub fn allocBytes(int size, int align) => *u8 {
@@ -126,6 +129,9 @@ pub class Arena {
 /// # Ownership
 /// - Borrowed from `arena`; do not pass to `free`.
 ///
+/// # Why Raw Pointer Is Returned
+/// - Bump-allocator primitive matching `std/mem::allocArray`; `null` denotes `arena == null` or `count <= 0`.
+///
 /// # Safety
 /// - `arena` must be non-null; returned pointers become invalid after `reset()` or destruction.
 pub fn arenaAlloc<T>(*Arena arena, int count) => *T {
@@ -141,6 +147,9 @@ pub fn arenaAlloc<T>(*Arena arena, int count) => *T {
 ///
 /// # Ownership
 /// - Borrowed from `arena`; do not pass to `free`.
+///
+/// # Why Raw Pointer Is Returned
+/// - Bump-allocator primitive matching `std/mem::allocZeroed`; `null` denotes `arena == null` or `count <= 0`.
 ///
 /// # Safety
 /// - `arena` must be non-null; returned pointers become invalid after `reset()` or destruction.

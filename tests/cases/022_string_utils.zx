@@ -1,0 +1,73 @@
+import "std/console";
+import "std/mem";
+import "std/option";
+import "std/result";
+import "std/string";
+import "std/vec";
+
+fn main() => int {
+    // indexOf
+    if indexOf("hello world", "world") != 6 { return 1; }
+    if indexOf("hello", "") != 0 || indexOf("hello", "xyz") != -1 { return 2; }
+
+    // strDup
+    str dup = strDup("zynx-dup");
+    if dup != "zynx-dup" { str_free(dup); return 3; }
+    str_free(dup);
+    str dupEmpty = strDup("");
+    if dupEmpty.len != 0 { str_free(dupEmpty); return 4; }
+    str_free(dupEmpty);
+
+    // split + Vec.asSlice + join
+    Vec<str> parts = Vec<str>();
+    int cnt = split("a,b,,c", ",", &parts);
+    if cnt != 4 || parts.len() != 4 { return 5; }
+    if unwrapOr(parts.get(0), "!") != "a" || unwrapOr(parts.get(2), "!") != "" || unwrapOr(parts.get(3), "!") != "c" { return 6; }
+    str joined = join(parts.asSlice(), "|");
+    if joined != "a|b||c" { str_free(joined); return 7; }
+    str_free(joined);
+    if split("single", "", &parts) != 1 || unwrapOr(parts.get(0), "") != "single" { return 8; }
+
+    // replace
+    str rep1 = replace("foo bar foo baz foo", "foo", "qux");
+    if rep1 != "qux bar qux baz qux" { str_free(rep1); return 9; }
+    str_free(rep1);
+    str rep2 = replace("aaa", "a", "");
+    if rep2 != "" { str_free(rep2); return 10; }
+    str_free(rep2);
+
+    // parseInt including exact INT64_MIN/MAX and overflow
+    match parseInt("  -42\n") { Ok(v) => { if v != -42 { return 11; } }, Err(e) => { return 11; } }
+    match parseInt("9223372036854775807") { Ok(v) => { if v != 9223372036854775807 { return 12; } }, Err(e) => { return 12; } }
+    match parseInt("-9223372036854775808") { Ok(v) => { if v != (1 << 63) { return 13; } }, Err(e) => { return 13; } }
+    if result_is_ok(parseInt("9223372036854775808")) { return 14; }
+    if result_is_ok(parseInt("-9223372036854775809")) { return 15; }
+    if result_is_ok(parseInt("12x")) || result_is_ok(parseInt("   ")) { return 16; }
+
+    // parseFloat
+    match parseFloat(" 3.25e2 ") { Ok(v) => { if v != 325.0 { return 17; } }, Err(e) => { return 17; } }
+    match parseFloat("-0.5") { Ok(v) => { if v != -0.5 { return 18; } }, Err(e) => { return 18; } }
+    match parseFloat("NaN") { Ok(v) => { if v == v { return 19; } }, Err(e) => { return 19; } }
+    match parseFloat("-infinity") { Ok(v) => { if v != (-1.0 / 0.0) { return 20; } }, Err(e) => { return 20; } }
+    if result_is_ok(parseFloat("1e")) || result_is_ok(parseFloat(".")) || result_is_ok(parseFloat("1.2x")) { return 21; }
+
+    // formatFloat
+    str f1 = formatFloat(3.14159, 2);
+    if f1 != "3.14" { str_free(f1); return 22; }
+    str_free(f1);
+    str f2 = formatFloat(-9.99, 1);
+    if f2 != "-10.0" { str_free(f2); return 23; }
+    str_free(f2);
+    str f3 = formatFloat(1.0 / 0.0, 2);
+    str f4 = formatFloat(-1.0 / 0.0, 2);
+    str f5 = formatFloat(0.0 / 0.0, 2);
+    bool spOk = f3 == "inf" && f4 == "-inf" && f5 == "nan";
+    str_free(f3); str_free(f4); str_free(f5);
+    if !spOk { return 24; }
+    str f6 = formatFloat(2.5e16, 2);
+    if f6 != "2.50e+16" { str_free(f6); return 25; }
+    str_free(f6);
+
+    println("string_utils: OK");
+    return 0;
+}

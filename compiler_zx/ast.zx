@@ -215,6 +215,8 @@ val int EX_SUPER = 24;
 val int EX_NEW = 25;
 val int EX_TRY = 26;
 val int EX_UNWRAP = 27;
+val int EX_TRY_BLOCK = 28;
+val int EX_CHAR = 29;
 
 struct ExprNode {
     int kind;
@@ -263,6 +265,77 @@ int g_items_len = 0;
 int g_items_cap = 0;
 *str g_item_files = null;
 int g_item_files_cap = 0;
+*int g_item_mod = null;
+int g_item_mod_cap = 0;
+
+// Per-item function attribute side-tables (`@allow("unwrap")`, `@dep("...")`, `@bind("...")`).
+*int g_item_allow_unwrap = null;
+int g_item_allow_unwrap_cap = 0;
+*int g_item_dep_start = null;
+*int g_item_dep_len = null;
+*str g_item_bind_spec = null;
+*int g_item_bind_line = null;
+*int g_item_bind_col = null;
+*int g_item_bind_mod = null;
+int g_item_attr_cap = 0;
+
+*str g_dep_attr_spec = null;
+*int g_dep_attr_mod = null;
+*int g_dep_attr_line = null;
+*int g_dep_attr_col = null;
+int g_dep_attr_len = 0;
+int g_dep_attr_cap = 0;
+
+int g_pending_allow_unwrap = 0;
+int g_pending_dep_start = 0;
+int g_pending_dep_len = 0;
+str g_pending_bind_spec = "";
+int g_pending_bind_line = 0;
+int g_pending_bind_col = 0;
+int g_pending_bind_mod = -1;
+
+fn dep_attr_push(str spec, int line, int col) => int {
+    if g_dep_attr_len >= g_dep_attr_cap {
+        int ncap = if g_dep_attr_cap == 0 { 32 } else { g_dep_attr_cap * 2 };
+        g_dep_attr_spec = realloc_bytes(g_dep_attr_spec as *u8, ncap * sizeof(str)) as *str;
+        g_dep_attr_mod = realloc_bytes(g_dep_attr_mod as *u8, ncap * sizeof(int)) as *int;
+        g_dep_attr_line = realloc_bytes(g_dep_attr_line as *u8, ncap * sizeof(int)) as *int;
+        g_dep_attr_col = realloc_bytes(g_dep_attr_col as *u8, ncap * sizeof(int)) as *int;
+        g_dep_attr_cap = ncap;
+    }
+    int idx = g_dep_attr_len;
+    g_dep_attr_spec[idx] = spec;
+    g_dep_attr_mod[idx] = -1;
+    g_dep_attr_line[idx] = line;
+    g_dep_attr_col[idx] = col;
+    g_dep_attr_len += 1;
+    return idx;
+}
+
+fn clear_pending_item_attrs() => void {
+    g_pending_allow_unwrap = 0;
+    g_pending_dep_start = 0;
+    g_pending_dep_len = 0;
+    g_pending_bind_spec = "";
+    g_pending_bind_line = 0;
+    g_pending_bind_col = 0;
+    g_pending_bind_mod = -1;
+}
+
+// Module registry & per-module import alias table (for `alias::symbol`).
+*str g_mods_key = null;
+*str g_mods_def_alias = null;
+*str g_mods_rel = null;
+int g_mods_len = 0;
+int g_mods_cap = 0;
+int g_cur_mod_id = 0;
+int g_entry_mod_id = 0;
+
+*int g_imp_owner = null;
+*str g_imp_alias = null;
+*int g_imp_target = null;
+int g_imp_len = 0;
+int g_imp_cap = 0;
 
 *ParamNode g_params = null;
 int g_params_len = 0;
@@ -531,11 +604,162 @@ fn add_item(ItemNode it) => int {
         g_item_files = realloc_bytes(g_item_files as *u8, fcap * sizeof(str)) as *str;
         g_item_files_cap = fcap;
     }
+    if g_items_len >= g_item_mod_cap {
+        int mcap = if g_item_mod_cap == 0 { 64 } else { g_item_mod_cap * 2 };
+        g_item_mod = realloc_bytes(g_item_mod as *u8, mcap * sizeof(int)) as *int;
+        g_item_mod_cap = mcap;
+    }
+    if g_items_len >= g_item_allow_unwrap_cap {
+        int acap = if g_item_allow_unwrap_cap == 0 { 64 } else { g_item_allow_unwrap_cap * 2 };
+        g_item_allow_unwrap = realloc_bytes(g_item_allow_unwrap as *u8, acap * sizeof(int)) as *int;
+        g_item_allow_unwrap_cap = acap;
+    }
+    if g_items_len >= g_item_attr_cap {
+        int xcap = if g_item_attr_cap == 0 { 64 } else { g_item_attr_cap * 2 };
+        g_item_dep_start = realloc_bytes(g_item_dep_start as *u8, xcap * sizeof(int)) as *int;
+        g_item_dep_len = realloc_bytes(g_item_dep_len as *u8, xcap * sizeof(int)) as *int;
+        g_item_bind_spec = realloc_bytes(g_item_bind_spec as *u8, xcap * sizeof(str)) as *str;
+        g_item_bind_line = realloc_bytes(g_item_bind_line as *u8, xcap * sizeof(int)) as *int;
+        g_item_bind_col = realloc_bytes(g_item_bind_col as *u8, xcap * sizeof(int)) as *int;
+        g_item_bind_mod = realloc_bytes(g_item_bind_mod as *u8, xcap * sizeof(int)) as *int;
+        g_item_attr_cap = xcap;
+    }
     int id = g_items_len;
     g_items[id] = it;
     g_item_files[id] = g_cur_file;
+    g_item_mod[id] = g_cur_mod_id;
+    g_item_allow_unwrap[id] = 0;
+    g_item_dep_start[id] = 0;
+    g_item_dep_len[id] = 0;
+    g_item_bind_spec[id] = "";
+    g_item_bind_line[id] = 0;
+    g_item_bind_col[id] = 0;
+    g_item_bind_mod[id] = -1;
+    if it.kind == IT_FN {
+        g_item_allow_unwrap[id] = g_pending_allow_unwrap;
+    }
+    if it.kind == IT_FN || it.kind == IT_EXTERN {
+        g_item_dep_start[id] = g_pending_dep_start;
+        g_item_dep_len[id] = g_pending_dep_len;
+        g_item_bind_spec[id] = g_pending_bind_spec;
+        g_item_bind_line[id] = g_pending_bind_line;
+        g_item_bind_col[id] = g_pending_bind_col;
+        g_item_bind_mod[id] = g_pending_bind_mod;
+    }
     g_items_len += 1;
     return id;
+}
+
+fn mod_default_alias(str path_in) => str {
+    int end = path_in.len;
+    while end > 0 && (path_in[end - 1] == 47 || path_in[end - 1] == 92) {
+        end -= 1;
+    }
+    int slash = -1;
+    int i = 0;
+    while i < end {
+        if path_in[i] == 47 || path_in[i] == 92 {
+            slash = i;
+        }
+        i += 1;
+    }
+    str base = str_slice(path_in, slash + 1, end);
+    if (base == "mod.zm" || base == "zynx.zm") && slash > 0 {
+        int pslash = -1;
+        i = 0;
+        while i < slash {
+            if path_in[i] == 47 || path_in[i] == 92 {
+                pslash = i;
+            }
+            i += 1;
+        }
+        str parent = str_slice(path_in, pslash + 1, slash);
+        if parent.len > 0 && parent != "." && parent != ".." {
+            return parent;
+        }
+    }
+    if base.len > 3 {
+        str tail3 = str_slice(base, base.len - 3, base.len);
+        if tail3 == ".zx" || tail3 == ".zm" || tail3 == ".zp" {
+            return str_slice(base, 0, base.len - 3);
+        }
+    }
+    return base;
+}
+
+fn mod_find_by_key(str key) => int {
+    int i = 0;
+    while i < g_mods_len {
+        if g_mods_key[i] == key {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn mod_register(str key, str def_alias) => int {
+    int existing = mod_find_by_key(key);
+    if existing >= 0 {
+        return existing;
+    }
+    if g_mods_len >= g_mods_cap {
+        int ncap = if g_mods_cap == 0 { 32 } else { g_mods_cap * 2 };
+        g_mods_key = realloc_bytes(g_mods_key as *u8, ncap * sizeof(str)) as *str;
+        g_mods_def_alias = realloc_bytes(g_mods_def_alias as *u8, ncap * sizeof(str)) as *str;
+        g_mods_rel = realloc_bytes(g_mods_rel as *u8, ncap * sizeof(str)) as *str;
+        g_mods_cap = ncap;
+    }
+    int id = g_mods_len;
+    g_mods_key[id] = key;
+    g_mods_def_alias[id] = def_alias;
+    g_mods_rel[id] = "";
+    g_mods_len += 1;
+    return id;
+}
+
+fn mod_find_alias(int owner_mod, str alias) => int {
+    int i = 0;
+    while i < g_imp_len {
+        if g_imp_owner[i] == owner_mod && g_imp_alias[i] == alias {
+            return g_imp_target[i];
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn mod_alias_register(int owner_mod, str alias, int target_mod) => int {
+    int existing = mod_find_alias(owner_mod, alias);
+    if existing >= 0 {
+        return existing;
+    }
+    if g_imp_len >= g_imp_cap {
+        int ncap = if g_imp_cap == 0 { 64 } else { g_imp_cap * 2 };
+        g_imp_owner = realloc_bytes(g_imp_owner as *u8, ncap * sizeof(int)) as *int;
+        g_imp_alias = realloc_bytes(g_imp_alias as *u8, ncap * sizeof(str)) as *str;
+        g_imp_target = realloc_bytes(g_imp_target as *u8, ncap * sizeof(int)) as *int;
+        g_imp_cap = ncap;
+    }
+    g_imp_owner[g_imp_len] = owner_mod;
+    g_imp_alias[g_imp_len] = alias;
+    g_imp_target[g_imp_len] = target_mod;
+    g_imp_len += 1;
+    return -1;
+}
+
+fn mod_alias_for_target(int owner_mod, int target_mod) => str {
+    int i = 0;
+    while i < g_imp_len {
+        if g_imp_owner[i] == owner_mod && g_imp_target[i] == target_mod {
+            return g_imp_alias[i];
+        }
+        i += 1;
+    }
+    if target_mod >= 0 && target_mod < g_mods_len {
+        return g_mods_def_alias[target_mod];
+    }
+    return "";
 }
 
 fn add_param(ParamNode p) => int {

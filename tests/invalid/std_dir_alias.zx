@@ -1,0 +1,5 @@
+import "std/math" as std;
+
+fn main() => int {
+    return 0;
+}

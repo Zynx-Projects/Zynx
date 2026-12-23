@@ -1,10 +1,10 @@
-//! Zynx Standard Library: TCP/UDP Networking (`import "std/net";`).
-//! Replaces the old `@extern("c") socket` draft with a working pure-Zynx binding:
-//! - Windows x64: dynamically loads `ws2_32.dll` via `std/ffi` (zero PE IAT changes).
-//! - Linux x64 (static ELF64): invokes native socket syscalls directly via `linux_syscall6`
-//!   (no dynamic linker required).
-//! - macOS ARM64: resolves BSD socket symbols from `libSystem.B.dylib` via `std/ffi`.
-//! Concurrency model (locked decision #6): thread-per-connection with `std/thread`.
+//! Zynx Standard Library: Basic C/S, TCP/UDP & Layer-2 Networking (`import "std/net";`).
+//! Scope: socket-level client/server, TCP/UDP transport, and Layer-2 Ethernet/data-link
+//! primitives only. No DNS client or HTTP expansion (DNS/HTTP live in external packages).
+//! - Windows x64: dynamically loads `ws2_32.dll` via `std/ffi` (no built-in raw L2 without Npcap/NDIS).
+//! - Linux x64 (static ELF64): direct syscalls via `linux_syscall6` (`AF_INET` TCP/UDP + `AF_PACKET` L2).
+//! - macOS ARM64: resolves `libSystem.B.dylib` symbols via `std/ffi` (sockets, non-variadic `__fcntl`/`__ioctl`, BPF L2).
+//! Concurrency model: thread-per-connection with `std/thread`, plus portable `pollFds`/`pollOne`.
 
 import "std/ffi";
 import "std/mem";
@@ -12,9 +12,9 @@ import "std/os";
 import "std/result";
 import "std/string";
 
-@extern("native") fn linux_syscall6(int num, int a0, int a1, int a2, int a3, int a4, int a5) => int;
-
 val int LINUX_SYS_CLOSE = 3;
+val int LINUX_SYS_POLL = 7;
+val int LINUX_SYS_IOCTL = 16;
 val int LINUX_SYS_SOCKET = 41;
 val int LINUX_SYS_CONNECT = 42;
 val int LINUX_SYS_ACCEPT = 43;
@@ -23,9 +23,63 @@ val int LINUX_SYS_RECVFROM = 45;
 val int LINUX_SYS_BIND = 49;
 val int LINUX_SYS_LISTEN = 50;
 val int LINUX_SYS_SETSOCKOPT = 54;
+val int LINUX_SYS_GETSOCKOPT = 55;
+val int LINUX_SYS_FCNTL = 72;
 val int LINUX_SOL_SOCKET = 1;
 val int LINUX_SO_REUSEADDR = 2;
+val int LINUX_SO_ERROR = 4;
+val int LINUX_SO_RCVTIMEO = 20;
+val int LINUX_SO_SNDTIMEO = 21;
+val int LINUX_F_GETFL = 3;
+val int LINUX_F_SETFL = 4;
+val int LINUX_O_NONBLOCK = 0x800;
 val int LINUX_MSG_NOSIGNAL = 0x4000;
+val int LINUX_AF_PACKET = 17;
+val int LINUX_SOCK_RAW = 3;
+val int LINUX_SIOCGIFINDEX = 0x8933;
+val int LINUX_SIOCGIFHWADDR = 0x8927;
+
+val int BSD_SOL_SOCKET = 0xFFFF;
+val int BSD_SO_SNDTIMEO = 0x1005;
+val int BSD_SO_RCVTIMEO = 0x1006;
+val int BSD_SO_ERROR = 0x1007;
+val int BSD_F_GETFL = 3;
+val int BSD_F_SETFL = 4;
+val int BSD_O_NONBLOCK = 4;
+val int BSD_AF_LINK = 18;
+val int BSD_BIOCSETIF = 0x8020426C;
+val int BSD_BIOCIMMEDIATE = 0x80044270;
+val int BSD_BIOCSHDRCMPLT = 0x80044275;
+
+val int WIN_FIONBIO = 0x8004667E;
+val int WIN_POLLERR = 0x0001;
+val int WIN_POLLHUP = 0x0002;
+val int WIN_POLLNVAL = 0x0004;
+val int WIN_POLLOUT = 0x0010;
+val int WIN_POLLIN = 0x0300;
+val int WIN_POLLRDNORM = 0x0100;
+
+/// Portable `poll` flag: descriptor is readable without blocking.
+pub val int POLL_IN = 0x0001;
+/// Portable `poll` flag: descriptor is writable without blocking.
+pub val int POLL_OUT = 0x0004;
+/// Portable `poll` flag: error condition reported on descriptor.
+pub val int POLL_ERR = 0x0008;
+/// Portable `poll` flag: peer closed / hang-up condition.
+pub val int POLL_HUP = 0x0010;
+/// Portable `poll` flag: invalid descriptor.
+pub val int POLL_NVAL = 0x0020;
+
+/// Ethernet II header size in bytes (6-byte dst + 6-byte src + 2-byte EtherType).
+pub val int ETH_HDR_LEN = 14;
+/// EtherType for IPv4 (`0x0800`).
+pub val int ETH_TYPE_IPV4 = 0x0800;
+/// EtherType for ARP (`0x0806`).
+pub val int ETH_TYPE_ARP = 0x0806;
+/// EtherType for IPv6 (`0x86DD`).
+pub val int ETH_TYPE_IPV6 = 0x86DD;
+/// Pseudo-protocol to capture all Ethernet frame types (`ETH_P_ALL`).
+pub val int ETH_P_ALL = 0x0003;
 
 /// IPv4 address family (`AF_INET`).
 pub val int AF_INET = 2;
@@ -54,6 +108,17 @@ struct NetApi {
     *u8 fnRecvFrom;
     *u8 fnClose;
     *u8 fnSetSockOpt;
+    *u8 fnGetSockOpt;
+    *u8 fnFcntl;
+    *u8 fnIoctlSocket;
+    *u8 fnPoll;
+    *u8 fnIoctl;
+    *u8 fnOpen;
+    *u8 fnRead;
+    *u8 fnWrite;
+    *u8 fnIfNameToIndex;
+    *u8 fnGetIfAddrs;
+    *u8 fnFreeIfAddrs;
 }
 
 NetApi gNet = NetApi {
@@ -71,6 +136,17 @@ NetApi gNet = NetApi {
     fnRecvFrom: null,
     fnClose: null,
     fnSetSockOpt: null,
+    fnGetSockOpt: null,
+    fnFcntl: null,
+    fnIoctlSocket: null,
+    fnPoll: null,
+    fnIoctl: null,
+    fnOpen: null,
+    fnRead: null,
+    fnWrite: null,
+    fnIfNameToIndex: null,
+    fnGetIfAddrs: null,
+    fnFreeIfAddrs: null,
 };
 
 /// Lazily initializes Winsock2 (Windows), direct syscalls (Linux), or libSystem sockets (macOS).
@@ -119,6 +195,9 @@ pub fn netInit() => bool {
         gNet.fnRecvFrom = dl_sym(lib, "recvfrom");
         gNet.fnClose = dl_sym(lib, "closesocket");
         gNet.fnSetSockOpt = dl_sym(lib, "setsockopt");
+        gNet.fnGetSockOpt = dl_sym(lib, "getsockopt");
+        gNet.fnIoctlSocket = dl_sym(lib, "ioctlsocket");
+        gNet.fnPoll = dl_sym(lib, "WSAPoll");
         gNet.ready = gNet.fnSocket != null && gNet.fnBind != null && gNet.fnListen != null
             && gNet.fnAccept != null && gNet.fnConnect != null && gNet.fnSend != null
             && gNet.fnRecv != null && gNet.fnClose != null;
@@ -141,6 +220,17 @@ pub fn netInit() => bool {
         gNet.fnRecvFrom = dl_sym(lib, "recvfrom");
         gNet.fnClose = dl_sym(lib, "close");
         gNet.fnSetSockOpt = dl_sym(lib, "setsockopt");
+        gNet.fnGetSockOpt = dl_sym(lib, "getsockopt");
+        // SAFETY: macOS ARM64 `fcntl` and `ioctl` are variadic; use non-variadic syscall wrappers.
+        gNet.fnFcntl = dl_sym(lib, "__fcntl");
+        gNet.fnIoctl = dl_sym(lib, "__ioctl");
+        gNet.fnPoll = dl_sym(lib, "poll");
+        gNet.fnOpen = dl_sym(lib, "open");
+        gNet.fnRead = dl_sym(lib, "read");
+        gNet.fnWrite = dl_sym(lib, "write");
+        gNet.fnIfNameToIndex = dl_sym(lib, "if_nametoindex");
+        gNet.fnGetIfAddrs = dl_sym(lib, "getifaddrs");
+        gNet.fnFreeIfAddrs = dl_sym(lib, "freeifaddrs");
         gNet.ready = gNet.fnSocket != null && gNet.fnBind != null && gNet.fnListen != null
             && gNet.fnAccept != null && gNet.fnConnect != null && gNet.fnSend != null
             && gNet.fnRecv != null && gNet.fnClose != null;
@@ -297,6 +387,21 @@ pub class TcpStream {
             this.fd = -1;
         }
     }
+
+    /// Configures receive timeout (`timeoutMs <= 0` clears timeout).
+    pub fn setRecvTimeout(int timeoutMs) => Result<int, IoError> {
+        return setSocketRecvTimeout(this.fd, timeoutMs);
+    }
+
+    /// Configures send timeout (`timeoutMs <= 0` clears timeout).
+    pub fn setSendTimeout(int timeoutMs) => Result<int, IoError> {
+        return setSocketSendTimeout(this.fd, timeoutMs);
+    }
+
+    /// Enables or disables non-blocking mode on this socket.
+    pub fn setNonBlocking(bool enabled) => Result<int, IoError> {
+        return setNonBlocking(this.fd, enabled);
+    }
 }
 
 /// TCP server listener socket with deterministic RAII cleanup.
@@ -348,6 +453,14 @@ pub class TcpListener {
             return -1;
         }
         return netAccept(this.fd);
+    }
+
+    /// Returns the raw listener socket descriptor (`-1` if unbound/closed).
+    pub fn rawFd() => int => this.fd;
+
+    /// Enables or disables non-blocking mode on this listener socket.
+    pub fn setNonBlocking(bool enabled) => Result<int, IoError> {
+        return setNonBlocking(this.fd, enabled);
     }
 
     /// Closes the listener socket (idempotent).
@@ -426,6 +539,50 @@ pub class UdpSocket {
         return sent;
     }
 
+    /// Returns the raw UDP socket descriptor (`-1` if unbound/closed).
+    pub fn rawFd() => int => this.fd;
+
+    /// Receives a UDP datagram into `buf`, optionally writing sender IPv4 and port to `srcOut`/`portOut`.
+    /// Returns bytes read, or `-1` on failure/timeout.
+    ///
+    /// # Safety
+    /// - `buf` must point to at least `maxLen` writable bytes.
+    pub fn recvFrom(*u8 buf, int maxLen, *Ipv4Addr srcOut, *int portOut) => int {
+        if this.fd < 0 || buf == null || maxLen <= 0 || !netInit() {
+            return -1;
+        }
+        *u8 addr = allocZeroed<u8>(16);
+        *u8 lenBuf = allocZeroed<u8>(4);
+        if addr == null || lenBuf == null {
+            if addr != null { free(addr); }
+            if lenBuf != null { free(lenBuf); }
+            return -1;
+        }
+        netWriteU32Le(lenBuf, 0, 16);
+        int n = netRecvFromAddr(this.fd, buf, maxLen, addr, lenBuf);
+        if n >= 0 {
+            if srcOut != null {
+                *srcOut = Ipv4Addr { a: addr[4], b: addr[5], c: addr[6], d: addr[7] };
+            }
+            if portOut != null {
+                *portOut = netReadU16Be(addr, 2);
+            }
+        }
+        free(addr);
+        free(lenBuf);
+        return n;
+    }
+
+    /// Configures receive timeout (`timeoutMs <= 0` clears timeout).
+    pub fn setRecvTimeout(int timeoutMs) => Result<int, IoError> {
+        return setSocketRecvTimeout(this.fd, timeoutMs);
+    }
+
+    /// Enables or disables non-blocking mode on this UDP socket.
+    pub fn setNonBlocking(bool enabled) => Result<int, IoError> {
+        return setNonBlocking(this.fd, enabled);
+    }
+
     /// Closes the UDP socket (idempotent).
     pub fn close() => void {
         if this.fd >= 0 {
@@ -436,12 +593,14 @@ pub class UdpSocket {
 }
 
 /// Minimal parsed HTTP/1.1 request line (`METHOD TARGET VERSION`).
+/// Deprecated (v0.6): frozen against HTTP expansion; scheduled to move to `zx-http` in v0.7.
 pub struct HttpRequestLine {
     str method;
     str target;
 }
 
 /// Parses the request line from a raw HTTP/1.1 byte slice (`"GET /path HTTP/1.1\r\n..."`).
+/// Deprecated (v0.6): frozen against HTTP expansion; scheduled to move to `zx-http` in v0.7.
 ///
 /// # Returns
 /// - `Result::Ok(HttpRequestLine)` borrowing slices inside `raw`, or `Result::Err`.
@@ -466,4 +625,681 @@ pub fn parseHttpRequestLine(str raw) => Result<HttpRequestLine, IoError> {
     str m = str_from_parts(raw.ptr, sp1);
     str tgt = str_from_parts(&raw.ptr[sp1 + 1], sp2 - sp1 - 1);
     return Result::Ok(HttpRequestLine { method: m, target: tgt });
+}
+
+// =========================================================================
+// Phase 2 socket-layer additions: IPv4 DNS, timeouts, non-blocking, poll
+// =========================================================================
+
+fn netWriteU16Le(*u8 buf, int off, int valIn) => void {
+    buf[off] = (valIn & 0xFF) as u8;
+    buf[off + 1] = ((valIn >> 8) & 0xFF) as u8;
+}
+
+fn netWriteU32Le(*u8 buf, int off, int valIn) => void {
+    buf[off] = (valIn & 0xFF) as u8;
+    buf[off + 1] = ((valIn >> 8) & 0xFF) as u8;
+    buf[off + 2] = ((valIn >> 16) & 0xFF) as u8;
+    buf[off + 3] = ((valIn >> 24) & 0xFF) as u8;
+}
+
+fn netReadU16Le(*u8 buf, int off) => int {
+    return (buf[off] as int) | ((buf[off + 1] as int) << 8);
+}
+
+fn netReadU16Be(*u8 buf, int off) => int {
+    return ((buf[off] as int) << 8) | (buf[off + 1] as int);
+}
+
+fn netRecvFromAddr(int fd, *u8 buf, int maxLen, *u8 addr, *u8 addrLenPtr) => int {
+    if os_id() == OS_LINUX {
+        int rc = linux_syscall6(LINUX_SYS_RECVFROM, fd, buf as int, maxLen, 0, addr as int, addrLenPtr as int);
+        return if rc < 0 { -1 } else { rc };
+    }
+    if gNet.fnRecvFrom == null {
+        return -1;
+    }
+    return ffi_call6(gNet.fnRecvFrom, fd, buf as int, maxLen, 0, addr as int, addrLenPtr as int);
+}
+
+fn netSetSockOptRaw(int fd, int level, int optName, *u8 optVal, int optLen) => int {
+    if os_id() == OS_LINUX {
+        return linux_syscall6(LINUX_SYS_SETSOCKOPT, fd, level, optName, optVal as int, optLen, 0);
+    }
+    if gNet.fnSetSockOpt == null {
+        return -1;
+    }
+    return ffiCall5(gNet.fnSetSockOpt, fd, level, optName, optVal as int, optLen);
+}
+
+fn netGetSocketError(int fd) => int {
+    int os = os_id();
+    int level = if os == OS_LINUX { LINUX_SOL_SOCKET } else { BSD_SOL_SOCKET };
+    int opt = if os == OS_LINUX { LINUX_SO_ERROR } else { BSD_SO_ERROR };
+    *u8 errBuf = allocZeroed<u8>(4);
+    *u8 lenBuf = allocZeroed<u8>(4);
+    if errBuf == null || lenBuf == null {
+        if errBuf != null { free(errBuf); }
+        if lenBuf != null { free(lenBuf); }
+        return -1;
+    }
+    netWriteU32Le(lenBuf, 0, 4);
+    int rc = -1;
+    if os == OS_LINUX {
+        rc = linux_syscall6(LINUX_SYS_GETSOCKOPT, fd, level, opt, errBuf as int, lenBuf as int, 0);
+    } else if gNet.fnGetSockOpt != null {
+        rc = ffiCall5(gNet.fnGetSockOpt, fd, level, opt, errBuf as int, lenBuf as int);
+    }
+    int errVal = (errBuf[0] as int)
+        | ((errBuf[1] as int) << 8)
+        | ((errBuf[2] as int) << 16)
+        | ((errBuf[3] as int) << 24);
+    free(errBuf);
+    free(lenBuf);
+    return if rc == 0 { errVal } else { -1 };
+}
+
+fn netSetTimeoutOpt(int fd, int timeoutMs, bool isRecv) => Result<int, IoError> {
+    if fd < 0 || !netInit() {
+        return Result::Err(IoError::Other("invalid socket or networking unavailable"));
+    }
+    int ms = if timeoutMs < 0 { 0 } else { timeoutMs };
+    int os = os_id();
+    if os == OS_WINDOWS {
+        *u8 opt = allocZeroed<u8>(4);
+        if opt == null { return Result::Err(IoError::Other("out of memory")); }
+        netWriteU32Le(opt, 0, ms);
+        int optName = if isRecv { BSD_SO_RCVTIMEO } else { BSD_SO_SNDTIMEO };
+        int rc = netSetSockOptRaw(fd, BSD_SOL_SOCKET, optName, opt, 4);
+        free(opt);
+        if rc != 0 { return Result::Err(IoError::Other("setsockopt timeout failed")); }
+        return Result::Ok(0);
+    }
+    *u8 tv = allocZeroed<u8>(16);
+    if tv == null { return Result::Err(IoError::Other("out of memory")); }
+    *int fields = tv as *int;
+    fields[0] = ms / 1000;
+    fields[1] = (ms % 1000) * 1000;
+    int level = if os == OS_LINUX { LINUX_SOL_SOCKET } else { BSD_SOL_SOCKET };
+    int optName = if os == OS_LINUX {
+        if isRecv { LINUX_SO_RCVTIMEO } else { LINUX_SO_SNDTIMEO }
+    } else {
+        if isRecv { BSD_SO_RCVTIMEO } else { BSD_SO_SNDTIMEO }
+    };
+    int rc = netSetSockOptRaw(fd, level, optName, tv, 16);
+    free(tv);
+    if rc != 0 {
+        return Result::Err(IoError::Other("setsockopt timeout failed"));
+    }
+    return Result::Ok(0);
+}
+
+/// Sets the receive timeout on socket `fd` (`timeoutMs <= 0` disables the timeout).
+pub fn setSocketRecvTimeout(int fd, int timeoutMs) => Result<int, IoError> {
+    return netSetTimeoutOpt(fd, timeoutMs, true);
+}
+
+/// Sets the send timeout on socket `fd` (`timeoutMs <= 0` disables the timeout).
+pub fn setSocketSendTimeout(int fd, int timeoutMs) => Result<int, IoError> {
+    return netSetTimeoutOpt(fd, timeoutMs, false);
+}
+
+/// Enables or disables non-blocking mode on socket descriptor `fd`.
+/// On macOS ARM64 uses Darwin's non-variadic `__fcntl` wrapper; on Windows uses `ioctlsocket`.
+pub fn setNonBlocking(int fd, bool enabled) => Result<int, IoError> {
+    if fd < 0 || !netInit() {
+        return Result::Err(IoError::Other("invalid socket or networking unavailable"));
+    }
+    int os = os_id();
+    if os == OS_LINUX {
+        int cur = linux_syscall6(LINUX_SYS_FCNTL, fd, LINUX_F_GETFL, 0, 0, 0, 0);
+        if cur < 0 { return Result::Err(IoError::Other("fcntl(F_GETFL) failed")); }
+        int next = if enabled { cur | LINUX_O_NONBLOCK } else { cur & (~LINUX_O_NONBLOCK) };
+        if linux_syscall6(LINUX_SYS_FCNTL, fd, LINUX_F_SETFL, next, 0, 0, 0) < 0 {
+            return Result::Err(IoError::Other("fcntl(F_SETFL) failed"));
+        }
+        return Result::Ok(0);
+    }
+    if os == OS_MACOS {
+        if gNet.fnFcntl == null {
+            return Result::Err(IoError::Other("__fcntl unavailable on host"));
+        }
+        int cur = ffiCall3(gNet.fnFcntl, fd, BSD_F_GETFL, 0);
+        if cur < 0 { return Result::Err(IoError::Other("fcntl(F_GETFL) failed")); }
+        int next = if enabled { cur | BSD_O_NONBLOCK } else { cur & (~BSD_O_NONBLOCK) };
+        if ffiCall3(gNet.fnFcntl, fd, BSD_F_SETFL, next) < 0 {
+            return Result::Err(IoError::Other("fcntl(F_SETFL) failed"));
+        }
+        return Result::Ok(0);
+    }
+    if os == OS_WINDOWS {
+        if gNet.fnIoctlSocket == null {
+            return Result::Err(IoError::Other("ioctlsocket unavailable"));
+        }
+        *u8 mode = allocZeroed<u8>(4);
+        if mode == null { return Result::Err(IoError::Other("out of memory")); }
+        netWriteU32Le(mode, 0, if enabled { 1 } else { 0 });
+        int rc = ffiCall3(gNet.fnIoctlSocket, fd, WIN_FIONBIO, mode as int);
+        free(mode);
+        if rc != 0 { return Result::Err(IoError::Other("ioctlsocket(FIONBIO) failed")); }
+        return Result::Ok(0);
+    }
+    return Result::Err(IoError::Other("unsupported target"));
+}
+
+/// Portable descriptor entry for `pollFds`.
+pub struct PollFd {
+    int fd;
+    int events;
+    int revents;
+}
+
+/// Waits for readiness events on `fds` up to `timeoutMs` (`-1` waits indefinitely, `0` polls).
+/// Writes ready masks into `fds[i].revents` using `POLL_IN`/`POLL_OUT`/`POLL_ERR`/`POLL_HUP`/`POLL_NVAL`.
+/// Returns number of ready descriptors, `0` on timeout, or `-1` on error.
+pub fn pollFds([]PollFd fds, int timeoutMs) => int {
+    if fds.len <= 0 {
+        return 0;
+    }
+    if !netInit() {
+        return -1;
+    }
+    int os = os_id();
+    if os == OS_WINDOWS {
+        if gNet.fnPoll == null { return -1; }
+        int stride = 16;
+        *u8 raw = allocZeroed<u8>(fds.len * stride);
+        if raw == null { return -1; }
+        int i = 0;
+        while i < fds.len {
+            int off = i * stride;
+            *int fdSlot = (&raw[off]) as *int;
+            *fdSlot = fds[i].fd;
+            int ev = 0;
+            if (fds[i].events & POLL_IN) != 0 { ev = ev | WIN_POLLRDNORM; }
+            if (fds[i].events & POLL_OUT) != 0 { ev = ev | WIN_POLLOUT; }
+            netWriteU16Le(raw, off + 8, ev);
+            i += 1;
+        }
+        int rc = ffiCall3(gNet.fnPoll, raw as int, fds.len, timeoutMs);
+        i = 0;
+        while i < fds.len {
+            int rev = netReadU16Le(raw, i * stride + 10);
+            int out = 0;
+            if (rev & WIN_POLLIN) != 0 { out = out | POLL_IN; }
+            if (rev & WIN_POLLOUT) != 0 { out = out | POLL_OUT; }
+            if (rev & WIN_POLLERR) != 0 { out = out | POLL_ERR; }
+            if (rev & WIN_POLLHUP) != 0 { out = out | POLL_HUP; }
+            if (rev & WIN_POLLNVAL) != 0 { out = out | POLL_NVAL; }
+            fds[i].revents = out;
+            i += 1;
+        }
+        free(raw);
+        return rc;
+    }
+    *u8 raw = allocZeroed<u8>(fds.len * 8);
+    if raw == null { return -1; }
+    int i = 0;
+    while i < fds.len {
+        int off = i * 8;
+        netWriteU32Le(raw, off, fds[i].fd);
+        netWriteU16Le(raw, off + 4, fds[i].events);
+        i += 1;
+    }
+    int rc = -1;
+    if os == OS_LINUX {
+        rc = linux_syscall6(LINUX_SYS_POLL, raw as int, fds.len, timeoutMs, 0, 0, 0);
+    } else if gNet.fnPoll != null {
+        rc = ffiCall3(gNet.fnPoll, raw as int, fds.len, timeoutMs);
+    }
+    i = 0;
+    while i < fds.len {
+        fds[i].revents = netReadU16Le(raw, i * 8 + 6);
+        i += 1;
+    }
+    free(raw);
+    return rc;
+}
+
+/// Polls a single socket descriptor for `events` up to `timeoutMs`.
+/// Returns the ready `revents` mask (`> 0`), `0` on timeout, or `-1` on error.
+pub fn pollOne(int fd, int events, int timeoutMs) => int {
+    PollFd entry = PollFd { fd: fd, events: events, revents: 0 };
+    []PollFd sl = sliceFromParts<PollFd>(&entry, 1);
+    int rc = pollFds(sl, timeoutMs);
+    if rc <= 0 {
+        return rc;
+    }
+    return entry.revents;
+}
+
+/// Parsed IPv4 address octets (`a.b.c.d`).
+pub struct Ipv4Addr {
+    u8 a;
+    u8 b;
+    u8 c;
+    u8 d;
+}
+
+/// Parses a strict dotted-quad IPv4 literal (`"127.0.0.1"`).
+pub fn parseIpv4(str s) => Result<Ipv4Addr, IoError> {
+    if s.len == 0 {
+        return Result::Err(IoError::Other("empty IPv4 address"));
+    }
+    int a = 0; int b = 0; int c = 0; int d = 0;
+    int part = 0;
+    int valCur = 0;
+    int digits = 0;
+    int i = 0;
+    while i < s.len {
+        u8 ch = s[i];
+        if ch >= 48 && ch <= 57 {
+            valCur = valCur * 10 + ((ch - 48) as int);
+            if valCur > 255 {
+                return Result::Err(IoError::Other("IPv4 octet out of range"));
+            }
+            digits += 1;
+        } else if ch == 46 {
+            if digits == 0 || part >= 3 {
+                return Result::Err(IoError::Other("malformed IPv4 address"));
+            }
+            if part == 0 { a = valCur; }
+            else if part == 1 { b = valCur; }
+            else { c = valCur; }
+            part += 1;
+            valCur = 0;
+            digits = 0;
+        } else {
+            return Result::Err(IoError::Other("invalid character in IPv4 address"));
+        }
+        i += 1;
+    }
+    if part != 3 || digits == 0 {
+        return Result::Err(IoError::Other("malformed IPv4 address"));
+    }
+    d = valCur;
+    return Result::Ok(Ipv4Addr { a: a as u8, b: b as u8, c: c as u8, d: d as u8 });
+}
+
+
+/// Connects a TCP socket to IPv4 `(a, b, c, d):port` with a connect timeout in milliseconds.
+/// Restores blocking mode on success before returning the socket descriptor.
+pub fn tcpConnectTimeout(u8 a, u8 b, u8 c, u8 d, int port, int timeoutMs) => Result<int, IoError> {
+    if timeoutMs <= 0 {
+        return tcpConnectFd(a, b, c, d, port);
+    }
+    if !netInit() {
+        return Result::Err(IoError::Other("networking unavailable on this target"));
+    }
+    int sock = netSocket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if sock < 0 {
+        return Result::Err(IoError::Other("socket() failed"));
+    }
+    match setNonBlocking(sock, true) {
+        Ok(x) => {},
+        Err(e) => { netClose(sock); return Result::Err(e); },
+    }
+    *u8 addr = allocZeroed<u8>(16);
+    if addr == null {
+        netClose(sock);
+        return Result::Err(IoError::Other("out of memory"));
+    }
+    encodeSockAddrV4(addr, a, b, c, d, port);
+    int crc = netConnect(sock, addr, 16);
+    free(addr);
+    if crc != 0 {
+        int ready = pollOne(sock, POLL_OUT, timeoutMs);
+        if ready == 0 {
+            netClose(sock);
+            return Result::Err(IoError::Other("connect() timed out"));
+        }
+        if ready < 0 || netGetSocketError(sock) != 0 {
+            netClose(sock);
+            return Result::Err(IoError::Other("connect() failed"));
+        }
+    }
+    match setNonBlocking(sock, false) {
+        Ok(x) => {},
+        Err(e) => { netClose(sock); return Result::Err(e); },
+    }
+    return Result::Ok(sock);
+}
+
+// =========================================================================
+// Layer-2 Ethernet / data-link primitives (`MacAddr`, `EthHeader`, `L2Socket`)
+// =========================================================================
+
+/// 6-byte IEEE 802 MAC address.
+pub struct MacAddr {
+    u8 b0;
+    u8 b1;
+    u8 b2;
+    u8 b3;
+    u8 b4;
+    u8 b5;
+}
+
+/// Decoded 14-byte Ethernet II frame header.
+pub struct EthHeader {
+    MacAddr dst;
+    MacAddr src;
+    int etherType;
+}
+
+fn netHexVal(u8 ch) => int {
+    if ch >= 48 && ch <= 57 { return (ch - 48) as int; }
+    if ch >= 65 && ch <= 70 { return (ch - 55) as int; }
+    if ch >= 97 && ch <= 102 { return (ch - 87) as int; }
+    return -1;
+}
+
+/// Parses a colon- or hyphen-separated MAC address (`"aa:bb:cc:dd:ee:ff"`).
+pub fn parseMac(str s) => Result<MacAddr, IoError> {
+    if s.len != 17 {
+        return Result::Err(IoError::Other("invalid MAC address length"));
+    }
+    u8 sep = s[2];
+    if sep != 58 && sep != 45 {
+        return Result::Err(IoError::Other("invalid MAC address separator"));
+    }
+    *u8 out = allocZeroed<u8>(6);
+    if out == null { return Result::Err(IoError::Other("out of memory")); }
+    int i = 0;
+    while i < 6 {
+        int off = i * 3;
+        if i > 0 && s[off - 1] != sep {
+            free(out);
+            return Result::Err(IoError::Other("inconsistent MAC address separator"));
+        }
+        int hi = netHexVal(s[off]);
+        int lo = netHexVal(s[off + 1]);
+        if hi < 0 || lo < 0 {
+            free(out);
+            return Result::Err(IoError::Other("invalid hex digit in MAC address"));
+        }
+        out[i] = ((hi << 4) | lo) as u8;
+        i += 1;
+    }
+    MacAddr mac = MacAddr { b0: out[0], b1: out[1], b2: out[2], b3: out[3], b4: out[4], b5: out[5] };
+    free(out);
+    return Result::Ok(mac);
+}
+
+/// Encodes a 14-byte Ethernet II header in network byte order into `out`.
+/// Returns `ETH_HDR_LEN` (`14`) on success, or `-1` if `out == null` or `cap < 14`.
+///
+/// # Safety
+/// - `out` must point to at least `cap` writable bytes.
+pub fn encodeEthHeader(*u8 out, int cap, EthHeader hdr) => int {
+    if out == null || cap < ETH_HDR_LEN { return -1; }
+    out[0] = hdr.dst.b0; out[1] = hdr.dst.b1; out[2] = hdr.dst.b2;
+    out[3] = hdr.dst.b3; out[4] = hdr.dst.b4; out[5] = hdr.dst.b5;
+    out[6] = hdr.src.b0; out[7] = hdr.src.b1; out[8] = hdr.src.b2;
+    out[9] = hdr.src.b3; out[10] = hdr.src.b4; out[11] = hdr.src.b5;
+    out[12] = ((hdr.etherType >> 8) & 0xFF) as u8;
+    out[13] = (hdr.etherType & 0xFF) as u8;
+    return ETH_HDR_LEN;
+}
+
+/// Decodes a 14-byte Ethernet II header from `frame`.
+///
+/// # Safety
+/// - `frame` must point to at least `len` readable bytes.
+pub fn decodeEthHeader(*u8 frame, int len) => Result<EthHeader, IoError> {
+    if frame == null || len < ETH_HDR_LEN {
+        return Result::Err(IoError::Other("frame shorter than Ethernet header"));
+    }
+    MacAddr dst = MacAddr { b0: frame[0], b1: frame[1], b2: frame[2], b3: frame[3], b4: frame[4], b5: frame[5] };
+    MacAddr src = MacAddr { b0: frame[6], b1: frame[7], b2: frame[8], b3: frame[9], b4: frame[10], b5: frame[11] };
+    int et = netReadU16Be(frame, 12);
+    return Result::Ok(EthHeader { dst: dst, src: src, etherType: et });
+}
+
+fn netWriteIfReqName(*u8 ifreq, str ifName) => bool {
+    if ifName.len <= 0 || ifName.len > 15 { return false; }
+    zeroBytes(ifreq, 40);
+    copy_bytes(ifreq, ifName.ptr, ifName.len);
+    ifreq[ifName.len] = 0;
+    return true;
+}
+
+/// Returns the OS interface index for `ifName` (e.g. `"eth0"`, `"en0"`, `"lo0"`).
+/// Not supported natively in Windows Winsock2 without Npcap/NDIS.
+pub fn ifaceIndex(str ifName) => Result<int, IoError> {
+    if ifName.len <= 0 || ifName.len > 15 {
+        return Result::Err(IoError::Other("invalid interface name"));
+    }
+    if !netInit() {
+        return Result::Err(IoError::Other("networking unavailable on this target"));
+    }
+    int os = os_id();
+    if os == OS_MACOS {
+        if gNet.fnIfNameToIndex == null {
+            return Result::Err(IoError::Other("if_nametoindex unavailable"));
+        }
+        str nameZ = strDup(ifName);
+        int idx = ffiCall1(gNet.fnIfNameToIndex, nameZ.ptr as int) & 0xFFFFFFFF;
+        str_free(nameZ);
+        if idx == 0 { return Result::Err(IoError::NotFound); }
+        return Result::Ok(idx);
+    }
+    if os == OS_LINUX {
+        int sock = netSocket(AF_INET, SOCK_DGRAM, 0);
+        if sock < 0 { return Result::Err(IoError::Other("socket() failed")); }
+        *u8 ifr = allocZeroed<u8>(40);
+        if ifr == null { netClose(sock); return Result::Err(IoError::Other("out of memory")); }
+        netWriteIfReqName(ifr, ifName);
+        int rc = linux_syscall6(LINUX_SYS_IOCTL, sock, LINUX_SIOCGIFINDEX, ifr as int, 0, 0, 0);
+        int idx = (ifr[16] as int) | ((ifr[17] as int) << 8) | ((ifr[18] as int) << 16) | ((ifr[19] as int) << 24);
+        free(ifr);
+        netClose(sock);
+        if rc < 0 || idx <= 0 { return Result::Err(IoError::NotFound); }
+        return Result::Ok(idx);
+    }
+    return Result::Err(IoError::Other("interface index query unsupported on Windows Winsock2"));
+}
+
+/// Reads the 6-byte hardware MAC address of interface `ifName`.
+/// Uses `getifaddrs` (`AF_LINK`) on macOS ARM64 and `SIOCGIFHWADDR` on Linux x64.
+pub fn ifaceMacAddr(str ifName) => Result<MacAddr, IoError> {
+    if ifName.len <= 0 || ifName.len > 15 {
+        return Result::Err(IoError::Other("invalid interface name"));
+    }
+    if !netInit() {
+        return Result::Err(IoError::Other("networking unavailable on this target"));
+    }
+    int os = os_id();
+    if os == OS_LINUX {
+        int sock = netSocket(AF_INET, SOCK_DGRAM, 0);
+        if sock < 0 { return Result::Err(IoError::Other("socket() failed")); }
+        *u8 ifr = allocZeroed<u8>(40);
+        if ifr == null { netClose(sock); return Result::Err(IoError::Other("out of memory")); }
+        netWriteIfReqName(ifr, ifName);
+        int rc = linux_syscall6(LINUX_SYS_IOCTL, sock, LINUX_SIOCGIFHWADDR, ifr as int, 0, 0, 0);
+        MacAddr mac = MacAddr { b0: ifr[18], b1: ifr[19], b2: ifr[20], b3: ifr[21], b4: ifr[22], b5: ifr[23] };
+        free(ifr);
+        netClose(sock);
+        if rc < 0 { return Result::Err(IoError::NotFound); }
+        return Result::Ok(mac);
+    }
+    if os == OS_MACOS {
+        if gNet.fnGetIfAddrs == null || gNet.fnFreeIfAddrs == null {
+            return Result::Err(IoError::Other("getifaddrs unavailable"));
+        }
+        *u8 headSlot = allocZeroed<u8>(8);
+        if headSlot == null { return Result::Err(IoError::Other("out of memory")); }
+        if ffiCall1(gNet.fnGetIfAddrs, headSlot as int) != 0 {
+            free(headSlot);
+            return Result::Err(IoError::Other("getifaddrs() failed"));
+        }
+        int headPtr = *(headSlot as *int);
+        free(headSlot);
+        int curPtr = headPtr;
+        Result<MacAddr, IoError> found = Result::Err(IoError::NotFound);
+        while curPtr != 0 {
+            *u8 node = curPtr as *u8;
+            int namePtr = *((&node[8]) as *int);
+            int addrPtr = *((&node[24]) as *int);
+            if namePtr != 0 && addrPtr != 0 {
+                *u8 nameBytes = namePtr as *u8;
+                int n = 0;
+                while n < 16 && nameBytes[n] != 0 { n += 1; }
+                if n == ifName.len && str_from_parts(nameBytes, n) == ifName {
+                    *u8 sa = addrPtr as *u8;
+                    int sdlLen = sa[0] as int;
+                    int sdlFam = sa[1] as int;
+                    int sdlNlen = sa[5] as int;
+                    int sdlAlen = sa[6] as int;
+                    if sdlFam == BSD_AF_LINK && sdlAlen == 6 && 8 + sdlNlen + 6 <= sdlLen {
+                        int mo = 8 + sdlNlen;
+                        found = Result::Ok(MacAddr {
+                            b0: sa[mo], b1: sa[mo + 1], b2: sa[mo + 2],
+                            b3: sa[mo + 3], b4: sa[mo + 4], b5: sa[mo + 5],
+                        });
+                        break;
+                    }
+                }
+            }
+            curPtr = *(node as *int);
+        }
+        if headPtr != 0 { ffiCall1(gNet.fnFreeIfAddrs, headPtr); }
+        return found;
+    }
+    return Result::Err(IoError::Other("MAC query unsupported on Windows Winsock2"));
+}
+
+/// Raw Layer-2 Ethernet socket with deterministic RAII closing.
+/// - Linux x64: `AF_PACKET` + `SOCK_RAW` (requires `CAP_NET_RAW`/root; raw Ethernet frames).
+/// - macOS ARM64: `/dev/bpfN` bound via non-variadic `__ioctl(BIOCSETIF)` (requires root/`access_bpf`;
+///   reads carry OS BPF header prefix).
+/// - Windows x64: returns unsupported error (requires Npcap/NDIS kernel driver).
+pub class L2Socket {
+    private int fd;
+
+    /// Creates an unopened Layer-2 socket (`fd = -1`).
+    pub L2Socket() {
+        this.fd = -1;
+    }
+
+    ~L2Socket() {
+        this.close();
+    }
+
+    /// Returns the raw descriptor (`-1` if closed).
+    pub fn rawFd() => int => this.fd;
+
+    /// Opens and binds a Layer-2 socket to interface `ifName` for `etherType` (e.g. `ETH_P_ALL` / `ETH_TYPE_ARP`).
+    pub fn open(str ifName, int etherType) => Result<int, IoError> {
+        if ifName.len <= 0 || ifName.len > 15 {
+            return Result::Err(IoError::Other("invalid interface name"));
+        }
+        if !netInit() {
+            return Result::Err(IoError::Other("networking unavailable on this target"));
+        }
+        int os = os_id();
+        if os == OS_LINUX {
+            Result<int, IoError> idxRes = ifaceIndex(ifName);
+            int ifIdx = 0;
+            match idxRes {
+                Ok(v) => { ifIdx = v; },
+                Err(e) => { return Result::Err(e); },
+            }
+            int protoBe = ((etherType & 0xFF) << 8) | ((etherType >> 8) & 0xFF);
+            int sock = netSocket(LINUX_AF_PACKET, LINUX_SOCK_RAW, protoBe);
+            if sock < 0 { return Result::Err(IoError::PermissionDenied); }
+            *u8 sll = allocZeroed<u8>(20);
+            if sll == null { netClose(sock); return Result::Err(IoError::Other("out of memory")); }
+            netWriteU16Le(sll, 0, LINUX_AF_PACKET);
+            sll[2] = ((etherType >> 8) & 0xFF) as u8;
+            sll[3] = (etherType & 0xFF) as u8;
+            netWriteU32Le(sll, 4, ifIdx);
+            int brc = netBind(sock, sll, 20);
+            free(sll);
+            if brc < 0 {
+                netClose(sock);
+                return Result::Err(if brc == -1 || brc == -13 { IoError::PermissionDenied } else { IoError::Other("L2 bind() failed") });
+            }
+            this.fd = sock;
+            return Result::Ok(sock);
+        }
+        if os == OS_MACOS {
+            if gNet.fnOpen == null || gNet.fnIoctl == null {
+                return Result::Err(IoError::Other("BPF syscalls unavailable"));
+            }
+            int fd = -1;
+            int idx = 0;
+            while idx < 16 {
+                String pathBuf = String("/dev/bpf");
+                pathBuf.appendInt(idx);
+                str pathZ = strDup(pathBuf.view());
+                int cand = ffiCall2(gNet.fnOpen, pathZ.ptr as int, 2); // O_RDWR
+                str_free(pathZ);
+                if cand >= 0 {
+                    fd = cand;
+                    break;
+                }
+                idx += 1;
+            }
+            if fd < 0 {
+                return Result::Err(IoError::PermissionDenied);
+            }
+            *u8 ifr = allocZeroed<u8>(40);
+            *u8 oneBuf = allocZeroed<u8>(4);
+            if ifr == null || oneBuf == null {
+                if ifr != null { free(ifr); }
+                if oneBuf != null { free(oneBuf); }
+                netClose(fd);
+                return Result::Err(IoError::Other("out of memory"));
+            }
+            netWriteIfReqName(ifr, ifName);
+            int rc = ffiCall3(gNet.fnIoctl, fd, BSD_BIOCSETIF, ifr as int);
+            free(ifr);
+            if rc < 0 {
+                free(oneBuf);
+                netClose(fd);
+                return Result::Err(IoError::Other("BIOCSETIF failed"));
+            }
+            netWriteU32Le(oneBuf, 0, 1);
+            ffiCall3(gNet.fnIoctl, fd, BSD_BIOCIMMEDIATE, oneBuf as int);
+            ffiCall3(gNet.fnIoctl, fd, BSD_BIOCSHDRCMPLT, oneBuf as int);
+            free(oneBuf);
+            this.fd = fd;
+            return Result::Ok(fd);
+        }
+        return Result::Err(IoError::Other("raw L2 sockets require Npcap/NDIS driver on Windows"));
+    }
+
+    /// Transmits a raw Layer-2 frame. Returns bytes sent, or `-1` on error.
+    ///
+    /// # Safety
+    /// - `frame` must point to at least `len` readable bytes.
+    pub fn sendFrame(*u8 frame, int len) => int {
+        if this.fd < 0 || frame == null || len <= 0 || !netInit() { return -1; }
+        if os_id() == OS_LINUX { return netSend(this.fd, frame, len); }
+        if os_id() == OS_MACOS && gNet.fnWrite != null {
+            return ffiCall3(gNet.fnWrite, this.fd, frame as int, len);
+        }
+        return -1;
+    }
+
+    /// Receives a raw Layer-2 frame (or BPF packet buffer on macOS). Returns bytes read, or `-1`.
+    ///
+    /// # Safety
+    /// - `buf` must point to at least `maxLen` writable bytes.
+    pub fn recvFrame(*u8 buf, int maxLen) => int {
+        if this.fd < 0 || buf == null || maxLen <= 0 || !netInit() { return -1; }
+        if os_id() == OS_LINUX { return netRecv(this.fd, buf, maxLen); }
+        if os_id() == OS_MACOS && gNet.fnRead != null {
+            return ffiCall3(gNet.fnRead, this.fd, buf as int, maxLen);
+        }
+        return -1;
+    }
+
+    /// Closes the Layer-2 socket (idempotent).
+    pub fn close() => void {
+        if this.fd >= 0 {
+            netClose(this.fd);
+            this.fd = -1;
+        }
+    }
 }

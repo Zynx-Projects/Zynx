@@ -1,0 +1,8 @@
+import "std/result";
+
+fn main() => int {
+    val r = try {
+        42
+    };
+    return result_unwrap_or(r, 0);
+}

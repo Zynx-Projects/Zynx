@@ -478,6 +478,13 @@ int g_scope_depth = 0;
 int g_scope_floor = 0;
 int g_fn_scope_base = 0;
 int g_cur_fn_id = -1;
+int g_cur_allow_unwrap = 0;
+int g_cur_bind_mod = -1;
+int g_cur_fn_item = -1;
+int g_try_blk_active = 0;
+int g_try_blk_depth = -1;
+int g_try_blk_err_ty = -1;
+int g_try_blk_has_try = 0;
 
 // Active function/lambda frame stack for capture tracking
 *int g_fstack_fid = null;
@@ -929,10 +936,29 @@ fn add_sym(str name, int ty, int is_val, int kind, int ref_id, int line, int col
 
 *int g_item_ht = null;
 int g_item_ht_cap = 0;
+*int g_item_name_ht = null;
+int g_item_name_ht_cap = 0;
+*int g_item_name_next = null;
+int g_item_name_next_cap = 0;
+
 *int g_fn_ht = null;
 *int g_fn_tail = null;
 int g_fn_ht_cap = 0;
 *int g_fn_next = null;
+*int g_fn_mod = null;
+int g_fn_mod_cap = 0;
+*str g_fn_unavail_pkg = null;
+int g_fn_unavail_cap = 0;
+*int g_shad_warn_fn = null;
+*str g_shad_warn_name = null;
+int g_shad_warn_len = 0;
+int g_shad_warn_cap = 0;
+*int g_fn_name_ht = null;
+int g_fn_name_ht_cap = 0;
+*int g_fn_name_next = null;
+int g_fn_name_next_cap = 0;
+
+int g_cur_mod = 0;
 
 fn sema_str_hash(str s) => int {
     int h = 5381;
@@ -945,6 +971,19 @@ fn sema_str_hash(str s) => int {
     return h;
 }
 
+fn sema_mod_hash(int mod_id, str s) => int {
+    int m = if mod_id < 0 { 0 } else { mod_id };
+    int h = (m * 131 + 17) % 1073741824;
+    h = (h * 33 + sema_str_hash(s)) % 1073741824;
+    if h < 0 { h = -h; }
+    return h;
+}
+
+fn sema_item_mod(int item_idx) => int {
+    if item_idx < 0 || item_idx >= g_item_mod_cap { return 0; }
+    return g_item_mod[item_idx];
+}
+
 fn sema_ht_init(int min_entries) => void {
     int cap = 256;
     int target = min_entries * 4;
@@ -955,14 +994,37 @@ fn sema_ht_init(int min_entries) => void {
         g_item_ht = realloc_bytes(g_item_ht as *u8, cap * 8) as *int;
         g_item_ht_cap = cap;
     }
+    if g_item_name_ht_cap < cap {
+        g_item_name_ht = realloc_bytes(g_item_name_ht as *u8, cap * 8) as *int;
+        g_item_name_ht_cap = cap;
+    }
+    if g_item_name_next_cap < min_entries + 64 {
+        int ncap = min_entries + 128;
+        g_item_name_next = realloc_bytes(g_item_name_next as *u8, ncap * 8) as *int;
+        g_item_name_next_cap = ncap;
+    }
     if g_fn_ht_cap < cap {
         g_fn_ht = realloc_bytes(g_fn_ht as *u8, cap * 8) as *int;
         g_fn_tail = realloc_bytes(g_fn_tail as *u8, cap * 8) as *int;
         g_fn_ht_cap = cap;
     }
+    if g_fn_name_ht_cap < cap {
+        g_fn_name_ht = realloc_bytes(g_fn_name_ht as *u8, cap * 8) as *int;
+        g_fn_name_ht_cap = cap;
+    }
     int i = 0;
     while i < g_item_ht_cap {
         g_item_ht[i] = -1;
+        i += 1;
+    }
+    i = 0;
+    while i < g_item_name_ht_cap {
+        g_item_name_ht[i] = -1;
+        i += 1;
+    }
+    i = 0;
+    while i < g_item_name_next_cap {
+        g_item_name_next[i] = -1;
         i += 1;
     }
     i = 0;
@@ -971,43 +1033,48 @@ fn sema_ht_init(int min_entries) => void {
         g_fn_tail[i] = -1;
         i += 1;
     }
-}
-
-fn item_ht_ensure_cap() => void {
-    if g_item_ht_cap > 0 && (g_items_len + 16) * 2 < g_item_ht_cap {
-        return;
-    }
-    int ncap = if g_item_ht_cap <= 0 { 256 } else { g_item_ht_cap * 2 };
-    while (g_items_len + 16) * 2 >= ncap {
-        ncap = ncap * 2;
-    }
-    g_item_ht = realloc_bytes(g_item_ht as *u8, ncap * 8) as *int;
-    g_item_ht_cap = ncap;
-    int i = 0;
-    while i < g_item_ht_cap {
-        g_item_ht[i] = -1;
-        i += 1;
-    }
     i = 0;
-    while i < g_items_len {
-        ItemNode it = g_items[i];
-        if it.kind != IT_IMPORT && it.kind != IT_LINK && it.kind != IT_ERROR && it.abi != "__method__" && it.name.len > 0 {
-            item_ht_insert(it.name, i);
-        }
+    while i < g_fn_name_ht_cap {
+        g_fn_name_ht[i] = -1;
         i += 1;
     }
 }
 
-fn item_ht_insert(str name, int item_idx) => int {
-    int mask = g_item_ht_cap - 1;
-    int slot = sema_str_hash(name) % g_item_ht_cap;
+fn item_name_ht_register(str name, int item_idx) => void {
+    if item_idx >= g_item_name_next_cap {
+        int ncap = if g_item_name_next_cap <= 0 { 128 } else { g_item_name_next_cap * 2 };
+        while ncap <= item_idx { ncap = ncap * 2; }
+        g_item_name_next = realloc_bytes(g_item_name_next as *u8, ncap * 8) as *int;
+        g_item_name_next_cap = ncap;
+    }
+    int slot = sema_str_hash(name) % g_item_name_ht_cap;
+    loop {
+        int head = g_item_name_ht[slot];
+        if head < 0 {
+            g_item_name_ht[slot] = item_idx;
+            g_item_name_next[item_idx] = -1;
+            return;
+        }
+        if g_items[head].name == name {
+            g_item_name_next[item_idx] = head;
+            g_item_name_ht[slot] = item_idx;
+            return;
+        }
+        slot += 1;
+        if slot >= g_item_name_ht_cap { slot = 0; }
+    }
+}
+
+fn item_ht_insert(int mod_id, str name, int item_idx) => int {
+    int slot = sema_mod_hash(mod_id, name) % g_item_ht_cap;
     loop {
         int cur = g_item_ht[slot];
         if cur < 0 {
             g_item_ht[slot] = item_idx;
+            item_name_ht_register(name, item_idx);
             return -1;
         }
-        if g_items[cur].name == name {
+        if sema_item_mod(cur) == mod_id && g_items[cur].name == name {
             return cur;
         }
         slot += 1;
@@ -1016,16 +1083,75 @@ fn item_ht_insert(str name, int item_idx) => int {
     return -1;
 }
 
-fn fn_ht_register(str name, int fid) => void {
-    int slot = sema_str_hash(name) % g_fn_ht_cap;
+fn item_ht_ensure_cap() => void {
+    if g_item_ht_cap > 0 && (g_items_len + 16) * 2 < g_item_ht_cap && g_items_len + 16 < g_item_name_next_cap {
+        return;
+    }
+    int ncap = if g_item_ht_cap <= 0 { 256 } else { g_item_ht_cap * 2 };
+    while (g_items_len + 16) * 2 >= ncap {
+        ncap = ncap * 2;
+    }
+    g_item_ht = realloc_bytes(g_item_ht as *u8, ncap * 8) as *int;
+    g_item_ht_cap = ncap;
+    g_item_name_ht = realloc_bytes(g_item_name_ht as *u8, ncap * 8) as *int;
+    g_item_name_ht_cap = ncap;
+    if g_item_name_next_cap < g_items_len + 64 {
+        int mcap = if g_item_name_next_cap <= 0 { 256 } else { g_item_name_next_cap * 2 };
+        while mcap < g_items_len + 64 { mcap = mcap * 2; }
+        g_item_name_next = realloc_bytes(g_item_name_next as *u8, mcap * 8) as *int;
+        g_item_name_next_cap = mcap;
+    }
+    int i = 0;
+    while i < g_item_ht_cap {
+        g_item_ht[i] = -1;
+        g_item_name_ht[i] = -1;
+        i += 1;
+    }
+    i = 0;
+    while i < g_item_name_next_cap {
+        g_item_name_next[i] = -1;
+        i += 1;
+    }
+    i = 0;
+    while i < g_items_len {
+        ItemNode it = g_items[i];
+        if it.kind != IT_IMPORT && it.kind != IT_LINK && it.kind != IT_ERROR && it.abi != "__method__" && it.name.len > 0 {
+            item_ht_insert(sema_item_mod(i), it.name, i);
+        }
+        i += 1;
+    }
+}
+
+fn fn_name_ht_register(str name, int head_fid) => void {
+    int slot = sema_str_hash(name) % g_fn_name_ht_cap;
+    loop {
+        int cur = g_fn_name_ht[slot];
+        if cur < 0 {
+            g_fn_name_ht[slot] = head_fid;
+            g_fn_name_next[head_fid] = -1;
+            return;
+        }
+        if g_fns[cur].name == name {
+            g_fn_name_next[head_fid] = cur;
+            g_fn_name_ht[slot] = head_fid;
+            return;
+        }
+        slot += 1;
+        if slot >= g_fn_name_ht_cap { slot = 0; }
+    }
+}
+
+fn fn_ht_register(int mod_id, str name, int fid) => void {
+    int slot = sema_mod_hash(mod_id, name) % g_fn_ht_cap;
     loop {
         int head = g_fn_ht[slot];
         if head < 0 {
             g_fn_ht[slot] = fid;
             g_fn_tail[slot] = fid;
+            fn_name_ht_register(name, fid);
             return;
         }
-        if g_fns[head].name == name {
+        if g_fn_mod[head] == mod_id && g_fns[head].name == name {
             int tail = g_fn_tail[slot];
             g_fn_next[tail] = fid;
             g_fn_tail[slot] = fid;
@@ -1036,15 +1162,15 @@ fn fn_ht_register(str name, int fid) => void {
     }
 }
 
-fn fn_ht_find(str name) => int {
+fn fn_ht_find_in_mod(int mod_id, str name) => int {
     if g_fn_ht_cap <= 0 { return -1; }
-    int slot = sema_str_hash(name) % g_fn_ht_cap;
+    int slot = sema_mod_hash(mod_id, name) % g_fn_ht_cap;
     loop {
         int head = g_fn_ht[slot];
         if head < 0 {
             return -1;
         }
-        if g_fns[head].name == name {
+        if g_fn_mod[head] == mod_id && g_fns[head].name == name {
             return head;
         }
         slot += 1;
@@ -1053,21 +1179,274 @@ fn fn_ht_find(str name) => int {
     return -1;
 }
 
-fn add_fn_info(FnInfo f) => int {
+fn fn_name_ht_find(str name) => int {
+    if g_fn_name_ht_cap <= 0 { return -1; }
+    int slot = sema_str_hash(name) % g_fn_name_ht_cap;
+    loop {
+        int head = g_fn_name_ht[slot];
+        if head < 0 {
+            return -1;
+        }
+        if g_fns[head].name == name {
+            return head;
+        }
+        slot += 1;
+        if slot >= g_fn_name_ht_cap { slot = 0; }
+    }
+    return -1;
+}
+
+fn sema_item_unavail_pkg(int item_idx) => str {
+    if item_idx < 0 || item_idx >= g_item_attr_cap { return ""; }
+    int ds = g_item_dep_start[item_idx];
+    int dl = g_item_dep_len[item_idx];
+    int k = 0;
+    while k < dl {
+        if g_dep_attr_mod[ds + k] < 0 {
+            return g_dep_attr_spec[ds + k];
+        }
+        k += 1;
+    }
+    return "";
+}
+
+fn sema_fn_unavail_pkg(int fid) => str {
+    if fid < 0 || fid >= g_fn_unavail_cap || fid >= g_fns_len {
+        return "";
+    }
+    return g_fn_unavail_pkg[fid];
+}
+
+fn sema_fn_item_id(int fid) => int {
+    if fid < 0 || fid >= g_fns_len { return -1; }
+    FnInfo f = g_fns[fid];
+    if f.kind == FN_NORMAL || f.kind == FN_EXTERN {
+        return f.item_or_expr;
+    }
+    if f.kind == FN_MONO {
+        int bfn = g_monos[f.item_or_expr].base_fn;
+        if bfn >= 0 && bfn < g_fns_len && (g_fns[bfn].kind == FN_NORMAL || g_fns[bfn].kind == FN_EXTERN) {
+            return g_fns[bfn].item_or_expr;
+        }
+    }
+    return -1;
+}
+
+fn sema_fn_bind_mod(int fid) => int {
+    int iid = sema_fn_item_id(fid);
+    if iid < 0 || iid >= g_item_attr_cap { return -1; }
+    return g_item_bind_mod[iid];
+}
+
+fn sema_is_mod_in_fn_deps(int target_mod) => bool {
+    if g_cur_fn_item < 0 || g_cur_fn_item >= g_item_attr_cap { return false; }
+    int ds = g_item_dep_start[g_cur_fn_item];
+    int dl = g_item_dep_len[g_cur_fn_item];
+    int k = 0;
+    while k < dl {
+        if g_dep_attr_mod[ds + k] == target_mod {
+            return true;
+        }
+        k += 1;
+    }
+    return false;
+}
+
+int g_reach_cached_mod = -1;
+*int g_reach_marks = null;
+int g_reach_marks_cap = 0;
+
+fn sema_ensure_mod_reach(int owner_mod) => void {
+    if g_reach_cached_mod == owner_mod && g_reach_marks_cap >= g_mods_len {
+        return;
+    }
+    if g_mods_len > g_reach_marks_cap {
+        int ncap = g_mods_len + 32;
+        g_reach_marks = realloc_bytes(g_reach_marks as *u8, ncap * 8) as *int;
+        g_reach_marks_cap = ncap;
+    }
+    int i = 0;
+    while i < g_mods_len {
+        g_reach_marks[i] = 0;
+        i += 1;
+    }
+    if owner_mod < 0 || owner_mod >= g_mods_len {
+        g_reach_cached_mod = owner_mod;
+        return;
+    }
+    *int queue = alloc((g_mods_len + 4) * 8) as *int;
+    int qh = 0;
+    int qt = 0;
+    g_reach_marks[owner_mod] = 1;
+    queue[qt] = owner_mod;
+    qt += 1;
+    while qh < qt {
+        int cur = queue[qh];
+        qh += 1;
+        int k = 0;
+        while k < g_imp_len {
+            if g_imp_owner[k] == cur {
+                int nxt = g_imp_target[k];
+                if nxt >= 0 && nxt < g_mods_len && g_reach_marks[nxt] == 0 {
+                    g_reach_marks[nxt] = 1;
+                    queue[qt] = nxt;
+                    qt += 1;
+                }
+            }
+            k += 1;
+        }
+    }
+    free(queue as *u8);
+    g_reach_cached_mod = owner_mod;
+}
+
+// Transitive `import` reachability from `g_cur_mod` (excludes sibling functions' `@dep`/`@bind`
+// because those never enter `g_imp_*`), unioned with the current function's own resolved `@dep`s.
+fn sema_is_mod_visible_to_fn(int target_mod) => bool {
+    if target_mod == g_cur_mod { return true; }
+    if target_mod >= 0 && target_mod < g_mods_len {
+        sema_ensure_mod_reach(g_cur_mod);
+        if g_reach_marks[target_mod] != 0 {
+            return true;
+        }
+    }
+    return sema_is_mod_in_fn_deps(target_mod);
+}
+
+fn sema_find_shadowed_import_mod(str name, bool fn_only) => int {
+    int k = 0;
+    while k < g_imp_len {
+        if g_imp_owner[k] == g_cur_mod {
+            int tmod = g_imp_target[k];
+            if tmod != g_cur_mod {
+                if fn_only {
+                    if fn_ht_find_in_mod(tmod, name) >= 0 {
+                        return tmod;
+                    }
+                } else {
+                    if find_item_in_mod(tmod, name) >= 0 {
+                        return tmod;
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+fn sema_emit_shadow_warn(str name, int shadow_mod, int local_line, int use_line, int use_col) => void {
+    int wi = 0;
+    while wi < g_shad_warn_len {
+        if g_shad_warn_fn[wi] == g_cur_fn_id && g_shad_warn_name[wi] == name {
+            return;
+        }
+        wi += 1;
+    }
+    if g_shad_warn_len >= g_shad_warn_cap {
+        int ncap = if g_shad_warn_cap == 0 { 32 } else { g_shad_warn_cap * 2 };
+        g_shad_warn_fn = realloc_bytes(g_shad_warn_fn as *u8, ncap * 8) as *int;
+        g_shad_warn_name = realloc_bytes(g_shad_warn_name as *u8, ncap * sizeof(str)) as *str;
+        g_shad_warn_cap = ncap;
+    }
+    g_shad_warn_fn[g_shad_warn_len] = g_cur_fn_id;
+    g_shad_warn_name[g_shad_warn_len] = name;
+    g_shad_warn_len += 1;
+
+    str alias = mod_alias_for_target(g_cur_mod, shadow_mod);
+    str msg = str_concat3("local definition '", name, "'");
+    if local_line > 0 {
+        msg = str_concat(msg, str_concat3(" (line ", int_to_str(local_line), ")"));
+    }
+    msg = str_concat(msg, str_concat3(" shadows imported '", alias, str_concat("::", name)));
+    msg = str_concat(msg, str_concat3("'; add @bind(\"", alias, "\") or @bind(\"local\") to make intent explicit"));
+    diag_warning("W0203", msg, use_line, use_col);
+}
+
+fn sema_find_unavail_fn_in_mod(int mod_id, str name) => int {
+    int i = 0;
+    while i < g_fns_len {
+        if g_fn_mod[i] == mod_id && g_fns[i].name == name && sema_fn_unavail_pkg(i).len > 0 {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sema_find_unavail_fn_visible(str name) => int {
+    if g_cur_bind_mod >= 0 {
+        int bf = sema_find_unavail_fn_in_mod(g_cur_bind_mod, name);
+        if bf >= 0 { return bf; }
+    }
+    int lf = sema_find_unavail_fn_in_mod(g_cur_mod, name);
+    if lf >= 0 { return lf; }
+    int k = 0;
+    while k < g_imp_len {
+        if g_imp_owner[k] == g_cur_mod {
+            int imf = sema_find_unavail_fn_in_mod(g_imp_target[k], name);
+            if imf >= 0 { return imf; }
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+fn sema_has_prefix(str s, str p) => bool {
+    if s.len < p.len { return false; }
+    int i = 0;
+    while i < p.len {
+        if s[i] != p[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn sema_emit_unavail_error(int fid, int line, int col) => void {
+    str pkg = sema_fn_unavail_pkg(fid);
+    str msg = str_concat3("function '", g_fns[fid].name, "' is unavailable: missing dependency '");
+    msg = str_concat(msg, pkg);
+    if sema_has_prefix(pkg, "std/") {
+        msg = str_concat(msg, "' (standard library module not found)");
+    } else {
+        msg = str_concat(msg, str_concat3("' (add `dep ", pkg, " \"<dir>\";` to zynx.zm and update zynx.lock)"));
+    }
+    diag_error("E0246", msg, line, col);
+}
+
+fn add_fn_info_in_mod(FnInfo f, int mod_id) => int {
     if g_fns_len >= g_fns_cap {
         int ncap = if g_fns_cap == 0 { 128 } else { g_fns_cap * 2 };
         g_fns = realloc_bytes(g_fns as *u8, ncap * sizeof(FnInfo)) as *FnInfo;
         g_fn_next = realloc_bytes(g_fn_next as *u8, ncap * 8) as *int;
+        g_fn_mod = realloc_bytes(g_fn_mod as *u8, ncap * 8) as *int;
+        g_fn_unavail_pkg = realloc_bytes(g_fn_unavail_pkg as *u8, ncap * sizeof(str)) as *str;
+        g_fn_name_next = realloc_bytes(g_fn_name_next as *u8, ncap * 8) as *int;
         g_fns_cap = ncap;
+        g_fn_mod_cap = ncap;
+        g_fn_unavail_cap = ncap;
+        g_fn_name_next_cap = ncap;
     }
     int id = g_fns_len;
     g_fns[id] = f;
     g_fn_next[id] = -1;
+    g_fn_mod[id] = mod_id;
+    g_fn_unavail_pkg[id] = "";
+    g_fn_name_next[id] = -1;
     g_fns_len += 1;
     if f.kind == FN_NORMAL || f.kind == FN_EXTERN {
-        fn_ht_register(f.name, id);
+        str unavail = sema_item_unavail_pkg(f.item_or_expr);
+        if unavail.len > 0 {
+            g_fn_unavail_pkg[id] = unavail;
+        } else {
+            fn_ht_register(mod_id, f.name, id);
+        }
     }
     return id;
+}
+
+fn add_fn_info(FnInfo f) => int {
+    return add_fn_info_in_mod(f, g_cur_mod);
 }
 
 fn scope_push_entry(str name, int sym_id) => void {
@@ -1152,11 +1531,45 @@ fn add_dplan(int exit_kind, int exit_id, int start, int len) => int {
     return id;
 }
 
-fn find_item_by_name(str name) => int {
+fn find_item_in_mod(int mod_id, str name) => int {
     if g_item_ht_cap <= 0 { return -1; }
-    int slot = sema_str_hash(name) % g_item_ht_cap;
+    int slot = sema_mod_hash(mod_id, name) % g_item_ht_cap;
     loop {
         int cur = g_item_ht[slot];
+        if cur < 0 {
+            return -1;
+        }
+        if sema_item_mod(cur) == mod_id && g_items[cur].name == name {
+            return cur;
+        }
+        slot += 1;
+        if slot >= g_item_ht_cap { slot = 0; }
+    }
+    return -1;
+}
+
+fn sema_emit_ambig_diag(str err_code, str kind_lbl, str name, int m0, int m1, int line, int col) => void {
+    str a0 = mod_alias_for_target(g_cur_mod, m0);
+    str a1 = mod_alias_for_target(g_cur_mod, m1);
+    str q0 = str_concat3(a0, "::", name);
+    str q1 = str_concat3(a1, "::", name);
+    str msg = str_concat(str_concat3("ambiguous ", kind_lbl, " '"), name);
+    msg = str_concat(msg, str_concat3("'; qualify it as '", q0, "'"));
+    msg = str_concat(msg, str_concat3(" or '", q1, "'"));
+    msg = str_concat(msg, str_concat3(", or annotate the function with @bind(\"", a0, "\") / @bind(\""));
+    msg = str_concat(msg, str_concat(a1, "\")"));
+    diag_error(err_code, msg, line, col);
+}
+
+fn find_item_global_by_name(str name) => int {
+    int local_hit = find_item_in_mod(g_cur_mod, name);
+    if local_hit >= 0 {
+        return local_hit;
+    }
+    if g_item_name_ht_cap <= 0 { return -1; }
+    int slot = sema_str_hash(name) % g_item_name_ht_cap;
+    loop {
+        int cur = g_item_name_ht[slot];
         if cur < 0 {
             return -1;
         }
@@ -1164,9 +1577,167 @@ fn find_item_by_name(str name) => int {
             return cur;
         }
         slot += 1;
-        if slot >= g_item_ht_cap { slot = 0; }
+        if slot >= g_item_name_ht_cap { slot = 0; }
     }
     return -1;
+}
+
+// Returns item idx (>= 0), -1 if not found, or -2 if ambiguous / unavailable error emitted.
+// Resolution order: 1) @bind target, 2) current module (with W0203 on shadow), 3) visible imports / @dep.
+fn find_item_unqual(str name, int line, int col, bool emit_err, str err_code) => int {
+    if g_cur_bind_mod >= 0 {
+        int bhit = find_item_in_mod(g_cur_bind_mod, name);
+        if bhit >= 0 {
+            return bhit;
+        }
+    }
+    int local_hit = find_item_in_mod(g_cur_mod, name);
+    if local_hit >= 0 {
+        if emit_err && g_cur_bind_mod == -1 && g_cur_fn_id >= 0 {
+            int lk = g_items[local_hit].kind;
+            if lk != IT_FN && lk != IT_EXTERN {
+                int smod = sema_find_shadowed_import_mod(name, false);
+                if smod >= 0 {
+                    sema_emit_shadow_warn(name, smod, g_items[local_hit].line, line, col);
+                }
+            }
+        }
+        return local_hit;
+    }
+    if g_item_name_ht_cap <= 0 { return -1; }
+    int slot = sema_str_hash(name) % g_item_name_ht_cap;
+    int head = -1;
+    loop {
+        int cur = g_item_name_ht[slot];
+        if cur < 0 {
+            break;
+        }
+        if g_items[cur].name == name {
+            head = cur;
+            break;
+        }
+        slot += 1;
+        if slot >= g_item_name_ht_cap { slot = 0; }
+    }
+    if head >= 0 {
+        int first_item = -1;
+        int first_mod = -1;
+        int second_mod = -1;
+        int cur = head;
+        while cur >= 0 {
+            int m = sema_item_mod(cur);
+            if sema_is_mod_visible_to_fn(m) {
+                if first_item < 0 {
+                    first_item = cur;
+                    first_mod = m;
+                } else if m != first_mod {
+                    second_mod = m;
+                }
+            }
+            cur = g_item_name_next[cur];
+        }
+        if second_mod >= 0 {
+            if emit_err {
+                sema_emit_ambig_diag(err_code, "symbol", name, second_mod, first_mod, line, col);
+            }
+            return -2;
+        }
+        if first_item >= 0 {
+            return first_item;
+        }
+    }
+    if emit_err && err_code == "E0200" {
+        int ufid = sema_find_unavail_fn_visible(name);
+        if ufid >= 0 {
+            sema_emit_unavail_error(ufid, line, col);
+            return -2;
+        }
+    }
+    return -1;
+}
+
+fn find_item_by_name(str name) => int {
+    int hit = find_item_unqual(name, -1, -1, false, "E0200");
+    if hit >= 0 {
+        return hit;
+    }
+    return find_item_global_by_name(name);
+}
+
+// Returns 2 if resolved from @bind target, 1 if resolved normally, 0 if not found, -1 if ambiguous or unavailable.
+fn resolve_fn_cands_unqual(str name, *IntBuf out, int line, int col) => int {
+    if g_cur_bind_mod >= 0 {
+        int bind_head = fn_ht_find_in_mod(g_cur_bind_mod, name);
+        if bind_head >= 0 {
+            int fi = bind_head;
+            while fi >= 0 {
+                ib_push(out, fi);
+                fi = g_fn_next[fi];
+            }
+            return 2;
+        }
+    }
+    int local_head = fn_ht_find_in_mod(g_cur_mod, name);
+    if local_head >= 0 {
+        if g_cur_bind_mod == -1 && g_cur_fn_id >= 0 {
+            int smod = sema_find_shadowed_import_mod(name, true);
+            if smod >= 0 {
+                sema_emit_shadow_warn(name, smod, g_fns[local_head].line, line, col);
+            }
+        }
+        int fi = local_head;
+        while fi >= 0 {
+            ib_push(out, fi);
+            fi = g_fn_next[fi];
+        }
+        return 1;
+    }
+    int head = fn_name_ht_find(name);
+    int first_head = -1;
+    int first_mod = -1;
+    int second_mod = -1;
+    int cur = head;
+    while cur >= 0 {
+        int m = g_fn_mod[cur];
+        if sema_is_mod_visible_to_fn(m) {
+            if first_head < 0 {
+                first_head = cur;
+                first_mod = m;
+            } else if m != first_mod {
+                second_mod = m;
+            }
+        }
+        cur = g_fn_name_next[cur];
+    }
+    if second_mod >= 0 {
+        sema_emit_ambig_diag("E0206", "call to", name, second_mod, first_mod, line, col);
+        return -1;
+    }
+    if first_head >= 0 {
+        int fi = first_head;
+        while fi >= 0 {
+            ib_push(out, fi);
+            fi = g_fn_next[fi];
+        }
+        return 1;
+    }
+    int ufid = sema_find_unavail_fn_visible(name);
+    if ufid >= 0 {
+        sema_emit_unavail_error(ufid, line, col);
+        return -1;
+    }
+    return 0;
+}
+
+fn resolve_fn_cands_qual(int target_mod, str name, *IntBuf out) => bool {
+    int head = fn_ht_find_in_mod(target_mod, name);
+    if head < 0 { return false; }
+    int fi = head;
+    while fi >= 0 {
+        ib_push(out, fi);
+        fi = g_fn_next[fi];
+    }
+    return true;
 }
 
 fn ty_is_numeric(int ty_id) => bool {
@@ -1391,7 +1962,7 @@ fn instantiate_generic_type(int base_item, *int arg_tys, int arg_len, int line, 
         mangled = str_concat3(mangled, "__", ty_mangle_name(arg_tys[i]));
         i += 1;
     }
-    int existing = find_item_by_name(mangled);
+    int existing = find_item_in_mod(sema_item_mod(base_item), mangled);
     if existing >= 0 {
         return existing;
     }
@@ -1438,7 +2009,8 @@ fn instantiate_generic_type(int base_item, *int arg_tys, int arg_len, int line, 
             tp_len: 0,
         });
         g_items[new_item].sem_id = new_item;
-        item_ht_insert(mangled, new_item);
+        g_item_mod[new_item] = sema_item_mod(base_item);
+        item_ht_insert(sema_item_mod(base_item), mangled, new_item);
         add_mono_type(base_item, new_item, ta_s, ta_l);
 
         IntBuf fbuf = ib_new();
@@ -1482,7 +2054,8 @@ fn instantiate_generic_type(int base_item, *int arg_tys, int arg_len, int line, 
             tp_len: 0,
         });
         g_items[new_item].sem_id = new_item;
-        item_ht_insert(mangled, new_item);
+        g_item_mod[new_item] = sema_item_mod(base_item);
+        item_ht_insert(sema_item_mod(base_item), mangled, new_item);
         add_mono_type(base_item, new_item, ta_s, ta_l);
 
         IntBuf vbuf = ib_new();
@@ -1706,7 +2279,8 @@ fn instantiate_generic_type(int base_item, *int arg_tys, int arg_len, int line, 
             resolved: 0,
         });
         g_items[new_item].sem_id = new_cid;
-        item_ht_insert(mangled, new_item);
+        g_item_mod[new_item] = sema_item_mod(base_item);
+        item_ht_insert(sema_item_mod(base_item), mangled, new_item);
         add_mono_type(base_item, new_item, ta_s, ta_l);
 
         // Restore subst state before resolving class members (which may trigger nested instantiations)
@@ -2026,37 +2600,6 @@ fn clone_expr_subst(int expr_id, *int subst, int tp_len) => int {
     } else if e.kind == EX_CAST {
         n.a = clone_expr_subst(e.a, subst, tp_len);
         n.b = clone_type_subst(e.b, subst, tp_len);
-    } else if e.kind == EX_TRY {
-        int sub_ty = sema_expr(e.a, -1);
-        is_sub_res, ok_ty, err_ty = is_result_enum_ty(sub_ty);
-        if !is_sub_res {
-            if sub_ty >= 0 && g_types[sub_ty].kind != TY_ERROR {
-                diag_error("E0241", "`try` operand must be Result<T, E>", e.line, e.col);
-            }
-        } else {
-            int fn_rty = g_cur_ret_ty;
-            is_fn_res, fn_ok_ty, fn_err_ty = is_result_enum_ty(fn_rty);
-            if !is_fn_res {
-                diag_error("E0240", "`try` can only be used in a function returning Result<_, E>", e.line, e.col);
-            } else if !ty_eq(err_ty, fn_err_ty) {
-                diag_error("E0242", "`try` error type does not match enclosing function Result error type", e.line, e.col);
-            } else {
-                // Snapshot all active defers & RAII destructors in LIFO order for early Err return
-                IntBuf dbuf = ib_new();
-                int k = g_dstack_len - 1;
-                while k >= 0 && g_dstack_depth[k] >= g_fn_scope_base {
-                    ib_push(&dbuf, g_dstack_id[k]);
-                    k -= 1;
-                }
-                if dbuf.len > 0 {
-                    d_start, d_len = ib_commit(&dbuf);
-                    add_dplan(DEF_TRY, expr_id, d_start, d_len);
-                } else {
-                    ib_free(&dbuf);
-                }
-            }
-            res = ok_ty;
-        }
     } else if e.kind == EX_SIZEOF {
         n.a = clone_type_subst(e.a, subst, tp_len);
     } else if e.kind == EX_LAMBDA {
@@ -2076,6 +2619,8 @@ fn clone_expr_subst(int expr_id, *int subst, int tp_len) => int {
         n.list_len = ps_l;
         n.b = if e.c == 1 { clone_expr_subst(e.b, subst, tp_len) } else { clone_block_subst(e.b, subst, tp_len) };
     } else if e.kind == EX_BLOCK {
+        n.a = clone_block_subst(e.a, subst, tp_len);
+    } else if e.kind == EX_TRY_BLOCK {
         n.a = clone_block_subst(e.a, subst, tp_len);
     } else if e.kind == EX_IF {
         n.a = clone_expr_subst(e.a, subst, tp_len);
@@ -2198,6 +2743,9 @@ fn clone_block_subst(int blk_id, *int subst, int tp_len) => int {
 
 fn ensure_fn_checked(int fid) => void {
     if fid < 0 { return; }
+    if sema_fn_unavail_pkg(fid).len > 0 {
+        return;
+    }
     if g_fns[fid].kind == FN_EXTERN {
         g_fns[fid].checked_state = 2;
         return;
@@ -2228,9 +2776,18 @@ fn ensure_fn_checked(int fid) => void {
         body_id = mr.body_id;
     }
     int saved_floor = g_scope_floor;
+    int saved_mod = g_cur_mod;
+    int saved_bind = g_cur_bind_mod;
+    int saved_fitem = g_cur_fn_item;
+    g_cur_mod = g_fn_mod[fid];
+    g_cur_bind_mod = sema_fn_bind_mod(fid);
+    g_cur_fn_item = sema_fn_item_id(fid);
     g_scope_floor = g_scopes_len;
     sema_fn_body(fid, body_is_expr, body_id);
     g_scope_floor = saved_floor;
+    g_cur_mod = saved_mod;
+    g_cur_bind_mod = saved_bind;
+    g_cur_fn_item = saved_fitem;
     if g_types[g_fns[fid].ret_ty].kind == TY_INFER {
         int final_r = if g_fns[fid].inferred_ret >= 0 {
             g_fns[fid].inferred_ret
@@ -2253,6 +2810,8 @@ fn resolve_iface_by_id(int iid) => void {
         return;
     }
     g_ifaces[iid].resolved = 1;
+    int saved_mod = g_cur_mod;
+    g_cur_mod = sema_item_mod(g_ifaces[iid].item_id);
     IfaceDeclNode decl = g_idecls[g_ifaces[iid].decl_id];
 
     // Collect parent interface methods first, then own methods
@@ -2338,6 +2897,8 @@ fn resolve_class_by_id(int cid) => void {
         return;
     }
     g_classes[cid].resolved = 1;
+    int saved_mod = g_cur_mod;
+    g_cur_mod = sema_item_mod(g_classes[cid].item_id);
     ClassDeclNode decl = g_cdecls[g_classes[cid].decl_id];
 
     int base_cid = -1;
@@ -2768,6 +3329,7 @@ fn resolve_class_by_id(int cid) => void {
     g_classes[cid].ifaces_start = ci_start;
     g_classes[cid].ifaces_len = g_sem_cifaces_len - ci_start;
     g_classes[cid].resolved = 2;
+    g_cur_mod = saved_mod;
 }
 
 fn sema_class_ctor_body(int cid) => void {
@@ -2777,6 +3339,9 @@ fn sema_class_ctor_body(int cid) => void {
     g_fns[fn_id].checked_state = 1;
     int saved_class = g_cur_class_id;
     int saved_fn = g_cur_fn_id;
+    int saved_allow_unwrap = g_cur_allow_unwrap;
+    int saved_bind = g_cur_bind_mod;
+    int saved_fitem = g_cur_fn_item;
     int saved_ret = g_cur_ret_ty;
     int saved_base = g_fn_scope_base;
     int saved_loop = g_loop_depth;
@@ -2784,12 +3349,25 @@ fn sema_class_ctor_body(int cid) => void {
     int saved_dlen = g_dstack_len;
     int saved_slen = g_scopes_len;
     int saved_sdepth = g_scope_depth;
+    int saved_tb_active = g_try_blk_active;
+    int saved_tb_depth = g_try_blk_depth;
+    int saved_tb_err = g_try_blk_err_ty;
+    int saved_tb_has = g_try_blk_has_try;
+    int saved_mod = g_cur_mod;
 
+    g_cur_mod = sema_item_mod(c.item_id);
     g_cur_class_id = cid;
     g_cur_fn_id = fn_id;
+    g_cur_allow_unwrap = 0;
+    g_cur_bind_mod = -1;
+    g_cur_fn_item = -1;
     g_cur_ret_ty = g_fns[fn_id].ret_ty;
     g_loop_depth = 0;
     g_cf_depth = 0;
+    g_try_blk_active = 0;
+    g_try_blk_depth = -1;
+    g_try_blk_err_ty = -1;
+    g_try_blk_has_try = 0;
     scope_enter();
     g_fn_scope_base = g_scope_depth;
     fstack_push(fn_id, g_fn_scope_base, 0);
@@ -2832,10 +3410,18 @@ fn sema_class_ctor_body(int cid) => void {
     g_scope_depth = saved_sdepth;
     g_cur_class_id = saved_class;
     g_cur_fn_id = saved_fn;
+    g_cur_allow_unwrap = saved_allow_unwrap;
+    g_cur_bind_mod = saved_bind;
+    g_cur_fn_item = saved_fitem;
     g_cur_ret_ty = saved_ret;
     g_fn_scope_base = saved_base;
     g_loop_depth = saved_loop;
     g_cf_depth = saved_cf;
+    g_try_blk_active = saved_tb_active;
+    g_try_blk_depth = saved_tb_depth;
+    g_try_blk_err_ty = saved_tb_err;
+    g_try_blk_has_try = saved_tb_has;
+    g_cur_mod = saved_mod;
     g_fns[fn_id].checked_state = 2;
 }
 
@@ -2846,6 +3432,9 @@ fn sema_class_dtor_body(int cid) => void {
     g_fns[fn_id].checked_state = 1;
     int saved_class = g_cur_class_id;
     int saved_fn = g_cur_fn_id;
+    int saved_allow_unwrap = g_cur_allow_unwrap;
+    int saved_bind = g_cur_bind_mod;
+    int saved_fitem = g_cur_fn_item;
     int saved_ret = g_cur_ret_ty;
     int saved_base = g_fn_scope_base;
     int saved_loop = g_loop_depth;
@@ -2853,12 +3442,25 @@ fn sema_class_dtor_body(int cid) => void {
     int saved_dlen = g_dstack_len;
     int saved_slen = g_scopes_len;
     int saved_sdepth = g_scope_depth;
+    int saved_tb_active = g_try_blk_active;
+    int saved_tb_depth = g_try_blk_depth;
+    int saved_tb_err = g_try_blk_err_ty;
+    int saved_tb_has = g_try_blk_has_try;
+    int saved_mod = g_cur_mod;
 
+    g_cur_mod = sema_item_mod(c.item_id);
     g_cur_class_id = cid;
     g_cur_fn_id = fn_id;
+    g_cur_allow_unwrap = 0;
+    g_cur_bind_mod = -1;
+    g_cur_fn_item = -1;
     g_cur_ret_ty = g_fns[fn_id].ret_ty;
     g_loop_depth = 0;
     g_cf_depth = 0;
+    g_try_blk_active = 0;
+    g_try_blk_depth = -1;
+    g_try_blk_err_ty = -1;
+    g_try_blk_has_try = 0;
     scope_enter();
     g_fn_scope_base = g_scope_depth;
     fstack_push(fn_id, g_fn_scope_base, 0);
@@ -2877,10 +3479,18 @@ fn sema_class_dtor_body(int cid) => void {
     g_scope_depth = saved_sdepth;
     g_cur_class_id = saved_class;
     g_cur_fn_id = saved_fn;
+    g_cur_allow_unwrap = saved_allow_unwrap;
+    g_cur_bind_mod = saved_bind;
+    g_cur_fn_item = saved_fitem;
     g_cur_ret_ty = saved_ret;
     g_fn_scope_base = saved_base;
     g_loop_depth = saved_loop;
     g_cf_depth = saved_cf;
+    g_try_blk_active = saved_tb_active;
+    g_try_blk_depth = saved_tb_depth;
+    g_try_blk_err_ty = saved_tb_err;
+    g_try_blk_has_try = saved_tb_has;
+    g_cur_mod = saved_mod;
     g_fns[fn_id].checked_state = 2;
 }
 
@@ -2923,6 +3533,11 @@ fn sema_analyze() => bool {
     g_sem_cmethods_len = 0;
     g_sem_cifaces_len = 0;
     g_cur_class_id = -1;
+    g_cur_mod = g_entry_mod_id;
+    g_cur_bind_mod = -1;
+    g_cur_fn_item = -1;
+    g_shad_warn_len = 0;
+    g_reach_cached_mod = -1;
     g_link_libs_len = 0;
     g_active_tp_start = 0;
     g_active_tp_len = 0;
@@ -2937,6 +3552,10 @@ fn sema_analyze() => bool {
     g_fn_scope_base = 0;
     g_loop_depth = 0;
     g_cf_depth = 0;
+    g_try_blk_active = 0;
+    g_try_blk_depth = -1;
+    g_try_blk_err_ty = -1;
+    g_try_blk_has_try = 0;
     sema_ht_init(g_items_len + 64);
 
     // Pass 1: Register top-level items (functions may overload by parameter types).
@@ -2962,11 +3581,16 @@ fn sema_analyze() => bool {
             continue;
         }
         bool is_cur_fn = g_items[i].kind == IT_FN || g_items[i].kind == IT_EXTERN;
-        int prev_it = item_ht_insert(g_items[i].name, i);
-        if prev_it >= 0 {
-            bool is_prev_fn = g_items[prev_it].kind == IT_FN || g_items[prev_it].kind == IT_EXTERN;
-            if !(is_cur_fn && is_prev_fn) {
-                diag_error("E0201", str_concat("duplicate top-level declaration ", g_items[i].name), g_items[i].line, g_items[i].col);
+        int item_mod = sema_item_mod(i);
+        g_cur_mod = item_mod;
+        bool cur_fn_unavail = is_cur_fn && sema_item_unavail_pkg(i).len > 0;
+        if !cur_fn_unavail {
+            int prev_it = item_ht_insert(item_mod, g_items[i].name, i);
+            if prev_it >= 0 {
+                bool is_prev_fn = g_items[prev_it].kind == IT_FN || g_items[prev_it].kind == IT_EXTERN;
+                if !(is_cur_fn && is_prev_fn) {
+                    diag_error("E0201", str_concat("duplicate top-level declaration ", g_items[i].name), g_items[i].line, g_items[i].col);
+                }
             }
         }
         ItemNode it = g_items[i];
@@ -3061,6 +3685,7 @@ fn sema_analyze() => bool {
     i = 0;
     while i < orig_items_len {
         ItemNode it = g_items[i];
+        g_cur_mod = sema_item_mod(i);
         if it.abi == "__method__" {
             i += 1;
             continue;
@@ -3096,6 +3721,16 @@ fn sema_analyze() => bool {
             g_active_tp_start = 0;
             g_active_tp_len = 0;
         } else if it.kind == IT_EXTERN || it.kind == IT_FN {
+            int fid = it.sem_id;
+            if sema_fn_unavail_pkg(fid).len > 0 {
+                if it.kind == IT_FN && it.name == "main" && sema_item_mod(i) == g_entry_mod_id {
+                    sema_emit_unavail_error(fid, it.line, it.col);
+                    g_fns[fid].is_main = 1;
+                    g_entry_fn = fid;
+                }
+                i += 1;
+                continue;
+            }
             if it.kind == IT_EXTERN {
                 if it.abi != "c" && it.abi != "native" {
                     diag_error("E0216", "unsupported @extern ABI", it.line, it.col);
@@ -3104,7 +3739,6 @@ fn sema_analyze() => bool {
                     diag_error("E0216", "@extern functions cannot have generic parameters", it.line, it.col);
                 }
             }
-            int fid = it.sem_id;
             g_active_tp_start = it.tp_start;
             g_active_tp_len = it.tp_len;
             int k = 0;
@@ -3157,7 +3791,7 @@ fn sema_analyze() => bool {
                     diag_error("E0225", "@export(\"c\") return type is not FFI-safe", it.line, it.col);
                 }
             }
-            if it.kind == IT_FN && it.name == "main" {
+            if it.kind == IT_FN && it.name == "main" && sema_item_mod(i) == g_entry_mod_id {
                 if it.tp_len > 0 || it.list_len != 0 {
                     diag_error("E0220", "invalid main signature", it.line, it.col);
                 }
@@ -3173,9 +3807,12 @@ fn sema_analyze() => bool {
     }
 
     // Pass 2.5: Global variables
+    g_cur_bind_mod = -1;
+    g_cur_fn_item = -1;
     i = 0;
     while i < g_items_len {
         if g_items[i].kind == IT_GLOBAL {
+            g_cur_mod = sema_item_mod(i);
             int gsym = g_items[i].sem_id;
             if g_items[i].ty >= 0 {
                 int gty = resolve_type_id(g_items[i].ty);
@@ -3215,7 +3852,9 @@ fn sema_analyze() => bool {
         sema_class_dtor_body(ci);
         ClassInfo c = g_classes[ci];
         int saved_class = g_cur_class_id;
+        int saved_mod = g_cur_mod;
         g_cur_class_id = ci;
+        g_cur_mod = sema_item_mod(c.item_id);
         int mi = 0;
         while mi < c.methods_len {
             ClassMethodInfo cm = g_sem_cmethods[c.methods_start + mi];
@@ -3231,10 +3870,11 @@ fn sema_analyze() => bool {
             mi += 1;
         }
         g_cur_class_id = saved_class;
+        g_cur_mod = saved_mod;
         ci += 1;
     }
 
-    if g_entry_fn >= 0 {
+    if g_entry_fn >= 0 && sema_fn_unavail_pkg(g_entry_fn).len == 0 {
         int mrty = g_fns[g_entry_fn].ret_ty;
         int mrk = g_types[mrty].kind;
         bool main_ok = mrk == TY_INT || mrk == TY_VOID || mrk == TY_ERROR;
@@ -3275,8 +3915,35 @@ fn record_inferred_return(int actual, int line, int col) => void {
     diag_error("E0202", "incompatible inferred return types", line, col);
 }
 
+fn sema_item_allow_unwrap(int item_idx) => int {
+    if item_idx < 0 || item_idx >= g_item_allow_unwrap_cap {
+        return 0;
+    }
+    return g_item_allow_unwrap[item_idx];
+}
+
+fn sema_fn_allows_unwrap(int fn_id) => int {
+    if fn_id < 0 || fn_id >= g_fns_len {
+        return 0;
+    }
+    FnInfo f = g_fns[fn_id];
+    if f.kind == FN_NORMAL {
+        return sema_item_allow_unwrap(f.item_or_expr);
+    }
+    if f.kind == FN_MONO {
+        int bfn = g_monos[f.item_or_expr].base_fn;
+        if bfn >= 0 && bfn < g_fns_len && g_fns[bfn].kind == FN_NORMAL {
+            return sema_item_allow_unwrap(g_fns[bfn].item_or_expr);
+        }
+    }
+    return 0;
+}
+
 fn sema_fn_body(int fn_id, int body_is_expr, int body_id) => void {
     int saved_fn = g_cur_fn_id;
+    int saved_allow_unwrap = g_cur_allow_unwrap;
+    int saved_bind = g_cur_bind_mod;
+    int saved_fitem = g_cur_fn_item;
     int saved_ret = g_cur_ret_ty;
     int saved_base = g_fn_scope_base;
     int saved_loop = g_loop_depth;
@@ -3289,13 +3956,31 @@ fn sema_fn_body(int fn_id, int body_is_expr, int body_id) => void {
     int saved_glen = g_fn_gotos_len;
     int saved_sym_base = g_cur_fn_sym_base;
     bool saved_term = g_blk_terminated;
+    int saved_tb_active = g_try_blk_active;
+    int saved_tb_depth = g_try_blk_depth;
+    int saved_tb_err = g_try_blk_err_ty;
+    int saved_tb_has = g_try_blk_has_try;
     FreedSnap saved_freed = freed_snap_take();
     FreedSnap saved_tclos = this_clos_snap_take();
 
     g_cur_fn_id = fn_id;
+    if g_fns[fn_id].kind == FN_LAMBDA {
+        // Lambdas inherit `@allow("unwrap")` and `@bind`/`@dep` from their enclosing function.
+        g_cur_allow_unwrap = saved_allow_unwrap;
+        g_cur_bind_mod = saved_bind;
+        g_cur_fn_item = saved_fitem;
+    } else {
+        g_cur_allow_unwrap = sema_fn_allows_unwrap(fn_id);
+        g_cur_bind_mod = sema_fn_bind_mod(fn_id);
+        g_cur_fn_item = sema_fn_item_id(fn_id);
+    }
     g_cur_ret_ty = g_fns[fn_id].ret_ty;
     g_loop_depth = 0;
     g_cf_depth = 0;
+    g_try_blk_active = 0;
+    g_try_blk_depth = -1;
+    g_try_blk_err_ty = -1;
+    g_try_blk_has_try = 0;
     g_cur_fn_label_base = g_fn_labels_len;
     g_cur_fn_goto_base = g_fn_gotos_len;
     g_cur_fn_sid_base = g_sid_len;
@@ -3378,10 +4063,17 @@ fn sema_fn_body(int fn_id, int body_is_expr, int body_id) => void {
     freed_snap_free(saved_tclos);
     g_dstack_len = saved_dlen;
     g_cur_fn_id = saved_fn;
+    g_cur_allow_unwrap = saved_allow_unwrap;
+    g_cur_bind_mod = saved_bind;
+    g_cur_fn_item = saved_fitem;
     g_cur_ret_ty = saved_ret;
     g_fn_scope_base = saved_base;
     g_loop_depth = saved_loop;
     g_cf_depth = saved_cf;
+    g_try_blk_active = saved_tb_active;
+    g_try_blk_depth = saved_tb_depth;
+    g_try_blk_err_ty = saved_tb_err;
+    g_try_blk_has_try = saved_tb_has;
 }
 
 fn sema_block(int blk_id, int expected_ty, int exit_kind, int exit_id) => int {
@@ -3695,7 +4387,11 @@ fn sema_stmt(int stmt_id) => void {
         if s.b == TK_EQ && g_exprs[s.a].kind == EX_IDENT {
             str vname = g_exprs[s.a].sval;
             depth, existing = scope_find(vname);
-            int top_item = find_item_by_name(vname);
+            int top_item = if existing < 0 { find_item_unqual(vname, s.line, s.col, true, "E0200") } else { -1 };
+            if existing < 0 && top_item == -2 {
+                sema_expr(s.c, -1);
+                return;
+            }
             if existing < 0 && top_item < 0 {
                 if g_cli_strict {
                     str suggest = find_closest_scope_name(vname);
@@ -3797,8 +4493,11 @@ fn sema_stmt(int stmt_id) => void {
                 ib_push(&syms, existing);
                 ib_push(&decls, 0);
             } else {
-                int top_it = find_item_by_name(nt.sval);
-                if top_it >= 0 && g_items[top_it].kind == IT_GLOBAL {
+                int top_it = find_item_unqual(nt.sval, nt.line, nt.col, true, "E0200");
+                if top_it == -2 {
+                    ib_push(&syms, -1);
+                    ib_push(&decls, 0);
+                } else if top_it >= 0 && g_items[top_it].kind == IT_GLOBAL {
                     ib_push(&syms, g_items[top_it].sem_id);
                     ib_push(&decls, 0);
                 } else {
@@ -3845,11 +4544,12 @@ fn sema_stmt(int stmt_id) => void {
         if g_cf_depth > 0 {
             diag_error("E0218", "defer is not allowed inside if, while, or match", s.line, s.col);
         }
-        if g_exprs[s.a].kind != EX_CALL {
+        bool pre_call_ok = g_exprs[s.a].kind == EX_CALL || (g_exprs[s.a].kind == EX_ENUM && g_exprs[s.a].ival != 0);
+        if !pre_call_ok {
             diag_error("E0218", "defer requires a function call", s.line, s.col);
         }
         sema_expr(s.a, -1);
-        if g_cf_depth == 0 && g_exprs[s.a].kind == EX_CALL {
+        if g_cf_depth == 0 && (g_exprs[s.a].kind == EX_CALL || (g_exprs[s.a].kind == EX_ENUM && g_exprs[s.a].field_kind == 2)) {
             dstack_push(stmt_id);
         }
         return;
@@ -3948,11 +4648,11 @@ fn sema_resolve_const_str(int expr_id) => (bool, str) {
     return (false, "");
 }
 
-fn sema_find_variadic_printf() => int {
+fn sema_find_variadic_printf_in_mod(int mod_id) => int {
     int i = 0;
     while i < g_fns_len {
         FnInfo f = g_fns[i];
-        if (f.kind == FN_NORMAL || f.kind == FN_EXTERN) && f.name == "printf" && f.has_variadic == 1 && f.params_len == 2 {
+        if (f.kind == FN_NORMAL || f.kind == FN_EXTERN) && (mod_id < 0 || g_fn_mod[i] == mod_id) && f.name == "printf" && f.has_variadic == 1 && f.params_len == 2 {
             int p0 = g_params[g_ints[f.params_start]].ty;
             if g_types[p0].kind == TY_STR && f.var_elem_ty >= 0 && g_types[f.var_elem_ty].kind == TY_ANY {
                 return i;
@@ -3961,6 +4661,10 @@ fn sema_find_variadic_printf() => int {
         i += 1;
     }
     return -1;
+}
+
+fn sema_find_variadic_printf() => int {
+    return sema_find_variadic_printf_in_mod(-1);
 }
 
 fn sema_is_c_fmt_conv(u8 ch) => bool {
@@ -4218,7 +4922,7 @@ fn instantiate_generic_fn(int base_fn, *int subst, int tp_len) => int {
 
     str mname = str_concat3(bf.name, "_mono_", int_to_str(g_monos_len));
     int mono_idx = g_monos_len;
-    int mono_fid = add_fn_info(FnInfo {
+    int mono_fid = add_fn_info_in_mod(FnInfo {
         name: mname,
         kind: FN_MONO,
         abi: "",
@@ -4238,7 +4942,7 @@ fn instantiate_generic_fn(int base_fn, *int subst, int tp_len) => int {
         inferred_ret: -1,
         cap_start: 0,
         cap_len: 0,
-    });
+    }, g_fn_mod[base_fn]);
     k = 0;
     while k < ps_l {
         int pid = g_ints[ps_s + k];
@@ -4383,9 +5087,11 @@ fn sema_printf_unified(int expr_id, int fmt_id, str raw) => int {
                     sym = found;
                 }
             } else {
-                int top_it = find_item_by_name(vname);
+                int top_it = find_item_unqual(vname, fmt_e.line, fmt_e.col, true, "E0200");
                 if top_it >= 0 && g_items[top_it].kind == IT_GLOBAL {
                     sym = g_items[top_it].sem_id;
+                } else if top_it == -2 {
+                    return make_prim_ty(TY_ERROR, fmt_e.line, fmt_e.col);
                 }
             }
             if sym < 0 {
@@ -4617,7 +5323,7 @@ fn sema_call_expr(int expr_id, int expected_ty) => int {
         // Phase C extension function lookup: `receiver.fnName(args...)` -> `fnName(receiver, args...)`
         if bty >= 0 && g_types[bty].kind != TY_ERROR {
             int ext_fid = -1;
-            int efi = fn_ht_find(mname);
+            int efi = fn_ht_find_in_mod(g_cur_mod, mname);
             while efi >= 0 {
                 FnInfo ef = g_fns[efi];
                 if ef.params_len >= 1 && ef.params_len == e.list_len + 1 {
@@ -4628,6 +5334,26 @@ fn sema_call_expr(int expr_id, int expected_ty) => int {
                     }
                 }
                 efi = g_fn_next[efi];
+            }
+            if ext_fid < 0 {
+                int ehead = fn_name_ht_find(mname);
+                while ehead >= 0 && ext_fid < 0 {
+                    if g_fn_mod[ehead] != g_cur_mod {
+                        efi = ehead;
+                        while efi >= 0 {
+                            FnInfo ef = g_fns[efi];
+                            if ef.params_len >= 1 && ef.params_len == e.list_len + 1 {
+                                int p0_id = g_ints[ef.params_start];
+                                if g_param_is_ext[p0_id] == 1 && ty_compatible(bty, g_params[p0_id].ty) {
+                                    ext_fid = efi;
+                                    break;
+                                }
+                            }
+                            efi = g_fn_next[efi];
+                        }
+                    }
+                    ehead = g_fn_name_next[ehead];
+                }
             }
             if ext_fid >= 0 {
                 FnInfo ef = g_fns[ext_fid];
@@ -4659,7 +5385,16 @@ fn sema_call_expr(int expr_id, int expected_ty) => int {
 
     if callee.kind == EX_IDENT {
         depth, loc_sym = scope_find(callee.sval);
-        int top_it = find_item_by_name(callee.sval);
+        int top_it = find_item_unqual(callee.sval, e.line, e.col, false, "E0206");
+        if loc_sym < 0 && top_it == -2 {
+            IntBuf amb_cands = ib_new();
+            int ambr = resolve_fn_cands_unqual(callee.sval, &amb_cands, e.line, e.col);
+            ib_free(&amb_cands);
+            if ambr >= 0 {
+                find_item_unqual(callee.sval, e.line, e.col, true, "E0206");
+            }
+            return make_prim_ty(TY_ERROR, e.line, e.col);
+        }
         if loc_sym < 0 && top_it >= 0 && g_items[top_it].kind == IT_CLASS {
             if g_items[top_it].tp_len > 0 {
                 if e.type_args_len > 0 {
@@ -4721,232 +5456,17 @@ fn sema_call_expr(int expr_id, int expected_ty) => int {
                 }
             }
 
-            // Collect candidate functions by name via O(1) hash index (preserving registration order)
+            // Collect candidate functions within a single resolved module (overload sets never cross modules).
             IntBuf cands = ib_new();
-            int fi = fn_ht_find(callee.sval);
-            while fi >= 0 {
-                ib_push(&cands, fi);
-                fi = g_fn_next[fi];
+            int cres = resolve_fn_cands_unqual(callee.sval, &cands, e.line, e.col);
+            if cres < 0 {
+                ib_free(&cands);
+                return make_prim_ty(TY_ERROR, e.line, e.col);
             }
             if cands.len > 0 {
-                // Phase C: reorder named arguments and fill omitted default parameters
-                // when a unique non-variadic candidate matches by name/default count.
-                bool has_named_arg = false;
-                int nai = 0;
-                while nai < e.list_len {
-                    if g_expr_arg_names[g_ints[e.list_start + nai]].len > 0 {
-                        has_named_arg = true;
-                        break;
-                    }
-                    nai += 1;
-                }
-                if has_named_arg || (cands.len == 1 && g_fns[cands.data[0]].has_variadic == 0 && e.list_len < g_fns[cands.data[0]].params_len) {
-                    int rci = 0;
-                    while rci < cands.len {
-                        FnInfo rcf = g_fns[cands.data[rci]];
-                        rci += 1;
-                        if rcf.has_variadic != 0 || rcf.tp_len > 0 { continue; }
-                        int plen = rcf.params_len;
-                        if e.list_len > plen { continue; }
-                        *int mapped = alloc(plen * sizeof(int)) as *int;
-                        int mi = 0;
-                        while mi < plen { mapped[mi] = -1; mi += 1; }
-                        bool fit = true;
-                        bool seen_named = false;
-                        mi = 0;
-                        while mi < e.list_len {
-                            int ae = g_ints[e.list_start + mi];
-                            str an = g_expr_arg_names[ae];
-                            if an.len > 0 {
-                                seen_named = true;
-                                int slot = -1;
-                                int pk = 0;
-                                while pk < plen {
-                                    if g_params[g_ints[rcf.params_start + pk]].name == an {
-                                        slot = pk;
-                                        break;
-                                    }
-                                    pk += 1;
-                                }
-                                if slot < 0 || mapped[slot] >= 0 {
-                                    fit = false;
-                                    break;
-                                }
-                                mapped[slot] = ae;
-                            } else {
-                                if seen_named {
-                                    fit = false;
-                                    break;
-                                }
-                                mapped[mi] = ae;
-                            }
-                            mi += 1;
-                        }
-                        if fit {
-                            mi = 0;
-                            while mi < plen {
-                                if mapped[mi] < 0 {
-                                    int def_e = g_param_defaults[g_ints[rcf.params_start + mi]];
-                                    if def_e < 0 {
-                                        fit = false;
-                                        break;
-                                    }
-                                    mapped[mi] = def_e;
-                                }
-                                mi += 1;
-                            }
-                        }
-                        if fit {
-                            IntBuf reord = ib_new();
-                            mi = 0;
-                            while mi < plen {
-                                ib_push(&reord, mapped[mi]);
-                                mi += 1;
-                            }
-                            rs_s, rs_l = ib_commit(&reord);
-                            free(mapped as *u8);
-                            g_exprs[expr_id].list_start = rs_s;
-                            g_exprs[expr_id].list_len = rs_l;
-                            e = g_exprs[expr_id];
-                            break;
-                        }
-                        free(mapped as *u8);
-                    }
-                }
-
-                // Resolve explicit type args once
-                IntBuf ta_res = ib_new();
-                int ti = 0;
-                while ti < e.type_args_len {
-                    ib_push(&ta_res, resolve_type_id(g_ints[e.type_args_start + ti]));
-                    ti += 1;
-                }
-                ta_s, ta_l = ib_commit(&ta_res);
-
-                // Pre-check argument types
-                IntBuf atys = ib_new();
-                int ai = 0;
-                while ai < e.list_len {
-                    ib_push(&atys, sema_expr(g_ints[e.list_start + ai], -1));
-                    ai += 1;
-                }
-                at_s, at_l = ib_commit(&atys);
-
-                int best_fid = -1;
-                int best_score = 999999;
-                int best_ties = 0;
-                *int best_subst = null;
-                int best_tp_len = 0;
-
-                int ci = 0;
-                while ci < cands.len {
-                    int cfid = cands.data[ci];
-                    FnInfo cf = g_fns[cfid];
-                    ci += 1;
-                    if ta_l > 0 && ta_l != cf.tp_len { continue; }
-                    if cf.has_variadic == 0 {
-                        if at_l != cf.params_len { continue; }
-                    } else {
-                        if at_l < cf.params_len - 1 { continue; }
-                    }
-
-                    *int subst = if cf.tp_len > 0 { realloc_bytes(null, cf.tp_len * sizeof(int)) as *int } else { null };
-                    int si = 0;
-                    while si < cf.tp_len {
-                        subst[si] = if ta_l > 0 { g_ints[ta_s + si] } else { -1 };
-                        si += 1;
-                    }
-
-                    bool ok = true;
-                    int any_box = 0;
-                    int fixed_n = if cf.has_variadic == 1 { cf.params_len - 1 } else { cf.params_len };
-                    int k = 0;
-                    while k < fixed_n {
-                        int pty = g_params[g_ints[cf.params_start + k]].ty;
-                        int u = unify_pattern_ty(pty, g_ints[at_s + k], g_ints[e.list_start + k], subst, cf.tp_len, true);
-                        if u < 0 { ok = false; break; }
-                        if u > 0 { any_box = 1; }
-                        k += 1;
-                    }
-                    if ok && cf.has_variadic == 1 {
-                        while k < at_l {
-                            int u = unify_pattern_ty(cf.var_elem_ty, g_ints[at_s + k], g_ints[e.list_start + k], subst, cf.tp_len, true);
-                            if u < 0 { ok = false; break; }
-                            if u > 0 { any_box = 1; }
-                            k += 1;
-                        }
-                    }
-                    if ok {
-                        si = 0;
-                        while si < cf.tp_len {
-                            if subst[si] < 0 { ok = false; break; }
-                            si += 1;
-                        }
-                    }
-                    if !ok {
-                        if subst != null { free(subst as *u8); }
-                        continue;
-                    }
-                    int score = (cf.has_variadic * 2 + any_box) * 10 + (if cf.tp_len > 0 { 1 } else { 0 });
-                    if score < best_score {
-                        best_score = score;
-                        best_fid = cfid;
-                        best_ties = 1;
-                        if best_subst != null { free(best_subst as *u8); }
-                        best_subst = subst;
-                        best_tp_len = cf.tp_len;
-                    } else if score == best_score {
-                        best_ties += 1;
-                        if subst != null { free(subst as *u8); }
-                    } else {
-                        if subst != null { free(subst as *u8); }
-                    }
-                }
+                int r_ty = sema_resolve_fn_call(expr_id, callee.sval, &cands, cres == 2);
                 ib_free(&cands);
-
-                if best_fid < 0 {
-                    if best_subst != null { free(best_subst as *u8); }
-                    diag_error("E0206", str_concat("no matching overload for ", callee.sval), e.line, e.col);
-                    return make_prim_ty(TY_ERROR, e.line, e.col);
-                }
-                if best_ties > 1 {
-                    if best_subst != null { free(best_subst as *u8); }
-                    diag_error("E0206", str_concat("ambiguous overloaded call to ", callee.sval), e.line, e.col);
-                    return make_prim_ty(TY_ERROR, e.line, e.col);
-                }
-
-                int final_fid = best_fid;
-                if best_tp_len > 0 {
-                    final_fid = instantiate_generic_fn(best_fid, best_subst, best_tp_len);
-                } else {
-                    ensure_fn_checked(final_fid);
-                }
-                if best_subst != null { free(best_subst as *u8); }
-
-                FnInfo ff = g_fns[final_fid];
-                int fixed_n = if ff.has_variadic == 1 { ff.params_len - 1 } else { ff.params_len };
-                int k = 0;
-                while k < at_l {
-                    int arg_id = g_ints[e.list_start + k];
-                    int exp_ty = if k < fixed_n {
-                        g_params[g_ints[ff.params_start + k]].ty
-                    } else {
-                        ff.var_elem_ty
-                    };
-                    int aty = sema_expr(arg_id, exp_ty);
-                    if exp_ty >= 0 && aty >= 0 && g_types[aty].kind == TY_CLOSURE && g_types[exp_ty].kind == TY_FN {
-                        diag_error("E0217", "capturing closure cannot be converted to bare function pointer", e.line, e.col);
-                    }
-                    k += 1;
-                }
-                if ff.has_variadic == 1 {
-                    g_exprs[expr_id].variadic_fixed = fixed_n;
-                    g_exprs[expr_id].variadic_elem_ty = ff.var_elem_ty;
-                }
-                g_exprs[expr_id].call_kind = 0;
-                g_exprs[expr_id].call_fn_id = final_fid;
-                g_exprs[e.a].sym_id = ff.sym_id;
-                return ff.ret_ty;
+                return r_ty;
             }
             ib_free(&cands);
         }
@@ -4988,14 +5508,242 @@ fn sema_call_expr(int expr_id, int expected_ty) => int {
     return make_prim_ty(TY_ERROR, e.line, e.col);
 }
 
+fn sema_resolve_fn_call(int expr_id, str display_name, *IntBuf cands, bool from_bind) => int {
+    ExprNode e = g_exprs[expr_id];
+    // Phase C: reorder named arguments and fill omitted default parameters
+    // when a unique non-variadic candidate matches by name/default count.
+    bool has_named_arg = false;
+    int nai = 0;
+    while nai < e.list_len {
+        if g_expr_arg_names[g_ints[e.list_start + nai]].len > 0 {
+            has_named_arg = true;
+            break;
+        }
+        nai += 1;
+    }
+    if has_named_arg || (cands.len == 1 && g_fns[cands.data[0]].has_variadic == 0 && e.list_len < g_fns[cands.data[0]].params_len) {
+        int rci = 0;
+        while rci < cands.len {
+            FnInfo rcf = g_fns[cands.data[rci]];
+            rci += 1;
+            if rcf.has_variadic != 0 || rcf.tp_len > 0 { continue; }
+            int plen = rcf.params_len;
+            if e.list_len > plen { continue; }
+            *int mapped = alloc(plen * sizeof(int)) as *int;
+            int mi = 0;
+            while mi < plen { mapped[mi] = -1; mi += 1; }
+            bool fit = true;
+            bool seen_named = false;
+            mi = 0;
+            while mi < e.list_len {
+                int ae = g_ints[e.list_start + mi];
+                str an = g_expr_arg_names[ae];
+                if an.len > 0 {
+                    seen_named = true;
+                    int slot = -1;
+                    int pk = 0;
+                    while pk < plen {
+                        if g_params[g_ints[rcf.params_start + pk]].name == an {
+                            slot = pk;
+                            break;
+                        }
+                        pk += 1;
+                    }
+                    if slot < 0 || mapped[slot] >= 0 {
+                        fit = false;
+                        break;
+                    }
+                    mapped[slot] = ae;
+                } else {
+                    if seen_named {
+                        fit = false;
+                        break;
+                    }
+                    mapped[mi] = ae;
+                }
+                mi += 1;
+            }
+            if fit {
+                mi = 0;
+                while mi < plen {
+                    if mapped[mi] < 0 {
+                        int def_e = g_param_defaults[g_ints[rcf.params_start + mi]];
+                        if def_e < 0 {
+                            fit = false;
+                            break;
+                        }
+                        mapped[mi] = def_e;
+                    }
+                    mi += 1;
+                }
+            }
+            if fit {
+                IntBuf reord = ib_new();
+                mi = 0;
+                while mi < plen {
+                    ib_push(&reord, mapped[mi]);
+                    mi += 1;
+                }
+                rs_s, rs_l = ib_commit(&reord);
+                free(mapped as *u8);
+                g_exprs[expr_id].list_start = rs_s;
+                g_exprs[expr_id].list_len = rs_l;
+                e = g_exprs[expr_id];
+                break;
+            }
+            free(mapped as *u8);
+        }
+    }
+
+    // Resolve explicit type args once
+    IntBuf ta_res = ib_new();
+    int ti = 0;
+    while ti < e.type_args_len {
+        ib_push(&ta_res, resolve_type_id(g_ints[e.type_args_start + ti]));
+        ti += 1;
+    }
+    ta_s, ta_l = ib_commit(&ta_res);
+
+    // Pre-check argument types
+    IntBuf atys = ib_new();
+    int ai = 0;
+    while ai < e.list_len {
+        ib_push(&atys, sema_expr(g_ints[e.list_start + ai], -1));
+        ai += 1;
+    }
+    at_s, at_l = ib_commit(&atys);
+
+    int best_fid = -1;
+    int best_score = 999999;
+    int best_ties = 0;
+    *int best_subst = null;
+    int best_tp_len = 0;
+
+    int ci = 0;
+    while ci < cands.len {
+        int cfid = cands.data[ci];
+        FnInfo cf = g_fns[cfid];
+        ci += 1;
+        if ta_l > 0 && ta_l != cf.tp_len { continue; }
+        if cf.has_variadic == 0 {
+            if at_l != cf.params_len { continue; }
+        } else {
+            if at_l < cf.params_len - 1 { continue; }
+        }
+
+        *int subst = if cf.tp_len > 0 { realloc_bytes(null, cf.tp_len * sizeof(int)) as *int } else { null };
+        int si = 0;
+        while si < cf.tp_len {
+            subst[si] = if ta_l > 0 { g_ints[ta_s + si] } else { -1 };
+            si += 1;
+        }
+
+        bool ok = true;
+        int any_box = 0;
+        int fixed_n = if cf.has_variadic == 1 { cf.params_len - 1 } else { cf.params_len };
+        int k = 0;
+        while k < fixed_n {
+            int pty = g_params[g_ints[cf.params_start + k]].ty;
+            int u = unify_pattern_ty(pty, g_ints[at_s + k], g_ints[e.list_start + k], subst, cf.tp_len, true);
+            if u < 0 { ok = false; break; }
+            if u > 0 { any_box = 1; }
+            k += 1;
+        }
+        if ok && cf.has_variadic == 1 {
+            while k < at_l {
+                int u = unify_pattern_ty(cf.var_elem_ty, g_ints[at_s + k], g_ints[e.list_start + k], subst, cf.tp_len, true);
+                if u < 0 { ok = false; break; }
+                if u > 0 { any_box = 1; }
+                k += 1;
+            }
+        }
+        if ok {
+            si = 0;
+            while si < cf.tp_len {
+                if subst[si] < 0 { ok = false; break; }
+                si += 1;
+            }
+        }
+        if !ok {
+            if subst != null { free(subst as *u8); }
+            continue;
+        }
+        int score = (cf.has_variadic * 2 + any_box) * 10 + (if cf.tp_len > 0 { 1 } else { 0 });
+        if score < best_score {
+            best_score = score;
+            best_fid = cfid;
+            best_ties = 1;
+            if best_subst != null { free(best_subst as *u8); }
+            best_subst = subst;
+            best_tp_len = cf.tp_len;
+        } else if score == best_score {
+            best_ties += 1;
+            if subst != null { free(subst as *u8); }
+        } else {
+            if subst != null { free(subst as *u8); }
+        }
+    }
+
+    if best_fid < 0 {
+        if best_subst != null { free(best_subst as *u8); }
+        if from_bind {
+            diag_error("E0247", str_concat3("no matching overload for '", display_name, "' in bound package (will not fall back to local or imported overloads)"), e.line, e.col);
+        } else {
+            diag_error("E0206", str_concat("no matching overload for ", display_name), e.line, e.col);
+        }
+        return make_prim_ty(TY_ERROR, e.line, e.col);
+    }
+    if best_ties > 1 {
+        if best_subst != null { free(best_subst as *u8); }
+        diag_error("E0206", str_concat("ambiguous overloaded call to ", display_name), e.line, e.col);
+        return make_prim_ty(TY_ERROR, e.line, e.col);
+    }
+
+    int final_fid = best_fid;
+    if best_tp_len > 0 {
+        final_fid = instantiate_generic_fn(best_fid, best_subst, best_tp_len);
+    } else {
+        ensure_fn_checked(final_fid);
+    }
+    if best_subst != null { free(best_subst as *u8); }
+
+    FnInfo ff = g_fns[final_fid];
+    int fixed_n = if ff.has_variadic == 1 { ff.params_len - 1 } else { ff.params_len };
+    int k = 0;
+    while k < at_l {
+        int arg_id = g_ints[e.list_start + k];
+        int exp_ty = if k < fixed_n {
+            g_params[g_ints[ff.params_start + k]].ty
+        } else {
+            ff.var_elem_ty
+        };
+        int aty = sema_expr(arg_id, exp_ty);
+        if exp_ty >= 0 && aty >= 0 && g_types[aty].kind == TY_CLOSURE && g_types[exp_ty].kind == TY_FN {
+            diag_error("E0217", "capturing closure cannot be converted to bare function pointer", e.line, e.col);
+        }
+        k += 1;
+    }
+    if ff.has_variadic == 1 {
+        g_exprs[expr_id].variadic_fixed = fixed_n;
+        g_exprs[expr_id].variadic_elem_ty = ff.var_elem_ty;
+    }
+    g_exprs[expr_id].call_kind = 0;
+    g_exprs[expr_id].call_fn_id = final_fid;
+    g_exprs[e.a].sym_id = ff.sym_id;
+    return ff.ret_ty;
+}
+
 fn sema_expr(int expr_id, int expected_ty) => int {
     ExprNode e = g_exprs[expr_id];
     int res = make_prim_ty(TY_ERROR, e.line, e.col);
 
     if e.kind == EX_INT {
+        bool is_bare_dec_pow2_63 = e.ival == (1 << 63) && e.sval.len > 0 && e.sval[0] == 57;
         if expected_ty >= 0 && ty_is_int_kind(g_types[expected_ty].kind) {
             int ek = g_types[expected_ty].kind;
-            if ek == TY_U8 && (e.ival < 0 || e.ival > 255) {
+            if is_bare_dec_pow2_63 && ek != TY_U64 {
+                diag_error("E0005", "integer literal 9223372036854775808 overflows signed 64-bit integer; use -9223372036854775808 for INT_MIN", e.line, e.col);
+            } else if ek == TY_U8 && (e.ival < 0 || e.ival > 255) {
                 diag_error("E0202", "integer literal out of range for u8", e.line, e.col);
             } else if ek == TY_I8 && (e.ival < -128 || e.ival > 127) {
                 diag_error("E0202", "integer literal out of range for i8", e.line, e.col);
@@ -5010,7 +5758,20 @@ fn sema_expr(int expr_id, int expected_ty) => int {
             }
             res = make_prim_ty(ek, e.line, e.col);
         } else {
+            if is_bare_dec_pow2_63 {
+                diag_error("E0005", "integer literal 9223372036854775808 overflows signed 64-bit integer; use -9223372036854775808 for INT_MIN", e.line, e.col);
+            }
             res = make_prim_ty(TY_INT, e.line, e.col);
+        }
+    } else if e.kind == EX_CHAR {
+        if expected_ty >= 0 && ty_is_int_kind(g_types[expected_ty].kind) {
+            int ek = g_types[expected_ty].kind;
+            if ek == TY_I8 && e.ival > 127 {
+                diag_error("E0202", "character literal out of range for i8", e.line, e.col);
+            }
+            res = make_prim_ty(ek, e.line, e.col);
+        } else {
+            res = make_prim_ty(TY_U8, e.line, e.col);
         }
     } else if e.kind == EX_FLOAT {
         if expected_ty >= 0 && g_types[expected_ty].kind == TY_F32 {
@@ -5043,8 +5804,10 @@ fn sema_expr(int expr_id, int expected_ty) => int {
                 res = g_syms[sym].ty;
             }
         } else {
-            int top_it = find_item_by_name(e.sval);
-            if top_it >= 0 {
+            int top_it = find_item_unqual(e.sval, e.line, e.col, true, "E0200");
+            if top_it == -2 {
+                res = make_prim_ty(TY_ERROR, e.line, e.col);
+            } else if top_it >= 0 {
                 int ik = g_items[top_it].kind;
                 if ik == IT_GLOBAL {
                     int gsym = g_items[top_it].sem_id;
@@ -5268,8 +6031,8 @@ fn sema_expr(int expr_id, int expected_ty) => int {
             }
         }
     } else if e.kind == EX_STRUCT {
-        int s_item = find_item_by_name(e.sval);
-        bool generic_err = false;
+        int s_item = find_item_unqual(e.sval, e.line, e.col, true, "E0210");
+        bool generic_err = s_item == -2;
         if s_item >= 0 && g_items[s_item].kind == IT_STRUCT && g_items[s_item].tp_len > 0 {
             if e.type_args_len > 0 {
                 IntBuf ta_res = ib_new();
@@ -5321,8 +6084,138 @@ fn sema_expr(int expr_id, int expected_ty) => int {
             res = add_type(TypeNode { kind: TY_STRUCT, name: g_items[s_item].name, inner: s_item, list_start: 0, list_len: 0, line: e.line, col: e.col });
         }
     } else if e.kind == EX_ENUM {
-        int e_item = find_item_by_name(e.sval);
-        bool generic_err = false;
+        // Module-qualified symbol resolution (`alias::fn(...)`, `alias::const`, `alias::Class(...)`).
+        // Local enums/classes take precedence over module aliases of the same name.
+        int local_type_it = find_item_in_mod(g_cur_mod, e.sval);
+        bool is_local_type = local_type_it >= 0 && (g_items[local_type_it].kind == IT_ENUM || g_items[local_type_it].kind == IT_CLASS);
+        if !is_local_type && e.sval == "std" {
+            int hit_it = find_item_unqual(e.sval2, e.line, e.col, false, "E0200");
+            str hint_alias = if hit_it >= 0 { mod_alias_for_target(g_cur_mod, sema_item_mod(hit_it)) } else { "" };
+            str std_hint = if hint_alias.len > 0 { str_concat3(hint_alias, "::", e.sval2) } else { str_concat("crypto::", e.sval2) };
+            diag_error("E0200", str_concat3("'std' is a directory, not a module; use a module alias instead (e.g. '", std_hint, "')"), e.line, e.col);
+            g_exprs[expr_id].ty = make_prim_ty(TY_ERROR, e.line, e.col);
+            return g_exprs[expr_id].ty;
+        }
+        int qmod = if is_local_type { -1 } else { mod_find_alias(g_cur_mod, e.sval) };
+        if qmod >= 0 {
+            str qdisp = str_concat3(e.sval, "::", e.sval2);
+            if e.ival != 0 {
+                ExprNode id_e = new_expr(EX_IDENT, e.line, e.col);
+                id_e.sval = e.sval2;
+                id_e.ty = make_prim_ty(TY_ERROR, e.line, e.col);
+                int id_eid = add_expr(id_e);
+                g_exprs[expr_id].kind = EX_CALL;
+                g_exprs[expr_id].a = id_eid;
+                g_exprs[expr_id].call_kind = 0;
+                g_exprs[expr_id].call_fn_id = -1;
+                g_exprs[expr_id].variadic_fixed = -1;
+                e = g_exprs[expr_id];
+                if e.sval2 == "printf" && e.type_args_len == 0 && e.list_len >= 1 {
+                    int arg0 = g_ints[e.list_start];
+                    ok_cs, cs_val = sema_resolve_const_str(arg0);
+                    if e.list_len == 1 {
+                        if ok_cs && str_has_fmt_marker(cs_val) {
+                            int pt = sema_printf_unified(expr_id, arg0, cs_val);
+                            g_exprs[expr_id].ty = pt;
+                            return pt;
+                        }
+                    } else if sema_find_variadic_printf_in_mod(qmod) >= 0 {
+                        if !ok_cs {
+                            sema_expr(arg0, make_prim_ty(TY_STR, e.line, e.col));
+                            diag_error("E0202", "`printf` format string must be a string literal or constant `val str`", g_exprs[arg0].line, g_exprs[arg0].col);
+                            g_exprs[expr_id].ty = make_prim_ty(TY_ERROR, e.line, e.col);
+                            return g_exprs[expr_id].ty;
+                        }
+                        int pt = sema_printf_unified(expr_id, arg0, cs_val);
+                        g_exprs[expr_id].ty = pt;
+                        return pt;
+                    }
+                }
+                IntBuf qcands = ib_new();
+                if resolve_fn_cands_qual(qmod, e.sval2, &qcands) {
+                    int qrt = sema_resolve_fn_call(expr_id, qdisp, &qcands, false);
+                    ib_free(&qcands);
+                    g_exprs[expr_id].ty = qrt;
+                    return qrt;
+                }
+                ib_free(&qcands);
+                int qufid = sema_find_unavail_fn_in_mod(qmod, e.sval2);
+                if qufid >= 0 {
+                    sema_emit_unavail_error(qufid, e.line, e.col);
+                    g_exprs[expr_id].ty = make_prim_ty(TY_ERROR, e.line, e.col);
+                    return g_exprs[expr_id].ty;
+                }
+                int qit = find_item_in_mod(qmod, e.sval2);
+                if qit >= 0 && g_items[qit].kind == IT_CLASS {
+                    if g_items[qit].tp_len > 0 {
+                        if e.type_args_len > 0 {
+                            IntBuf ta_res = ib_new();
+                            int ti = 0;
+                            while ti < e.type_args_len {
+                                ib_push(&ta_res, resolve_type_id(g_ints[e.type_args_start + ti]));
+                                ti += 1;
+                            }
+                            qit = instantiate_generic_type(qit, ta_res.data, ta_res.len, e.line, e.col);
+                            ib_free(&ta_res);
+                        } else if expected_ty >= 0 && g_types[expected_ty].kind == TY_CLASS && mono_type_matches_base(g_classes[g_types[expected_ty].inner].item_id, qit) {
+                            qit = g_classes[g_types[expected_ty].inner].item_id;
+                        } else {
+                            diag_error("E0206", str_concat("generic class requires type arguments: ", qdisp), e.line, e.col);
+                            g_exprs[expr_id].ty = make_prim_ty(TY_ERROR, e.line, e.col);
+                            return g_exprs[expr_id].ty;
+                        }
+                        if qit < 0 {
+                            g_exprs[expr_id].ty = make_prim_ty(TY_ERROR, e.line, e.col);
+                            return g_exprs[expr_id].ty;
+                        }
+                    }
+                    int qcid = g_items[qit].sem_id;
+                    ClassInfo qc = g_classes[qcid];
+                    check_member_vis(qcid, qc.ctor_vis, qc.name, e.line, e.col);
+                    if e.list_len != qc.ctor_params_len {
+                        diag_error("E0206", str_concat("wrong argument count for constructor ", qdisp), e.line, e.col);
+                    }
+                    int k = 0;
+                    while k < e.list_len {
+                        int exp = if k < qc.ctor_params_len { g_params[g_ints[qc.ctor_params_start + k]].ty } else { -1 };
+                        sema_expr(g_ints[e.list_start + k], exp);
+                        k += 1;
+                    }
+                    g_exprs[expr_id].call_kind = 4;
+                    g_exprs[expr_id].enum_id = qcid;
+                    g_exprs[expr_id].call_fn_id = qc.ctor_fn;
+                    int qt = add_type(TypeNode { kind: TY_CLASS, name: qc.name, inner: qcid, list_start: 0, list_len: 0, line: e.line, col: e.col });
+                    g_exprs[expr_id].ty = qt;
+                    return qt;
+                }
+                diag_error("E0206", str_concat3("module '", e.sval, str_concat3("' has no function '", e.sval2, "'")), e.line, e.col);
+                g_exprs[expr_id].ty = make_prim_ty(TY_ERROR, e.line, e.col);
+                return g_exprs[expr_id].ty;
+            }
+            int qit = find_item_in_mod(qmod, e.sval2);
+            if qit >= 0 && g_items[qit].kind == IT_GLOBAL {
+                int gsym = g_items[qit].sem_id;
+                g_exprs[expr_id].kind = EX_IDENT;
+                g_exprs[expr_id].sval = e.sval2;
+                g_exprs[expr_id].sym_id = gsym;
+                g_exprs[expr_id].ty = g_syms[gsym].ty;
+                return g_syms[gsym].ty;
+            }
+            if qit >= 0 && (g_items[qit].kind == IT_FN || g_items[qit].kind == IT_EXTERN) {
+                int fid = g_items[qit].sem_id;
+                int fsym = g_fns[fid].sym_id;
+                g_exprs[expr_id].kind = EX_IDENT;
+                g_exprs[expr_id].sval = e.sval2;
+                g_exprs[expr_id].sym_id = fsym;
+                g_exprs[expr_id].ty = g_syms[fsym].ty;
+                return g_syms[fsym].ty;
+            }
+            diag_error("E0200", str_concat3("module '", e.sval, str_concat3("' has no symbol '", e.sval2, "'")), e.line, e.col);
+            g_exprs[expr_id].ty = make_prim_ty(TY_ERROR, e.line, e.col);
+            return g_exprs[expr_id].ty;
+        }
+        int e_item = find_item_unqual(e.sval, e.line, e.col, true, "E0211");
+        bool generic_err = e_item == -2;
         if e_item >= 0 && (g_items[e_item].kind == IT_ENUM || g_items[e_item].kind == IT_CLASS) && g_items[e_item].tp_len > 0 {
             if e.type_args_len > 0 {
                 IntBuf ta_res = ib_new();
@@ -5528,8 +6421,8 @@ fn sema_expr(int expr_id, int expected_ty) => int {
     } else if e.kind == EX_SUPER {
         diag_error("E0202", "`super` can only be used in `super.method(...)`", e.line, e.col);
     } else if e.kind == EX_NEW {
-        int cit = find_item_by_name(e.sval);
-        bool generic_err = false;
+        int cit = find_item_unqual(e.sval, e.line, e.col, true, "E0200");
+        bool generic_err = cit == -2;
         if cit >= 0 && g_items[cit].kind == IT_CLASS && g_items[cit].tp_len > 0 {
             if e.type_args_len > 0 {
                 IntBuf ta_res = ib_new();
@@ -5578,6 +6471,29 @@ fn sema_expr(int expr_id, int expected_ty) => int {
             if sub_ty >= 0 && g_types[sub_ty].kind != TY_ERROR {
                 diag_error("E0241", "`try` operand must be Result<T, E>", e.line, e.col);
             }
+        } else if g_try_blk_active == 1 {
+            if g_try_blk_err_ty < 0 && err_ty >= 0 && g_types[err_ty].kind != TY_ERROR {
+                g_try_blk_err_ty = err_ty;
+            }
+            if g_try_blk_err_ty >= 0 && !ty_eq(err_ty, g_try_blk_err_ty) {
+                diag_error("E0242", "`try` error type does not match enclosing `try` block error type", e.line, e.col);
+            } else {
+                g_try_blk_has_try = 1;
+                // Snapshot defers & RAII destructors registered inside the enclosing try block in LIFO order
+                IntBuf dbuf = ib_new();
+                int k = g_dstack_len - 1;
+                while k >= 0 && g_dstack_depth[k] >= g_try_blk_depth {
+                    ib_push(&dbuf, g_dstack_id[k]);
+                    k -= 1;
+                }
+                if dbuf.len > 0 {
+                    d_start, d_len = ib_commit(&dbuf);
+                    add_dplan(DEF_TRY, expr_id, d_start, d_len);
+                } else {
+                    ib_free(&dbuf);
+                }
+            }
+            res = ok_ty;
         } else {
             int fn_rty = g_cur_ret_ty;
             is_fn_res, fn_ok_ty, fn_err_ty = is_result_enum_ty(fn_rty);
@@ -5602,7 +6518,85 @@ fn sema_expr(int expr_id, int expected_ty) => int {
             }
             res = ok_ty;
         }
+    } else if e.kind == EX_TRY_BLOCK {
+        int saved_active = g_try_blk_active;
+        int saved_depth = g_try_blk_depth;
+        int saved_err = g_try_blk_err_ty;
+        int saved_has = g_try_blk_has_try;
+
+        bool has_exp_res = false;
+        int exp_ok = -1;
+        int exp_err = -1;
+        if expected_ty >= 0 {
+            has_exp_res, exp_ok, exp_err = is_result_enum_ty(expected_ty);
+        }
+
+        g_try_blk_active = 1;
+        g_try_blk_depth = g_scope_depth + 1;
+        g_try_blk_err_ty = if has_exp_res { exp_err } else { -1 };
+        g_try_blk_has_try = 0;
+
+        bool outer_term = g_blk_terminated;
+        int blk_exp_ok = if has_exp_res { exp_ok } else { -1 };
+        int tail_ty = sema_block(e.a, blk_exp_ok, DEF_BLOCK, expr_id);
+        bool blk_term = g_blk_terminated;
+        int inf_err = g_try_blk_err_ty;
+        int had_try = g_try_blk_has_try;
+
+        g_try_blk_active = saved_active;
+        g_try_blk_depth = saved_depth;
+        g_try_blk_err_ty = saved_err;
+        g_try_blk_has_try = saved_has;
+
+        if had_try != 0 {
+            g_blk_terminated = outer_term;
+        }
+
+        if has_exp_res {
+            if !(blk_term && g_blocks[e.a].tail_expr < 0) && tail_ty >= 0 && !ty_compatible(tail_ty, exp_ok) {
+                diag_error("E0202", "`try` block tail type does not match expected Ok type", e.line, e.col);
+            }
+            res = expected_ty;
+        } else {
+            if tail_ty >= 0 && g_types[tail_ty].kind == TY_ERROR {
+                res = tail_ty;
+            } else if tail_ty >= 0 && g_types[tail_ty].kind == TY_NULL {
+                diag_error("E0203", "cannot infer type from null in `try` block tail", e.line, e.col);
+                res = make_prim_ty(TY_ERROR, e.line, e.col);
+            } else if inf_err < 0 {
+                diag_error("E0203", "cannot infer error type for `try` block; add an explicit Result<T, E> type", e.line, e.col);
+                res = make_prim_ty(TY_ERROR, e.line, e.col);
+            } else {
+                int res_item = find_item_by_name("Result");
+                bool res_ok = false;
+                if res_item >= 0 && g_items[res_item].kind == IT_ENUM && g_items[res_item].tp_len == 2 && g_items[res_item].list_len == 2 {
+                    int rv0 = g_ints[g_items[res_item].list_start];
+                    int rv1 = g_ints[g_items[res_item].list_start + 1];
+                    if g_variants[rv0].name == "Ok" && g_variants[rv1].name == "Err" {
+                        res_ok = true;
+                    }
+                }
+                if !res_ok {
+                    diag_error("E0200", "`try` block requires `Result<T, E>` (`std/result`)", e.line, e.col);
+                    res = make_prim_ty(TY_ERROR, e.line, e.col);
+                } else {
+                    IntBuf rargs = ib_new();
+                    ib_push(&rargs, tail_ty);
+                    ib_push(&rargs, inf_err);
+                    int mono_item = instantiate_generic_type(res_item, rargs.data, rargs.len, e.line, e.col);
+                    ib_free(&rargs);
+                    if mono_item < 0 {
+                        res = make_prim_ty(TY_ERROR, e.line, e.col);
+                    } else {
+                        res = add_type(TypeNode { kind: TY_ENUM, name: g_items[mono_item].name, inner: mono_item, list_start: 0, list_len: 0, line: e.line, col: e.col });
+                    }
+                }
+            }
+        }
     } else if e.kind == EX_UNWRAP {
+        if g_cli_strict && g_cur_allow_unwrap == 0 {
+            diag_warning("W0204", "postfix '!!' panics on null/None; prefer explicit Option/Result handling or @allow(\"unwrap\")", e.line, e.col);
+        }
         int oty = sema_expr(e.a, -1);
         if oty >= 0 && g_types[oty].kind != TY_ERROR {
             int okk = g_types[oty].kind;

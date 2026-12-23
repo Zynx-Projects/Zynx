@@ -1,6 +1,8 @@
 // Zynx Standard Library: High-Level String & RAII StringBuilder (`import "std/string";`).
 
 import "std/mem";
+import "std/result";
+import "std/vec";
 
 pub fn str_starts_with(str s, str prefix) => bool {
     if prefix.len > s.len { return false; }
@@ -132,7 +134,6 @@ pub class StringBuilder {
         return str_from_parts(this.buf, this.count);
     }
 }
-
 /// Owning UTF-8 RAII string buffer that frees its heap storage automatically on scope exit.
 /// Eliminates manual `str_free` tracking for L2 APIs such as `readText` and `runProcess`.
 ///
@@ -261,4 +262,450 @@ pub class String {
         }
         return str_from_parts(this.buf, this.count);
     }
+}
+
+// =========================================================================
+// Phase 2 string search, duplication, split/join, replace, and numeric I/O
+// =========================================================================
+
+fn strIsSpace(u8 ch) => bool => ch == 32 || ch == 9 || ch == 10 || ch == 13;
+
+fn strToLowerAscii(u8 ch) => u8 {
+    if ch >= 65 && ch <= 90 {
+        return (ch + 32) as u8;
+    }
+    return ch;
+}
+
+fn strEqIgnoreCase(str a, str b) => bool {
+    if a.len != b.len { return false; }
+    int i = 0;
+    while i < a.len {
+        if strToLowerAscii(a[i]) != strToLowerAscii(b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn strToBits(float x) => int {
+    float v = x;
+    return *(&v as *int);
+}
+
+fn strFromBits(int b) => float {
+    int v = b;
+    return *(&v as *float);
+}
+
+fn strMatchAt(str s, int pos, str needle) => bool {
+    if pos < 0 || pos + needle.len > s.len { return false; }
+    int j = 0;
+    while j < needle.len {
+        if s[pos + j] != needle[j] { return false; }
+        j += 1;
+    }
+    return true;
+}
+
+/// Returns the byte index of the first occurrence of `needle` in `s`,
+/// `0` if `needle` is empty, or `-1` if not found.
+pub fn indexOf(str s, str needle) => int {
+    if needle.len == 0 { return 0; }
+    if needle.len > s.len { return -1; }
+    int limit = s.len - needle.len;
+    int i = 0;
+    while i <= limit {
+        if strMatchAt(s, i, needle) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Returns a newly heap-allocated null-terminated copy of `s`.
+///
+/// # Ownership
+/// - Returns heap-owned `str`; callers must release it with `str_free(copy)`.
+/// - On allocation failure, returns `""` (safe to pass to `str_free`).
+pub fn strDup(str s) => str {
+    int n = if s.len < 0 { 0 } else { s.len };
+    *u8 buf = alloc(n + 1);
+    if buf == null {
+        return "";
+    }
+    if n > 0 {
+        copy_bytes(buf, s.ptr, n);
+    }
+    buf[n] = 0;
+    return str_from_parts(buf, n);
+}
+
+/// Splits `s` by `sep` and stores borrowed slices into `out` (cleared first).
+/// If `sep` is empty, stores a single element containing `s`.
+///
+/// # Ownership
+/// - Elements written into `out` borrow from `s` and must NOT be passed to `str_free`.
+///
+/// # Safety
+/// - `out` must be a valid non-null pointer to a `Vec<str>`.
+pub fn split(str s, str sep, *Vec<str> out) => int {
+    if out == null { return 0; }
+    out.clear();
+    if sep.len == 0 {
+        out.push(s);
+        return 1;
+    }
+    int start = 0;
+    int i = 0;
+    int limit = s.len - sep.len;
+    while i <= limit {
+        if strMatchAt(s, i, sep) {
+            int segLen = i - start;
+            if segLen == 0 {
+                out.push("");
+            } else {
+                out.push(str_from_parts(&s.ptr[start], segLen));
+            }
+            i += sep.len;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    int tailLen = s.len - start;
+    if tailLen == 0 {
+        out.push("");
+    } else {
+        out.push(str_from_parts(&s.ptr[start], tailLen));
+    }
+    return out.len();
+}
+
+/// Joins `parts` with `sep` into a newly heap-allocated `str`.
+///
+/// # Ownership
+/// - Returns heap-owned `str`; callers must release it with `str_free(joined)`.
+pub fn join([]str parts, str sep) => str {
+    if parts.len <= 0 {
+        return strDup("");
+    }
+    int total = sep.len * (parts.len - 1);
+    int i = 0;
+    while i < parts.len {
+        total += parts[i].len;
+        i += 1;
+    }
+    *u8 buf = alloc(total + 1);
+    if buf == null {
+        return "";
+    }
+    int pos = 0;
+    i = 0;
+    while i < parts.len {
+        if i > 0 && sep.len > 0 {
+            copy_bytes(&buf[pos], sep.ptr, sep.len);
+            pos += sep.len;
+        }
+        str item = parts[i];
+        if item.len > 0 {
+            copy_bytes(&buf[pos], item.ptr, item.len);
+            pos += item.len;
+        }
+        i += 1;
+    }
+    buf[pos] = 0;
+    return str_from_parts(buf, pos);
+}
+
+/// Returns a heap-allocated copy of `s` with all non-overlapping occurrences of `oldSub`
+/// replaced by `newSub`. If `oldSub` is empty, returns `strDup(s)`.
+///
+/// # Ownership
+/// - Returns heap-owned `str`; callers must release it with `str_free(res)`.
+pub fn replace(str s, str oldSub, str newSub) => str {
+    if oldSub.len == 0 || s.len < oldSub.len {
+        return strDup(s);
+    }
+    int hits = 0;
+    int i = 0;
+    int limit = s.len - oldSub.len;
+    while i <= limit {
+        if strMatchAt(s, i, oldSub) {
+            hits += 1;
+            i += oldSub.len;
+        } else {
+            i += 1;
+        }
+    }
+    if hits == 0 {
+        return strDup(s);
+    }
+    int outLen = s.len + hits * (newSub.len - oldSub.len);
+    *u8 buf = alloc(outLen + 1);
+    if buf == null {
+        return "";
+    }
+    int dst = 0;
+    i = 0;
+    while i < s.len {
+        if i <= limit && strMatchAt(s, i, oldSub) {
+            if newSub.len > 0 {
+                copy_bytes(&buf[dst], newSub.ptr, newSub.len);
+                dst += newSub.len;
+            }
+            i += oldSub.len;
+        } else {
+            buf[dst] = s[i];
+            dst += 1;
+            i += 1;
+        }
+    }
+    buf[dst] = 0;
+    return str_from_parts(buf, dst);
+}
+
+/// Parses a signed base-10 64-bit integer from `s` (trims leading/trailing ASCII whitespace).
+/// Detects exact `i64` overflow, including accepting `INT64_MIN` (`-9223372036854775808`).
+pub fn parseInt(str s) => Result<int, str> {
+    str t = str_trim(s);
+    if t.len == 0 {
+        return Result::Err("empty integer string");
+    }
+    int i = 0;
+    bool neg = false;
+    if t[0] == 45 {
+        neg = true;
+        i = 1;
+    } else if t[0] == 43 {
+        i = 1;
+    }
+    if i >= t.len {
+        return Result::Err("missing digits");
+    }
+    // Accumulate as negative to cover both INT64_MIN and INT64_MAX without overflow.
+    int limit = if neg { 1 << 63 } else { -9223372036854775807 };
+    int mulMin = -922337203685477580; // INT64_MIN / 10
+    int acc = 0;
+    while i < t.len {
+        u8 ch = t[i];
+        if ch < 48 || ch > 57 {
+            return Result::Err("invalid integer digit");
+        }
+        int d = (ch - 48) as int;
+        if acc < mulMin {
+            return Result::Err("integer overflow");
+        }
+        acc = acc * 10;
+        if acc < limit + d {
+            return Result::Err("integer overflow");
+        }
+        acc = acc - d;
+        i += 1;
+    }
+    return Result::Ok(if neg { acc } else { 0 - acc });
+}
+
+fn strPow10(int expIn) => float {
+    int e = expIn;
+    float res = 1.0;
+    float b = 10.0;
+    while e > 0 {
+        if (e & 1) != 0 {
+            res = res * b;
+        }
+        e = e >> 1;
+        if e > 0 {
+            b = b * b;
+        }
+    }
+    return res;
+}
+
+/// Parses an IEEE-754 double-precision float from `s` (trims ASCII whitespace).
+/// Supports optional sign, decimal fraction, scientific `e`/`E` exponent, `inf`/`infinity`, and `nan`.
+pub fn parseFloat(str s) => Result<float, str> {
+    str t = str_trim(s);
+    if t.len == 0 {
+        return Result::Err("empty float string");
+    }
+    int i = 0;
+    bool neg = false;
+    if t[0] == 45 {
+        neg = true;
+        i = 1;
+    } else if t[0] == 43 {
+        i = 1;
+    }
+    if i >= t.len {
+        return Result::Err("missing digits");
+    }
+    str rest = str_from_parts(&t.ptr[i], t.len - i);
+    if strEqIgnoreCase(rest, "nan") {
+        return Result::Ok(strFromBits(0x7FF8000000000000));
+    }
+    if strEqIgnoreCase(rest, "inf") || strEqIgnoreCase(rest, "infinity") {
+        int infBits = if neg { 0xFFF0000000000000 } else { 0x7FF0000000000000 };
+        return Result::Ok(strFromBits(infBits));
+    }
+    float mant = 0.0;
+    int fracDigits = 0;
+    int totalDigits = 0;
+    bool seenDot = false;
+    while i < t.len {
+        u8 ch = t[i];
+        if ch >= 48 && ch <= 57 {
+            int d = (ch - 48) as int;
+            if totalDigits < 19 {
+                mant = mant * 10.0 + (d as float);
+                if seenDot {
+                    fracDigits += 1;
+                }
+            } else if !seenDot {
+                fracDigits -= 1;
+            }
+            totalDigits += 1;
+            i += 1;
+        } else if ch == 46 && !seenDot {
+            seenDot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if totalDigits == 0 {
+        return Result::Err("invalid float literal");
+    }
+    int expVal = 0;
+    if i < t.len && (t[i] == 101 || t[i] == 69) {
+        i += 1;
+        bool expNeg = false;
+        if i < t.len && t[i] == 45 {
+            expNeg = true;
+            i += 1;
+        } else if i < t.len && t[i] == 43 {
+            i += 1;
+        }
+        int expDigits = 0;
+        while i < t.len && t[i] >= 48 && t[i] <= 57 {
+            if expVal < 10000 {
+                expVal = expVal * 10 + ((t[i] - 48) as int);
+            }
+            expDigits += 1;
+            i += 1;
+        }
+        if expDigits == 0 {
+            return Result::Err("missing exponent digits");
+        }
+        if expNeg {
+            expVal = 0 - expVal;
+        }
+    }
+    if i != t.len {
+        return Result::Err("trailing characters in float literal");
+    }
+    int netExp = expVal - fracDigits;
+    if mant == 0.0 {
+        int zBits = if neg { 1 << 63 } else { 0 };
+        return Result::Ok(strFromBits(zBits));
+    }
+    float valOut = mant;
+    if netExp > 308 {
+        valOut = strFromBits(0x7FF0000000000000);
+    } else if netExp < -340 {
+        valOut = 0.0;
+    } else if netExp > 0 {
+        // Apply powers in chunks <= 300 so intermediate factor never overflows.
+        int rem = netExp;
+        while rem > 300 {
+            valOut = valOut * strPow10(300);
+            rem -= 300;
+        }
+        valOut = valOut * strPow10(rem);
+    } else if netExp < 0 {
+        int rem = 0 - netExp;
+        while rem > 300 {
+            valOut = valOut / strPow10(300);
+            rem -= 300;
+        }
+        valOut = valOut / strPow10(rem);
+    }
+    if neg {
+        valOut = strFromBits(strToBits(valOut) | (1 << 63));
+    }
+    return Result::Ok(valOut);
+}
+
+/// Formats `value` with `prec` decimal digits (clamped to `[0, 15]`) into a heap-owned `str`.
+/// Special values emit `"nan"`, `"inf"`, or `"-inf"`; magnitudes `>= 1e15` use scientific notation
+/// so integer conversion never overflows.
+///
+/// # Ownership
+/// - Returns heap-owned `str`; callers must release it with `str_free(res)`.
+pub fn formatFloat(float value, int prec) => str {
+    int bits = strToBits(value);
+    int mag = bits & 0x7FFFFFFFFFFFFFFF;
+    bool neg = (bits & (1 << 63)) != 0;
+    if mag > 0x7FF0000000000000 {
+        return strDup("nan");
+    }
+    if mag == 0x7FF0000000000000 {
+        return if neg { strDup("-inf") } else { strDup("inf") };
+    }
+    int p = prec;
+    if p < 0 { p = 0; }
+    if p > 15 { p = 15; }
+    String out = String("");
+    if neg {
+        out.appendByte(45);
+    }
+    float ax = strFromBits(mag);
+    if ax >= 1e15 {
+        int e = 0;
+        float scaled = ax;
+        while scaled >= 10.0 {
+            scaled = scaled / 10.0;
+            e += 1;
+        }
+        str body = formatFloat(scaled, p);
+        out.append(body);
+        str_free(body);
+        out.appendByte(101);
+        out.appendByte(43);
+        if e < 10 {
+            out.appendByte(48);
+        }
+        out.appendInt(e);
+        return strDup(out.view());
+    }
+    float scale = strPow10(p);
+    float rounded = ax + 0.5 / scale;
+    int intPart = rounded as int;
+    float fracScaled = (rounded - (intPart as float)) * scale;
+    int fracInt = fracScaled as int;
+    int maxFrac = scale as int;
+    if fracInt < 0 {
+        fracInt = 0;
+    }
+    if p > 0 && fracInt >= maxFrac {
+        fracInt -= maxFrac;
+        intPart += 1;
+    }
+    out.appendInt(intPart);
+    if p > 0 {
+        out.appendByte(46);
+        *u8 ftmp = alloc(24);
+        if ftmp != null {
+            int k = 0;
+            int fv = fracInt;
+            while k < p {
+                ftmp[p - 1 - k] = (48 + (fv % 10)) as u8;
+                fv = fv / 10;
+                k += 1;
+            }
+            out.append(str_from_parts(ftmp, p));
+            free(ftmp);
+        }
+    }
+    return strDup(out.view());
 }

@@ -1,0 +1,114 @@
+import "std/console";
+import "std/mem";
+import "std/option";
+import "std/rand";
+
+fn main() => int {
+    // 1. SplitMix64 reference vectors (seed = 0)
+    SplitMix64 sm = splitMix64New(0);
+    if splitMix64Next(&sm) != 0xe220a8397b1dcdaf { printf("FAIL sm64[0]\n"); return 1; }
+    if splitMix64Next(&sm) != 0x6e789e6aa1b965f4 { printf("FAIL sm64[1]\n"); return 1; }
+    if splitMix64Next(&sm) != 0x06c45d188009454f { printf("FAIL sm64[2]\n"); return 1; }
+    if splitMix64Next(&sm) != 0xf88bb8a8724c81ec { printf("FAIL sm64[3]\n"); return 1; }
+
+    // 2. Xoshiro256** reference vectors (seed = 42) + jump()
+    Rng r = rngFromSeed(42);
+    if r.nextU64() != 0x15780b2e0c2ec716 { printf("FAIL x[0]\n"); return 2; }
+    if r.nextU64() != 0x6104d9866d113a7e { printf("FAIL x[1]\n"); return 2; }
+    if r.nextU64() != 0xae17533239e499a1 { printf("FAIL x[2]\n"); return 2; }
+    if r.nextU64() != 0xecb8ad4703b360a1 { printf("FAIL x[3]\n"); return 2; }
+    if r.nextU64() != 0xfde6dc7fe2ec5e64 { printf("FAIL x[4]\n"); return 2; }
+    if r.nextU64() != 0xc50da53101795238 { printf("FAIL x[5]\n"); return 2; }
+    if r.nextU64() != 0xb82154855a65ddb2 { printf("FAIL x[6]\n"); return 2; }
+    if r.nextU64() != 0xd99a2743ebe60087 { printf("FAIL x[7]\n"); return 2; }
+    r.jump();
+    if r.nextU64() != 0x5f08d79bfeae3320 { printf("FAIL x_jump[0]\n"); return 2; }
+    if r.nextU64() != 0xb69afb17b68b7df6 { printf("FAIL x_jump[1]\n"); return 2; }
+
+    // 3. Reject all-zero state
+    match rngFromState(0, 0, 0, 0) {
+        Ok(bad) => { printf("FAIL zero state allowed\n"); return 3; },
+        Err(e) => {},
+    }
+
+    // 4. Range & float bounds
+    match r.nextIntBound(0) { Ok(v) => { return 4; }, Err(e) => {}, }
+    match r.nextIntRange(5, 5) { Ok(v) => { return 4; }, Err(e) => {}, }
+    match r.nextFloatRange(2.0, 1.0) { Ok(v) => { return 4; }, Err(e) => {}, }
+
+    int i = 0;
+    while i < 64 {
+        match r.nextIntRange(-50, 50) {
+            Ok(v) => { if v < -50 || v >= 50 { return 4; } },
+            Err(e) => { return 4; },
+        }
+        float f = r.nextFloat();
+        if f < 0.0 || f >= 1.0 { return 4; }
+        i += 1;
+    }
+
+    // 5. fillBytes boundary lengths (0, 1, 7, 8, 33)
+    *u8 braw = allocZeroed<u8>(33);
+    r.fillBytes(sliceFromParts<u8>(braw, 0));
+    r.fillBytes(sliceFromParts<u8>(braw, 1));
+    r.fillBytes(sliceFromParts<u8>(braw, 7));
+    r.fillBytes(sliceFromParts<u8>(braw, 8));
+    r.fillBytes(sliceFromParts<u8>(braw, 33));
+    int nz = 0;
+    i = 0;
+    while i < 33 { if braw[i] != 0 { nz += 1; } i += 1; }
+    free(braw);
+    if nz == 0 { return 5; }
+
+    // 6. Fisher-Yates shuffle & choose
+    *int arr = allocZeroed<int>(8);
+    i = 0;
+    while i < 8 { arr[i] = i; i += 1; }
+    []int sl = sliceFromParts<int>(arr, 8);
+    shuffleSlice<int>(&r, sl);
+    int sum = 0;
+    i = 0;
+    while i < 8 { sum += arr[i]; i += 1; }
+    if sum != 28 { free(arr as *u8); return 6; }
+    match choose<int>(&r, sl) {
+        Some(v) => { if v < 0 || v >= 8 { free(arr as *u8); return 6; } },
+        None => { free(arr as *u8); return 6; },
+    }
+    match choose<int>(&r, sliceFromParts<int>(null, 0)) {
+        Some(v) => { free(arr as *u8); return 6; },
+        None => {},
+    }
+    free(arr as *u8);
+
+    // 7. Device true random source & global default RNG
+    str src = deviceEntropySource();
+    if src.len == 0 { return 7; }
+    *u8 d1 = allocZeroed<u8>(32);
+    *u8 d2 = allocZeroed<u8>(32);
+    match deviceRandomBytes(sliceFromParts<u8>(d1, 32)) { Ok(n) => { if n != 32 { return 7; } }, Err(e) => { return 7; }, }
+    match deviceRandomBytes(sliceFromParts<u8>(d2, 32)) { Ok(n) => { if n != 32 { return 7; } }, Err(e) => { return 7; }, }
+    bool diff = false;
+    bool nonZero = false;
+    i = 0;
+    while i < 32 {
+        if d1[i] != d2[i] { diff = true; }
+        if d1[i] != 0 { nonZero = true; }
+        i += 1;
+    }
+    free(d1); free(d2);
+    if !diff || !nonZero { return 7; }
+
+    match deviceRandomIntRange(-50, 50) {
+        Ok(v) => { if v < -50 || v >= 50 { return 7; } },
+        Err(e) => { return 7; },
+    }
+    match deviceRandomIntRange(10, 10) { Ok(v) => { return 7; }, Err(e) => {}, }
+
+    int u1 = 0; int u2 = 0;
+    match randU64() { Ok(v) => { u1 = v; }, Err(e) => { return 8; }, }
+    match randU64() { Ok(v) => { u2 = v; }, Err(e) => { return 8; }, }
+    if u1 == u2 { return 8; }
+
+    printf("rand: OK\n");
+    return 0;
+}

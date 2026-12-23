@@ -9,35 +9,244 @@ import "std/json";
 import "std/mem";
 import "std/os";
 import "std/process";
+import "../../compiler_zx/native/sha256";
 
 // =========================================================================
-// Self-contained deterministic 64-bit FNV-1a + SHA-256-compatible hex digest
+// Deterministic SHA-256 helpers (shared with `compiler_zx/module.zx`).
 // =========================================================================
 
 fn pkg_hash_hex(str data) => str {
-    // 128-bit dual-lane FNV-1a + Murmur-style avalanche (deterministic, zero deps)
-    int h1 = 0x6a09e667f3bcc908;
-    int h2 = 0x3b67ae8584caa73b;
-    int i = 0;
-    while i < data.len {
-        int b = data[i] as int;
-        h1 = (h1 ^ b) * 1099511628211;
-        h2 = (h2 ^ (b + (i & 255))) * 6364136223846793005 + 1442695040888963407;
-        i += 1;
-    }
-    h1 = h1 ^ (h1 >> 33);
-    h2 = h2 ^ (h2 >> 33);
+    *u8 dig = alloc(32);
+    xsha256_slice(data.ptr, 0, data.len, dig, 0);
     str digits = "0123456789abcdef";
-    *u8 out = alloc(32);
+    *u8 out = alloc(64);
     int k = 0;
-    while k < 16 {
-        int nib1 = (h1 >> ((15 - k) * 4)) & 15;
-        int nib2 = (h2 >> ((15 - k) * 4)) & 15;
-        out[k] = digits[nib1];
-        out[16 + k] = digits[nib2];
+    while k < 32 {
+        int bv = dig[k] as int;
+        out[k * 2] = digits[(bv >> 4) & 15];
+        out[k * 2 + 1] = digits[bv & 15];
         k += 1;
     }
-    return str_from_parts(out, 32);
+    free(dig);
+    return str_from_parts(out, 64);
+}
+
+fn pkg_str_lt(str a, str b) => bool {
+    int n = if a.len < b.len { a.len } else { b.len };
+    int i = 0;
+    while i < n {
+        if a[i] != b[i] {
+            return (a[i] as int) < (b[i] as int);
+        }
+        i += 1;
+    }
+    return a.len < b.len;
+}
+
+fn pkg_ends_zx_or_zm(str name) => bool {
+    if name.len < 3 { return false; }
+    u8 a = name[name.len - 3];
+    u8 b = name[name.len - 2];
+    u8 c = name[name.len - 1];
+    return a == 46 && b == 122 && (c == 120 || c == 109);
+}
+
+struct PkgStrList {
+    *str data;
+    int len;
+    int cap;
+}
+
+struct PkgDepList {
+    *str aliases;
+    *str dirs;
+    int len;
+    int cap;
+}
+
+fn pkg_collect_dep_files(str base_dir, str rel_prefix, *PkgStrList out) => bool {
+    str cur = if rel_prefix.len == 0 { base_dir } else { pkg_join(base_dir, rel_prefix) };
+    ok, entries = read_dir(cur);
+    if !ok {
+        return false;
+    }
+    int i = 0;
+    while i < entries.len {
+        str name = entries.data[i];
+        if name != "." && name != ".." {
+            str rel = if rel_prefix.len == 0 { name } else { pkg_join(rel_prefix, name) };
+            str full = pkg_join(base_dir, rel);
+            if !is_symlink(full) {
+                if is_dir(full) {
+                    if !pkg_collect_dep_files(base_dir, rel, out) {
+                        dir_entries_free(&entries);
+                        return false;
+                    }
+                } else if is_file(full) && pkg_ends_zx_or_zm(name) {
+                    if out.len >= out.cap {
+                        int ncap = if out.cap == 0 { 16 } else { out.cap * 2 };
+                        out.data = realloc_bytes(out.data as *u8, ncap * sizeof(str)) as *str;
+                        out.cap = ncap;
+                    }
+                    out.data[out.len] = pkg_concat("", rel);
+                    out.len += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    dir_entries_free(&entries);
+    return true;
+}
+
+fn pkg_hash_dep_dir(str dep_root) => (bool, str) {
+    PkgStrList rels = PkgStrList { data: null, len: 0, cap: 0 };
+    if is_file(dep_root) {
+        int slash = -1;
+        int pi = 0;
+        while pi < dep_root.len {
+            if dep_root[pi] == 47 || dep_root[pi] == 92 { slash = pi; }
+            pi += 1;
+        }
+        rels.data = alloc(sizeof(str)) as *str;
+        rels.data[0] = str_from_parts(&dep_root.ptr[slash + 1], dep_root.len - slash - 1);
+        rels.len = 1;
+        rels.cap = 1;
+    } else {
+        if !pkg_collect_dep_files(dep_root, "", &rels) {
+            if rels.data != null { free(rels.data as *u8); }
+            return (false, "");
+        }
+    }
+    int si = 1;
+    while si < rels.len {
+        str key = rels.data[si];
+        int sj = si - 1;
+        while sj >= 0 && pkg_str_lt(key, rels.data[sj]) {
+            rels.data[sj + 1] = rels.data[sj];
+            sj -= 1;
+        }
+        rels.data[sj + 1] = key;
+        si += 1;
+    }
+    StrBuf payload = sb_new();
+    int i = 0;
+    while i < rels.len {
+        str rel = rels.data[i];
+        str full = if is_file(dep_root) { dep_root } else { pkg_join(dep_root, rel) };
+        ok_rd, bytes = try_read_file(full);
+        if !ok_rd {
+            sb_free(&payload);
+            if rels.data != null { free(rels.data as *u8); }
+            return (false, "");
+        }
+        sb_push(&payload, rel);
+        sb_push_byte(&payload, 0);
+        sb_push_int(&payload, bytes.len);
+        sb_push_byte(&payload, 0);
+        int bi = 0;
+        while bi < bytes.len {
+            sb_push_byte(&payload, bytes[bi]);
+            bi += 1;
+        }
+        sb_push_byte(&payload, 10);
+        str_free(bytes);
+        i += 1;
+    }
+    if rels.data != null { free(rels.data as *u8); }
+    *u8 dig = alloc(32);
+    xsha256_slice(payload.data, 0, payload.len, dig, 0);
+    sb_free(&payload);
+    str digits = "0123456789abcdef";
+    *u8 hex = alloc(64);
+    int k = 0;
+    while k < 32 {
+        int bv = dig[k] as int;
+        hex[k * 2] = digits[(bv >> 4) & 15];
+        hex[k * 2 + 1] = digits[bv & 15];
+        k += 1;
+    }
+    free(dig);
+    return (true, str_from_parts(hex, 64));
+}
+
+fn pkg_is_space(u8 ch) => bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13;
+}
+
+fn pkg_is_ident_ch(u8 ch) => bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95;
+}
+
+// Parses `dep <alias> "<dir>";` directives from `zynx.zm`.
+fn pkg_parse_zm_deps(str text) => PkgDepList {
+    int cap = 16;
+    PkgDepList out = PkgDepList {
+        aliases: alloc(cap * sizeof(str)) as *str,
+        dirs: alloc(cap * sizeof(str)) as *str,
+        len: 0,
+        cap: cap,
+    };
+    int i = 0;
+    int n = text.len;
+    while i < n {
+        while i < n && pkg_is_space(text[i]) { i += 1; }
+        if i + 1 < n && text[i] == 47 && text[i + 1] == 47 {
+            while i < n && text[i] != 10 { i += 1; }
+            continue;
+        }
+        if i + 4 <= n && text[i] == 100 && text[i + 1] == 101 && text[i + 2] == 112 && pkg_is_space(text[i + 3]) {
+            i += 3;
+            while i < n && pkg_is_space(text[i]) { i += 1; }
+            int a0 = i;
+            while i < n && pkg_is_ident_ch(text[i]) { i += 1; }
+            int a1 = i;
+            while i < n && pkg_is_space(text[i]) { i += 1; }
+            if a1 > a0 && i < n && text[i] == 34 {
+                i += 1;
+                int d0 = i;
+                while i < n && text[i] != 34 && text[i] != 10 { i += 1; }
+                int d1 = i;
+                if i < n && text[i] == 34 { i += 1; }
+                if out.len >= out.cap {
+                    out.cap = out.cap * 2;
+                    out.aliases = realloc_bytes(out.aliases as *u8, out.cap * sizeof(str)) as *str;
+                    out.dirs = realloc_bytes(out.dirs as *u8, out.cap * sizeof(str)) as *str;
+                }
+                out.aliases[out.len] = str_from_parts(&text.ptr[a0], a1 - a0);
+                out.dirs[out.len] = str_from_parts(&text.ptr[d0], d1 - d0);
+                out.len += 1;
+            }
+            while i < n && text[i] != 59 && text[i] != 10 { i += 1; }
+            if i < n { i += 1; }
+            continue;
+        }
+        while i < n && text[i] != 59 && text[i] != 10 { i += 1; }
+        if i < n { i += 1; }
+    }
+    return out;
+}
+
+fn pkg_starts_with(str s, str p) => bool {
+    if s.len < p.len { return false; }
+    int i = 0;
+    while i < p.len {
+        if s[i] != p[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn pkg_resolve_dep_hash_target(str root, str raw_dir) => str {
+    str joined = pkg_join(root, raw_dir);
+    if is_dir(joined) {
+        return joined;
+    }
+    str zx = pkg_concat(joined, ".zx");
+    if is_file(zx) {
+        return zx;
+    }
+    return joined;
 }
 
 fn pkg_join(str a, str b) => str {
@@ -59,12 +268,13 @@ fn pkg_concat(str a, str b) => str {
 }
 
 fn print_usage() => void {
-    print("zxpkg 0.2.3 - Zynx Package Manager & Incremental Build Cache\n\n");
+    print("zxpkg 0.5.0 - Zynx Package Manager & Incremental Build Cache\n\n");
     print("Usage:\n");
     print("  zxpkg init <name> [--dir <dir>]                              Scaffold zynx.pkg.json + src/main.zx\n");
     print("  zxpkg build [--dir <dir>] [--zynxc <bin>] [--std-dir <dir>]  Incremental cached build + lock update\n");
     print("  zxpkg pack <entry.zx> -o <out.zp> [--zynxc <bin>] [--std-dir <dir>] [--lock <file>]\n");
-    print("  zxpkg verify [--lock <file>]                                 Verify zynx.lock checksums\n");
+    print("  zxpkg lock [--dir <dir>] [--lock <file>]                     Update ZYNXLOCK2 dep SHA-256 entries\n");
+    print("  zxpkg verify [--dir <dir>] [--lock <file>]                   Verify zynx.lock checksums\n");
     print("  zxpkg --help | --version\n");
 }
 
@@ -264,8 +474,88 @@ fn cmd_pack(str entry, str out_zp, str zynxc, str std_dir, str lock_path) => int
     return 0;
 }
 
-fn cmd_verify(str lock_path) => int {
-    str lpath = if lock_path.len > 0 { lock_path } else { "zynx.lock" };
+fn cmd_lock(str dir, str lock_path) => int {
+    str root = if dir.len > 0 { dir } else { "." };
+    str zm_path = pkg_join(root, "zynx.zm");
+    ok_zm, zm_text = try_read_file(zm_path);
+    if !ok_zm {
+        eprint("zxpkg: failed to read manifest '");
+        eprint(zm_path);
+        eprint("'\n");
+        return 3;
+    }
+    str lpath = if lock_path.len > 0 { lock_path } else { pkg_join(root, "zynx.lock") };
+    JsonBuf lf = jb_new();
+    jb_raw(&lf, "ZYNXLOCK2\n");
+
+    // Preserve existing artifact (non-`dep:`) entries from previous lockfile.
+    bool has_old = false;
+    str old_text = "";
+    has_old, old_text = try_read_file(lpath);
+    if has_old {
+        int pos = 0;
+        while pos < old_text.len {
+            int s0 = pos;
+            while pos < old_text.len && old_text[pos] != 10 { pos += 1; }
+            int s1 = pos;
+            if pos < old_text.len && old_text[pos] == 10 { pos += 1; }
+            if s1 > s0 && old_text[s1 - 1] == 13 { s1 -= 1; }
+            if s1 <= s0 { continue; }
+            str line = str_from_parts(&old_text.ptr[s0], s1 - s0);
+            if line == "ZYNXLOCK1" || line == "ZYNXLOCK2" || pkg_starts_with(line, "dep:") {
+                continue;
+            }
+            jb_raw(&lf, line);
+            jb_raw(&lf, "\n");
+        }
+        str_free(old_text);
+    }
+
+    PkgDepList deps = pkg_parse_zm_deps(zm_text);
+    int di = 0;
+    int locked = 0;
+    while di < deps.len {
+        str target = pkg_resolve_dep_hash_target(root, deps.dirs[di]);
+        ok_h, digest = pkg_hash_dep_dir(target);
+        if ok_h {
+            jb_raw(&lf, "dep:");
+            jb_raw(&lf, deps.aliases[di]);
+            jb_raw(&lf, "=");
+            jb_raw(&lf, digest);
+            jb_raw(&lf, "\n");
+            str_free(digest);
+            locked += 1;
+        } else {
+            eprint("zxpkg: warning: failed to hash dep '");
+            eprint(deps.aliases[di]);
+            eprint("' at '");
+            eprint(target);
+            eprint("'\n");
+        }
+        di += 1;
+    }
+    if deps.aliases != null { free(deps.aliases as *u8); }
+    if deps.dirs != null { free(deps.dirs as *u8); }
+    str_free(zm_text);
+    if !write_file(lpath, jb_as_str(&lf)) {
+        jb_free(&lf);
+        eprint("zxpkg: failed to write lockfile '");
+        eprint(lpath);
+        eprint("'\n");
+        return 3;
+    }
+    jb_free(&lf);
+    print("zxpkg: locked ");
+    print_int(locked);
+    print(" dep(s) in ");
+    print(lpath);
+    print("\n");
+    return 0;
+}
+
+fn cmd_verify(str dir, str lock_path) => int {
+    str root = if dir.len > 0 { dir } else { "." };
+    str lpath = if lock_path.len > 0 { lock_path } else { pkg_join(root, "zynx.lock") };
     bool ok_l = false;
     str text = "";
     ok_l, text = try_read_file(lpath);
@@ -275,8 +565,17 @@ fn cmd_verify(str lock_path) => int {
         eprint("'\n");
         return 3;
     }
+    PkgDepList deps = PkgDepList { aliases: null, dirs: null, len: 0, cap: 0 };
+    str zm_path = pkg_join(root, "zynx.zm");
+    bool ok_zm = false;
+    str zm_text = "";
+    ok_zm, zm_text = try_read_file(zm_path);
+    if ok_zm {
+        deps = pkg_parse_zm_deps(zm_text);
+    }
     int pos = 0;
     int checked = 0;
+    int dep_checked = 0;
     bool saw_hdr = false;
     while pos < text.len {
         int s0 = pos;
@@ -286,7 +585,7 @@ fn cmd_verify(str lock_path) => int {
         if s1 > s0 && text[s1 - 1] == 13 { s1 -= 1; }
         if s1 <= s0 { continue; }
         str line = str_from_parts(&text.ptr[s0], s1 - s0);
-        if line == "ZYNXLOCK1" {
+        if line == "ZYNXLOCK1" || line == "ZYNXLOCK2" {
             saw_hdr = true;
             continue;
         }
@@ -299,6 +598,39 @@ fn cmd_verify(str lock_path) => int {
         if eq <= 0 || eq + 1 >= line.len { continue; }
         str fpath = str_from_parts(line.ptr, eq);
         str expected = str_from_parts(&line.ptr[eq + 1], line.len - eq - 1);
+        if pkg_starts_with(fpath, "dep:") {
+            str alias = str_from_parts(&fpath.ptr[4], fpath.len - 4);
+            str dep_dir = "";
+            int di = 0;
+            while di < deps.len {
+                if deps.aliases[di] == alias { dep_dir = deps.dirs[di]; break; }
+                di += 1;
+            }
+            if dep_dir.len == 0 {
+                eprint("zxpkg: verify FAILED — dep not declared in zynx.zm: ");
+                eprint(alias);
+                eprint("\n");
+                return 1;
+            }
+            str target = pkg_resolve_dep_hash_target(root, dep_dir);
+            ok_h, actual = pkg_hash_dep_dir(target);
+            if !ok_h {
+                eprint("zxpkg: verify FAILED — missing dep directory for ");
+                eprint(alias);
+                eprint("\n");
+                return 1;
+            }
+            bool match_ok = actual == expected;
+            str_free(actual);
+            if !match_ok {
+                eprint("zxpkg: verify FAILED — dep checksum mismatch for ");
+                eprint(alias);
+                eprint("\n");
+                return 1;
+            }
+            dep_checked += 1;
+            continue;
+        }
         bool ok_f = false;
         str fbytes = "";
         ok_f, fbytes = try_read_file(fpath);
@@ -318,13 +650,23 @@ fn cmd_verify(str lock_path) => int {
         }
         checked += 1;
     }
+    if deps.aliases != null { free(deps.aliases as *u8); }
+    if deps.dirs != null { free(deps.dirs as *u8); }
+    if ok_zm { str_free(zm_text); }
+    str_free(text);
     if !saw_hdr {
         eprint("zxpkg: invalid lockfile header\n");
         return 1;
     }
     print("zxpkg: verified ");
     print_int(checked);
-    print(" artifact(s) in ");
+    print(" artifact(s)");
+    if dep_checked > 0 {
+        print(", ");
+        print_int(dep_checked);
+        print(" dep(s)");
+    }
+    print(" in ");
     print(lpath);
     print("\n");
     return 0;
@@ -342,7 +684,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxpkg 0.2.3\n");
+        print("zxpkg 0.5.0\n");
         return 0;
     }
 
@@ -395,14 +737,30 @@ fn main() => int {
         return cmd_pack(entry, out_zp, zynxc, std_dir, lock_path);
     }
 
-    if cmd == "verify" {
+    if cmd == "lock" {
+        str dir = "";
         str lock_path = "";
         int i = 2;
         while i < argc {
-            if arg_get(i) == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            str a = arg_get(i);
+            if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
+            else if a == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
             else { i += 1; }
         }
-        return cmd_verify(lock_path);
+        return cmd_lock(dir, lock_path);
+    }
+
+    if cmd == "verify" {
+        str dir = "";
+        str lock_path = "";
+        int i = 2;
+        while i < argc {
+            str a = arg_get(i);
+            if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
+            else if a == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            else { i += 1; }
+        }
+        return cmd_verify(dir, lock_path);
     }
 
     eprint("zxpkg: unknown command '");

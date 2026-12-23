@@ -606,7 +606,20 @@ fn try_parse_typed_decl() => (bool, int, str, int, int) {
 
 fn is_block_like_expr(int expr_id) => bool {
     int k = g_exprs[expr_id].kind;
-    return k == EX_IF || k == EX_MATCH || k == EX_BLOCK;
+    return k == EX_IF || k == EX_MATCH || k == EX_BLOCK || k == EX_TRY_BLOCK;
+}
+
+fn parse_try_block() => int {
+    Token t = cur_tok();
+    bump(); // try
+    bool prev = g_allow_struct_lit;
+    g_allow_struct_lit = true;
+    int blk = parse_block();
+    g_allow_struct_lit = prev;
+    if blk < 0 { return -1; }
+    ExprNode e = new_expr(EX_TRY_BLOCK, t.line, t.col);
+    e.a = blk;
+    return add_expr(e);
 }
 
 fn cur_assign_op() => int {
@@ -974,12 +987,14 @@ fn parse_block_entry() => (bool, bool, int) {
         return (true, false, add_stmt(new_stmt(ST_CONTINUE, t.line, t.col)));
     }
 
-    if t.kind == TK_IF || t.kind == TK_MATCH || t.kind == TK_LBRACE {
+    if t.kind == TK_IF || t.kind == TK_MATCH || t.kind == TK_LBRACE || (t.kind == TK_TRY && peek_kind(1) == TK_LBRACE) {
         int expr = -1;
         if t.kind == TK_IF {
             expr = parse_if_expr();
         } else if t.kind == TK_MATCH {
             expr = parse_match_expr();
+        } else if t.kind == TK_TRY {
+            expr = parse_try_block();
         } else {
             int blk = parse_block();
             if blk < 0 { return (false, false, -1); }
@@ -1152,6 +1167,17 @@ fn parse_unary() => int {
     Token t = cur_tok();
     if t.kind == TK_BANG || t.kind == TK_TILDE || t.kind == TK_MINUS || t.kind == TK_STAR || t.kind == TK_AMP || t.kind == TK_PLUSPLUS || t.kind == TK_MINUSMINUS {
         bump();
+        // Directly fold `-9223372036854775808` (decimal INT_MIN) without emitting a bare positive overflow literal.
+        if t.kind == TK_MINUS && at(TK_INT) {
+            Token nt = cur_tok();
+            if nt.ival == (1 << 63) && nt.text.len > 0 && nt.text[0] == 57 {
+                bump();
+                ExprNode me = new_expr(EX_INT, t.line, t.col);
+                me.ival = 1 << 63;
+                me.sval = "-9223372036854775808";
+                return add_expr(me);
+            }
+        }
         int inner = parse_unary();
         if inner < 0 { return -1; }
         ExprNode e = new_expr(EX_UNARY, t.line, t.col);
@@ -1159,7 +1185,7 @@ fn parse_unary() => int {
         e.b = inner;
         return add_expr(e);
     }
-    if t.kind == TK_TRY {
+    if t.kind == TK_TRY && peek_kind(1) != TK_LBRACE {
         bump();
         int inner = parse_unary();
         if inner < 0 { return -1; }
@@ -1329,6 +1355,13 @@ fn parse_primary() => int {
         e.sval = t.text;
         return add_expr(e);
     }
+    if t.kind == TK_CHAR {
+        bump();
+        ExprNode e = new_expr(EX_CHAR, t.line, t.col);
+        e.ival = t.ival;
+        e.sval = t.text;
+        return add_expr(e);
+    }
     if t.kind == TK_TRUE || t.kind == TK_FALSE {
         bump();
         ExprNode e = new_expr(EX_BOOL, t.line, t.col);
@@ -1446,6 +1479,49 @@ fn parse_primary() => int {
             bump();
             ok, vname, vline, vcol = expect_ident();
             if !ok { return -1; }
+            // Speculatively parse `alias::func<T, ...>(args...)` without breaking `Enum::Val < x`.
+            if pta_len == 0 && at(TK_LT) {
+                int sp_pos = g_pos;
+                int sp_gt = g_gt_pending;
+                int sp_types = g_types_len;
+                int sp_ints = g_ints_len;
+                bool sp_sil = g_silent_speculate;
+                g_silent_speculate = true;
+                bump();
+                IntBuf tbuf = ib_new();
+                bool ta_ok = true;
+                if at_gt_close() {
+                    ta_ok = false;
+                } else {
+                    while true {
+                        int tty = parse_type();
+                        if tty < 0 { ta_ok = false; break; }
+                        ib_push(&tbuf, tty);
+                        if at(TK_COMMA) {
+                            bump();
+                            if at_gt_close() { break; }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                bool matched_ta = false;
+                if ta_ok && at_gt_close() {
+                    consume_gt_close();
+                    if at(TK_LPAREN) {
+                        pta_start, pta_len = ib_commit(&tbuf);
+                        matched_ta = true;
+                    }
+                }
+                g_silent_speculate = sp_sil;
+                if !matched_ta {
+                    ib_free(&tbuf);
+                    g_pos = sp_pos;
+                    g_gt_pending = sp_gt;
+                    g_types_len = sp_types;
+                    g_ints_len = sp_ints;
+                }
+            }
             IntBuf args = ib_new();
             int has_parens = 0;
             if at(TK_LPAREN) {
@@ -1535,6 +1611,9 @@ fn parse_primary() => int {
         ExprNode e = new_expr(EX_BLOCK, t.line, t.col);
         e.a = blk;
         return add_expr(e);
+    }
+    if t.kind == TK_TRY && peek_kind(1) == TK_LBRACE {
+        return parse_try_block();
     }
     if t.kind == TK_IF {
         return parse_if_expr();
@@ -1724,6 +1803,17 @@ fn parse_match_expr() => int {
             pkind = PAT_INT;
             pival = pt.ival;
             pname = pt.text;
+        } else if pt.kind == TK_CHAR {
+            bump();
+            pkind = PAT_INT;
+            pival = pt.ival;
+            pname = pt.text;
+        } else if pt.kind == TK_MINUS && peek_kind(1) == TK_INT {
+            bump();
+            Token npt = bump();
+            pkind = PAT_INT;
+            pival = if npt.ival == (1 << 63) && npt.text.len > 0 && npt.text[0] == 57 { 1 << 63 } else { 0 - npt.ival };
+            pname = str_concat("-", npt.text);
         } else if pt.kind == TK_FLOAT {
             bump();
             pkind = PAT_FLOAT;
@@ -1783,6 +1873,11 @@ fn parse_match_expr() => int {
 
 fn parse_reset_arenas() => void {
     g_items_len = 0;
+    g_dep_attr_len = 0;
+    g_mods_len = 0;
+    g_imp_len = 0;
+    g_cur_mod_id = 0;
+    g_entry_mod_id = 0;
     g_types_len = 0;
     g_params_len = 0;
     g_fields_len = 0;
@@ -2125,16 +2220,123 @@ fn parse_class_item(int vis) => bool {
     return true;
 }
 
+fn is_valid_pkg_spec(str s, bool allow_local) => bool {
+    if s.len == 0 { return false; }
+    if s == "local" { return allow_local; }
+    if s.len >= 4 && s[0] == 115 && s[1] == 116 && s[2] == 100 && s[3] == 47 {
+        if s.len == 4 { return false; }
+        int seg_start = 4;
+        int i = 4;
+        while i <= s.len {
+            if i == s.len || s[i] == 47 {
+                int slen = i - seg_start;
+                if slen == 0 { return false; }
+                if slen == 1 && s[seg_start] == 46 { return false; }
+                if slen == 2 && s[seg_start] == 46 && s[seg_start + 1] == 46 { return false; }
+                seg_start = i + 1;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    u8 c0 = s[0];
+    if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95) {
+        return false;
+    }
+    int k = 1;
+    while k < s.len {
+        u8 ch = s[k];
+        bool ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95;
+        if !ok { return false; }
+        k += 1;
+    }
+    return true;
+}
+
 fn parse_append_items() => bool {
     g_pos = 0;
     g_gt_pending = 0;
     while !at(TK_EOF) {
+        clear_pending_item_attrs();
+        int dep_start = g_dep_attr_len;
+        int dep_len = 0;
+        bool has_fn_only_attr = false;
+        bool has_allow_attr = false;
         int item_vis = VIS_PRIVATE;
+        while at(TK_AT) && peek_kind(1) == TK_IDENT {
+            str akw = g_toks[g_pos + 1].text;
+            if akw != "allow" && akw != "dep" && akw != "bind" {
+                break;
+            }
+            bump(); // @
+            ok_al, _akw, al_l, al_c = expect_ident();
+            if !ok_al { return false; }
+            if !expect(TK_LPAREN, "'('") { return false; }
+            Token ltok = cur_tok();
+            if ltok.kind != TK_STR {
+                if akw == "allow" {
+                    parse_err("E0100", "expected \"unwrap\" inside @allow(...)");
+                } else {
+                    parse_err("E0100", "expected package identifier string literal (\"std/...\" or dep alias)");
+                }
+                return false;
+            }
+            bump();
+            if !expect(TK_RPAREN, "')'") { return false; }
+            if akw == "allow" {
+                if ltok.text != "unwrap" {
+                    parse_err("E0100", "expected \"unwrap\" inside @allow(...)");
+                    return false;
+                }
+                g_pending_allow_unwrap = 1;
+                has_allow_attr = true;
+                has_fn_only_attr = true;
+            } else if akw == "dep" {
+                if !is_valid_pkg_spec(ltok.text, false) {
+                    parse_err("E0100", str_concat3("invalid @dep package identifier '", ltok.text, "'; expected \"std/...\" or zynx.zm dep alias"));
+                    return false;
+                }
+                int didx = dep_attr_push(ltok.text, al_l, al_c);
+                if dep_len == 0 {
+                    dep_start = didx;
+                }
+                dep_len += 1;
+                has_fn_only_attr = true;
+            } else {
+                if !is_valid_pkg_spec(ltok.text, true) {
+                    parse_err("E0100", str_concat3("invalid @bind package identifier '", ltok.text, "'; expected \"std/...\", zynx.zm dep alias, or \"local\""));
+                    return false;
+                }
+                if g_pending_bind_spec.len > 0 {
+                    str dmsg = str_concat("duplicate @bind attribute (previous at ", int_to_str(g_pending_bind_line));
+                    dmsg = str_concat(dmsg, str_concat(":", int_to_str(g_pending_bind_col)));
+                    dmsg = str_concat(dmsg, str_concat(", duplicate at ", int_to_str(al_l)));
+                    dmsg = str_concat(dmsg, str_concat(":", int_to_str(al_c)));
+                    dmsg = str_concat(dmsg, ")");
+                    diag_error("E0100", dmsg, al_l, al_c);
+                    return false;
+                }
+                g_pending_bind_spec = ltok.text;
+                g_pending_bind_line = al_l;
+                g_pending_bind_col = al_c;
+                has_fn_only_attr = true;
+            }
+        }
+        g_pending_dep_start = dep_start;
+        g_pending_dep_len = dep_len;
         if at(TK_PUB) {
             bump();
             item_vis = VIS_PUB;
         }
         Token t = cur_tok();
+        if has_fn_only_attr {
+            bool is_export_or_extern = t.kind == TK_AT && peek_kind(1) == TK_IDENT && (g_toks[g_pos + 1].text == "export" || (!has_allow_attr && g_toks[g_pos + 1].text == "extern"));
+            if t.kind != TK_FN && !is_export_or_extern {
+                parse_err("E0100", "@dep/@bind/@allow attributes are only allowed on top-level functions");
+                clear_pending_item_attrs();
+                return false;
+            }
+        }
         if t.kind == TK_CLASS {
             if !parse_class_item(item_vis) { return false; }
         } else if t.kind == TK_INTERFACE {
@@ -2147,11 +2349,18 @@ fn parse_append_items() => bool {
                 return false;
             }
             bump();
+            str imp_alias = "";
+            if at(TK_AS) {
+                bump();
+                ok, aname, aline, acol = expect_ident();
+                if !ok { return false; }
+                imp_alias = aname;
+            }
             if !expect(TK_SEMI, "';'") { return false; }
             add_item(ItemNode {
                 kind: IT_IMPORT,
                 name: ptok.text,
-                abi: "",
+                abi: imp_alias,
                 is_val: 0,
                 ty: -1,
                 body_is_expr: 0,
@@ -2312,6 +2521,7 @@ fn parse_append_items() => bool {
                     tp_start: tp_start,
                     tp_len: tp_len,
                 });
+                clear_pending_item_attrs();
             } else if at(TK_LINK) {
                 bump();
                 Token ltok = cur_tok();
@@ -2367,6 +2577,7 @@ fn parse_append_items() => bool {
                         tp_start: 0,
                         tp_len: 0,
                     });
+                    clear_pending_item_attrs();
                 } else {
                     if !expect(TK_SEMI, "';'") { return false; }
                 }
@@ -2399,6 +2610,7 @@ fn parse_append_items() => bool {
                     tp_start: 0,
                     tp_len: 0,
                 });
+                clear_pending_item_attrs();
             }
         } else if t.kind == TK_FN {
             bump();
@@ -2426,6 +2638,7 @@ fn parse_append_items() => bool {
                 tp_start: tp_start,
                 tp_len: tp_len,
             });
+            clear_pending_item_attrs();
         } else if t.kind == TK_STRUCT {
             bump();
             nok, sname, sline, scol = expect_ident();

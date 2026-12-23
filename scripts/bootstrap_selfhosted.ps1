@@ -4,6 +4,7 @@ param(
     [switch]$PublishStage0
 )
 
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Rust-free, zero-C-compiler self-hosted bootstrap:
 #   bootstrap/stage0/zynxc-<target>(.exe) (verified against bootstrap/bootstrap.lock)
 #     -> zynxc_1
@@ -103,6 +104,35 @@ try {
         throw "stage0 compiler not found: $Stage0Exe. Download stage0-zynxc-$Target$ExeSuffix from release artifacts into bootstrap/stage0/, or pass -Stage0 <path> / set ZYNX_STAGE0 (for archived Rust seed comparison, use scripts/ddc_check.sh with Zynx-Seed)."
     }
 
+    function Get-StdTreeHash {
+        $items = @()
+        Get-ChildItem -Path $StdDir -File | Where-Object { $_.Name -like "*.zx" -or $_.Name -eq "std.zm" } | ForEach-Object {
+            $items += [pscustomobject]@{ Rel = $_.Name; Full = $_.FullName }
+        }
+        Get-ChildItem -Path $StdDir -Directory | ForEach-Object {
+            $sub = $_.Name
+            Get-ChildItem -Path $_.FullName -File | Where-Object { $_.Name -like "*.zx" -or $_.Name -eq "std.zm" } | ForEach-Object {
+                $items += [pscustomobject]@{ Rel = "$sub/$($_.Name)"; Full = $_.FullName }
+            }
+        }
+        [string[]]$rels = $items | ForEach-Object { $_.Rel }
+        [Array]::Sort($rels, [System.StringComparer]::Ordinal)
+        $byRel = @{}
+        foreach ($it in $items) { $byRel[$it.Rel] = $it.Full }
+        $manifest = ""
+        foreach ($rel in $rels) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $byRel[$rel]).Hash.ToLowerInvariant()
+            $manifest += "$h  $rel`n"
+        }
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($manifest)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            return ([System.BitConverter]::ToString($sha.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant()
+        } finally {
+            $sha.Dispose()
+        }
+    }
+
     Write-Host "[0/5] Verifying stage0 ($Target, lock v$Stage0Version)..."
     $ActualStage0Hash = (Get-FileHash -Algorithm SHA256 -Path $Stage0Exe).Hash.ToLowerInvariant()
     Write-Host "  stage0 binary : $Stage0Exe"
@@ -115,6 +145,15 @@ try {
             throw "stage0 SHA-256 mismatch against $LockFile (expected=$ExpectedHash, actual=$ActualStage0Hash)"
         }
         Write-Host "  STAGE0 LOCK VERIFIED"
+        $ExpectedStdHash = Get-LockValue -Key "std_hash"
+        if ($ExpectedStdHash) {
+            $ActualStdHash = Get-StdTreeHash
+            Write-Host "  std/ sha256   : $ActualStdHash"
+            if ($ActualStdHash -ne $ExpectedStdHash.ToLowerInvariant()) {
+                throw "std/ tree SHA-256 mismatch against $LockFile (expected=$ExpectedStdHash, actual=$ActualStdHash). Pass -SkipStage0Hash to bypass during local std/ development."
+            }
+            Write-Host "  STD TREE LOCK VERIFIED"
+        }
     } else {
         Write-Host "  [WARN] stage0 checksum verification skipped (-SkipStage0Hash)"
     }
@@ -158,13 +197,17 @@ try {
         }
         Write-Host "  FIXED POINT VERIFIED: sha256(zynxc_2) == sha256(zynxc_3)"
 
-        Write-Host "[5/5] Building & running pure-Zynx tools (zxtest + zxfmt + zxdb + zxdoc)..."
+        Write-Host "[5/5] Building & running pure-Zynx tools (zxtest + zxfmt + zxdb + zxprof + zxpkg + zxdoc)..."
         $ZxTestStage2Exe = Join-Path $VerifyDir "zxtest$ExeSuffix"
         $ZxTestFinalExe = Join-Path $OutRoot "zxtest$ExeSuffix"
         $ZxFmtStage2Exe = Join-Path $VerifyDir "zxfmt$ExeSuffix"
         $ZxFmtFinalExe = Join-Path $OutRoot "zxfmt$ExeSuffix"
         $ZxDbStage2Exe = Join-Path $VerifyDir "zxdb$ExeSuffix"
         $ZxDbFinalExe = Join-Path $OutRoot "zxdb$ExeSuffix"
+        $ZxProfStage2Exe = Join-Path $VerifyDir "zxprof$ExeSuffix"
+        $ZxProfFinalExe = Join-Path $OutRoot "zxprof$ExeSuffix"
+        $ZxPkgStage2Exe = Join-Path $VerifyDir "zxpkg$ExeSuffix"
+        $ZxPkgFinalExe = Join-Path $OutRoot "zxpkg$ExeSuffix"
         $ZxDocStage2Exe = Join-Path $VerifyDir "zxdoc$ExeSuffix"
         $ZxDocFinalExe = Join-Path $OutRoot "zxdoc$ExeSuffix"
         & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxtest/zxtest.zm") -o $ZxTestStage2Exe
@@ -178,6 +221,14 @@ try {
         & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxdb/zxdb.zm") -o $ZxDbStage2Exe
         if ($LASTEXITCODE -ne 0) {
             throw "failed to build tools/zxdb/zxdb.zm"
+        }
+        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxprof/zxprof.zm") -o $ZxProfStage2Exe
+        if ($LASTEXITCODE -ne 0) {
+            throw "failed to build tools/zxprof/zxprof.zm"
+        }
+        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxpkg/zxpkg.zm") -o $ZxPkgStage2Exe
+        if ($LASTEXITCODE -ne 0) {
+            throw "failed to build tools/zxpkg/zxpkg.zm"
         }
         & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxdoc/zxdoc.zm") -o $ZxDocStage2Exe
         if ($LASTEXITCODE -ne 0) {
@@ -206,6 +257,42 @@ try {
         }
         Remove-Item -Force $DbgWin -ErrorAction SilentlyContinue
         Write-Host "  [PASS] zxdb v0 inspect verification"
+        $ProfTrace = Join-Path $VerifyDir "sample.zprof"
+        $ProfBin = Join-Path $VerifyDir "prof_sample_bin$ExeSuffix"
+        & $Stage2Exe build --profile $ProfTrace --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tests/cases/003_struct_ptr.zx") -o $ProfBin
+        if ($LASTEXITCODE -ne 0) { throw "failed to build --profile sample" }
+        $ProfChrome = (& $ZxProfStage2Exe chrome $ProfTrace) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or ($ProfChrome -notmatch '"traceEvents"') -or ($ProfChrome -notmatch '"name":"sema"')) {
+            throw "zxprof chrome failed: $ProfChrome"
+        }
+        $ProfFlame = (& $ZxProfStage2Exe flamegraph $ProfTrace) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or ($ProfFlame -notmatch 'compile;sema')) {
+            throw "zxprof flamegraph failed: $ProfFlame"
+        }
+        $ProfSum = (& $ZxProfStage2Exe summary $ProfTrace) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or ($ProfSum -notmatch 'NAME') -or ($ProfSum -notmatch 'codegen')) {
+            throw "zxprof summary failed: $ProfSum"
+        }
+        Remove-Item -Force $ProfTrace, $ProfBin -ErrorAction SilentlyContinue
+        Write-Host "  [PASS] zxprof chrome/flamegraph/summary from --profile ZPROF1 trace"
+        $PkgDemoDir = Join-Path $VerifyDir "pkg_demo"
+        Remove-Item -Recurse -Force $PkgDemoDir -ErrorAction SilentlyContinue
+        & $ZxPkgStage2Exe init demo --dir $PkgDemoDir | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "zxpkg init failed" }
+        $PkgB1 = (& $ZxPkgStage2Exe build --dir $PkgDemoDir --zynxc $Stage2Exe --std-dir $StdDir --target $Target) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or ($PkgB1 -notmatch 'built')) {
+            throw "zxpkg build 1 failed: $PkgB1"
+        }
+        $PkgB2 = (& $ZxPkgStage2Exe build --dir $PkgDemoDir --zynxc $Stage2Exe --std-dir $StdDir --target $Target) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or ($PkgB2 -notmatch 'cache hit')) {
+            throw "zxpkg incremental cache hit failed: $PkgB2"
+        }
+        $PkgVer = (& $ZxPkgStage2Exe verify --lock (Join-Path $PkgDemoDir "zynx.lock")) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or ($PkgVer -notmatch 'verified 1 artifact')) {
+            throw "zxpkg verify failed: $PkgVer"
+        }
+        Remove-Item -Recurse -Force $PkgDemoDir -ErrorAction SilentlyContinue
+        Write-Host "  [PASS] zxpkg init/build/incremental-cache-hit/lock-verify"
         & $ZxDocStage2Exe --check --check-markers (Join-Path $RepoRoot "lib/zynx_syntax")
         if ($LASTEXITCODE -ne 0) { throw "zxdoc --check-markers failed on lib/zynx_syntax" }
         & $ZxDocStage2Exe --check --check-markers (Join-Path $RepoRoot "tools/zxdoc")
@@ -223,6 +310,8 @@ try {
         Copy-Item -Force $ZxTestStage2Exe (Join-Path $PublishDir "zxtest$ExeSuffix")
         Copy-Item -Force $ZxFmtStage2Exe (Join-Path $PublishDir "zxfmt$ExeSuffix")
         Copy-Item -Force $ZxDbStage2Exe (Join-Path $PublishDir "zxdb$ExeSuffix")
+        Copy-Item -Force $ZxProfStage2Exe (Join-Path $PublishDir "zxprof$ExeSuffix")
+        Copy-Item -Force $ZxPkgStage2Exe (Join-Path $PublishDir "zxpkg$ExeSuffix")
         Copy-Item -Force $ZxDocStage2Exe (Join-Path $PublishDir "zxdoc$ExeSuffix")
         Copy-Item -Force (Join-Path $StdDir "*.zx") (Join-Path $PublishDir "std")
         Copy-Item -Force (Join-Path $StdDir "std.zm") (Join-Path $PublishDir "std")
@@ -234,6 +323,8 @@ try {
         Copy-Item -Force (Join-Path $PublishDir "zxtest$ExeSuffix") $ZxTestFinalExe
         Copy-Item -Force (Join-Path $PublishDir "zxfmt$ExeSuffix") $ZxFmtFinalExe
         Copy-Item -Force (Join-Path $PublishDir "zxdb$ExeSuffix") $ZxDbFinalExe
+        Copy-Item -Force (Join-Path $PublishDir "zxprof$ExeSuffix") $ZxProfFinalExe
+        Copy-Item -Force (Join-Path $PublishDir "zxpkg$ExeSuffix") $ZxPkgFinalExe
         Copy-Item -Force (Join-Path $PublishDir "zxdoc$ExeSuffix") $ZxDocFinalExe
         Remove-Item -Recurse -Force $PublishDir, $OldStdDir -ErrorAction SilentlyContinue
         $FinalHash = (Get-FileHash -Algorithm SHA256 -Path $FinalExe).Hash.ToLowerInvariant()
@@ -244,6 +335,8 @@ try {
         Write-Host "  Canonical native test tool: $ZxTestFinalExe"
         Write-Host "  Canonical native formatter: $ZxFmtFinalExe"
         Write-Host "  Canonical native debugger : $ZxDbFinalExe"
+        Write-Host "  Canonical native profiler : $ZxProfFinalExe"
+        Write-Host "  Canonical native pkg mgr  : $ZxPkgFinalExe"
         Write-Host "  Canonical native doc tool : $ZxDocFinalExe"
 
         if ($PublishStage0) {

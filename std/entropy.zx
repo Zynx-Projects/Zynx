@@ -1,0 +1,278 @@
+//! Zynx Standard Library: OS Entropy Source & Zeroization (`import "std/entropy";`).
+//! Minimal cross-platform hardware-seeded entropy layer extracted from `std/crypto`
+//! so `std/rand` does not depend on the deprecated `std/crypto` suite:
+//! - Windows x64: `bcrypt.dll` (`BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG`).
+//! - Linux x64 (static ELF64): `SYS_getrandom(318)` with `/dev/urandom` fallback on `ENOSYS`/`EPERM`.
+//! - macOS ARM64: `libSystem.B.dylib` (`arc4random_buf`).
+//! Never falls back to weak userspace PRNGs.
+
+import "std/ffi";
+import "std/mem";
+import "std/os";
+import "std/result";
+import "std/sync";
+
+val int ENTROPY_LINUX_SYS_READ = 0;
+val int ENTROPY_LINUX_SYS_OPEN = 2;
+val int ENTROPY_LINUX_SYS_CLOSE = 3;
+val int ENTROPY_LINUX_SYS_GETRANDOM = 318;
+val int ENTROPY_LINUX_ERR_EPERM = -1;
+val int ENTROPY_LINUX_ERR_EINTR = -4;
+val int ENTROPY_LINUX_ERR_ENOSYS = -38;
+
+/// Error variants returned by OS entropy operations.
+pub enum EntropyError {
+    InvalidInput,
+    Unavailable,
+    Failed,
+    OutOfMemory,
+}
+
+/// Overwrites `len` bytes at `dst` with zeros.
+///
+/// # Safety
+/// - `dst` must point to at least `len` writable bytes (no-op if `null` or `len <= 0`).
+/// - Zeroization is an implementation intent; future optimizing backends will require a
+///   compiler barrier / volatile store intrinsic.
+pub fn zeroSensitiveRaw(*u8 dst, int len) => void {
+    if dst == null || len <= 0 {
+        return;
+    }
+    int i = 0;
+    while i < len {
+        dst[i] = 0;
+        i += 1;
+    }
+}
+
+AtomicInt gEntropyState = AtomicInt { value: 0 }; // 0=uninit, 1=initing, 2=ready, -1=failed
+AtomicInt gEntropyLinuxFallback = AtomicInt { value: 0 }; // 0=getrandom, 1=/dev/urandom
+*u8 gEntropyLib = null;
+*u8 gEntropyFn = null;
+
+fn entropyEnsureInit() => bool {
+    int st = atomicLoad(&gEntropyState);
+    if st == 2 { return true; }
+    if st == -1 { return false; }
+
+    int os = os_id();
+    if os == OS_LINUX {
+        atomicCompareExchange(&gEntropyState, 0, 2);
+        return true;
+    }
+
+    if atomicCompareExchange(&gEntropyState, 0, 1) {
+        if os == OS_WINDOWS {
+            *u8 lib = dl_open("bcrypt.dll");
+            if lib == null {
+                atomicStore(&gEntropyState, -1);
+                return false;
+            }
+            *u8 fnPtr = dl_sym(lib, "BCryptGenRandom");
+            if fnPtr == null {
+                dl_close(lib);
+                atomicStore(&gEntropyState, -1);
+                return false;
+            }
+            gEntropyLib = lib;
+            gEntropyFn = fnPtr;
+            atomicStore(&gEntropyState, 2);
+            return true;
+        }
+        if os == OS_MACOS {
+            *u8 lib = dl_open("/usr/lib/libSystem.B.dylib");
+            if lib == null {
+                atomicStore(&gEntropyState, -1);
+                return false;
+            }
+            *u8 fnPtr = dl_sym(lib, "arc4random_buf");
+            if fnPtr == null {
+                dl_close(lib);
+                atomicStore(&gEntropyState, -1);
+                return false;
+            }
+            gEntropyLib = lib;
+            gEntropyFn = fnPtr;
+            atomicStore(&gEntropyState, 2);
+            return true;
+        }
+        atomicStore(&gEntropyState, -1);
+        return false;
+    }
+
+    while atomicLoad(&gEntropyState) == 1 {
+        sleep_ms(1);
+    }
+    return atomicLoad(&gEntropyState) == 2;
+}
+
+/// Returns a stable identifier for the active OS entropy backend on the current host.
+/// On Linux, reports `"linux:dev-urandom"` if `SYS_getrandom` fell back on `ENOSYS`/`EPERM`.
+pub fn entropyBackendName() => str {
+    int os = os_id();
+    if os == OS_WINDOWS { return "windows:bcrypt-BCryptGenRandom"; }
+    if os == OS_MACOS { return "macos:libSystem-arc4random_buf"; }
+    if os == OS_LINUX {
+        if atomicLoad(&gEntropyLinuxFallback) != 0 {
+            return "linux:dev-urandom";
+        }
+        return "linux:getrandom";
+    }
+    return "unsupported";
+}
+
+fn entropyLinuxDevUrandom(*u8 dst, int len) => Result<int, EntropyError> {
+    *u8 pathBuf = alloc(13);
+    if pathBuf == null {
+        return Result::Err(EntropyError::OutOfMemory);
+    }
+    str p = "/dev/urandom";
+    int i = 0;
+    while i < 12 {
+        pathBuf[i] = p[i];
+        i += 1;
+    }
+    pathBuf[12] = 0;
+    int fd = linux_syscall6(ENTROPY_LINUX_SYS_OPEN, pathBuf as int, 0, 0, 0, 0, 0);
+    while fd == ENTROPY_LINUX_ERR_EINTR {
+        fd = linux_syscall6(ENTROPY_LINUX_SYS_OPEN, pathBuf as int, 0, 0, 0, 0, 0);
+    }
+    free(pathBuf);
+    if fd < 0 {
+        return Result::Err(EntropyError::Unavailable);
+    }
+    int off = 0;
+    while off < len {
+        int n = linux_syscall6(ENTROPY_LINUX_SYS_READ, fd, (&dst[off]) as int, len - off, 0, 0, 0);
+        if n == ENTROPY_LINUX_ERR_EINTR {
+            continue;
+        }
+        if n <= 0 {
+            linux_syscall6(ENTROPY_LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+            return Result::Err(EntropyError::Failed);
+        }
+        off += n;
+    }
+    linux_syscall6(ENTROPY_LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    return Result::Ok(len);
+}
+
+/// Fills `len` cryptographically secure random bytes at `out` using the OS entropy pool.
+/// Never falls back to a weak PRNG.
+///
+/// # Safety
+/// - `out` must point to at least `len` writable bytes.
+/// - Callers MUST check the returned `Result` and never proceed with an unfilled buffer.
+pub fn entropyBytesRaw(*u8 out, int len) => Result<int, EntropyError> {
+    if len < 0 {
+        return Result::Err(EntropyError::InvalidInput);
+    }
+    if len == 0 {
+        return Result::Ok(0);
+    }
+    if out == null {
+        return Result::Err(EntropyError::InvalidInput);
+    }
+    if !entropyEnsureInit() {
+        return Result::Err(EntropyError::Unavailable);
+    }
+    int os = os_id();
+    if os == OS_WINDOWS {
+        int off = 0;
+        while off < len {
+            int chunk = len - off;
+            if chunk > 0x7FFFFFFF {
+                chunk = 0x7FFFFFFF;
+            }
+            // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002. Mask to 32-bit signed NTSTATUS.
+            int rc = ffiCall4(gEntropyFn, 0, (&out[off]) as int, chunk, 2);
+            int st32 = rc & 0xFFFFFFFF;
+            if (st32 & 0x80000000) != 0 {
+                return Result::Err(EntropyError::Failed);
+            }
+            off += chunk;
+        }
+        return Result::Ok(len);
+    }
+    if os == OS_MACOS {
+        ffiCall2(gEntropyFn, out as int, len);
+        return Result::Ok(len);
+    }
+    if os == OS_LINUX {
+        if atomicLoad(&gEntropyLinuxFallback) != 0 {
+            return entropyLinuxDevUrandom(out, len);
+        }
+        int off = 0;
+        while off < len {
+            int n = linux_syscall6(ENTROPY_LINUX_SYS_GETRANDOM, (&out[off]) as int, len - off, 0, 0, 0, 0);
+            if n == ENTROPY_LINUX_ERR_EINTR {
+                continue;
+            }
+            if n == ENTROPY_LINUX_ERR_ENOSYS || n == ENTROPY_LINUX_ERR_EPERM {
+                atomicStore(&gEntropyLinuxFallback, 1);
+                return entropyLinuxDevUrandom(&out[off], len - off);
+            }
+            if n <= 0 {
+                return Result::Err(EntropyError::Failed);
+            }
+            off += n;
+        }
+        return Result::Ok(len);
+    }
+    return Result::Err(EntropyError::Unavailable);
+}
+
+/// Fills `out` with cryptographically secure random bytes from the OS entropy pool.
+///
+/// # Safety
+/// - Callers MUST inspect the returned `Result` and never continue using `out` on error.
+pub fn entropyBytes([]u8 out) => Result<int, EntropyError> {
+    if out.len == 0 {
+        return Result::Ok(0);
+    }
+    return entropyBytesRaw(&out[0], out.len);
+}
+
+/// Fills `out` with OS entropy bytes or terminates immediately with `panic` (exit code `1`).
+///
+/// # Traps
+/// - Calls `std/os::panic` if OS entropy initialization or read fails.
+pub fn entropyBytesOrPanic([]u8 out) => void {
+    match entropyBytes(out) {
+        Ok(n) => {
+            return;
+        },
+        Err(e) => {
+            panic("std/entropy: OS CSPRNG failed");
+        },
+    }
+}
+
+/// Returns a 64-bit integer drawn directly from the OS entropy pool.
+pub fn entropyU64() => Result<int, EntropyError> {
+    *u8 buf = allocZeroed<u8>(8);
+    if buf == null {
+        return Result::Err(EntropyError::OutOfMemory);
+    }
+    Result<int, EntropyError> res = entropyBytesRaw(buf, 8);
+    match res {
+        Ok(n) => {
+            int v = (buf[0] as int)
+            | ((buf[1] as int) << 8)
+            | ((buf[2] as int) << 16)
+            | ((buf[3] as int) << 24)
+            | ((buf[4] as int) << 32)
+            | ((buf[5] as int) << 40)
+            | ((buf[6] as int) << 48)
+            | ((buf[7] as int) << 56);
+            zeroSensitiveRaw(buf, 8);
+            free(buf);
+            return Result::Ok(v);
+        },
+        Err(e) => {
+            zeroSensitiveRaw(buf, 8);
+            free(buf);
+            return Result::Err(e);
+        },
+    }
+}

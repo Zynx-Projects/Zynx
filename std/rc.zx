@@ -6,6 +6,7 @@
 //! reference cycles between `Rc`/`Arc` boxes.
 
 import "std/mem";
+import "std/option";
 import "std/sync";
 
 /// Shared heap control block backing `Rc<T>`.
@@ -91,6 +92,7 @@ pub class Rc<T> {
     }
 
     /// Returns a borrowed pointer to the stored value (`null` if detached).
+    /// Retained as a zero-overhead raw pointer primitive; prefer `tryGet()` for safe access.
     ///
     /// # Safety
     /// - Valid only while at least one `Rc<T>` handle remains alive.
@@ -99,6 +101,17 @@ pub class Rc<T> {
             return null;
         }
         return &this.inner.value;
+    }
+
+    /// Returns `Some(&value)` if attached, or `None` if detached.
+    ///
+    /// # Safety
+    /// - Borrowed pointer is valid only while at least one `Rc<T>` handle remains alive.
+    pub fn tryGet() => Option<*T> {
+        if this.inner == null {
+            return Option::None;
+        }
+        return Option::Some(&this.inner.value);
     }
 
     /// Returns the current strong reference count (`0` if empty).
@@ -153,6 +166,7 @@ pub class Arc<T> {
     }
 
     /// Returns a borrowed pointer to the stored value (`null` if detached).
+    /// Retained as a zero-overhead raw pointer primitive; prefer `tryGet()` for safe access.
     ///
     /// # Safety
     /// - Valid only while at least one `Arc<T>` handle remains alive.
@@ -161,6 +175,17 @@ pub class Arc<T> {
             return null;
         }
         return &this.inner.value;
+    }
+
+    /// Returns `Some(&value)` if attached, or `None` if detached.
+    ///
+    /// # Safety
+    /// - Borrowed pointer is valid only while at least one `Arc<T>` handle remains alive.
+    pub fn tryGet() => Option<*T> {
+        if this.inner == null {
+            return Option::None;
+        }
+        return Option::Some(&this.inner.value);
     }
 
     /// Returns a sequentially consistent snapshot of the strong reference count.

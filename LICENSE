@@ -1,0 +1,30 @@
+SPDX-License-Identifier: MIT OR Apache-2.0
+
+Copyright (c) 2026 Zynx-Projects, CreationWong, and contributors
+
+This project (the Zynx compiler toolchain, standard library, and bootstrap
+seed-compat archive) is dual-licensed under either of:
+
+  * MIT License (see LICENSE-MIT)
+  * Apache License, Version 2.0 (see LICENSE-APACHE)
+
+at your option.
+
+Compiler Output Clarification:
+
+  Programs compiled with zynxc, including any standard library code
+  incorporated into them, are not subject to this license and may be
+  distributed under any terms, without attribution.
+
+---
+
+本项目（Zynx 编译器工具链、标准库及 bootstrap seed-compat 归档）采用
+MIT OR Apache-2.0 双许可，你可以任选其一遵守：
+
+  * MIT 许可证：见 LICENSE-MIT
+  * Apache License 2.0：见 LICENSE-APACHE
+
+编译产物说明：
+
+  用 zynxc 编译出的程序（包括其中包含的标准库代码）不受本许可约束，
+  可按任意条款分发，无需署名。

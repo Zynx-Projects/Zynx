@@ -18,6 +18,70 @@ int xg_ret_label = -1;
 int xg_ret_slot = 0;
 int xg_sret = 0;
 int xg_env_off = 0;
+int xg_try_end_lbl = -1;
+int xg_try_dst = 0;
+int xg_try_rty = -1;
+int xg_cur_panic_file_roff = 0;
+int xg_cur_panic_file_len = 0;
+*int xg_panic_mod_roff = null;
+*int xg_panic_mod_len = null;
+int xg_panic_mod_cap = 0;
+
+fn xg_set_panic_file(int fn_id) => void {
+    int mod_id = if fn_id >= 0 { g_fn_mod[fn_id] } else { 0 };
+    if mod_id < 0 || mod_id >= g_mods_len {
+        xg_cur_panic_file_roff = 0;
+        xg_cur_panic_file_len = 0;
+        return;
+    }
+    if mod_id >= xg_panic_mod_cap {
+        int ncap = if xg_panic_mod_cap == 0 { 32 } else { xg_panic_mod_cap * 2 };
+        while ncap <= mod_id { ncap = ncap * 2; }
+        *int nr = realloc_bytes(xg_panic_mod_roff as *u8, ncap * 8) as *int;
+        *int nl = realloc_bytes(xg_panic_mod_len as *u8, ncap * 8) as *int;
+        int zi = xg_panic_mod_cap;
+        while zi < ncap {
+            nr[zi] = -1;
+            nl[zi] = 0;
+            zi += 1;
+        }
+        xg_panic_mod_roff = nr;
+        xg_panic_mod_len = nl;
+        xg_panic_mod_cap = ncap;
+    }
+    if xg_panic_mod_roff[mod_id] < 0 {
+        str rel = g_mods_rel[mod_id];
+        if rel.len == 0 {
+            rel = "main.zx";
+        }
+        xg_panic_mod_roff[mod_id] = xin_add_rodata_raw(rel);
+        xg_panic_mod_len[mod_id] = rel.len;
+    }
+    xg_cur_panic_file_roff = xg_panic_mod_roff[mod_id];
+    xg_cur_panic_file_len = xg_panic_mod_len[mod_id];
+}
+
+// Emits a cold-path call to `xrt_panic_loc(reason_id, file_ptr, file_len, line)`.
+// Reason IDs: 0=oob, 1=divzero, 2=overflow, 3=unwrap_null, 4=unwrap_none.
+// Never returns (exits 101 without running `defer` or destructors).
+fn xg_emit_panic(int reason_id, int line) => void {
+    xin_mov_ri64(XR11, -16);
+    xin_and_rr(XRSP, XR11);
+    xin_add_ri32(XRSP, -32);
+    xin_mov_ri64(XRAX, reason_id);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    if xg_cur_panic_file_len > 0 {
+        xin_lea_rip_reloc(XRAX, XREL_RODATA, xg_cur_panic_file_roff);
+    } else {
+        xin_mov_ri64(XRAX, 0);
+    }
+    xin_mov_mr64(XRSP, 8, XRAX);
+    xin_mov_ri64(XRAX, xg_cur_panic_file_len);
+    xin_mov_mr64(XRSP, 16, XRAX);
+    xin_mov_ri64(XRAX, line);
+    xin_mov_mr64(XRSP, 24, XRAX);
+    xin_call_label(xrt_panic_loc);
+}
 
 // Per-symbol frame offsets (0 = not yet allocated in the current function).
 *int xg_sym_off = null;
@@ -156,6 +220,9 @@ fn xg_reset_frame() => void {
     xg_out_args = 0;
     xg_cur_fn = -1;
     xg_env_off = 0;
+    xg_try_end_lbl = -1;
+    xg_try_dst = 0;
+    xg_try_rty = -1;
     if xg_sym_off != null {
         int di = 0;
         while di < xg_sym_dirty_len {
@@ -734,7 +801,7 @@ fn xg_expr(int e_id, int dst) => void {
     int ty = e.ty;
     int tk = if ty >= 0 { g_types[ty].kind } else { TY_VOID };
 
-    if e.kind == EX_INT {
+    if e.kind == EX_INT || e.kind == EX_CHAR {
         xin_mov_ri64(XRAX, e.ival);
         xg_store_reg(dst, XRAX, ty);
         return;
@@ -826,7 +893,7 @@ fn xg_expr(int e_id, int dst) => void {
             xin_cmp_ri32(XRAX, 0);
             int ok_lbl = xin_new_label();
             xin_jcc(XCC_NE, ok_lbl);
-            xin_call_label(xrt_panic_oob);
+            xg_emit_panic(3, e.line);
             xin_bind_label(ok_lbl);
             if dst != 0 {
                 xg_copy_slot_ty(dst, tslot, oty);
@@ -840,7 +907,7 @@ fn xg_expr(int e_id, int dst) => void {
         xin_cmp_ri32(XRAX, 0);
         int some_lbl = xin_new_label();
         xin_jcc(XCC_E, some_lbl);
-        xin_call_label(xrt_panic_oob);
+        xg_emit_panic(4, e.line);
         xin_bind_label(some_lbl);
         if dst != 0 {
             int poff = xl_enum_payload_offset(g_types[oty].inner);
@@ -909,6 +976,10 @@ fn xg_expr(int e_id, int dst) => void {
         xg_block_expr(e_id, dst);
         return;
     }
+    if e.kind == EX_TRY_BLOCK {
+        xg_try_block_expr(e_id, dst);
+        return;
+    }
     if e.kind == EX_IF {
         xg_if_expr(e_id, dst);
         return;
@@ -959,8 +1030,10 @@ fn xg_expr(int e_id, int dst) => void {
     if e.kind == EX_TRY {
         int sub_ty = g_exprs[e.a].ty;
         int sub_item = g_types[sub_ty].inner;
-        int fn_rty = g_fns[xg_cur_fn].ret_ty;
-        int ret_item = g_types[fn_rty].inner;
+        int target_rty = if xg_try_end_lbl >= 0 { xg_try_rty } else { g_fns[xg_cur_fn].ret_ty };
+        int target_dst = if xg_try_end_lbl >= 0 { xg_try_dst } else { xg_ret_slot };
+        int target_lbl = if xg_try_end_lbl >= 0 { xg_try_end_lbl } else { xg_ret_label };
+        int ret_item = g_types[target_rty].inner;
         int v_ok = g_ints[g_items[sub_item].list_start];
         int v_err = g_ints[g_items[sub_item].list_start + 1];
         int ok_ty = g_variants[v_ok].payload_ty;
@@ -974,16 +1047,18 @@ fn xg_expr(int e_id, int dst) => void {
         xin_cmp_ri32(XRAX, 0);
         xin_jcc(XCC_E, lbl_ok);
 
-        // Err path: construct Err in xg_ret_slot, run defers/RAII dtors, return
-        xg_zero_slot(xg_ret_slot, xg_ty_size(fn_rty));
-        xin_mov_ri64(XRAX, 1);
-        xin_mov_mr32(XRBP, xg_ret_slot, XRAX);
-        int err_sz = xg_ty_size(err_ty);
-        if err_sz > 0 {
-            xg_copy_slot(xg_ret_slot + xl_enum_payload_offset(ret_item), sub_slot + xl_enum_payload_offset(sub_item), err_sz);
+        // Err path: construct Err in target_dst, run defers/RAII dtors, jump to target_lbl
+        if target_dst != 0 {
+            xg_zero_slot(target_dst, xg_ty_size(target_rty));
+            xin_mov_ri64(XRAX, 1);
+            xin_mov_mr32(XRBP, target_dst, XRAX);
+            int err_sz = xg_ty_size(err_ty);
+            if err_sz > 0 {
+                xg_copy_slot(target_dst + xl_enum_payload_offset(ret_item), sub_slot + xl_enum_payload_offset(sub_item), err_sz);
+            }
         }
         xg_defer_plan(DEF_TRY, e_id, -1);
-        xin_jmp(xg_ret_label);
+        xin_jmp(target_lbl);
 
         // Ok path: extract Ok payload into dst
         xin_bind_label(lbl_ok);
@@ -1335,19 +1410,27 @@ fn xg_binary(ExprNode e, int dst) => void {
         } else if op == TK_SLASH {
             xin_divsd(XXMM0, XXMM1);
         } else {
-            xin_ucomisd(XXMM0, XXMM1);
-            if op == TK_EQEQ {
-                xin_setcc_rax(XCC_E);
-            } else if op == TK_NOTEQ {
-                xin_setcc_rax(XCC_NE);
-            } else if op == TK_LT {
-                xin_setcc_rax(XCC_B);
-            } else if op == TK_LTEQ {
-                xin_setcc_rax(XCC_BE);
-            } else if op == TK_GT {
+            if op == TK_LT {
+                xin_ucomisd(XXMM1, XXMM0);
                 xin_setcc_rax(XCC_A);
-            } else {
+            } else if op == TK_LTEQ {
+                xin_ucomisd(XXMM1, XXMM0);
                 xin_setcc_rax(XCC_AE);
+            } else {
+                xin_ucomisd(XXMM0, XXMM1);
+                if op == TK_EQEQ {
+                    xin_setcc_rax(XCC_E);
+                    xin_setcc_reg(XRCX, XCC_NP);
+                    xin_and_rr(XRAX, XRCX);
+                } else if op == TK_NOTEQ {
+                    xin_setcc_rax(XCC_NE);
+                    xin_setcc_reg(XRCX, XCC_P);
+                    xin_or_rr(XRAX, XRCX);
+                } else if op == TK_GT {
+                    xin_setcc_rax(XCC_A);
+                } else {
+                    xin_setcc_rax(XCC_AE);
+                }
             }
             xg_store_reg(dst, XRAX, e.ty);
             return;
@@ -1380,7 +1463,7 @@ fn xg_binary(ExprNode e, int dst) => void {
         return;
     }
     if op == TK_SLASH || op == TK_PERCENT {
-        xg_emit_div_guard(lk == TY_INT);
+        xg_emit_div_guard(lk == TY_INT, e.line);
         if op == TK_SLASH {
             xin_cqo();
             xin_idiv_r(XRCX);
@@ -1905,7 +1988,7 @@ fn xg_addr(int e_id, int dst) => void {
             xin_cmp_rr(XRCX, XRDX);
             int oob_ok = xin_new_label();
             xin_jcc(XCC_B, oob_ok);
-            xin_call_label(xrt_panic_oob);
+            xg_emit_panic(0, e.line);
             xin_bind_label(oob_ok);
         }
         if elem_size != 1 {
@@ -2037,14 +2120,14 @@ fn xg_field(ExprNode e, int dst) => void {
     xg_store_reg(dst, XRAX, e.ty);
 }
 
-fn xg_emit_div_guard(bool is_signed_i64) => void {
+fn xg_emit_div_guard(bool is_signed_i64, int line) => void {
     if g_cli_unchecked {
         return;
     }
     int dz_ok = xin_new_label();
     xin_cmp_ri32(XRCX, 0);
     xin_jcc(XCC_NE, dz_ok);
-    xin_call_label(xrt_panic_divzero);
+    xg_emit_panic(1, line);
     xin_bind_label(dz_ok);
     if is_signed_i64 {
         int ov_ok = xin_new_label();
@@ -2053,7 +2136,7 @@ fn xg_emit_div_guard(bool is_signed_i64) => void {
         xin_mov_ri64(XR11, (-9223372036854775807) - 1);
         xin_cmp_rr(XRAX, XR11);
         xin_jcc(XCC_NE, ov_ok);
-        xin_call_label(xrt_panic_overflow);
+        xg_emit_panic(2, line);
         xin_bind_label(ov_ok);
     }
 }
@@ -2111,7 +2194,7 @@ fn xg_index(ExprNode e, int dst) => void {
             xin_cmp_rr(XRCX, XRDX);
             int oob_ok = xin_new_label();
             xin_jcc(XCC_B, oob_ok);
-            xin_call_label(xrt_panic_oob);
+            xg_emit_panic(0, e.line);
             xin_bind_label(oob_ok);
         }
         xin_add_rr(XRAX, XRCX);
@@ -2141,7 +2224,7 @@ fn xg_index(ExprNode e, int dst) => void {
         xin_cmp_rr(XRCX, XRDX);
         int oob_ok = xin_new_label();
         xin_jcc(XCC_B, oob_ok);
-        xin_call_label(xrt_panic_oob);
+        xg_emit_panic(0, e.line);
         xin_bind_label(oob_ok);
     }
     if elem_size != 1 {
@@ -2569,6 +2652,56 @@ fn xg_block_expr(int e_id, int dst) => void {
     xg_block_into(e.a, e.ty, slot, e_id);
 }
 
+fn xg_try_block_expr(int e_id, int dst) => void {
+    ExprNode e = g_exprs[e_id];
+    int blk_id = e.a;
+    BlockNode blk = g_blocks[blk_id];
+    int rty = e.ty;
+    int ret_item = g_types[rty].inner;
+    int v_ok = g_ints[g_items[ret_item].list_start];
+    int ok_ty = g_variants[v_ok].payload_ty;
+    int ok_sz = xg_ty_size(ok_ty);
+    int lbl_end = xin_new_label();
+
+    int prev_lbl = xg_try_end_lbl;
+    int prev_dst = xg_try_dst;
+    int prev_rty = xg_try_rty;
+    xg_try_end_lbl = lbl_end;
+    xg_try_dst = dst;
+    xg_try_rty = rty;
+
+    int k = 0;
+    while k < blk.stmts_len {
+        int mark = xg_scratch_mark();
+        xg_stmt(g_ints[blk.stmts_start + k]);
+        xg_scratch_release(mark);
+        k += 1;
+    }
+    if blk.tail_expr >= 0 {
+        int mark2 = xg_scratch_mark();
+        int ok_tmp = 0;
+        if ok_sz > 0 {
+            ok_tmp = xg_tmp(ok_ty);
+        }
+        xg_expr_typed(blk.tail_expr, ok_ty, ok_tmp);
+        if dst != 0 {
+            xg_zero_slot(dst, xg_ty_size(rty));
+            if ok_sz > 0 {
+                xg_copy_slot(dst + xl_enum_payload_offset(ret_item), ok_tmp, ok_sz);
+            }
+        }
+        xg_scratch_release(mark2);
+    } else if dst != 0 {
+        xg_zero_slot(dst, xg_ty_size(rty));
+    }
+    xg_defer_plan(DEF_BLOCK, e_id, blk_id);
+
+    xg_try_end_lbl = prev_lbl;
+    xg_try_dst = prev_dst;
+    xg_try_rty = prev_rty;
+    xin_bind_label(lbl_end);
+}
+
 fn xg_if_expr(int e_id, int dst) => void {
     ExprNode e = g_exprs[e_id];
     int cty = g_exprs[e.a].ty;
@@ -2982,7 +3115,7 @@ fn xg_lr_check_int(int e_id, int rem) => bool {
     if e_id < 0 { return false; }
     ExprNode e = g_exprs[e_id];
     if e.ty < 0 || g_types[e.ty].kind != TY_INT { return false; }
-    if e.kind == EX_INT { return true; }
+    if e.kind == EX_INT || e.kind == EX_CHAR { return true; }
     if e.kind == EX_IDENT {
         return xg_lr_sym_kind(e.sym_id) == 1 && xg_lr_reg_gpr(e.sym_id, 0, 0) >= 0;
     }
@@ -3021,7 +3154,7 @@ fn xg_lr_check_f64(int e_id, int rem) => bool {
 fn xg_lr_emit_int(int e_id, int d) => void {
     ExprNode e = g_exprs[e_id];
     int dst = xg_lr_scratch_gpr(d);
-    if e.kind == EX_INT {
+    if e.kind == EX_INT || e.kind == EX_CHAR {
         xin_mov_ri64(dst, e.ival);
         return;
     }
@@ -3648,11 +3781,11 @@ fn xg_stmt(int s_id) => void {
         } else if s.b == TK_STAREQ {
             xin_imul_rr(XRAX, XRCX);
         } else if s.b == TK_SLASHEQ {
-            xg_emit_div_guard(tk == TY_INT);
+            xg_emit_div_guard(tk == TY_INT, s.line);
             xin_cqo();
             xin_idiv_r(XRCX);
         } else if s.b == TK_PERCENTEQ {
-            xg_emit_div_guard(tk == TY_INT);
+            xg_emit_div_guard(tk == TY_INT, s.line);
             xin_cqo();
             xin_idiv_r(XRCX);
             xin_mov_rr(XRAX, XRDX);
@@ -3836,6 +3969,7 @@ fn xg_emit_fn(int fn_id) => void {
 
     int dbg_code_start = xa_code_len;
     int dbg_fn_line = f.line;
+    xg_set_panic_file(fn_id);
     if g_dwarf_enabled {
         str fpath = "main.zx";
         if f.kind == FN_NORMAL {
@@ -4004,6 +4138,7 @@ fn xg_emit_class_ctor(int fn_id) => void {
     }
 
     int dbg_code_start = xa_code_len;
+    xg_set_panic_file(fn_id);
     if g_dwarf_enabled {
         xg_cur_file_idx = dw_intern_file(g_item_files[c.item_id]);
     }
@@ -4171,6 +4306,7 @@ fn xg_emit_class_dtor(int fn_id) => void {
     }
 
     int dbg_code_start = xa_code_len;
+    xg_set_panic_file(fn_id);
     if g_dwarf_enabled {
         xg_cur_file_idx = dw_intern_file(g_item_files[c.item_id]);
     }
@@ -4507,7 +4643,7 @@ fn xg_scan_expr(int e_id) => void {
     if e.kind == EX_LAMBDA {
         return;
     }
-    if e.kind == EX_BLOCK {
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK {
         xg_scan_block(e.a);
         return;
     }
@@ -4802,6 +4938,11 @@ fn xg_compile(int target) => bool {
     }
 
     i = 0;
+    int pmi = 0;
+    while pmi < xg_panic_mod_cap {
+        xg_panic_mod_roff[pmi] = -1;
+        pmi += 1;
+    }
     while i < g_fns_len {
         if g_fns[i].kind == FN_LAMBDA {
             xg_emit_fn(i);
@@ -4810,6 +4951,10 @@ fn xg_compile(int target) => bool {
     }
     i = 0;
     while i < g_fns_len {
+        if sema_fn_unavail_pkg(i).len > 0 {
+            i += 1;
+            continue;
+        }
         if g_fns[i].kind == FN_NORMAL && g_fns[i].tp_len == 0 {
             xg_emit_fn(i);
         } else if g_fns[i].kind == FN_MONO {

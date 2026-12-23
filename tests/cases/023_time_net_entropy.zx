@@ -1,0 +1,143 @@
+import "std/console";
+import "std/entropy";
+import "std/mem";
+import "std/net";
+import "std/os";
+import "std/result";
+import "std/sync";
+import "std/thread";
+import "std/time";
+
+struct NetTestCfg {
+    int port;
+    int ready;
+    int ok;
+}
+
+fn tcpPollServer(*u8 arg) => void {
+    *NetTestCfg cfg = arg as *NetTestCfg;
+    TcpListener ln = TcpListener();
+    if !result_is_ok(ln.bindAndListen(127, 0, 0, 1, cfg.port, 4)) {
+        atomic_add(&cfg.ready, 1);
+        return;
+    }
+    atomic_add(&cfg.ready, 1);
+    int ev = pollOne(ln.rawFd(), POLL_IN, 2000);
+    if (ev & POLL_IN) == 0 {
+        return;
+    }
+    int cfd = ln.acceptFd();
+    if cfd >= 0 {
+        TcpStream conn = TcpStream(cfd);
+        conn.setRecvTimeout(1000);
+        *u8 buf = allocZeroed<u8>(32);
+        int n = conn.recv(buf, 32);
+        if n > 0 {
+            conn.send(str_from_parts(buf, n));
+            cfg.ok = 1;
+        }
+        free(buf);
+    }
+}
+
+fn main() => int {
+    // std/entropy
+    if entropyBackendName().len == 0 { return 1; }
+    *u8 ebuf = allocZeroed<u8>(16);
+    if !result_is_ok(entropyBytes(sliceFromParts<u8>(ebuf, 16))) { free(ebuf); return 2; }
+    bool anyNz = false;
+    int i = 0;
+    while i < 16 { if ebuf[i] != 0 { anyNz = true; } i += 1; }
+    zeroSensitiveRaw(ebuf, 16);
+    bool allZero = true;
+    i = 0;
+    while i < 16 { if ebuf[i] != 0 { allZero = false; } i += 1; }
+    free(ebuf);
+    if !anyNz || !allZero { return 3; }
+
+    // std/time
+    int m1 = monotonicNs();
+    int m2 = monotonicNs();
+    int sec = wallClockUnixSec();
+    int ns = wallClockNs();
+    if m2 < m1 || sec < 1577836800 || ns < sec * NS_PER_SEC { return 4; }
+    str sEpoch = formatRfc3339(unixToUtcDateTime(0, 0));
+    str sLeap = formatRfc3339Ns(unixToUtcDateTime(1709251199, 123456789));
+    str sPre = formatRfc3339(unixToUtcDateTime(-1, 0));
+    bool timeOk = sEpoch == "1970-01-01T00:00:00Z"
+        && sLeap == "2024-02-29T23:59:59.123456789Z"
+        && sPre == "1969-12-31T23:59:59Z";
+    str_free(sEpoch); str_free(sLeap); str_free(sPre);
+    if !timeOk { return 5; }
+
+    // std/net: parseIpv4 + Layer-2 Ethernet header/MAC helpers
+    match parseIpv4("127.0.0.1") {
+        Ok(ip) => { if ip.a != 127 || ip.b != 0 || ip.c != 0 || ip.d != 1 { return 6; } },
+        Err(e) => { return 6; },
+    }
+    if result_is_ok(parseIpv4("256.0.0.1")) || result_is_ok(parseIpv4("1.2.3")) { return 7; }
+
+    MacAddr dst = MacAddr { b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0 };
+    MacAddr src = MacAddr { b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0 };
+    match parseMac("ff:ff:ff:ff:ff:ff") { Ok(m) => { dst = m; }, Err(e) => { return 8; } }
+    match parseMac("02-11-22-33-44-55") { Ok(m) => { src = m; }, Err(e) => { return 8; } }
+    if result_is_ok(parseMac("02:11:22:33:44-55")) || result_is_ok(parseMac("zz:11:22:33:44:55")) { return 9; }
+    *u8 frame = allocZeroed<u8>(64);
+    int enc = encodeEthHeader(frame, 64, EthHeader { dst: dst, src: src, etherType: ETH_TYPE_ARP });
+    if enc != ETH_HDR_LEN { free(frame); return 10; }
+    match decodeEthHeader(frame, enc) {
+        Ok(h) => {
+            if h.etherType != ETH_TYPE_ARP || h.dst.b0 != 0xFF || h.src.b5 != 0x55 { free(frame); return 11; }
+        },
+        Err(e) => { free(frame); return 11; },
+    }
+    free(frame);
+
+    if os_id() != OS_WINDOWS {
+        str loName = if os_id() == OS_MACOS { "lo0" } else { "lo" };
+        if !result_is_ok(ifaceIndex(loName)) { return 12; }
+    }
+
+    // std/net: UDP loopback C/S with recvFrom + timeout
+    UdpSocket uSrv = UdpSocket();
+    UdpSocket uCli = UdpSocket();
+    if !result_is_ok(uSrv.bind(127, 0, 0, 1, 49181)) { return 13; }
+    if !result_is_ok(uCli.bind(127, 0, 0, 1, 0)) { return 14; }
+    if !result_is_ok(uSrv.setRecvTimeout(1000)) { return 15; }
+    if uCli.sendTo("udp!", 127, 0, 0, 1, 49181) != 4 { return 16; }
+    *u8 ubuf = allocZeroed<u8>(16);
+    Ipv4Addr fromIp = Ipv4Addr { a: 0, b: 0, c: 0, d: 0 };
+    int fromPort = 0;
+    int un = uSrv.recvFrom(ubuf, 16, &fromIp, &fromPort);
+    bool udpOk = un == 4 && str_from_parts(ubuf, 4) == "udp!" && fromIp.a == 127 && fromPort > 0;
+    free(ubuf);
+    if !udpOk { return 17; }
+
+    // std/net: TCP loopback with pollOne + tcpConnectTimeout + non-blocking toggle
+    NetTestCfg cfg = NetTestCfg { port: 49182, ready: 0, ok: 0 };
+    Thread t = spawn_thread(tcpPollServer, (&cfg) as *u8);
+    int spins = 0;
+    while atomic_add(&cfg.ready, 0) == 0 && spins < 500 {
+        sleep_ms(1);
+        spins += 1;
+    }
+    bool tcpOk = false;
+    match tcpConnectTimeout(127, 0, 0, 1, cfg.port, 1000) {
+        Ok(cfd) => {
+            TcpStream cli = TcpStream(cfd);
+            bool nbOk = result_is_ok(cli.setNonBlocking(true)) && result_is_ok(cli.setNonBlocking(false));
+            bool toOk = result_is_ok(cli.setSendTimeout(1000)) && result_is_ok(cli.setRecvTimeout(1000));
+            cli.send("poll");
+            *u8 rbuf = allocZeroed<u8>(16);
+            int rn = cli.recv(rbuf, 16);
+            tcpOk = nbOk && toOk && rn == 4 && str_from_parts(rbuf, rn) == "poll";
+            free(rbuf);
+        },
+        Err(e) => {},
+    }
+    join_thread(t);
+    if !tcpOk || cfg.ok != 1 { return 18; }
+
+    println("time_net_entropy: OK");
+    return 0;
+}

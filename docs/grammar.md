@@ -1,4 +1,4 @@
-# Zynx v0.2.3 形式文法
+# Zynx v0.5.0 形式文法
 
 > 状态：已由自举 `compiler_zx/` 与工具共享库 `lib/zynx_syntax/` 实现，涵盖核心语法、§10 的面向对象/闭包/链接/泛型类型/`try` 错误传播/`--strict` 约束，以及 §10.5 的 Phase B/C 定宽类型、属性诊断、默认/命名参数、扩展函数、解构声明与 `!!` 解包。
 
@@ -38,14 +38,15 @@ new         delete      is          link        try
 
 | 类别 | 规则 |
 | --- | --- |
-| 整数 | 十进制或 `0x` / `0X` 十六进制；允许 `_` 分隔；范围 `0 ..= i64::MAX`。`0b` / `0o` 不支持。 |
+| 整数 | 十进制、`0x`/`0X` 十六进制、`0b`/`0B` 二进制、`0o`/`0O` 八进制；允许 `_` 分隔；`0x`/`0b`/`0o` 支持 64 位位模式，十进制支持 `0 ..= 9223372036854775807` 以及一元负号折叠的 `INT_MIN`（`-9223372036854775808`）。 |
+| 字符 | 单引号单字节字符字面量（如 `'a'`、`'\n'`、`'\x41'`）；默认类型 `u8`，整数期望类型上下文允许推断；禁止空字符 `''`、多字符 `'ab'` 与非 ASCII 多字节字符（不做 Unicode `'\u{...}'`）。 |
 | 浮点 | 十进制小数（`1.5`）或指数（`1e9`、`1.5e-3`）；小数点后必须紧跟数字。必须有限。 |
 | 字符串 | 双引号；支持 `\\`、`\"`、`\'`、`\n`、`\r`、`\t`、`\0`、`\xNN`。禁止裸换行。 |
 | 布尔 / 空 | `true`、`false`、`null`，均为关键字。 |
 
-- `\xNN` 生成 Unicode 标量 U+00NN，再按 UTF-8 编码（**不是** C 的原始字节转义，例如 `"\xE9".len == 2`）；`str.len` 是字节长度。
-- 不支持字符字面量（`'a'`）和 raw string。
-- `-9223372036854775808` 不能直接写成字面量（词法上限为 `i64::MAX`），需写作 `-9223372036854775807 - 1`。
+- `\xNN` 在字符串中生成 Unicode 标量 U+00NN 再按 UTF-8 编码（`str.len` 是字节长度）；在字符字面量中生成单字节值 `0x00..=0xFF`（默认 `u8`；`i8` 上下文校验 `<= 127`）。
+- 暂不支持 raw string 与 Unicode `'\u{...}'` 字符字面量。
+- `-9223372036854775808` 可直接书写（含 `match` 模式），由解析器直接折叠；裸正十进制 `9223372036854775808` 报 `E0005`。
 
 ### 1.4 符号
 
@@ -84,7 +85,10 @@ ErrorAttrDecl  := "@" "error" "(" STRING "," STRING ")" ";"
 ExternFnDecl   := "@" "extern" "(" STRING ")" ( "link" STRING )? "fn" IDENT
                   "(" ParamList? ")" ( "=>" Type )? ";"
 ExportFnDecl   := "@" "export" "(" STRING ")" "pub" FnDecl
-FnDecl         := Vis? "fn" IDENT TypeParams? "(" ParamList? ")"
+FnAttr          := "@" "dep" "(" STRING ")"
+                | "@" "bind" "(" STRING ")"
+                | "@" "allow" "(" "unwrap" ")"
+FnDecl         := FnAttr* Vis? "fn" IDENT TypeParams? "(" ParamList? ")"
                   ( "=>" Type ( Block | "=>" Expr ";" )
                   | Block
                   | "=>" Expr ";" )
@@ -132,7 +136,11 @@ InterfaceMethod := "fn" IDENT "(" ParamList? ")" ( "=>" Type )? ";"
 - 具名函数可用块体，或 `=> Expr ;` 单表达式简写；后者隐式返回。
 - 结构体至少需要一个字段，枚举至少需要一个变体。这是 Sema 约束，不是语法约束。
 - 全局初始化器限制为常量表达式。
-- 多文件模块导入与 `.zm` 清单：
+- 多文件模块导入与模块限定名：
+  - `import` 语法：`import "path" ("as" IDENT)?;`。省略 `as` 时默认别名为路径最后一段（去掉 `.zx`/`.zm`/`.zp` 后缀；`foo/mod.zm` 取父目录名 `foo`）。同一模块内两个不同目标共享同一别名报 `E0107`。
+  - 模块限定访问复用 `::`：`alias::fn(args...)`、`alias::fn<T...>(args...)`、`alias::GLOBAL`、`alias::Class(...)`；同模块内的 `enum`/`class` 优先于同名模块别名。
+  - `std` 是目录前缀而非模块：禁止 `import "..." as std;`（`E0107`）与 `std::X` 限定写法（`E0200`）；应写 `crypto::sha256`、`math::floor` 等模块别名。
+  - Sema 符号表以 `(module_id, name)` 为键，**重载集仅在同一模块内成立**。无限定调用优先解析当前模块；若当前模块无定义，则仅在全局唯一模块定义时可用，跨模块重名时报错（调用报 `E0206`，符号/类型报 `E0200`/`E0210`/`E0211`）并提示两种 `alias::name` 限定写法。
   - `import "std/console";` 的标准库加载优先级（5 级确定性查找，**不搜索源码祖先目录**）及 `std_hash` 信任边界详见唯一权威规范 [module-loader.md](./module-loader.md)；
   - `import "./helper";`（可省略 `.zx`）按当前文件相对路径加载：先查 `<path>.zx`，不存在再查 `<path>/mod.zm`（或显式 `.zm`）；`zynx.zm` 可通过 `dep <alias> "<dir>";` 映射本地包前缀。
 
@@ -204,6 +212,7 @@ DeleteStmt     := "delete" Expr ";"
 ExprStmt       := Expr ";"
                 | IfExpr ";"?
                 | MatchExpr ";"?
+                | TryBlock ";"?
 DeferStmt      := "defer" Expr ";"
 ReturnStmt     := "return" Expr? ";"
 ```
@@ -211,7 +220,7 @@ ReturnStmt     := "return" Expr? ";"
 说明：
 
 - `Block` 末尾不带分号的 `Expr` 是块的值（表达式块）。没有尾表达式时块类型为 `void`。
-- `if` / `match` 是表达式；作为语句时尾部 `;` 可省略。`loop` / `while` / `for` 是语句，不需要 `;`。
+- `if` / `match` / `try { ... }` 是表达式；作为语句时尾部 `;` 可省略。`loop` / `while` / `for` 是语句，不需要 `;`。
 - 普通表达式语句必须有 `;`。
 - `break` / `continue` 只允许出现在循环（`loop` / `while` / `for`）体内（违反报 `E0214`）；在 `for` 中 `continue` 跳至步进子句或迭代计数器递增。
 - `for` 的小括号可省略（与 `if`/`while` 一致）；无括号时头部禁止裸结构体字面量以避免与循环体 `{` 歧义。
@@ -284,6 +293,7 @@ PrimaryExpr := Literal
              | Block
              | IfExpr
              | MatchExpr
+             | TryBlock
 
 TupleExpr      := "(" Expr "," Expr ("," Expr)* ","? ")"
 StructLiteral  := IDENT ("<" TypeList ">")? "{" (FieldInit ("," FieldInit)* ","?)? "}"
@@ -297,11 +307,13 @@ LambdaBody     := Block | "=>" Expr
 IfExpr         := "if" Expr Block ("else" (IfExpr | Block))?
 MatchExpr      := "match" Expr "{" MatchArm* "}"
 MatchArm       := Pattern "=>" (Block | Expr) ","?
+TryBlock       := "try" Block
 ```
 
 ### 5.3 表达式说明
 
-- `if` / `match` / 块都是表达式；分支/块的最后表达式是值。没有 `else` 的 `if` 类型为 `void`，只能作语句。
+- `if` / `match` / `try { ... }` / 块都是表达式；分支/块的最后表达式是值。没有 `else` 的 `if` 类型为 `void`，只能作语句。
+- `try { ... }` 是纯语法糖的 `try` 块表达式：块内 `try` 失败时短路跳出该块（仅执行块内已注册的 `defer`/析构）并求值为对应 `Err`，正常到达块尾时求值为 `Ok(尾值)`（无尾表达式时为 `Ok(void)`）。当上下文期望类型为 `Result<T, E>` 时直接采用该类型；否则从块内 `try` 推断 `E`（缺省报 `E0203`），并构造 `Result<T, E>`。块内 `return` 仍返回外层函数。若需对普通块表达式执行一元 `try`，写作 `try ({ ... })`。
 - `match` 的 arm 可以是块或表达式；逗号可省略。
 - 结构体字面量：`Node { value: 1, next: null }`。字段必须使用 `:`；Sema 要求提供全部字段。
 - 枚举构造：`Value::Int(42)`、`Value::Nil`。变体最多一个载荷值。
@@ -332,7 +344,7 @@ Literal := INT | FLOAT | STRING | "true" | "false" | "null"
 - `IDENT(binding)` 匹配带载荷的变体，并把载荷绑定到 `binding`。
 - 字面量模式匹配整数、浮点、布尔、字符串、null。
 - 变体模式不写枚举名；由 scrutinee 类型解析。构造时必须写 `Enum::Variant`。
-- v0.2.3 不支持嵌套模式、范围模式和 `|` 或模式。
+- v0.5.0 不支持嵌套模式、范围模式和 `|` 或模式。
 
 ## 7. 歧义消解
 
@@ -411,12 +423,17 @@ fn main() => int {
 - 泛型 `struct<T>` / `enum<T>` / `class<T>` 采用编译期单态化，嵌套泛型 `>>` 自动拆分。
 - `~ClassName()` 作为析构函数声明（由 `~` + 类名组成）；`link "lib";` 声明外部库依赖，与 CLI `-l` 协同。
 
-### 10.2 `try` 错误传播语义
+### 10.2 `try` 错误传播与 `try` 块语义
 
 - 操作数必须为 `Result<T, E>`（2 变体 `Ok(T)` / `Err(E)`），否则报 `E0241`；
-- 外层函数返回类型必须为 `Result<_, E>`，否则报 `E0240`；
-- 操作数与外层函数的错误类型 `E` 必须一致，否则报 `E0242`；
-- 遇到 `Err(e)` 时，按 LIFO 顺序执行当前函数所有已注册的 `defer` 与 RAII 析构函数后提前返回 `Result::Err(e)`（运行期语义详见 [runtime-semantics.md](./runtime-semantics.md)）。
+- 在 `try { ... }` 块外，外层函数返回类型必须为 `Result<_, E>`，否则报 `E0240`；
+- 在 `try { ... }` 块内，`try` 的目标收拢为最内层 `try` 块：
+  - 若上下文期望类型为 `Result<T, E>`，则块内 `try` 的错误类型必须与 `E` 一致（否则报 `E0242`），块尾值必须兼容 `T`（否则报 `E0202`）；
+  - 否则由块内首个 `try` 推断 `E`（块内无 `try` 且无期望 `Result` 类型时报 `E0203`），后续 `try` 的错误类型必须与该 `E` 一致（否则报 `E0242`），块类型为 `Result<T, E>`（要求已导入 `std/result` 中的 `Result<T, E>`）；
+  - 遇到 `Err(e)` 时，按 LIFO 顺序仅执行该 `try` 块内已注册的 `defer` 与 RAII 析构函数后短路跳出该块并求值为 `Err(e)`；正常到达块尾时求值为 `Ok(尾值)`（无尾表达式时为 `Ok(void)`），并执行该块自身的 `defer`/析构；
+  - 嵌套 `try` 块各自独立，块内 `return` 仍返回外层函数。
+- 操作数与外层函数或 `try` 块的错误类型 `E` 必须一致，否则报 `E0242`；
+- 在函数级 `try` 传播中，遇到 `Err(e)` 时，按 LIFO 顺序执行当前函数所有已注册的 `defer` 与 RAII 析构函数后提前返回 `Result::Err(e)`（运行期语义详见 [runtime-semantics.md](./runtime-semantics.md)）。
 
 ### 10.3 `=>` 符号用法总览表
 

@@ -1,0 +1,6 @@
+import "../cases/mod_q/a" as dup;
+import "../cases/mod_q/b" as dup;
+
+fn main() => int {
+    return dup::onlyB(1);
+}

@@ -39,6 +39,8 @@ val int XCC_L = 12;
 val int XCC_LE = 14;
 val int XCC_G = 15;
 val int XCC_GE = 13;
+val int XCC_P = 10;
+val int XCC_NP = 11;
 
 // Relocation targets.
 val int XREL_RODATA = 0;
@@ -688,11 +690,15 @@ fn xin_test_rr(int a, int b) => void {
     xin_modrm(3, b % 8, a % 8);
 }
 
-fn xin_setcc_rax(int cond) => void {
+fn xin_setcc_reg(int reg, int cond) => void {
     xin_emit(15);
     xin_emit((144 + cond) as u8);
-    xin_modrm(3, 0, XRAX % 8);
-    xin_movzx_rr8(XRAX, XRAX);
+    xin_modrm(3, 0, reg % 8);
+    xin_movzx_rr8(reg, reg);
+}
+
+fn xin_setcc_rax(int cond) => void {
+    xin_setcc_reg(XRAX, cond);
 }
 
 fn xin_jmp(int label) => void {

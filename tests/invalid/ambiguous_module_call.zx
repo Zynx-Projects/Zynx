@@ -1,0 +1,6 @@
+import "../cases/mod_q/a" as a;
+import "../cases/mod_q/b" as b;
+
+fn main() => int {
+    return sha256("x");
+}

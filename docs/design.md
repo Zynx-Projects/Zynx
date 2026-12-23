@@ -1,4 +1,4 @@
-# Zynx 架构与设计（v0.2.3）
+# Zynx 架构与设计（v0.5.0）
 
 本文件描述当前主仓库（纯 Zynx 实现，`compiler_zx/` + `lib/` + `std/` + `tools/`）的编译管线、模块划分、原生后端、错误码和验证策略。
 
@@ -14,7 +14,7 @@
 | 注释规范与 `zxdoc` 规划 | [comments.md](./comments.md) |
 | ABI、对象模型、泛型布局 | [adr-abi-v1.md](./adr-abi-v1.md)、[adr-object-model.md](./adr-object-model.md)、[adr-generic-types.md](./adr-generic-types.md) |
 
-原 Rust 种子编译器（`bootstrap_rs/`）与 C99 后端（`codegen_c.rs`、`runtime/zynx_rt.h`）已移至独立归档仓库 `Zynx-Seed`。当前主仓库没有 Rust/C 实现，`scripts/bootstrap.sh` 与 `scripts/bootstrap.ps1` 是已退役的 C99 阶段遗留脚本。
+原 Rust 种子编译器（`bootstrap_rs/`）与 C99 后端（`codegen_c.rs`、`runtime/zynx_rt.h`）已移至独立归档仓库 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。当前主仓库没有 Rust/C 实现，`scripts/bootstrap.sh` 与 `scripts/bootstrap.ps1` 是已退役的 C99 阶段遗留脚本。
 
 ## 1. 编译管线
 
@@ -75,20 +75,20 @@ error[E0001]: unexpected character '$'
 | `E0104` | 期望模式 |
 | `E0105` | 块 / 结构体 / 枚举 / 类 / 接口 / match 中意外 EOF |
 | `E0106` | 非法函数 / Lambda 体 |
-| `E0107` | 模块/清单：缺失或循环 import、未知清单指令、`.zm` 语法错误、找不到 `std/` 等 |
+| `E0107` | 模块/清单：缺失或循环 import、重复或非法模块别名（含 `as std`）、未知清单指令、`.zm` 语法错误、找不到 `std/` 等 |
 | `E0108` | `.zp` 包损坏、截断、magic 错误或不支持的 ABI 版本 |
 
 语义（`compiler_zx/sema.zx`）：
 
 | 码 | 含义 |
 | --- | --- |
-| `E0200` | 未声明的变量、函数、类型；`printf` 未导入 `std/console` |
+| `E0200` | 未声明的变量、函数、类型；`printf` 未导入 `std/console`；使用目录前缀 `std::X` |
 | `E0201` | 同作用域重名声明、重复标签/本地变量 |
 | `E0202` | 类型不兼容、运算符/字面量非法、`printf` 格式串错误等 |
-| `E0203` | `null` 或 `[]` 缺少显式类型上下文 |
+| `E0203` | `null`、`[]` 或无上下文 `try` 块缺少显式类型上下文 |
 | `E0204` | 向 `val` 赋值或 `++`/`--` |
 | `E0205` | `++`/`--` 需要可变左值；类外使用 `this` |
-| `E0206` | 非法调用、实参数量不匹配、`printf` 占位符缺参等 |
+| `E0206` | 非法调用、实参数量不匹配、`printf` 占位符缺参、跨模块无限定调用歧义（提示 `alias::name`）等 |
 | `E0207` | 未知字段 / 属性 / 非法的成员访问 |
 | `E0208` | 不可索引类型或非法下标 |
 | `E0210` | 结构体字面量非法（字段缺失/重复/未知） |
@@ -108,12 +108,14 @@ error[E0001]: unexpected character '$'
 | `E0232` | 访问不可见的 `private`/`protected` 成员 |
 | `E0233` | `override` 非虚方法或签名不匹配 |
 | `E0234` | 类未实现接口要求的方法 |
-| `E0240` | `try` 出现在非 `Result<_, E>` 返回函数中 |
+| `E0240` | `try` 出现在非 `Result<_, E>` 返回函数中（且不在 `try` 块内） |
 | `E0241` | `try` 操作数不是 `Result<T, E>` |
-| `E0242` | `try` 的错误类型与外层函数不匹配 |
+| `E0242` | `try` 的错误类型与外层函数或 `try` 块不匹配 |
 | `E0243` | `--strict` 下出现隐式变量声明（附拼写建议） |
 | `E0244` | 同一控制流直线路径内重复 `delete` 同一类指针（Phase G） |
 | `E0245` | 同一控制流直线路径内 `delete` 后解引用/访问字段（Phase G） |
+| `E0246` | 调用因 `@dep` 缺失（或 `zynx.lock` 哈希校验未通过）而不可用的函数，或 `main` 不可用 |
+| `E0247` | `@bind("pkg")` 指定包存在同名函数但无匹配签名的重载（绝不回退本地或其它 import） |
 
 原生后端与链接（`compiler_zx/native/*`）：
 
@@ -145,6 +147,8 @@ error[E0001]: unexpected character '$'
 | --- | --- |
 | `W0201` | `printf` 在未使用 `%` 格式说明符的前提下混用 `{name}` 与 `{}`（推荐统一使用 `{name}`） |
 | `W0202` | 逃逸闭包捕获 `this` 裸指针；若栈对象销毁后调用闭包将触发未定义行为 |
+| `W0203` | 无 `@bind`（且非 `@bind("local")`）时，本地顶层定义遮蔽了已直接 import 的同名声明 |
+| `W0204` | `--strict` 下使用后缀 `!!`（且所在顶层函数未标注 `@allow("unwrap")`） |
 
 ## 3. 前端
 
@@ -152,7 +156,7 @@ error[E0001]: unexpected character '$'
 
 - `lib/zynx_syntax/lexer.zx` 是编译器与 `zxfmt` 共用的唯一词法器；`lib/zynx_syntax/cst.zx` 为其无损 CST/trivia 支持。
 - 43 个关键字（28 个基础 + 15 个 OOP/链接/错误传播），清单见 [grammar.md](./grammar.md)。
-- 字符串 UTF-8；`\xNN` 表示 Unicode 标量；嵌套块注释；不支持 raw string 和不支持二进制/八进制字面量。
+- 字符串 UTF-8；`\xNN` 在字符串中表示 Unicode 标量；单字节字符字面量 `'a'`（默认 `u8`）；支持 `0x`/`0b`/`0o` 整数与直接书写 `-9223372036854775808`；嵌套块注释；不支持 raw string 和 Unicode `'\u{...}'`。
 - CLI 在读取入口文件时剥离 UTF-8 BOM；库级 lexer 不处理 BOM。
 - `compiler_zx/lexer.zx` 只是共享 lexer 的编译器侧封装（转换为 `Token` 数组）。
 
@@ -198,7 +202,9 @@ error[E0001]: unexpected character '$'
 
 - `-g`/`--debug` 生成 DWARF v4（`dwarf.zx`）；`zxdb` 只依赖标准 DWARF 与 `lib/zynx_binfmt` 读取器。
 - `--profile <trace>` 写出 `ZPROF1` 追踪；`zxprof` 的 `chrome`/`flamegraph`/`summary` 消费该格式。
-- `zxpkg` 维护 `zynx.pkg.json` 与 `zynx.lock`（SHA-256），提供增量缓存与 `verify`。
+- `zxpkg` 维护 `zynx.pkg.json` 与 `ZYNXLOCK2` `zynx.lock`（兼容 `ZYNXLOCK1`，真实 SHA-256 复用 `compiler_zx/native/sha256.zx`），提供增量缓存、`zxpkg lock`（写入 `dep:<alias>=<sha256>`）与 `verify`。
+- `zynxc build/run --no-dep-lock` 仅用于开发调试：跳过 `@dep` 的 `zynx.lock` 哈希校验时每次构建必向 stderr 打印警告，严禁进入 CI 默认配置或发布构建。
+- `zxfmt` 支持多路径输入与 `--recursive`（`-r`）目录递归（跳过符号链接）。
 - `zxfmt` 使用共享 CST，提供 `--check`/`--write`/`--verify`（lossless、幂等、注释保留）。
 
 ## 5. CLI 与退出码
@@ -233,7 +239,7 @@ zynxc --help | --version
 - 生成物不写入当前时间、随机数、进程 id 或绝对路径；PE `TimeDateStamp = 0`，ELF/段布局固定，Mach-O 签名确定性生成。
 - 所有 AST/诊断/生成顺序按源码顺序或显式稳定排序；不得依赖哈希遍历顺序。
 - 自举由 `scripts/bootstrap_selfhosted.{sh,ps1}` 从 `bootstrap/stage0/` 锁定的信任锚开始：`stage0 → zynxc_1 → zynxc_2 → zynxc_3`，校验 `sha256(zynxc_2) == sha256(zynxc_3)`、`std_hash` 与全部工具验收后再发布 `target/bootstrap-native/`；失败不会覆盖上一版。脚本会清空编译器阶段的 `PATH`。
-- `bootstrap/bootstrap.lock` 固定 `stage0_version`（当前 `0.2.2`）、`source_commit`、三平台 stage0 二进制哈希与 `std_hash`；若与本文不一致，以 `bootstrap/bootstrap.lock` 与 `bootstrap/README.md` 为准。信任边界见 [module-loader.md](./module-loader.md)。
+- `bootstrap/bootstrap.lock` 固定 `stage0_version`（当前 `0.2.2`，`e48e999` 轮换）、`source_commit`、三平台 stage0 二进制哈希与 `std_hash`；若与本文不一致，以 `bootstrap/bootstrap.lock` 与 `bootstrap/README.md` 为准。信任边界见 [module-loader.md](./module-loader.md)。
 - 可选 DDC：`ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh` 用归档 Rust 种子作为独立链重编并对比 stage2 哈希。主仓库不是 Cargo workspace。
 - 历史 C99 后端/`bootstrap_native` 的 Rust 种子分支不再作为当前构建路径维护；旧文档中的 `E03xx`、`E0403` 等已退役或未实现码不再有效。
 
@@ -264,5 +270,5 @@ zynxc --help | --version
 ## 9. 历史
 
 - 初始版本先有 Rust 宿主编译器（`bootstrap_rs/`，仅用标准库、禁用 unsafe）与 C99 后端；随后以 Zynx 重写为 `compiler_zx/` 并完成三阶段不动点。
-- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.2.3` 发布线不同。
-- 需要审计旧实现时请访问 `Zynx-Seed`；历史上跟踪的 C99 错误码/阶段编号不属于当前错误码表。
+- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.5.0` 发布线不同。
+- 需要审计旧实现时请访问 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)；历史上跟踪的 C99 错误码/阶段编号不属于当前错误码表。

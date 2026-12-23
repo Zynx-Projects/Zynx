@@ -9,6 +9,7 @@ import "std/os";
 
 bool g_cli_unchecked = false;
 bool g_cli_strict = false;
+bool g_cli_no_dep_lock = false;
 
 struct StrBuf {
     *u8 data;

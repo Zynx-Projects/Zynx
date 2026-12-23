@@ -1,0 +1,10 @@
+import "std/result";
+
+fn err_str() => Result<int, str> => Result::Ok(1);
+
+fn main() => int {
+    Result<int, str> r = try {
+        int a = try err_str();
+    };
+    return result_unwrap_or(r, 0);
+}

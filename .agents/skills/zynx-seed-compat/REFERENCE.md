@@ -4,7 +4,7 @@ Companion reference for [SKILL.md](SKILL.md). Policy SSOT: [docs/release.md](../
 
 ## Archived Seed Provenance
 
-- Repository: `Zynx-Seed` (archived separately outside this repository)
+- Repository: `Zynx-Seed` (`https://github.com/Zynx-Projects/Seed.git`)
 - Frozen commit: `source_commit = 77e879d6ebcd53347ad10c2ceb7338aed5ed1623` (archive HEAD `03c1d25`)
 - Note: `Zynx-Seed` predates the `0.x` renumbering, so `Zynx-Seed/std/std.zm` declares `version "1.0.0"`.
 
@@ -21,7 +21,7 @@ Companion reference for [SKILL.md](SKILL.md). Policy SSOT: [docs/release.md](../
 
 | Major Line | Bridge Path | Base Version | Status (2026-12-22) | Verified Targets |
 | --- | --- | --- | --- | --- |
-| `0.y.z` | [`bootstrap/seed-compat/v0/`](../../../bootstrap/seed-compat/v0/README.md) | `0.2.2` | **Verified** (`stage3 == stage4 == canonical`) | Windows x64 native chain + cross-emitted `linux-x64` / `macos-arm64` match `v0.2.2` SHA-256 |
+| `0.y.z` | [`bootstrap/seed-compat/v0/`](../../../bootstrap/seed-compat/v0/README.md) | `0.2.2` | **Verified** (`0.2.2` `stage3 == stage4`; `0.3.0` `stage4 == stage5 == canon`; `0.5.0` `stage4 == stage5 == canon_s2`) | Windows x64 native chain + cross-emitted `linux-x64` / `macos-arm64` SHA-256 matched (Linux/macOS native host runs pending CI) |
 
 ## Cutting a New `v<MAJOR>/` Bridge
 

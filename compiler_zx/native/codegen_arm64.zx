@@ -16,6 +16,72 @@ int ag_ret_label = -1;
 int ag_ret_slot = 0;
 int ag_sret = 0;
 int ag_env_off = 0;
+int ag_try_end_lbl = -1;
+int ag_try_dst = 0;
+int ag_try_rty = -1;
+int ag_cur_panic_file_roff = 0;
+int ag_cur_panic_file_len = 0;
+*int ag_panic_mod_roff = null;
+*int ag_panic_mod_len = null;
+int ag_panic_mod_cap = 0;
+
+fn ag_set_panic_file(int fn_id) => void {
+    int mod_id = if fn_id >= 0 { g_fn_mod[fn_id] } else { 0 };
+    if mod_id < 0 || mod_id >= g_mods_len {
+        ag_cur_panic_file_roff = 0;
+        ag_cur_panic_file_len = 0;
+        return;
+    }
+    if mod_id >= ag_panic_mod_cap {
+        int ncap = if ag_panic_mod_cap == 0 { 32 } else { ag_panic_mod_cap * 2 };
+        while ncap <= mod_id { ncap = ncap * 2; }
+        *int nr = realloc_bytes(ag_panic_mod_roff as *u8, ncap * 8) as *int;
+        *int nl = realloc_bytes(ag_panic_mod_len as *u8, ncap * 8) as *int;
+        int zi = ag_panic_mod_cap;
+        while zi < ncap {
+            nr[zi] = -1;
+            nl[zi] = 0;
+            zi += 1;
+        }
+        ag_panic_mod_roff = nr;
+        ag_panic_mod_len = nl;
+        ag_panic_mod_cap = ncap;
+    }
+    if ag_panic_mod_roff[mod_id] < 0 {
+        str rel = g_mods_rel[mod_id];
+        if rel.len == 0 {
+            rel = "main.zx";
+        }
+        ag_panic_mod_roff[mod_id] = aa_add_rodata_cstr(rel);
+        ag_panic_mod_len[mod_id] = rel.len;
+    }
+    ag_cur_panic_file_roff = ag_panic_mod_roff[mod_id];
+    ag_cur_panic_file_len = ag_panic_mod_len[mod_id];
+}
+
+// Emits a cold-path call to `art_panic_loc(reason_id, file_ptr, file_len, line)`.
+// Reason IDs: 0=oob, 1=divzero, 2=overflow, 3=unwrap_null, 4=unwrap_none.
+// Never returns (exits 101 without running `defer` or destructors).
+fn ag_emit_panic(int reason_id, int line) => void {
+    aa_mov_rr(AX10, ASP);
+    aa_mov_ri64(AX9, -16);
+    aa_and_rr(AX10, AX10, AX9);
+    aa_mov_rr(ASP, AX10);
+    aa_add_ri64(ASP, ASP, -32);
+    aa_mov_ri64(AX9, reason_id);
+    aa_str_64(ASP, 0, AX9);
+    if ag_cur_panic_file_len > 0 {
+        aa_load_addr(AX9, AREL_RODATA, ag_cur_panic_file_roff);
+    } else {
+        aa_mov_ri64(AX9, 0);
+    }
+    aa_str_64(ASP, 8, AX9);
+    aa_mov_ri64(AX9, ag_cur_panic_file_len);
+    aa_str_64(ASP, 16, AX9);
+    aa_mov_ri64(AX9, line);
+    aa_str_64(ASP, 24, AX9);
+    aa_bl(art_panic_loc);
+}
 
 *int ag_sym_off = null;
 *int ag_fn_label = null;
@@ -98,6 +164,9 @@ fn ag_reset_frame() => void {
     ag_out_args = 0;
     ag_cur_fn = -1;
     ag_env_off = 0;
+    ag_try_end_lbl = -1;
+    ag_try_dst = 0;
+    ag_try_rty = -1;
     if ag_sym_off != null {
         int di = 0;
         while di < ag_sym_dirty_len {
@@ -607,7 +676,7 @@ fn ag_expr(int e_id, int dst) => void {
     int ty = e.ty;
     int tk = if ty >= 0 { g_types[ty].kind } else { TY_VOID };
 
-    if e.kind == EX_INT {
+    if e.kind == EX_INT || e.kind == EX_CHAR {
         aa_mov_ri64(AX0, e.ival);
         ag_store_reg(dst, AX0, ty);
         return;
@@ -699,7 +768,7 @@ fn ag_expr(int e_id, int dst) => void {
             aa_cmp_ri(AX9, 0);
             int ok_lbl = aa_new_label();
             aa_b_cond(ACC_NE, ok_lbl);
-            aa_bl(art_panic_oob);
+            ag_emit_panic(3, e.line);
             aa_bind_label(ok_lbl);
             if dst != 0 {
                 ag_copy_slot_ty(dst, tslot, oty);
@@ -712,7 +781,7 @@ fn ag_expr(int e_id, int dst) => void {
         aa_cmp_ri(AX9, 0);
         int some_lbl = aa_new_label();
         aa_b_cond(ACC_EQ, some_lbl);
-        aa_bl(art_panic_oob);
+        ag_emit_panic(4, e.line);
         aa_bind_label(some_lbl);
         if dst != 0 {
             int poff = xl_enum_payload_offset(g_types[oty].inner);
@@ -780,6 +849,10 @@ fn ag_expr(int e_id, int dst) => void {
         ag_block_expr(e_id, dst);
         return;
     }
+    if e.kind == EX_TRY_BLOCK {
+        ag_try_block_expr(e_id, dst);
+        return;
+    }
     if e.kind == EX_IF {
         ag_if_expr(e_id, dst);
         return;
@@ -828,8 +901,10 @@ fn ag_expr(int e_id, int dst) => void {
     if e.kind == EX_TRY {
         int sub_ty = g_exprs[e.a].ty;
         int sub_item = g_types[sub_ty].inner;
-        int fn_rty = g_fns[ag_cur_fn].ret_ty;
-        int ret_item = g_types[fn_rty].inner;
+        int target_rty = if ag_try_end_lbl >= 0 { ag_try_rty } else { g_fns[ag_cur_fn].ret_ty };
+        int target_dst = if ag_try_end_lbl >= 0 { ag_try_dst } else { ag_ret_slot };
+        int target_lbl = if ag_try_end_lbl >= 0 { ag_try_end_lbl } else { ag_ret_label };
+        int ret_item = g_types[target_rty].inner;
         int v_ok = g_ints[g_items[sub_item].list_start];
         int v_err = g_ints[g_items[sub_item].list_start + 1];
         int ok_ty = g_variants[v_ok].payload_ty;
@@ -842,16 +917,18 @@ fn ag_expr(int e_id, int dst) => void {
         aa_ldrs_32(AX9, AX29, sub_slot);
         aa_cbz(AX9, lbl_ok);
 
-        // Err path: construct Err in ag_ret_slot, run defers/RAII dtors, return
-        ag_zero_slot(ag_ret_slot, xg_ty_size(fn_rty));
-        aa_mov_ri64(AX9, 1);
-        aa_str_32(AX29, ag_ret_slot, AX9);
-        int err_sz = xg_ty_size(err_ty);
-        if err_sz > 0 {
-            ag_copy_slot(ag_ret_slot + xl_enum_payload_offset(ret_item), sub_slot + xl_enum_payload_offset(sub_item), err_sz);
+        // Err path: construct Err in target_dst, run defers/RAII dtors, jump to target_lbl
+        if target_dst != 0 {
+            ag_zero_slot(target_dst, xg_ty_size(target_rty));
+            aa_mov_ri64(AX9, 1);
+            aa_str_32(AX29, target_dst, AX9);
+            int err_sz = xg_ty_size(err_ty);
+            if err_sz > 0 {
+                ag_copy_slot(target_dst + xl_enum_payload_offset(ret_item), sub_slot + xl_enum_payload_offset(sub_item), err_sz);
+            }
         }
         ag_defer_plan(DEF_TRY, e_id, -1);
-        aa_b(ag_ret_label);
+        aa_b(target_lbl);
 
         // Ok path: extract Ok payload into dst
         aa_bind_label(lbl_ok);
@@ -1250,14 +1327,14 @@ fn ag_binary(ExprNode e, int dst) => void {
         return;
     }
     if op == TK_SLASH {
-        ag_emit_div_guard(lk == TY_INT);
+        ag_emit_div_guard(lk == TY_INT, e.line);
         aa_sdiv_rr(AX0, AX0, AX1);
         if lk == TY_U8 { aa_uxtb(AX0, AX0); }
         ag_store_reg(dst, AX0, e.ty);
         return;
     }
     if op == TK_PERCENT {
-        ag_emit_div_guard(lk == TY_INT);
+        ag_emit_div_guard(lk == TY_INT, e.line);
         aa_sdiv_rr(AX9, AX0, AX1);
         aa_msub_rrrr(AX0, AX9, AX1, AX0);
         if lk == TY_U8 { aa_uxtb(AX0, AX0); }
@@ -1783,7 +1860,7 @@ fn ag_addr(int e_id, int dst) => void {
             aa_cmp_rr(AX10, AX11);
             int oob_ok = aa_new_label();
             aa_b_cond(ACC_CC, oob_ok);
-            aa_bl(art_panic_oob);
+            ag_emit_panic(0, e.line);
             aa_bind_label(oob_ok);
         }
         if elem_size != 1 {
@@ -1852,13 +1929,13 @@ fn ag_field(ExprNode e, int dst) => void {
     ag_store_reg(dst, AX0, e.ty);
 }
 
-fn ag_emit_div_guard(bool is_signed_i64) => void {
+fn ag_emit_div_guard(bool is_signed_i64, int line) => void {
     if g_cli_unchecked {
         return;
     }
     int dz_ok = aa_new_label();
     aa_cbnz(AX1, dz_ok);
-    aa_bl(art_panic_divzero);
+    ag_emit_panic(1, line);
     aa_bind_label(dz_ok);
     if is_signed_i64 {
         int ov_ok = aa_new_label();
@@ -1869,7 +1946,7 @@ fn ag_emit_div_guard(bool is_signed_i64) => void {
         aa_lsl_ri(AX12, AX12, 63);
         aa_cmp_rr(AX0, AX12);
         aa_b_cond(ACC_NE, ov_ok);
-        aa_bl(art_panic_overflow);
+        ag_emit_panic(2, line);
         aa_bind_label(ov_ok);
     }
 }
@@ -1927,7 +2004,7 @@ fn ag_index(ExprNode e, int dst) => void {
             aa_cmp_rr(AX10, AX11);
             int oob_ok = aa_new_label();
             aa_b_cond(ACC_CC, oob_ok);
-            aa_bl(art_panic_oob);
+            ag_emit_panic(0, e.line);
             aa_bind_label(oob_ok);
         }
         aa_add_rr(AX9, AX9, AX10);
@@ -1957,7 +2034,7 @@ fn ag_index(ExprNode e, int dst) => void {
         aa_cmp_rr(AX10, AX11);
         int oob_ok = aa_new_label();
         aa_b_cond(ACC_CC, oob_ok);
-        aa_bl(art_panic_oob);
+        ag_emit_panic(0, e.line);
         aa_bind_label(oob_ok);
     }
     if elem_size != 1 {
@@ -2382,6 +2459,56 @@ fn ag_block_expr(int e_id, int dst) => void {
     ag_block_into(e.a, rty, out_dst, e_id);
 }
 
+fn ag_try_block_expr(int e_id, int dst) => void {
+    ExprNode e = g_exprs[e_id];
+    int blk_id = e.a;
+    BlockNode blk = g_blocks[blk_id];
+    int rty = e.ty;
+    int ret_item = g_types[rty].inner;
+    int v_ok = g_ints[g_items[ret_item].list_start];
+    int ok_ty = g_variants[v_ok].payload_ty;
+    int ok_sz = xg_ty_size(ok_ty);
+    int lbl_end = aa_new_label();
+
+    int prev_lbl = ag_try_end_lbl;
+    int prev_dst = ag_try_dst;
+    int prev_rty = ag_try_rty;
+    ag_try_end_lbl = lbl_end;
+    ag_try_dst = dst;
+    ag_try_rty = rty;
+
+    int k = 0;
+    while k < blk.stmts_len {
+        int mark = ag_scratch_mark();
+        ag_stmt(g_ints[blk.stmts_start + k]);
+        ag_scratch_release(mark);
+        k += 1;
+    }
+    if blk.tail_expr >= 0 {
+        int mark2 = ag_scratch_mark();
+        int ok_tmp = 0;
+        if ok_sz > 0 {
+            ok_tmp = ag_tmp(ok_ty);
+        }
+        ag_expr_typed(blk.tail_expr, ok_ty, ok_tmp);
+        if dst != 0 {
+            ag_zero_slot(dst, xg_ty_size(rty));
+            if ok_sz > 0 {
+                ag_copy_slot(dst + xl_enum_payload_offset(ret_item), ok_tmp, ok_sz);
+            }
+        }
+        ag_scratch_release(mark2);
+    } else if dst != 0 {
+        ag_zero_slot(dst, xg_ty_size(rty));
+    }
+    ag_defer_plan(DEF_BLOCK, e_id, blk_id);
+
+    ag_try_end_lbl = prev_lbl;
+    ag_try_dst = prev_dst;
+    ag_try_rty = prev_rty;
+    aa_bind_label(lbl_end);
+}
+
 fn ag_if_expr(int e_id, int dst) => void {
     ExprNode e = g_exprs[e_id];
     int cty = g_exprs[e.a].ty;
@@ -2802,10 +2929,10 @@ fn ag_stmt(int s_id) => void {
         } else if s.b == TK_STAREQ {
             aa_mul_rr(AX0, AX0, AX1);
         } else if s.b == TK_SLASHEQ {
-            ag_emit_div_guard(tk == TY_INT);
+            ag_emit_div_guard(tk == TY_INT, s.line);
             aa_sdiv_rr(AX0, AX0, AX1);
         } else if s.b == TK_PERCENTEQ {
-            ag_emit_div_guard(tk == TY_INT);
+            ag_emit_div_guard(tk == TY_INT, s.line);
             aa_sdiv_rr(AX10, AX0, AX1);
             aa_msub_rrrr(AX0, AX10, AX1, AX0);
         } else if s.b == TK_AMPEQ {
@@ -3071,7 +3198,7 @@ fn ag_scan_expr(int e_id) => void {
         ag_scan_expr(e.a);
         return;
     }
-    if e.kind == EX_BLOCK {
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK {
         ag_scan_block(e.a);
         return;
     }
@@ -3146,6 +3273,7 @@ fn ag_emit_fn(int fn_id) => void {
 
     int dbg_code_start = aa_code_len;
     int dbg_fn_line = f.line;
+    ag_set_panic_file(fn_id);
     if g_dwarf_enabled {
         str fpath = "main.zx";
         if f.kind == FN_NORMAL {
@@ -3307,6 +3435,7 @@ fn ag_emit_class_ctor(int fn_id) => void {
     }
 
     int dbg_code_start = aa_code_len;
+    ag_set_panic_file(fn_id);
     if g_dwarf_enabled {
         ag_cur_file_idx = dw_intern_file(g_item_files[c.item_id]);
     }
@@ -3476,6 +3605,7 @@ fn ag_emit_class_dtor(int fn_id) => void {
     }
 
     int dbg_code_start = aa_code_len;
+    ag_set_panic_file(fn_id);
     if g_dwarf_enabled {
         ag_cur_file_idx = dw_intern_file(g_item_files[c.item_id]);
     }
@@ -3868,6 +3998,11 @@ fn ag_compile() => bool {
     }
 
     i = 0;
+    int pmi = 0;
+    while pmi < ag_panic_mod_cap {
+        ag_panic_mod_roff[pmi] = -1;
+        pmi += 1;
+    }
     while i < g_fns_len {
         if g_fns[i].kind == FN_LAMBDA {
             ag_emit_fn(i);
@@ -3876,6 +4011,10 @@ fn ag_compile() => bool {
     }
     i = 0;
     while i < g_fns_len {
+        if sema_fn_unavail_pkg(i).len > 0 {
+            i += 1;
+            continue;
+        }
         if g_fns[i].kind == FN_NORMAL && g_fns[i].tp_len == 0 {
             ag_emit_fn(i);
         } else if g_fns[i].kind == FN_MONO {

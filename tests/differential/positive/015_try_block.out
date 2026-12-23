@@ -1,0 +1,49 @@
+ok=70 calls=2
+err=non-positive calls=1
+inf=51
+tail_try=30
+pure_ok=42
+null_ok=true
+any_ok=77
+nested_ok=401
+nested_err=fatal-code
+prop_ok=46
+prop_err=non-positive
+match_pair=62
+alias_ok=51
+stmt_calls=1
+void_ok=true void_err=true
+gen_ok=50 gen_err=non-positive
+acquire:outer
+acquire:inner1
+acquire:inner2
+defer:inner2
+drop:inner2
+defer:inner1
+drop:inner1
+after_err=non-positive
+defer:outer
+drop:outer
+acquire:if_outer
+acquire:if_g1
+defer:if_g1
+drop:if_g1
+if_res=7 fail=false
+defer:if_outer
+drop:if_outer
+acquire:if_outer
+acquire:if_g1
+acquire:if_g2
+drop:if_g2
+defer:if_g1
+drop:if_g1
+if_res=-1 fail=true
+defer:if_outer
+drop:if_outer
+acquire:ret_outer
+acquire:ret_inner
+defer:ret_inner
+drop:ret_inner
+defer:ret_outer
+drop:ret_outer
+ret_early=99

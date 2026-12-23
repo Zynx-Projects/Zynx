@@ -15,9 +15,9 @@ Zynx 拥有**纯手写、零外部工具链的原生编译器（支持 x86-64 �
 
 - **零外部工具链原生编译**：默认直接输出原生 x86-64 / ARM64 机器码与确定性 PE32+ / 静态 ELF64 / Mach-O 二进制（Windows 仅调用内核 `kernel32.dll` 并原生支持全链路 UTF-8 控制台/路径/参数；Linux 直接触发 `syscall`；macOS ARM64 直接生成 16 KiB 页对齐 Mach-O + `LC_DYLD_CHAINED_FIXUPS` + 内置 SHA-256 ad-hoc `LC_CODE_SIGNATURE`，仅绑定 `/usr/lib/libSystem.B.dylib`）。
 - **极简核心 + 外置可校验标准库**：关键字（43 个）全部已在 `v0.1.0` 实现，控制台格式化（含 `printf`）、泛型容器（`Option<T>`、`Result<T, E>`、`Vec<T>`）、文件系统与进程助手全部实现于外置纯 Zynx 标准库（`std/`），按 `--std-dir` > `ZYNX_STD_DIR` > `zynx.zm` > `<exe_dir>/std`（含最多 4 级父目录） > `./std` 确定性加载（已移除源码祖先目录搜索；规范见 [module-loader.md](docs/module-loader.md)）。自举与 CI 脚本会对照 `bootstrap/bootstrap.lock` 中的 `std_hash` 校验仓库 `std/` 完整性，而用户显式 `--std-dir` / `ZYNX_STD_DIR` 覆盖则由调用方自行负责。
-- **现代系统语言语法（v0.2.3）**：支持编译期单态化泛型函数与泛型 `struct<T>` / `enum<T>` / `class<T>`、`try` 错误传播与 `Result<T, E>`（沿正常退出与 `try` 传播按 LIFO 执行 `defer` 与 RAII 析构；运行时陷阱 `101` 与 `panic` `1` **不做栈展开**，不执行 `defer`/析构）、默认开启的切片/字符串越界与除零/溢出运行时安全检查（`--unchecked` 可关闭；裸指针 `*T` 下标与悬垂访问遵循 C 语义、**不检查**）、`--strict` 严格模式禁止隐式变量声明（`E0243`）、`class`/`interface`、捕获闭包 `Fn`、变长参数 `...T`、`any` 动态箱、带载荷 `enum` 与穷尽 `match`、切片 `[]T`、元组多返回值及词法作用域 LIFO `defer`。
+- **现代系统语言语法（v0.5.0）**：支持编译期单态化泛型函数与泛型 `struct<T>` / `enum<T>` / `class<T>`、`try` 错误传播与 `Result<T, E>`（沿正常退出与 `try` 传播按 LIFO 执行 `defer` 与 RAII 析构；运行时陷阱 `101` 与 `panic` `1` **不做栈展开**，不执行 `defer`/析构）、默认开启的切片/字符串越界与除零/溢出运行时安全检查（`--unchecked` 可关闭；裸指针 `*T` 下标与悬垂访问遵循 C 语义、**不检查**）、`--strict` 严格模式禁止隐式变量声明（`E0243`）、`class`/`interface`、捕获闭包 `Fn`、变长参数 `...T`、`any` 动态箱、带载荷 `enum` 与穷尽 `match`、切片 `[]T`、元组多返回值及词法作用域 LIFO `defer`。
 - **底层精确控制与人体工学增强（Phase A–G）**：内建定宽数值类型（`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`，及别名 `i64`/`f64`）、`@repr(C)` 结构体布局、`@error("EUXXX", "msg");` 编译期用户诊断、默认参数与命名参数（`name: value`）、`this` 接收者扩展函数、元组解构声明 `val (a, b) = ...;`、非空/解包后缀 `!!`（`Option<T>` / `*T` / `[]T`）、保守 `may-be-freed` `delete` 静态检查（`E0244` 重复释放 / `E0245` 释放后使用，跨 `if`/`else`/`match` 分支合并；不含别名追踪）、逃逸 `this` 捕获告警（`W0202`）、`std/ffi` 动态库加载与 C ABI 跳板，以及基于 `std/ffi` 的 `std/net`（三端 TCP/UDP）。同时保持 C 式编写自由与渐进式 `camelCase` 风格规范（见 [style.md](docs/style.md) 与 [comments.md](docs/comments.md)）。
-- **模块化纯 Zynx 自举与 DDC 信任链**：纯 Zynx 自举编译器源码按管线拆分为 [`compiler_zx/`](compiler_zx/zynx.zm)（`core`、`diag`、`lexer`、`ast`、`parser`、`sema`、`module`、`native/*`、`main.zx`），日常开发与 CI 直接从已锁定的 `bootstrap/stage0/` 信任锚执行无 Rust、零 `cc` 三阶段不动点（`sha256(stage2) == sha256(stage3)`），并提供 `scripts/ddc_check.sh` 对照归档仓库 `Zynx-Seed` 进行 Diverse Double-Compilation 验证。
+- **模块化纯 Zynx 自举与 DDC 信任链**：纯 Zynx 自举编译器源码按管线拆分为 [`compiler_zx/`](compiler_zx/zynx.zm)（`core`、`diag`、`lexer`、`ast`、`parser`、`sema`、`module`、`native/*`、`main.zx`），日常开发与 CI 直接从已锁定的 `bootstrap/stage0/` 信任锚执行无 Rust、零 `cc` 三阶段不动点（`sha256(stage2) == sha256(stage3)`），并提供 `scripts/ddc_check.sh` 对照归档仓库 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git) 进行 Diverse Double-Compilation 验证。
 
 ---
 
@@ -63,7 +63,7 @@ fn main() => int {
 ### 环境要求
 
 - **无 Rust 日常构建**：直接从固定信任锚 `bootstrap/stage0/`（哈希锁定于 `bootstrap/bootstrap.lock`）运行三阶段自举，无需安装 Rust 或 C 编译器。
-- **可选种子对照**：仅在做 DDC 对照或维护归档种子时需要 Rust stable（零第三方 crate）；需另行检出 `Zynx-Seed`。主仓库不是 Cargo workspace。
+- **可选种子对照**：仅在做 DDC 对照或维护归档种子时需要 Rust stable（零第三方 crate）；需另行检出 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。主仓库不是 Cargo workspace。
 - **支持的主机**：Windows x64、Linux x64、macOS Apple Silicon（ARM64）。其他主机不会静默回退，必须显式传 `--target` 交叉编译；`run` 只执行本机目标。
 
 > `bootstrap/stage0/` 下的二进制被 `.gitignore` 忽略，不随仓库提交。首次构建请从 Release 产物取得 `stage0-zynxc-<target>`，放到 `bootstrap/stage0/zynxc-<target>`（Windows 加 `.exe`），或用 `--stage0 <path>` / `ZYNX_STAGE0=<path>` 指定；脚本会按 `bootstrap/bootstrap.lock` 校验其 SHA-256。
@@ -123,10 +123,11 @@ bash scripts/bootstrap_selfhosted.sh
 | **控制台 I/O**（可选） | `import "std/console";` | `printf`（默认推荐：`printf(x)` / `printf("{x}")` / `printf("{}", x...)`）、`println`、`eprintln`、`print`、`eprint`、`input`、`read_line`、`read_byte` |
 | **基础文件与目录** | `import "std/fs";` / `import "std/dir";` | `read_file`、`try_read_file`、`write_file`、`append_file`、`file_exists`、`file_size`、`mkdir_all`、`read_dir`、`remove_dir_all`、`getcwd`、`chdir` |
 | **底层内存、区域分配与路径** | `import "std/mem";` / `import "std/arena";` / `import "std/rc";` / `import "std/path";` | `alloc`/`realloc_bytes`/`copy_bytes`/`free`/`str_free` 及 L2 泛型封装（`allocArray<T>`、`allocZeroed<T>`、`allocBytesAligned`、`sliceFromParts<T>`）、RAII `Arena`、库级 `Rc<T>`/`Arc<T>`、`path_join`/`path_basename`/`path_dirname`/`path_ext` |
-| **系统、进程与时间** | `import "std/os";` / `import "std/process";` / `import "std/time";` | `os_id`、`arch_id`、`arg_count`、`arg_get`、`env_get`、`panicCode`、`run_cmd`、`run_capture`、`ProcessOutput`/`runProcessInto`、`clock_monotonic_ns` |
+| **系统、进程与时间** | `import "std/os";` / `import "std/process";` / `import "std/time";` | `os_id`、`arch_id`、`arg_count`、`arg_get`、`env_get`、`panicCode`、`run_cmd`、`run_capture`、`ProcessOutput`/`runProcessInto`、`clock_monotonic_ns`/`monotonicNs`/`wallClockUnixSec`/`wallClockNs`/`unixToUtcDateTime`/`formatRfc3339*` |
 | **并发与异步** | `import "std/sync";` / `import "std/thread";` / `import "std/async";` | `AtomicInt`、`Mutex`、RAII `Lock`、`WaitGroup`、`spawn_thread`/`join_thread`、`IntChannel`、协作式 `Executor` |
-| **高层抽象、容器与数学** | `import "std/option";` / `import "std/result";` / `import "std/vec";` / `import "std/string";` / `import "std/collections";` / `import "std/math";` / `import "std/scope";` | 泛型 `Option<T>`、`Result<T, E>`、RAII `Vec<T>`/`String`/`StringBuilder`/`Deque<T>`/`RingBuf<T>`/`BitSet`/`HashMap<K, V>`、`Complex`/RAII `Matrix`、作用域函数 `let`/`also`/`run`、`str_trim`/`str_contains`（兼容旧 `OptionInt`/`ResultInt`/`ResultStr`/`IntList`/`StrIntMap`） |
-| **FFI 与网络** | `import "std/ffi";` / `import "std/net";` | `dl_open`/`dl_sym`/`dl_close`/`ffi_call6`（`openLib`/`loadSym`/`closeLib`/`ffiCall0..5`）、RAII `TcpListener`/`TcpStream`/`UdpSocket`、`parseHttpRequestLine`（Windows `ws2_32.dll` / Linux 原生 syscall / macOS `libSystem`） |
+| **高层抽象、容器与数学** | `import "std/option";` / `import "std/result";` / `import "std/vec";` / `import "std/string";` / `import "std/collections";` / `import "std/math";` / `import "std/scope";` | 泛型 `Option<T>`、`Result<T, E>`、RAII `Vec<T>`（含 `asSlice`）/`String`/`StringBuilder`/`Deque<T>`/`RingBuf<T>`/`BitSet`/`HashMap<K, V>`、字符串工具（`indexOf`/`strDup`/`split`/`join`/`replace`/`parseInt`/`parseFloat`/`formatFloat`）、基础 IEEE-754 数学（`sin`/`cos`/`tan`/`atan`/`atan2`/`exp`/`log`/`log2`/`pow`/`floor`/`ceil`/`round`/`fmod`/`isnan`/`isinf`）、作用域函数 `let`/`also`/`run`（旧 `Complex`/`Matrix`/`OptionInt`/`ResultInt`/`ResultStr`/`IntList`/`StrIntMap` 标记 deprecated） |
+| **FFI 与基础网络** | `import "std/ffi";` / `import "std/net";` | `dl_open`/`dl_sym`/`dl_close`/`ffi_call6`、基础 C/S + TCP/UDP（`TcpListener`/`TcpStream`/`UdpSocket` 含 `recvFrom`/`tcpConnectTimeout`/超时/非阻塞/`pollFds`/`pollOne`/`parseIpv4`）与二层原语（`MacAddr`/`EthHeader`/`parseMac`/`encodeEthHeader`/`decodeEthHeader`/`ifaceIndex`/`ifaceMacAddr`/`L2Socket`）；不做 DNS/HTTP 扩张（旧 `parseHttpRequestLine` 标记 deprecated） |
+| **熵源、随机与密码学** | `import "std/entropy";` / `import "std/rand";` / `import "std/crypto";` | 跨平台 OS 硬件熵源 `std/entropy`、已解耦的通用 PRNG `std/rand`（`SplitMix64`、`Xoshiro256**`、`deviceRandom*`）；`std/crypto`（Tier 1 未审计）已于 v0.6 冻结标记 deprecated，计划 v0.7 迁出为 `zx-crypto`（详见 [stdlib.md](docs/stdlib.md)） |
 | **JSON 与性能/调试** | `import "std/json";` / `import "std/prof";` / `import "std/dbg";` | 纯 Zynx JSON 解析/序列化、`ZPROF1` 追踪记录器、独立调试支持原语（仅 `zxdb` 使用） |
 | **I/O 聚合门面** | `import "std/io";` | 同时导入 `std/console` 与 `std/fs`，并提供 `readTextInto`/`writeText`/`appendText`（`Result<int, IoError>`） |
 
@@ -195,7 +196,7 @@ zxpkg   init|build|pack|verify ...                     # 包管理器与增量�
 ├── tests/                 # 示例程序（hello.zx、console_demo.zx 等）与差分测试集
 └── docs/                  # 双语教学文档、文法参考、ABI/对象模型 ADR 与架构设计
 ```
-*(Rust 种子编译器归档与差分基准已独立移至 `Zynx-Seed`。)*
+*(Rust 种子编译器归档与差分基准已独立移至 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。)*
 
 ---
 
@@ -214,3 +215,36 @@ bash scripts/bootstrap_selfhosted.sh
 # 可选：与归档 Rust 种子做 DDC 对照（需要另行检出 Zynx-Seed）
 ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh
 ```
+
+---
+
+## 安装包
+
+发布包默认包含 6 个核心工具（`zynxc`、`zxtest`、`zxfmt`、`zxdoc`、`zxdb`、`zxprof`）、`std/`、`bootstrap.lock`、`README*` 与双许可文件，并保留便携压缩包及 `stage0-zynxc-<target>`（目前尚无官方包服务器，`zxpkg` 默认不随安装包分发到用户电脑，仍保留在源码树中构建并参与 CI 测试，可用于本地 `ZYNXLOCK2` 与 `.zp` 校验）：
+
+- **Windows x64（NSIS）**：`zynx-<VER>-windows-x64-setup.exe`（构建脚本：`packaging/windows/build_nsis.ps1`）
+  - 默认以 `asInvoker`（无 UAC）启动，支持当前用户（`%LOCALAPPDATA%\Programs\Zynx`）与系统级（`C:\Program Files\Zynx`，自动提权重启）双模式及英/简双语界面；默认勾选安全写入 `PATH` 与 `ZYNX_STD_DIR`（兼容 `cmd.exe` 裸命令）。
+  - 源码树便携开发版在已设置 `ZYNX_STD_DIR` 的机器上请显式传 `--std-dir std`。
+- **macOS ARM64（`.pkg`）**：`zynx-<VER>-macos-arm64.pkg`（构建脚本：`packaging/macos/build_pkg.sh`）
+  - 安装至 `/usr/local/lib/zynx` 并在 `/usr/local/bin` 放置 wrapper；卸载执行 `sudo /usr/local/lib/zynx/uninstall.sh`。
+  - 未签名包若被 Gatekeeper 拦截，可右键点击“打开”，或先解除隔离再安装：
+    ```bash
+    xattr -d com.apple.quarantine zynx-<VER>-macos-arm64.pkg
+    # 或命令行安装：
+    sudo installer -pkg zynx-<VER>-macos-arm64.pkg -target /
+    ```
+- **Linux x64（`.deb` / `.rpm`）**：`zynx_<PKG_VER>_amd64.deb`、`zynx-<PKG_VER>-1.x86_64.rpm`（构建脚本：`packaging/linux/build_deb.sh`、`packaging/linux/build_rpm.sh`）
+  - 安装至 `/usr/lib/zynx` 并在 `/usr/bin` 放置 wrapper（严禁 `strip`，完整保留静态 ELF64 二进制）。
+  - 若 `PATH` 中同时存在自行解压的便携版目录，排在前面的路径优先级更高。
+
+---
+
+## 许可证
+
+`SPDX-License-Identifier: MIT OR Apache-2.0`
+
+Copyright (c) 2026 Zynx-Projects, CreationWong, and contributors
+
+本项目（含 `bootstrap/seed-compat/v0/`；独立归档仓库 `Zynx-Seed` 另附同一套双许可文件）采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，你可任选其一（详见 [LICENSE](LICENSE)）。品牌与商标使用政策见 [TRADEMARK.md](TRADEMARK.md)。
+
+**编译产物说明**：用 zynxc 编译出的程序（包括其中包含的标准库代码）不受本许可约束，可按任意条款分发，无需署名。

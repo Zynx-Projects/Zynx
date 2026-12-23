@@ -15,7 +15,7 @@
 > | 版本号（SemVer 2.0.0）、五阶段发布与 `Zynx-Seed` 兼容 | [docs/release.md](docs/release.md) |
 > | 性能测量记录 | [docs/performance.md](docs/performance.md) |
 >
-> 最后更新：2026-12-22；当前版本：**Zynx v0.2.3**。
+> 最后更新：2026-12-23；当前版本：**Zynx v0.5.0**。
 
 ## 1. 项目概览
 
@@ -32,7 +32,7 @@ Zynx 是面向系统底层开发、独立原生工具链与可复现自举构建
 
 CLI 严格要求源码参数带 `.zx` 或 `.zm` 后缀；不带后缀且不是已知命令的词元按未知命令处理（退出码 `2`）。`lex`/`parse` 只接受 `.zx`。
 
-> 历史说明：原 Rust 种子编译器（`bootstrap_rs/`）与 C99 后端（`codegen_c.rs`、`runtime/`）已迁出主仓库，归档于独立仓库 `Zynx-Seed`。`scripts/bootstrap.sh` 与 `scripts/bootstrap.ps1` 是早期 C99 链路遗留脚本，当前不可用；不要按它们操作。
+> 历史说明：原 Rust 种子编译器（`bootstrap_rs/`）与 C99 后端（`codegen_c.rs`、`runtime/`）已迁出主仓库，归档于 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。`scripts/bootstrap.sh` 与 `scripts/bootstrap.ps1` 是早期 C99 链路遗留脚本，当前不可用；不要按它们操作。
 
 ## 2. 仓库地图
 
@@ -161,7 +161,6 @@ entry (.zx/.zm)
   - `zynx-versioning`：SemVer 校验、主动升版提醒、自定义版本号审查与一致性检查脚本。
   - `zynx-release`：五阶段发布（`Nightly` UTC / `Alpha` / `Beta` / `RC` / `R`）、冻结门禁、三端锁校验与孤儿发布分支。
   - `zynx-seed-compat`：每大版本 `bootstrap/seed-compat/v<MAJOR>/` 纯 Zynx `Zynx-Seed` 应急兼容桥接与 DDC 复核。
-  - `zynx-privacy-audit`：公开提交/同步前的隐私泄露、内网域名、凭据、本机路径与 Git 元数据审查（`check_privacy.{ps1,sh}`）。
 - **TODO/FIXME 与占位符**：禁止提交裸 `TODO` / `FIXME` 或未实现的公共 API；仅允许带路线图阶段标签的过渡标记（如 `// TODO(phase-B): ...`），须经 `zxdoc --check-markers` 校验标签存在，且该阶段验收关闭时对应标签必须清零。不提交调试打印；修 bug 先补最小复现用例。
 - 同一文件同一时间只由一个 writer 修改。跨模块接口（AST/侧表、原生 ABI、运行时原语、CLI/清单契约）先更新权威文档/ADR，再分派实现。
 - 文档同步：用户可见行为变化要更新 `README.md`、`README.en.md`、相关 `docs/`，并检查权威文档之间是否出现重复且冲突的表述。模块加载规则只改 `docs/module-loader.md`，错误码表只改 `docs/design.md`，文法只改 `docs/grammar.md`，标准库只改 `docs/stdlib.md`。
