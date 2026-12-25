@@ -1,0 +1,6 @@
+import "../cases/mod_qt/wrapper" as wrap;
+
+fn main() => int {
+    Pair p = wrap::makePair(1);
+    return p.w;
+}

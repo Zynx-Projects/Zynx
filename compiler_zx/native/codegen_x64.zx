@@ -90,6 +90,7 @@ int xg_sym_off_cap = 0;
 // FnId -> code label.
 *int xg_fn_label = null;
 int xg_fn_label_cap = 0;
+*int xg_clos_drop_label = null;
 
 // Item id -> `.data` offset for globals.
 *int xg_global_off = null;
@@ -940,7 +941,11 @@ fn xg_expr(int e_id, int dst) => void {
             xin_mov_mr64(XRBP, env_slot, XRAX);
             xin_mov_ri64(XRCX, 1);
             xin_mov_mr64(XRAX, 0, XRCX);
-            xin_mov_ri64(XRCX, 0);
+            if xg_clos_drop_label[lfid] >= 0 {
+                xin_lea_rip_label(XRCX, xg_clos_drop_label[lfid]);
+            } else {
+                xin_mov_ri64(XRCX, 0);
+            }
             xin_mov_mr64(XRAX, 8, XRCX);
             int ci = 0;
             while ci < cap_len {
@@ -957,6 +962,13 @@ fn xg_expr(int e_id, int dst) => void {
                     xin_add_ri32(XRDI, coff);
                     xin_mov_ri64(XRCX, csz);
                     xin_rep_movsb();
+                    if g_syms[csym].ty >= 0 && g_types[g_syms[csym].ty].kind == TY_CLOSURE {
+                        if 8 > xg_out_args { xg_out_args = 8; }
+                        xin_mov_rm64(XRCX, XRBP, env_slot);
+                        xin_mov_rm64(XRAX, XRCX, coff + 8);
+                        xin_mov_mr64(XRSP, 0, XRAX);
+                        xin_call_label(xrt_closure_retain);
+                    }
                 }
                 ci += 1;
             }
@@ -1154,6 +1166,11 @@ fn xg_ident(ExprNode e, int dst) => void {
         return;
     }
     if dst == 0 {
+        return;
+    }
+    int lr = xg_leaf_reg(sym);
+    if lr >= 0 {
+        xg_store_reg(dst, lr, si.ty);
         return;
     }
     if si.kind == SYM_GLOBAL || si.is_boxed == 1 || xg_find_cap_off(sym) >= 0 {
@@ -1681,7 +1698,38 @@ fn xg_stage_call_args(ExprNode e, *IntBuf out_slots, *IntBuf out_tys, bool perma
     }
 }
 
+fn xg_expr_is_owned_closure_rvalue(int e_id) => bool {
+    if e_id < 0 { return false; }
+    int k = g_exprs[e_id].kind;
+    return k == EX_LAMBDA || k == EX_CALL || k == EX_BLOCK || k == EX_IF || k == EX_MATCH || k == EX_TRY_BLOCK;
+}
+
+fn xg_closure_retain_slot(int slot) => void {
+    if 8 > xg_out_args { xg_out_args = 8; }
+    xin_mov_rm64(XRAX, XRBP, slot + 8);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_call_label(xrt_closure_retain);
+}
+
+fn xg_closure_release_slot(int slot) => void {
+    if 8 > xg_out_args { xg_out_args = 8; }
+    xin_mov_rm64(XRAX, XRBP, slot + 8);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_call_label(xrt_closure_release);
+}
+
+fn xg_closure_release_addr(int addr_slot) => void {
+    if 8 > xg_out_args { xg_out_args = 8; }
+    xin_mov_rm64(XRAX, XRBP, addr_slot);
+    xin_mov_rm64(XRAX, XRAX, 8);
+    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_call_label(xrt_closure_release);
+}
+
 fn xg_call_expr(ExprNode e, int dst) => void {
+    if e.call_kind == 7 {
+        return;
+    }
     int rty = e.ty;
     bool aggregate = xl_is_aggregate(rty);
     int sret = if aggregate { 8 } else { 0 };
@@ -1912,8 +1960,9 @@ fn xg_call_expr(ExprNode e, int dst) => void {
         k += 1;
     }
     ib_free(&offs);
-    ib_free(&slots);
-    ib_free(&stys);
+    int rel_n = slots.len;
+    bool rel_callee = e.call_kind == 3 && xg_expr_is_owned_closure_rvalue(e.a);
+    int rel_off_base = if e.call_kind == 3 { 1 } else { 0 };
 
     if e.call_kind == 2 || e.call_kind == 3 {
         xin_mov_rm64(XR11, XRBP, callee_slot);
@@ -1925,6 +1974,8 @@ fn xg_call_expr(ExprNode e, int dst) => void {
         }
         if lbl < 0 {
             xg_fail("native backend: unresolved call target");
+            ib_free(&slots);
+            ib_free(&stys);
             return;
         }
         xin_call_label(lbl);
@@ -1935,6 +1986,21 @@ fn xg_call_expr(ExprNode e, int dst) => void {
             xg_store_reg(dst, XRAX, rty);
         }
     }
+
+    if rel_callee {
+        xg_closure_release_slot(callee_slot);
+    }
+    int rki = 0;
+    while rki < e.list_len && rki < rel_n - rel_off_base {
+        int rty_arg = stys.data[rki];
+        int raid = g_ints[e.list_start + rki];
+        if rty_arg >= 0 && g_types[rty_arg].kind == TY_CLOSURE && xg_expr_is_owned_closure_rvalue(raid) {
+            xg_closure_release_slot(slots.data[rki]);
+        }
+        rki += 1;
+    }
+    ib_free(&slots);
+    ib_free(&stys);
 }
 
 fn xg_addr(int e_id, int dst) => void {
@@ -2607,10 +2673,18 @@ fn xg_defer_plan(int kind, int ida, int idb) => void {
                     int entry = g_ints[dp.list_start + k];
                     if entry < 0 {
                         DtorCleanup dc = g_dtor_cleanups[-(entry + 1)];
-                        if 8 > xg_out_args { xg_out_args = 8; }
-                        xg_load_sym_addr(XRAX, dc.sym_id);
-                        xin_mov_mr64(XRSP, 0, XRAX);
-                        xin_call_label(xg_fn_label[dc.dtor_fn]);
+                        if dc.dtor_fn == -2 {
+                            if 8 > xg_out_args { xg_out_args = 8; }
+                            xg_load_sym_addr(XRAX, dc.sym_id);
+                            xin_mov_rm64(XRAX, XRAX, 8);
+                            xin_mov_mr64(XRSP, 0, XRAX);
+                            xin_call_label(xrt_closure_release);
+                        } else {
+                            if 8 > xg_out_args { xg_out_args = 8; }
+                            xg_load_sym_addr(XRAX, dc.sym_id);
+                            xin_mov_mr64(XRSP, 0, XRAX);
+                            xin_call_label(xg_fn_label[dc.dtor_fn]);
+                        }
                     } else {
                         xg_call_defer(entry);
                     }
@@ -2635,9 +2709,16 @@ fn xg_block_into(int blk_id, int expected_ty, int dst, int owner) => void {
     if blk.tail_expr >= 0 {
         int mark2 = xg_scratch_mark();
         xg_expr_typed(blk.tail_expr, expected_ty, dst);
+        if dst != 0 && expected_ty >= 0 && g_types[expected_ty].kind == TY_CLOSURE && !xg_expr_is_owned_closure_rvalue(blk.tail_expr) {
+            xg_closure_retain_slot(dst);
+        }
         xg_scratch_release(mark2);
     }
-    xg_defer_plan(DEF_BLOCK, owner, blk_id);
+    if owner >= 0 {
+        xg_defer_plan(DEF_EXPR_BLOCK, owner, -1);
+    } else {
+        xg_defer_plan(DEF_BLK_ID, blk_id, -1);
+    }
 }
 
 fn xg_block_expr(int e_id, int dst) => void {
@@ -2694,7 +2775,7 @@ fn xg_try_block_expr(int e_id, int dst) => void {
     } else if dst != 0 {
         xg_zero_slot(dst, xg_ty_size(rty));
     }
-    xg_defer_plan(DEF_BLOCK, e_id, blk_id);
+    xg_defer_plan(DEF_EXPR_BLOCK, e_id, -1);
 
     xg_try_end_lbl = prev_lbl;
     xg_try_dst = prev_dst;
@@ -2704,19 +2785,41 @@ fn xg_try_block_expr(int e_id, int dst) => void {
 
 fn xg_if_expr(int e_id, int dst) => void {
     ExprNode e = g_exprs[e_id];
-    int cty = g_exprs[e.a].ty;
-    int cslot = xg_tmp(cty);
-    xg_expr(e.a, cslot);
-    xg_load(XRAX, cslot, cty);
-    xin_cmp_ri32(XRAX, 0);
     int lelse = xin_new_label();
     int lend = xin_new_label();
-    xin_jcc(XCC_E, lelse);
-    xg_block_into(e.b, e.ty, dst, e_id);
+    ExprNode ce = g_exprs[e.a];
+    if g_cli_opt > 0 && ce.kind == EX_BINARY && xg_lr_inv_cc(ce.a) >= 0
+        && g_exprs[ce.b].kind == EX_IDENT && xg_lr_sym_kind(g_exprs[ce.b].sym_id) == 1
+        && ((g_exprs[ce.c].kind == EX_IDENT && xg_lr_sym_kind(g_exprs[ce.c].sym_id) == 1)
+            || (g_exprs[ce.c].kind == EX_INT && xg_lr_fits_i32(g_exprs[ce.c].ival))) {
+        int lr_b = xg_leaf_reg(g_exprs[ce.b].sym_id);
+        int lhs_r = if lr_b >= 0 { lr_b } else { XRAX };
+        if lr_b < 0 { xin_mov_rm64(XRAX, XRBP, xg_sym_slot(g_exprs[ce.b].sym_id)); }
+        if g_exprs[ce.c].kind == EX_INT {
+            xin_cmp_ri32(lhs_r, g_exprs[ce.c].ival);
+        } else {
+            int lr_c = xg_leaf_reg(g_exprs[ce.c].sym_id);
+            if lr_c >= 0 {
+                xin_cmp_rr(lhs_r, lr_c);
+            } else {
+                xin_mov_rm64(XRCX, XRBP, xg_sym_slot(g_exprs[ce.c].sym_id));
+                xin_cmp_rr(lhs_r, XRCX);
+            }
+        }
+        xin_jcc(xg_lr_inv_cc(ce.a), lelse);
+    } else {
+        int cty = g_exprs[e.a].ty;
+        int cslot = xg_tmp(cty);
+        xg_expr(e.a, cslot);
+        xg_load(XRAX, cslot, cty);
+        xin_cmp_ri32(XRAX, 0);
+        xin_jcc(XCC_E, lelse);
+    }
+    xg_block_into(e.b, e.ty, dst, -1);
     xin_jmp(lend);
     xin_bind_label(lelse);
     if e.d == 0 {
-        xg_block_into(e.c, e.ty, dst, e_id);
+        xg_block_into(e.c, e.ty, dst, -1);
     } else if e.d == 1 {
         int emark = xg_scratch_mark();
         xg_expr_typed(e.c, e.ty, dst);
@@ -2921,7 +3024,11 @@ fn xg_stmt_block(int blk_id, int owner) => void {
         xg_expr(blk.tail_expr, 0);
         xg_scratch_release(tmark);
     }
-    xg_defer_plan(DEF_BLOCK, owner, blk_id);
+    if owner >= 0 {
+        xg_defer_plan(DEF_BLOCK, owner, -1);
+    } else {
+        xg_defer_plan(DEF_BLK_ID, blk_id, -1);
+    }
 }
 
 int xg_cur_file_idx = 1;
@@ -2940,7 +3047,165 @@ int xg_lr_gpr_len = 0;
 *int xg_lr_xmm_sym = null;
 *int xg_lr_xmm_dirty = null;
 *int xg_lr_xmm_decl = null;
+*int xg_lr_xmm_save = null;
 int xg_lr_xmm_len = 0;
+
+// Leaf-function TY_INT local register promotion state (RBX, R12..R15; Win64 & SysV callee-saved).
+*int xg_leaf_sym = null;
+*int xg_leaf_save = null;
+int xg_leaf_len = 0;
+
+fn xg_leaf_reset() => void {
+    xg_leaf_len = 0;
+}
+
+fn xg_leaf_reg_idx(int idx) => int {
+    if idx == 0 { return XRBX; }
+    if idx == 1 { return XR12; }
+    if idx == 2 { return XR13; }
+    if idx == 3 { return XR14; }
+    return XR15;
+}
+
+fn xg_leaf_reg(int sym) => int {
+    int i = 0;
+    while i < xg_leaf_len {
+        if xg_leaf_sym[i] == sym { return xg_leaf_reg_idx(i); }
+        i += 1;
+    }
+    return -1;
+}
+
+fn xg_leaf_try_add(int sym) => bool {
+    if sym < 0 || sym >= g_syms_len { return false; }
+    SymInfo si = g_syms[sym];
+    if si.kind != SYM_LOCAL && si.kind != SYM_PARAM { return false; }
+    if si.is_boxed == 1 || si.ty < 0 || g_types[si.ty].kind != TY_INT { return false; }
+    int i = 0;
+    while i < xg_leaf_len {
+        if xg_leaf_sym[i] == sym { return true; }
+        i += 1;
+    }
+    if xg_leaf_len >= 5 { return false; }
+    xg_leaf_sym[xg_leaf_len] = sym;
+    xg_leaf_len += 1;
+    return true;
+}
+
+fn xg_leaf_check_expr(int e_id) => bool {
+    if e_id < 0 { return true; }
+    ExprNode e = g_exprs[e_id];
+    int k = e.kind;
+    if k == EX_INT || k == EX_CHAR || k == EX_BOOL { return true; }
+    if k == EX_IDENT {
+        if e.sym_id < 0 || e.sym_id >= g_syms_len { return false; }
+        SymInfo si = g_syms[e.sym_id];
+        if (si.kind == SYM_LOCAL || si.kind == SYM_PARAM) && si.is_boxed == 0 && si.ty >= 0 && g_types[si.ty].kind == TY_INT {
+            return xg_leaf_try_add(e.sym_id);
+        }
+        return false;
+    }
+    if k == EX_UNARY {
+        if e.a == TK_MINUS || e.a == TK_BANG || e.a == TK_TILDE {
+            return xg_leaf_check_expr(e.b);
+        }
+        return false;
+    }
+    if k == EX_BINARY {
+        int op = e.a;
+        if op == TK_PLUS || op == TK_MINUS || op == TK_STAR || op == TK_SLASH || op == TK_PERCENT
+            || op == TK_AMP || op == TK_PIPE || op == TK_CARET || op == TK_LTLT || op == TK_GTGT
+            || op == TK_EQEQ || op == TK_NOTEQ || op == TK_LT || op == TK_LTEQ || op == TK_GT || op == TK_GTEQ
+            || op == TK_AMPAMP || op == TK_PIPEPIPE {
+            return xg_leaf_check_expr(e.b) && xg_leaf_check_expr(e.c);
+        }
+        return false;
+    }
+    if k == EX_BLOCK { return xg_leaf_check_block(e.a); }
+    if k == EX_IF {
+        if !xg_leaf_check_expr(e.a) || !xg_leaf_check_block(e.b) { return false; }
+        if e.d == 0 { return xg_leaf_check_block(e.c); }
+        if e.d == 1 { return xg_leaf_check_expr(e.c); }
+        return true;
+    }
+    return false;
+}
+
+fn xg_leaf_check_stmt(int s_id) => bool {
+    if s_id < 0 { return true; }
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_BLOCK { return xg_leaf_check_block(st.a); }
+    if st.kind == ST_LOOP { return xg_leaf_check_block(st.a); }
+    if st.kind == ST_WHILE { return xg_leaf_check_expr(st.a) && xg_leaf_check_block(st.b); }
+    if st.kind == ST_FOR_C {
+        if st.a >= 0 && !xg_leaf_check_stmt(st.a) { return false; }
+        if st.b >= 0 && !xg_leaf_check_expr(st.b) { return false; }
+        if st.c >= 0 && !xg_leaf_check_stmt(st.c) { return false; }
+        return xg_leaf_check_block(st.d);
+    }
+    if st.kind == ST_BREAK || st.kind == ST_CONTINUE { return true; }
+    if st.kind == ST_RETURN { return st.a < 0 || xg_leaf_check_expr(st.a); }
+    if st.kind == ST_EXPR { return xg_leaf_check_expr(st.a); }
+    if st.kind == ST_LET {
+        if !xg_leaf_try_add(st.sym_id) { return false; }
+        return st.b < 0 || xg_leaf_check_expr(st.b);
+    }
+    if st.kind == ST_ASSIGN {
+        if st.assign_is_decl == 1 {
+            if !xg_leaf_try_add(st.sym_id) { return false; }
+            return xg_leaf_check_expr(st.c);
+        }
+        ExprNode lhs = g_exprs[st.a];
+        if lhs.kind != EX_IDENT || !xg_leaf_try_add(lhs.sym_id) { return false; }
+        int op = st.b;
+        if op != TK_EQ && op != TK_PLUSEQ && op != TK_MINUSEQ && op != TK_STAREQ
+            && op != TK_AMPEQ && op != TK_PIPEEQ && op != TK_CARETEQ {
+            return false;
+        }
+        return xg_leaf_check_expr(st.c);
+    }
+    return false;
+}
+
+fn xg_leaf_check_block(int blk_id) => bool {
+    if blk_id < 0 { return true; }
+    BlockNode blk = g_blocks[blk_id];
+    int k = 0;
+    while k < blk.stmts_len {
+        if !xg_leaf_check_stmt(g_ints[blk.stmts_start + k]) { return false; }
+        k += 1;
+    }
+    if blk.tail_expr >= 0 { return xg_leaf_check_expr(blk.tail_expr); }
+    return true;
+}
+
+fn xg_leaf_try_init(FnInfo f, int body_is_expr, int body_id) => bool {
+    xg_leaf_len = 0;
+    if g_cli_opt < 2 || g_dwarf_enabled { return false; }
+    if f.kind != FN_NORMAL && f.kind != FN_MONO { return false; }
+    if f.cap_len > 0 || f.has_variadic != 0 { return false; }
+    int rk = if f.ret_ty >= 0 { g_types[f.ret_ty].kind } else { TY_VOID };
+    if rk != TY_INT && rk != TY_VOID { return false; }
+    if xg_leaf_sym == null {
+        xg_leaf_sym = alloc(5 * 8) as *int;
+        xg_leaf_save = alloc(5 * 8) as *int;
+    }
+    int pi = 0;
+    while pi < f.params_len {
+        int psym = g_params[g_ints[f.params_start + pi]].sym_id;
+        if !xg_leaf_try_add(psym) {
+            xg_leaf_len = 0;
+            return false;
+        }
+        pi += 1;
+    }
+    bool ok = if body_is_expr == 1 { xg_leaf_check_expr(body_id) } else { xg_leaf_check_block(body_id) };
+    if !ok || xg_leaf_len == 0 {
+        xg_leaf_len = 0;
+        return false;
+    }
+    return true;
+}
 
 fn xg_lr_init() => void {
     if xg_lr_gpr_sym == null {
@@ -2953,6 +3218,7 @@ fn xg_lr_init() => void {
         xg_lr_xmm_sym = alloc(12 * 8) as *int;
         xg_lr_xmm_dirty = alloc(12 * 8) as *int;
         xg_lr_xmm_decl = alloc(12 * 8) as *int;
+        xg_lr_xmm_save = alloc(12 * 8) as *int;
     }
     xg_lr_gpr_len = 0;
     xg_lr_xmm_len = 0;
@@ -3244,11 +3510,314 @@ fn xg_lr_emit_f64_to_xmm(int e_id, int dst_xmm) => void {
     }
 }
 
-fn xg_try_emit_reg_loop(StmtNode s) => bool {
-    if g_dwarf_enabled {
+fn xg_lr_check_call(int e_id) => bool {
+    ExprNode e = g_exprs[e_id];
+    if e.kind != EX_CALL || e.call_kind != 0 || e.call_fn_id < 0 || e.printf_interp_idx >= 0 { return false; }
+    FnInfo cf = g_fns[e.call_fn_id];
+    if cf.has_variadic != 0 || (cf.kind != FN_NORMAL && cf.kind != FN_MONO) { return false; }
+    if xl_is_aggregate(e.ty) { return false; }
+    int ai = 0;
+    while ai < e.list_len {
+        ExprNode ae = g_exprs[g_ints[e.list_start + ai]];
+        if ae.kind == EX_INT || ae.kind == EX_FLOAT {
+            ai += 1;
+            continue;
+        }
+        if ae.kind == EX_IDENT {
+            int sk = xg_lr_sym_kind(ae.sym_id);
+            if sk == 1 {
+                if xg_lr_reg_gpr(ae.sym_id, 0, 0) < 0 { return false; }
+            } else if sk == 2 {
+                if xg_lr_reg_xmm(ae.sym_id, 0, 0) < 0 { return false; }
+            } else { return false; }
+            ai += 1;
+            continue;
+        }
         return false;
     }
-    ExprNode cond = g_exprs[s.a];
+    return true;
+}
+
+fn xg_lr_check_if_cond(int e_id) => bool {
+    if e_id < 0 { return false; }
+    ExprNode cond = g_exprs[e_id];
+    if cond.kind != EX_BINARY || xg_lr_inv_cc(cond.a) < 0 { return false; }
+    ExprNode cl = g_exprs[cond.b];
+    ExprNode cr = g_exprs[cond.c];
+    if cl.kind != EX_IDENT || xg_lr_sym_kind(cl.sym_id) != 1 { return false; }
+    if xg_lr_reg_gpr(cl.sym_id, 0, 0) < 0 { return false; }
+    if cr.kind == EX_INT && xg_lr_fits_i32(cr.ival) { return true; }
+    if cr.kind == EX_IDENT && xg_lr_sym_kind(cr.sym_id) == 1 && xg_lr_reg_gpr(cr.sym_id, 0, 0) >= 0 {
+        return true;
+    }
+    return false;
+}
+
+fn xg_lr_check_block_ext(int blk_id, bool in_branch) => bool {
+    if blk_id < 0 { return false; }
+    BlockNode blk = g_blocks[blk_id];
+    if blk.tail_expr >= 0 { return false; }
+    int k = 0;
+    while k < blk.stmts_len {
+        if !xg_lr_check_stmt(g_ints[blk.stmts_start + k], in_branch) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+fn xg_lr_check_stmt(int s_id, bool in_branch) => bool {
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_LET {
+        if in_branch { return false; }
+        int sk = xg_lr_sym_kind(st.sym_id);
+        if sk == 1 {
+            if !xg_lr_check_int(st.b, 2) || xg_lr_reg_gpr(st.sym_id, 1, 1) < 0 { return false; }
+        } else if sk == 2 {
+            if !xg_lr_check_f64(st.b, 3) || xg_lr_reg_xmm(st.sym_id, 1, 1) < 0 { return false; }
+        } else { return false; }
+        return true;
+    }
+    if st.kind == ST_ASSIGN {
+        if st.assign_is_decl == 1 {
+            if in_branch { return false; }
+            int sk = xg_lr_sym_kind(st.sym_id);
+            if sk == 1 {
+                if !xg_lr_check_int(st.c, 2) || xg_lr_reg_gpr(st.sym_id, 1, 1) < 0 { return false; }
+            } else if sk == 2 {
+                if !xg_lr_check_f64(st.c, 3) || xg_lr_reg_xmm(st.sym_id, 1, 1) < 0 { return false; }
+            } else { return false; }
+            return true;
+        }
+        ExprNode lhs = g_exprs[st.a];
+        int op = st.b;
+        if lhs.kind == EX_IDENT {
+            int sk = xg_lr_sym_kind(lhs.sym_id);
+            if sk == 1 {
+                if op != TK_EQ && op != TK_PLUSEQ && op != TK_MINUSEQ && op != TK_STAREQ && op != TK_AMPEQ && op != TK_PIPEEQ && op != TK_CARETEQ { return false; }
+                if g_cli_opt >= 2 && op == TK_EQ && g_exprs[st.c].kind == EX_CALL && xg_lr_check_call(st.c) {
+                    return xg_lr_reg_gpr(lhs.sym_id, 1, 0) >= 0;
+                }
+                if !xg_lr_check_int(st.c, 2) || xg_lr_reg_gpr(lhs.sym_id, 1, 0) < 0 { return false; }
+            } else if sk == 2 {
+                if op != TK_EQ && op != TK_PLUSEQ && op != TK_MINUSEQ && op != TK_STAREQ && op != TK_SLASHEQ { return false; }
+                if !xg_lr_check_f64(st.c, 3) || xg_lr_reg_xmm(lhs.sym_id, 1, 0) < 0 { return false; }
+            } else { return false; }
+            return true;
+        }
+        if lhs.kind == EX_INDEX {
+            if xg_lr_check_ptr_idx(st.a, 2) {
+                if op != TK_EQ && op != TK_PLUSEQ && op != TK_MINUSEQ && op != TK_STAREQ && op != TK_SLASHEQ { return false; }
+                return xg_lr_check_f64(st.c, 3);
+            }
+            if xg_lr_check_ptr_idx(st.a, 1) {
+                if op != TK_EQ && op != TK_PLUSEQ && op != TK_MINUSEQ { return false; }
+                return xg_lr_check_int(st.c, 2);
+            }
+            return false;
+        }
+        return false;
+    }
+    if g_cli_opt >= 2 && st.kind == ST_EXPR {
+        ExprNode ex = g_exprs[st.a];
+        if ex.kind == EX_IF {
+            if !xg_lr_check_if_cond(ex.a) || !xg_lr_check_block_ext(ex.b, true) { return false; }
+            if ex.d == -1 { return true; }
+            if ex.d == 0 { return xg_lr_check_block_ext(ex.c, true); }
+            return false;
+        }
+        if ex.kind == EX_CALL {
+            return xg_lr_check_call(st.a);
+        }
+    }
+    return false;
+}
+
+fn xg_lr_flush_all() => void {
+    int i = 0;
+    while i < xg_lr_gpr_len {
+        if xg_lr_gpr_dirty[i] == 1 {
+            xin_mov_mr64(XRBP, xg_sym_slot(xg_lr_gpr_sym[i]), xg_lr_gpr_reg(i));
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < xg_lr_xmm_len {
+        if xg_lr_xmm_dirty[i] == 1 {
+            xin_movsd_mr(XRBP, xg_sym_slot(xg_lr_xmm_sym[i]), 4 + i);
+        }
+        i += 1;
+    }
+}
+
+fn xg_lr_reload_caller_saved() => void {
+    int i = 5;
+    while i < xg_lr_gpr_len {
+        xin_mov_rm64(xg_lr_gpr_reg(i), XRBP, xg_sym_slot(xg_lr_gpr_sym[i]));
+        i += 1;
+    }
+    i = 0;
+    while i < xg_lr_xmm_len {
+        xin_movsd_rm(4 + i, XRBP, xg_sym_slot(xg_lr_xmm_sym[i]));
+        i += 1;
+    }
+}
+
+fn xg_lr_emit_stmt(int s_id) => void {
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_EXPR {
+        ExprNode ex = g_exprs[st.a];
+        if ex.kind == EX_IF {
+            ExprNode cond = g_exprs[ex.a];
+            int cl_r = xg_lr_gpr_reg(xg_lr_find_gpr(g_exprs[cond.b].sym_id));
+            if g_exprs[cond.c].kind == EX_INT {
+                xin_cmp_ri32(cl_r, g_exprs[cond.c].ival);
+            } else {
+                xin_cmp_rr(cl_r, xg_lr_gpr_reg(xg_lr_find_gpr(g_exprs[cond.c].sym_id)));
+            }
+            int lelse = xin_new_label();
+            int lend = xin_new_label();
+            xin_jcc(xg_lr_inv_cc(cond.a), lelse);
+            BlockNode tb = g_blocks[ex.b];
+            int ti = 0;
+            while ti < tb.stmts_len {
+                xg_lr_emit_stmt(g_ints[tb.stmts_start + ti]);
+                ti += 1;
+            }
+            if ex.d == 0 {
+                xin_jmp(lend);
+                xin_bind_label(lelse);
+                BlockNode eb = g_blocks[ex.c];
+                int ei = 0;
+                while ei < eb.stmts_len {
+                    xg_lr_emit_stmt(g_ints[eb.stmts_start + ei]);
+                    ei += 1;
+                }
+                xin_bind_label(lend);
+            } else {
+                xin_bind_label(lelse);
+            }
+            return;
+        }
+        if ex.kind == EX_CALL {
+            xg_lr_flush_all();
+            int cmark = xg_scratch_mark();
+            xg_call_expr(ex, 0);
+            xg_scratch_release(cmark);
+            xg_lr_reload_caller_saved();
+            return;
+        }
+    }
+    int lhs_sym = -1;
+    int lhs_kind = 0;
+    int op = TK_EQ;
+    int rhs_id = -1;
+    bool is_idx_lhs = false;
+    int idx_lhs_id = -1;
+    if st.kind == ST_LET {
+        lhs_sym = st.sym_id;
+        lhs_kind = xg_lr_sym_kind(lhs_sym);
+        rhs_id = st.b;
+    } else if st.assign_is_decl == 1 {
+        lhs_sym = st.sym_id;
+        lhs_kind = xg_lr_sym_kind(lhs_sym);
+        rhs_id = st.c;
+    } else if g_exprs[st.a].kind == EX_IDENT {
+        lhs_sym = g_exprs[st.a].sym_id;
+        lhs_kind = xg_lr_sym_kind(lhs_sym);
+        op = st.b;
+        rhs_id = st.c;
+    } else {
+        is_idx_lhs = true;
+        idx_lhs_id = st.a;
+        op = st.b;
+        rhs_id = st.c;
+        lhs_kind = if g_types[g_exprs[st.a].ty].kind == TY_FLOAT { 2 } else { 1 };
+    }
+
+    if !is_idx_lhs && lhs_kind == 1 {
+        int dr = xg_lr_gpr_reg(xg_lr_find_gpr(lhs_sym));
+        ExprNode re = g_exprs[rhs_id];
+        if op == TK_EQ && re.kind == EX_CALL {
+            xg_lr_flush_all();
+            int dslot = xg_sym_slot(lhs_sym);
+            int cmark = xg_scratch_mark();
+            xg_call_expr(re, dslot);
+            xg_scratch_release(cmark);
+            xg_lr_reload_caller_saved();
+            xin_mov_rm64(dr, XRBP, dslot);
+            return;
+        }
+        if op == TK_PLUSEQ && re.kind == EX_INT && xg_lr_fits_i32(re.ival) {
+            xin_add_ri32(dr, re.ival);
+        } else if op == TK_MINUSEQ && re.kind == EX_INT && re.ival > -2147483648 && re.ival <= 2147483647 {
+            xin_add_ri32(dr, 0 - re.ival);
+        } else if op == TK_EQ && re.kind == EX_BINARY && re.a == TK_PLUS
+            && g_exprs[re.b].kind == EX_IDENT && g_exprs[re.b].sym_id == lhs_sym
+            && g_exprs[re.c].kind == EX_INT && xg_lr_fits_i32(g_exprs[re.c].ival) {
+            xin_add_ri32(dr, g_exprs[re.c].ival);
+        } else if op == TK_EQ {
+            xg_lr_emit_int(rhs_id, 0);
+            xin_mov_rr(dr, XRAX);
+        } else {
+            xg_lr_emit_int(rhs_id, 0);
+            if op == TK_PLUSEQ { xin_add_rr(dr, XRAX); }
+            else if op == TK_MINUSEQ { xin_sub_rr(dr, XRAX); }
+            else if op == TK_STAREQ { xin_imul_rr(dr, XRAX); }
+            else if op == TK_AMPEQ { xin_and_rr(dr, XRAX); }
+            else if op == TK_PIPEEQ { xin_or_rr(dr, XRAX); }
+            else if op == TK_CARETEQ { xin_xor_rr(dr, XRAX); }
+        }
+    } else if !is_idx_lhs && lhs_kind == 2 {
+        int dx = 4 + xg_lr_find_xmm(lhs_sym);
+        if op == TK_EQ {
+            xg_lr_emit_f64_to_xmm(rhs_id, dx);
+        } else {
+            xg_lr_emit_f64(rhs_id, 0);
+            if op == TK_PLUSEQ { xin_addsd(dx, 0); }
+            else if op == TK_MINUSEQ { xin_subsd(dx, 0); }
+            else if op == TK_STAREQ { xin_mulsd(dx, 0); }
+            else if op == TK_SLASHEQ { xin_divsd(dx, 0); }
+        }
+    } else if is_idx_lhs && lhs_kind == 2 {
+        ExprNode le = g_exprs[idx_lhs_id];
+        int br = xg_lr_gpr_reg(xg_lr_find_gpr(g_exprs[le.a].sym_id));
+        int ir = xg_lr_gpr_reg(xg_lr_find_gpr(g_exprs[le.b].sym_id));
+        if op == TK_EQ {
+            xg_lr_emit_f64(rhs_id, 0);
+            xin_movsd_sib_r(br, ir, 3, 0);
+        } else {
+            xg_lr_emit_f64(rhs_id, 0);
+            xin_movsd_r_sib(1, br, ir, 3);
+            if op == TK_PLUSEQ { xin_addsd(1, 0); }
+            else if op == TK_MINUSEQ { xin_subsd(1, 0); }
+            else if op == TK_STAREQ { xin_mulsd(1, 0); }
+            else if op == TK_SLASHEQ { xin_divsd(1, 0); }
+            xin_movsd_sib_r(br, ir, 3, 1);
+        }
+    } else if is_idx_lhs && lhs_kind == 1 {
+        ExprNode le = g_exprs[idx_lhs_id];
+        int br = xg_lr_gpr_reg(xg_lr_find_gpr(g_exprs[le.a].sym_id));
+        int ir = xg_lr_gpr_reg(xg_lr_find_gpr(g_exprs[le.b].sym_id));
+        xg_lr_emit_int(rhs_id, 0);
+        if op == TK_EQ {
+            xin_mov_sib64_r(br, ir, 3, XRAX);
+        } else {
+            xin_mov_r_sib64(XRCX, br, ir, 3);
+            if op == TK_PLUSEQ { xin_add_rr(XRCX, XRAX); }
+            else if op == TK_MINUSEQ { xin_sub_rr(XRCX, XRAX); }
+            xin_mov_sib64_r(br, ir, 3, XRCX);
+        }
+    }
+}
+
+fn xg_try_emit_reg_loop_core(int cond_id, int body_blk_id, int init_stmt_id, int step_stmt_id) => bool {
+    if g_dwarf_enabled || xg_leaf_len > 0 {
+        return false;
+    }
+    if cond_id < 0 || body_blk_id < 0 {
+        return false;
+    }
+    ExprNode cond = g_exprs[cond_id];
     if cond.kind != EX_BINARY {
         return false;
     }
@@ -3266,7 +3835,7 @@ fn xg_try_emit_reg_loop(StmtNode s) => bool {
         return false;
     }
 
-    BlockNode blk = g_blocks[s.b];
+    BlockNode blk = g_blocks[body_blk_id];
     if blk.tail_expr >= 0 || blk.stmts_len <= 0 {
         return false;
     }
@@ -3282,66 +3851,19 @@ fn xg_try_emit_reg_loop(StmtNode s) => bool {
     // Eligibility & register assignment pass.
     int k = 0;
     while k < blk.stmts_len {
-        StmtNode st = g_stmts[g_ints[blk.stmts_start + k]];
-        if st.kind == ST_LET {
-            int sk = xg_lr_sym_kind(st.sym_id);
-            if sk == 1 {
-                if !xg_lr_check_int(st.b, 2) || xg_lr_reg_gpr(st.sym_id, 1, 1) < 0 { return false; }
-            } else if sk == 2 {
-                if !xg_lr_check_f64(st.b, 3) || xg_lr_reg_xmm(st.sym_id, 1, 1) < 0 { return false; }
-            } else {
-                return false;
-            }
-        } else if st.kind == ST_ASSIGN {
-            if st.assign_is_decl == 1 {
-                int sk = xg_lr_sym_kind(st.sym_id);
-                if sk == 1 {
-                    if !xg_lr_check_int(st.c, 2) || xg_lr_reg_gpr(st.sym_id, 1, 1) < 0 { return false; }
-                } else if sk == 2 {
-                    if !xg_lr_check_f64(st.c, 3) || xg_lr_reg_xmm(st.sym_id, 1, 1) < 0 { return false; }
-                } else {
-                    return false;
-                }
-            } else {
-                ExprNode lhs = g_exprs[st.a];
-                int op = st.b;
-                if lhs.kind == EX_IDENT {
-                    int sk = xg_lr_sym_kind(lhs.sym_id);
-                    if sk == 1 {
-                        if op != TK_EQ && op != TK_PLUSEQ && op != TK_MINUSEQ && op != TK_STAREQ && op != TK_AMPEQ && op != TK_PIPEEQ && op != TK_CARETEQ {
-                            return false;
-                        }
-                        if !xg_lr_check_int(st.c, 2) || xg_lr_reg_gpr(lhs.sym_id, 1, 0) < 0 { return false; }
-                    } else if sk == 2 {
-                        if op != TK_EQ && op != TK_PLUSEQ && op != TK_MINUSEQ && op != TK_STAREQ && op != TK_SLASHEQ {
-                            return false;
-                        }
-                        if !xg_lr_check_f64(st.c, 3) || xg_lr_reg_xmm(lhs.sym_id, 1, 0) < 0 { return false; }
-                    } else {
-                        return false;
-                    }
-                } else if lhs.kind == EX_INDEX {
-                    if xg_lr_check_ptr_idx(st.a, 2) {
-                        if op != TK_EQ && op != TK_PLUSEQ && op != TK_MINUSEQ && op != TK_STAREQ && op != TK_SLASHEQ {
-                            return false;
-                        }
-                        if !xg_lr_check_f64(st.c, 3) { return false; }
-                    } else if xg_lr_check_ptr_idx(st.a, 1) {
-                        if op != TK_EQ && op != TK_PLUSEQ && op != TK_MINUSEQ {
-                            return false;
-                        }
-                        if !xg_lr_check_int(st.c, 2) { return false; }
-                    } else {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            }
-        } else {
+        if !xg_lr_check_stmt(g_ints[blk.stmts_start + k], false) {
             return false;
         }
         k += 1;
+    }
+    if step_stmt_id >= 0 && !xg_lr_check_stmt(step_stmt_id, false) {
+        return false;
+    }
+
+    if init_stmt_id >= 0 {
+        int imark = xg_scratch_mark();
+        xg_stmt(init_stmt_id);
+        xg_scratch_release(imark);
     }
 
     // Save promoted GPRs to frame slots (keeps XRSP untouched and preserves ABI across Win64/SysV).
@@ -3384,99 +3906,11 @@ fn xg_try_emit_reg_loop(StmtNode s) => bool {
 
     k = 0;
     while k < blk.stmts_len {
-        StmtNode st = g_stmts[g_ints[blk.stmts_start + k]];
-        int lhs_sym = -1;
-        int lhs_kind = 0;
-        int op = TK_EQ;
-        int rhs_id = -1;
-        bool is_idx_lhs = false;
-        int idx_lhs_id = -1;
-        if st.kind == ST_LET {
-            lhs_sym = st.sym_id;
-            lhs_kind = xg_lr_sym_kind(lhs_sym);
-            rhs_id = st.b;
-        } else if st.assign_is_decl == 1 {
-            lhs_sym = st.sym_id;
-            lhs_kind = xg_lr_sym_kind(lhs_sym);
-            rhs_id = st.c;
-        } else if g_exprs[st.a].kind == EX_IDENT {
-            lhs_sym = g_exprs[st.a].sym_id;
-            lhs_kind = xg_lr_sym_kind(lhs_sym);
-            op = st.b;
-            rhs_id = st.c;
-        } else {
-            is_idx_lhs = true;
-            idx_lhs_id = st.a;
-            op = st.b;
-            rhs_id = st.c;
-            lhs_kind = if g_types[g_exprs[st.a].ty].kind == TY_FLOAT { 2 } else { 1 };
-        }
-
-        if !is_idx_lhs && lhs_kind == 1 {
-            int dr = xg_lr_gpr_reg(xg_lr_find_gpr(lhs_sym));
-            ExprNode re = g_exprs[rhs_id];
-            if op == TK_PLUSEQ && re.kind == EX_INT && xg_lr_fits_i32(re.ival) {
-                xin_add_ri32(dr, re.ival);
-            } else if op == TK_MINUSEQ && re.kind == EX_INT && re.ival > -2147483648 && re.ival <= 2147483647 {
-                xin_add_ri32(dr, 0 - re.ival);
-            } else if op == TK_EQ && re.kind == EX_BINARY && re.a == TK_PLUS
-                && g_exprs[re.b].kind == EX_IDENT && g_exprs[re.b].sym_id == lhs_sym
-                && g_exprs[re.c].kind == EX_INT && xg_lr_fits_i32(g_exprs[re.c].ival) {
-                xin_add_ri32(dr, g_exprs[re.c].ival);
-            } else if op == TK_EQ {
-                xg_lr_emit_int(rhs_id, 0);
-                xin_mov_rr(dr, XRAX);
-            } else {
-                xg_lr_emit_int(rhs_id, 0);
-                if op == TK_PLUSEQ { xin_add_rr(dr, XRAX); }
-                else if op == TK_MINUSEQ { xin_sub_rr(dr, XRAX); }
-                else if op == TK_STAREQ { xin_imul_rr(dr, XRAX); }
-                else if op == TK_AMPEQ { xin_and_rr(dr, XRAX); }
-                else if op == TK_PIPEEQ { xin_or_rr(dr, XRAX); }
-                else if op == TK_CARETEQ { xin_xor_rr(dr, XRAX); }
-            }
-        } else if !is_idx_lhs && lhs_kind == 2 {
-            int dx = 4 + xg_lr_find_xmm(lhs_sym);
-            if op == TK_EQ {
-                xg_lr_emit_f64_to_xmm(rhs_id, dx);
-            } else {
-                xg_lr_emit_f64(rhs_id, 0);
-                if op == TK_PLUSEQ { xin_addsd(dx, 0); }
-                else if op == TK_MINUSEQ { xin_subsd(dx, 0); }
-                else if op == TK_STAREQ { xin_mulsd(dx, 0); }
-                else if op == TK_SLASHEQ { xin_divsd(dx, 0); }
-            }
-        } else if is_idx_lhs && lhs_kind == 2 {
-            ExprNode le = g_exprs[idx_lhs_id];
-            int br = xg_lr_gpr_reg(xg_lr_find_gpr(g_exprs[le.a].sym_id));
-            int ir = xg_lr_gpr_reg(xg_lr_find_gpr(g_exprs[le.b].sym_id));
-            if op == TK_EQ {
-                xg_lr_emit_f64(rhs_id, 0);
-                xin_movsd_sib_r(br, ir, 3, 0);
-            } else {
-                xg_lr_emit_f64(rhs_id, 0);
-                xin_movsd_r_sib(1, br, ir, 3);
-                if op == TK_PLUSEQ { xin_addsd(1, 0); }
-                else if op == TK_MINUSEQ { xin_subsd(1, 0); }
-                else if op == TK_STAREQ { xin_mulsd(1, 0); }
-                else if op == TK_SLASHEQ { xin_divsd(1, 0); }
-                xin_movsd_sib_r(br, ir, 3, 1);
-            }
-        } else if is_idx_lhs && lhs_kind == 1 {
-            ExprNode le = g_exprs[idx_lhs_id];
-            int br = xg_lr_gpr_reg(xg_lr_find_gpr(g_exprs[le.a].sym_id));
-            int ir = xg_lr_gpr_reg(xg_lr_find_gpr(g_exprs[le.b].sym_id));
-            xg_lr_emit_int(rhs_id, 0);
-            if op == TK_EQ {
-                xin_mov_sib64_r(br, ir, 3, XRAX);
-            } else {
-                xin_mov_r_sib64(XRCX, br, ir, 3);
-                if op == TK_PLUSEQ { xin_add_rr(XRCX, XRAX); }
-                else if op == TK_MINUSEQ { xin_sub_rr(XRCX, XRAX); }
-                xin_mov_sib64_r(br, ir, 3, XRCX);
-            }
-        }
+        xg_lr_emit_stmt(g_ints[blk.stmts_start + k]);
         k += 1;
+    }
+    if step_stmt_id >= 0 {
+        xg_lr_emit_stmt(step_stmt_id);
     }
 
     xin_jmp(lcont);
@@ -3505,6 +3939,15 @@ fn xg_try_emit_reg_loop(StmtNode s) => bool {
     return true;
 }
 
+fn xg_try_emit_reg_loop(StmtNode s) => bool {
+    return xg_try_emit_reg_loop_core(s.a, s.b, -1, -1);
+}
+
+fn xg_try_emit_reg_for_loop(StmtNode s) => bool {
+    if g_cli_opt < 2 { return false; }
+    return xg_try_emit_reg_loop_core(s.b, s.d, s.a, s.c);
+}
+
 fn xg_stmt(int s_id) => void {
     if xg_failed == 1 {
         return;
@@ -3522,7 +3965,7 @@ fn xg_stmt(int s_id) => void {
         int lbrk = xin_new_label();
         xin_bind_label(lstart);
         xg_loop_push(lstart, lbrk);
-        xg_stmt_block(s.a, s_id);
+        xg_stmt_block(s.a, -1);
         xg_loop_pop();
         xin_jmp(lstart);
         xin_bind_label(lbrk);
@@ -3540,12 +3983,19 @@ fn xg_stmt(int s_id) => void {
             && g_exprs[ce.b].kind == EX_IDENT && xg_lr_sym_kind(g_exprs[ce.b].sym_id) == 1
             && ((g_exprs[ce.c].kind == EX_IDENT && xg_lr_sym_kind(g_exprs[ce.c].sym_id) == 1)
                 || (g_exprs[ce.c].kind == EX_INT && xg_lr_fits_i32(g_exprs[ce.c].ival))) {
-            xin_mov_rm64(XRAX, XRBP, xg_sym_slot(g_exprs[ce.b].sym_id));
+            int lr_b = xg_leaf_reg(g_exprs[ce.b].sym_id);
+            int lhs_r = if lr_b >= 0 { lr_b } else { XRAX };
+            if lr_b < 0 { xin_mov_rm64(XRAX, XRBP, xg_sym_slot(g_exprs[ce.b].sym_id)); }
             if g_exprs[ce.c].kind == EX_INT {
-                xin_cmp_ri32(XRAX, g_exprs[ce.c].ival);
+                xin_cmp_ri32(lhs_r, g_exprs[ce.c].ival);
             } else {
-                xin_mov_rm64(XRCX, XRBP, xg_sym_slot(g_exprs[ce.c].sym_id));
-                xin_cmp_rr(XRAX, XRCX);
+                int lr_c = xg_leaf_reg(g_exprs[ce.c].sym_id);
+                if lr_c >= 0 {
+                    xin_cmp_rr(lhs_r, lr_c);
+                } else {
+                    xin_mov_rm64(XRCX, XRBP, xg_sym_slot(g_exprs[ce.c].sym_id));
+                    xin_cmp_rr(lhs_r, XRCX);
+                }
             }
             xin_jcc(xg_lr_inv_cc(ce.a), lbrk);
         } else {
@@ -3557,13 +4007,16 @@ fn xg_stmt(int s_id) => void {
             xin_jcc(XCC_E, lbrk);
         }
         xg_loop_push(lcont, lbrk);
-        xg_stmt_block(s.b, s_id);
+        xg_stmt_block(s.b, -1);
         xg_loop_pop();
         xin_jmp(lcont);
         xin_bind_label(lbrk);
         return;
     }
     if s.kind == ST_FOR_C {
+        if xg_try_emit_reg_for_loop(s) {
+            return;
+        }
         if s.a >= 0 {
             int imark = xg_scratch_mark();
             xg_stmt(s.a);
@@ -3584,7 +4037,7 @@ fn xg_stmt(int s_id) => void {
             xin_jcc(XCC_E, lbrk);
         }
         xg_loop_push(lstep, lbrk);
-        xg_stmt_block(s.d, s_id);
+        xg_stmt_block(s.d, -1);
         xg_loop_pop();
         xin_bind_label(lstep);
         if s.c >= 0 {
@@ -3663,7 +4116,7 @@ fn xg_stmt(int s_id) => void {
         }
 
         xg_loop_push(lstep, lbrk);
-        xg_stmt_block(s.d, s_id);
+        xg_stmt_block(s.d, -1);
         xg_loop_pop();
 
         xin_bind_label(lstep);
@@ -3690,37 +4143,116 @@ fn xg_stmt(int s_id) => void {
     }
     if s.kind == ST_LET {
         int sym = s.sym_id;
+        int sty = g_syms[sym].ty;
         if g_syms[sym].is_boxed == 1 {
             xg_alloc_boxed_cell(sym);
-            int tmp = xg_tmp(g_syms[sym].ty);
-            xg_expr_typed(s.b, g_syms[sym].ty, tmp);
+            int tmp = xg_tmp(sty);
+            xg_expr_typed(s.b, sty, tmp);
+            if sty >= 0 && g_types[sty].kind == TY_CLOSURE && !xg_expr_is_owned_closure_rvalue(s.b) {
+                xg_closure_retain_slot(tmp);
+            }
             xg_store_sym_from_slot(sym, tmp);
             return;
         }
+        int lr = xg_leaf_reg(sym);
+        if lr >= 0 {
+            if g_exprs[s.b].kind == EX_INT || g_exprs[s.b].kind == EX_CHAR {
+                xin_mov_ri64(lr, g_exprs[s.b].ival);
+            } else {
+                int tmp = xg_tmp(sty);
+                xg_expr_typed(s.b, sty, tmp);
+                xin_mov_rm64(lr, XRBP, tmp);
+            }
+            return;
+        }
         int slot = xg_sym_slot(sym);
-        xg_expr_typed(s.b, g_syms[sym].ty, slot);
+        xg_expr_typed(s.b, sty, slot);
+        if sty >= 0 && g_types[sty].kind == TY_CLOSURE && !xg_expr_is_owned_closure_rvalue(s.b) {
+            xg_closure_retain_slot(slot);
+        }
         return;
     }
     if s.kind == ST_ASSIGN {
         if s.assign_is_decl == 1 {
             int sym = s.sym_id;
+            int sty = g_syms[sym].ty;
             if g_syms[sym].is_boxed == 1 {
                 xg_alloc_boxed_cell(sym);
-                int tmp = xg_tmp(g_syms[sym].ty);
-                xg_expr_typed(s.c, g_syms[sym].ty, tmp);
+                int tmp = xg_tmp(sty);
+                xg_expr_typed(s.c, sty, tmp);
+                if sty >= 0 && g_types[sty].kind == TY_CLOSURE && !xg_expr_is_owned_closure_rvalue(s.c) {
+                    xg_closure_retain_slot(tmp);
+                }
                 xg_store_sym_from_slot(sym, tmp);
                 return;
             }
+            int lr = xg_leaf_reg(sym);
+            if lr >= 0 {
+                if g_exprs[s.c].kind == EX_INT || g_exprs[s.c].kind == EX_CHAR {
+                    xin_mov_ri64(lr, g_exprs[s.c].ival);
+                } else {
+                    int tmp = xg_tmp(sty);
+                    xg_expr_typed(s.c, sty, tmp);
+                    xin_mov_rm64(lr, XRBP, tmp);
+                }
+                return;
+            }
             int slot = xg_sym_slot(sym);
-            xg_expr_typed(s.c, g_syms[sym].ty, slot);
+            xg_expr_typed(s.c, sty, slot);
+            if sty >= 0 && g_types[sty].kind == TY_CLOSURE && !xg_expr_is_owned_closure_rvalue(s.c) {
+                xg_closure_retain_slot(slot);
+            }
             return;
         }
         int tty = g_exprs[s.a].ty;
         int rty = g_exprs[s.c].ty;
         // Fast path for non-global, non-boxed, non-captured local int `+= imm` / `-= imm` / `= expr`.
         if g_exprs[s.a].kind == EX_IDENT && xg_lr_sym_kind(g_exprs[s.a].sym_id) == 1 {
+            int lr = xg_leaf_reg(g_exprs[s.a].sym_id);
+            if lr >= 0 {
+                if s.b == TK_EQ {
+                    if g_exprs[s.c].kind == EX_INT || g_exprs[s.c].kind == EX_CHAR {
+                        xin_mov_ri64(lr, g_exprs[s.c].ival);
+                    } else if g_exprs[s.c].kind == EX_IDENT && xg_leaf_reg(g_exprs[s.c].sym_id) >= 0 {
+                        xin_mov_rr(lr, xg_leaf_reg(g_exprs[s.c].sym_id));
+                    } else {
+                        int tmp = xg_tmp(tty);
+                        xg_expr_typed(s.c, tty, tmp);
+                        xin_mov_rm64(lr, XRBP, tmp);
+                    }
+                    return;
+                }
+                if s.b == TK_PLUSEQ && g_exprs[s.c].kind == EX_INT && xg_lr_fits_i32(g_exprs[s.c].ival) {
+                    xin_add_ri32(lr, g_exprs[s.c].ival);
+                    return;
+                }
+                if s.b == TK_MINUSEQ && g_exprs[s.c].kind == EX_INT && g_exprs[s.c].ival > -2147483648 && g_exprs[s.c].ival <= 2147483647 {
+                    xin_add_ri32(lr, 0 - g_exprs[s.c].ival);
+                    return;
+                }
+                int tmp = xg_tmp(rty);
+                xg_expr(s.c, tmp);
+                xin_mov_rm64(XRAX, XRBP, tmp);
+                if s.b == TK_PLUSEQ { xin_add_rr(lr, XRAX); }
+                else if s.b == TK_MINUSEQ { xin_sub_rr(lr, XRAX); }
+                else if s.b == TK_STAREQ { xin_imul_rr(lr, XRAX); }
+                else if s.b == TK_AMPEQ { xin_and_rr(lr, XRAX); }
+                else if s.b == TK_PIPEEQ { xin_or_rr(lr, XRAX); }
+                else if s.b == TK_CARETEQ { xin_xor_rr(lr, XRAX); }
+                return;
+            }
             int lslot = xg_sym_slot(g_exprs[s.a].sym_id);
             if s.b == TK_EQ {
+                if tty >= 0 && g_types[tty].kind == TY_CLOSURE {
+                    int vtmp = xg_tmp(tty);
+                    xg_expr_typed(s.c, tty, vtmp);
+                    if !xg_expr_is_owned_closure_rvalue(s.c) {
+                        xg_closure_retain_slot(vtmp);
+                    }
+                    xg_closure_release_slot(lslot);
+                    xg_copy_slot(lslot, vtmp, 16);
+                    return;
+                }
                 xg_expr_typed(s.c, tty, lslot);
                 return;
             }
@@ -3742,6 +4274,12 @@ fn xg_stmt(int s_id) => void {
         if s.b == TK_EQ {
             int vval = xg_tmp(tty);
             xg_expr_typed(s.c, tty, vval);
+            if tty >= 0 && g_types[tty].kind == TY_CLOSURE {
+                if !xg_expr_is_owned_closure_rvalue(s.c) {
+                    xg_closure_retain_slot(vval);
+                }
+                xg_closure_release_addr(addr);
+            }
             xin_mov_rm64(XRDI, XRBP, addr);
             xg_copy_to_addr(XRDI, vval, xg_ty_size(tty));
             return;
@@ -3897,6 +4435,9 @@ fn xg_stmt(int s_id) => void {
                 xg_expr(s.a, 0);
             } else {
                 xg_expr_typed(s.a, rty, xg_ret_slot);
+                if tk == TY_CLOSURE && !xg_expr_is_owned_closure_rvalue(s.a) {
+                    xg_closure_retain_slot(xg_ret_slot);
+                }
             }
         }
         xg_defer_plan(DEF_RETURN, s_id, -1);
@@ -3912,6 +4453,13 @@ fn xg_stmt(int s_id) => void {
         return;
     }
     if s.kind == ST_EXPR {
+        int ety = g_exprs[s.a].ty;
+        if ety >= 0 && g_types[ety].kind == TY_CLOSURE && xg_expr_is_owned_closure_rvalue(s.a) {
+            int tmp = xg_tmp_raw(16, 8);
+            xg_expr(s.a, tmp);
+            xg_closure_release_slot(tmp);
+            return;
+        }
         xg_expr(s.a, 0);
         return;
     }
@@ -3986,6 +4534,15 @@ fn xg_emit_fn(int fn_id) => void {
     xin_mov_rr(XRBP, XRSP);
     xg_frame_patch = xin_sub_ri32_patchable(XRSP, 0);
 
+    xg_leaf_try_init(f, body_is_expr, body_id);
+    int lsi = 0;
+    while lsi < xg_leaf_len {
+        int sv = xg_slot(8, 8);
+        xg_leaf_save[lsi] = sv;
+        xin_mov_mr64(XRBP, sv, xg_leaf_reg_idx(lsi));
+        lsi += 1;
+    }
+
     int off = 16;
     if xg_sret == 1 {
         off = 24;
@@ -3995,6 +4552,13 @@ fn xg_emit_fn(int fn_id) => void {
         int pid = g_ints[f.params_start + k];
         int pty = g_params[pid].ty;
         int sym = g_params[pid].sym_id;
+        int lr = xg_leaf_reg(sym);
+        if lr >= 0 {
+            xg_load(lr, off, pty);
+            off = off + xl_arg_slot(pty);
+            k += 1;
+            continue;
+        }
         int slot = xg_sym_slot(sym);
         int sz = xg_ty_size(pty);
         if g_syms[sym].is_boxed == 1 {
@@ -4060,6 +4624,12 @@ fn xg_emit_fn(int fn_id) => void {
             xg_load(XRAX, xg_ret_slot, rty);
         }
     }
+    int lri = 0;
+    while lri < xg_leaf_len {
+        xin_mov_rm64(xg_leaf_reg_idx(lri), XRBP, xg_leaf_save[lri]);
+        lri += 1;
+    }
+    xg_leaf_reset();
     int total = x_align_up(xg_perm + xg_scratch_max + xg_out_args, 16);
     if total < 16 {
         total = 16;
@@ -4287,6 +4857,166 @@ fn xg_emit_class_ctor(int fn_id) => void {
     }
 }
 
+fn xg_emit_drop_at_ptr(int ty_id, int ptr_slot, int depth) => void {
+    if ty_id < 0 || depth > 16 { return; }
+    if !ty_needs_drop(ty_id) { return; }
+    TypeNode t = g_types[ty_id];
+    if 8 > xg_out_args { xg_out_args = 8; }
+    if t.kind == TY_CLOSURE {
+        xin_mov_rm64(XRAX, XRBP, ptr_slot);
+        xin_mov_rm64(XRCX, XRAX, 8);
+        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_call_label(xrt_closure_release);
+        xin_mov_rm64(XRAX, XRBP, ptr_slot);
+        xin_mov_ri64(XRCX, 0);
+        xin_mov_mr64(XRAX, 8, XRCX);
+        return;
+    }
+    if t.kind == TY_CLASS {
+        int cid = t.inner;
+        if cid < 0 || cid >= g_classes_len { return; }
+        ClassInfo c = g_classes[cid];
+        if c.dtor_fn >= 0 {
+            xin_mov_rm64(XRAX, XRBP, ptr_slot);
+            xin_mov_mr64(XRSP, 0, XRAX);
+            xin_call_label(xg_fn_label[c.dtor_fn]);
+            return;
+        }
+        int fi = c.fields_len - 1;
+        while fi >= 0 {
+            ClassFieldInfo cf = g_sem_cfields[c.fields_start + fi];
+            if ty_needs_drop(cf.ty) {
+                int foff = xl_class_field_offset(cid, fi);
+                int fslot = xg_tmp_raw(8, 8);
+                xin_mov_rm64(XRAX, XRBP, ptr_slot);
+                if foff != 0 { xin_add_ri32(XRAX, foff); }
+                xin_mov_mr64(XRBP, fslot, XRAX);
+                xg_emit_drop_at_ptr(cf.ty, fslot, depth + 1);
+            }
+            fi -= 1;
+        }
+        return;
+    }
+    if t.kind == TY_STRUCT {
+        int it = t.inner;
+        if it < 0 || it >= g_items_len { return; }
+        int fi = g_items[it].list_len - 1;
+        while fi >= 0 {
+            int fid = g_ints[g_items[it].list_start + fi];
+            int fty = g_fields[fid].ty;
+            if ty_needs_drop(fty) {
+                int foff = xl_struct_field_offset(it, fi);
+                int fslot = xg_tmp_raw(8, 8);
+                xin_mov_rm64(XRAX, XRBP, ptr_slot);
+                if foff != 0 { xin_add_ri32(XRAX, foff); }
+                xin_mov_mr64(XRBP, fslot, XRAX);
+                xg_emit_drop_at_ptr(fty, fslot, depth + 1);
+            }
+            fi -= 1;
+        }
+        return;
+    }
+    if t.kind == TY_TUPLE {
+        int fi = t.list_len - 1;
+        while fi >= 0 {
+            int ety = g_ints[t.list_start + fi];
+            if ty_needs_drop(ety) {
+                int foff = xl_tuple_elem_offset(ty_id, fi);
+                int fslot = xg_tmp_raw(8, 8);
+                xin_mov_rm64(XRAX, XRBP, ptr_slot);
+                if foff != 0 { xin_add_ri32(XRAX, foff); }
+                xin_mov_mr64(XRBP, fslot, XRAX);
+                xg_emit_drop_at_ptr(ety, fslot, depth + 1);
+            }
+            fi -= 1;
+        }
+        return;
+    }
+    if t.kind == TY_ENUM {
+        int it = t.inner;
+        if it < 0 || it >= g_items_len { return; }
+        int poff = xl_enum_payload_offset(it);
+        int lbl_end = xin_new_label();
+        int vi = 0;
+        while vi < g_items[it].list_len {
+            int vid = g_ints[g_items[it].list_start + vi];
+            int pty = g_variants[vid].payload_ty;
+            if pty >= 0 && ty_needs_drop(pty) {
+                int lbl_next = xin_new_label();
+                xin_mov_rm64(XRAX, XRBP, ptr_slot);
+                xin_movsxd_rm32(XRAX, XRAX, 0);
+                xin_cmp_ri32(XRAX, vi);
+                xin_jcc(XCC_NE, lbl_next);
+                int pslot = xg_tmp_raw(8, 8);
+                xin_mov_rm64(XRAX, XRBP, ptr_slot);
+                if poff != 0 { xin_add_ri32(XRAX, poff); }
+                xin_mov_mr64(XRBP, pslot, XRAX);
+                xg_emit_drop_at_ptr(pty, pslot, depth + 1);
+                xin_jmp(lbl_end);
+                xin_bind_label(lbl_next);
+            }
+            vi += 1;
+        }
+        xin_bind_label(lbl_end);
+    }
+}
+
+fn xg_emit_closure_drop(int lfid) => void {
+    int lbl = xg_clos_drop_label[lfid];
+    if lbl < 0 { return; }
+    xg_reset_frame();
+    int env_slot = xg_tmp_raw(8, 8);
+    xin_bind_label(lbl);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int fp = xin_sub_ri32_patchable(XRSP, 0);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_mov_mr64(XRBP, env_slot, XRAX);
+    int cap_len = g_fns[lfid].cap_len;
+    int ci = cap_len - 1;
+    while ci >= 0 {
+        int csym = g_ints[g_fns[lfid].cap_start + ci];
+        if g_syms[csym].is_boxed == 0 && g_syms[csym].ty >= 0 && g_types[g_syms[csym].ty].kind == TY_CLOSURE {
+            int coff = xl_closure_cap_offset(lfid, ci);
+            int fslot = xg_tmp_raw(8, 8);
+            xin_mov_rm64(XRAX, XRBP, env_slot);
+            if coff != 0 { xin_add_ri32(XRAX, coff); }
+            xin_mov_mr64(XRBP, fslot, XRAX);
+            xg_emit_drop_at_ptr(g_syms[csym].ty, fslot, 0);
+        }
+        ci -= 1;
+    }
+    int total = x_align_up(xg_perm + xg_scratch_max + xg_out_args, 16);
+    if total < 16 { total = 16; }
+    xin_patch_i32(fp, total);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+}
+
+fn xg_emit_drop_glue(int fn_id) => void {
+    int ty_id = g_fns[fn_id].item_or_expr;
+    xg_reset_frame();
+    int ptr_slot = xg_tmp_raw(8, 8);
+    int lbl_done = xin_new_label();
+    xin_bind_label(xg_fn_label[fn_id]);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int fp = xin_sub_ri32_patchable(XRSP, 0);
+    xin_mov_rm64(XRAX, XRBP, 16);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_E, lbl_done);
+    xin_mov_mr64(XRBP, ptr_slot, XRAX);
+    xg_emit_drop_at_ptr(ty_id, ptr_slot, 0);
+    xin_bind_label(lbl_done);
+    int total = x_align_up(xg_perm + xg_scratch_max + xg_out_args, 16);
+    if total < 16 { total = 16; }
+    xin_patch_i32(fp, total);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+}
+
 fn xg_emit_class_dtor(int fn_id) => void {
     FnInfo f = g_fns[fn_id];
     int cid = f.item_or_expr;
@@ -4338,6 +5068,20 @@ fn xg_emit_class_dtor(int fn_id) => void {
     }
     xin_jmp(xg_ret_label);
     xin_bind_label(xg_ret_label);
+
+    int dfi = c.fields_len - 1;
+    while dfi >= 0 {
+        ClassFieldInfo cf = g_sem_cfields[c.fields_start + dfi];
+        if cf.declaring_class == cid && ty_needs_drop(cf.ty) {
+            int foff = xl_class_field_offset(cid, dfi);
+            int fslot = xg_tmp_raw(8, 8);
+            xin_mov_rm64(XRAX, XRBP, this_slot);
+            if foff != 0 { xin_add_ri32(XRAX, foff); }
+            xin_mov_mr64(XRBP, fslot, XRAX);
+            xg_emit_drop_at_ptr(cf.ty, fslot, 0);
+        }
+        dfi -= 1;
+    }
 
     if c.base_class >= 0 {
         if xg_class_vt_off[c.base_class] >= 0 {
@@ -4803,6 +5547,7 @@ fn xg_compile(int target) => bool {
     xg_sym_off = xg_alloc_table(g_syms_len);
     xg_fn_label_cap = g_fns_len;
     xg_fn_label = xg_alloc_table(g_fns_len);
+    xg_clos_drop_label = xg_alloc_table(g_fns_len);
     xg_global_off_cap = g_items_len;
     xg_global_off = xg_alloc_table(g_items_len);
     xg_defer_base_cap = g_stmts_len;
@@ -4815,6 +5560,7 @@ fn xg_compile(int target) => bool {
     int i = 0;
     while i < g_fns_len {
         xg_fn_label[i] = -1;
+        xg_clos_drop_label[i] = -1;
         i += 1;
     }
     i = 0;
@@ -4851,6 +5597,9 @@ fn xg_compile(int target) => bool {
             }
         } else {
             xg_fn_label[i] = xin_new_label();
+            if g_fns[i].kind == FN_LAMBDA && g_fns[i].cap_len > 0 {
+                xg_clos_drop_label[i] = xin_new_label();
+            }
         }
         i += 1;
     }
@@ -4944,13 +5693,24 @@ fn xg_compile(int target) => bool {
         pmi += 1;
     }
     while i < g_fns_len {
+        if g_fn_live_len > 0 && i < g_fn_live_len && g_fn_live[i] == 0 {
+            i += 1;
+            continue;
+        }
         if g_fns[i].kind == FN_LAMBDA {
             xg_emit_fn(i);
+            if g_fns[i].cap_len > 0 {
+                xg_emit_closure_drop(i);
+            }
         }
         i += 1;
     }
     i = 0;
     while i < g_fns_len {
+        if g_fn_live_len > 0 && i < g_fn_live_len && g_fn_live[i] == 0 {
+            i += 1;
+            continue;
+        }
         if sema_fn_unavail_pkg(i).len > 0 {
             i += 1;
             continue;
@@ -4965,6 +5725,8 @@ fn xg_compile(int target) => bool {
             xg_emit_class_ctor(i);
         } else if g_fns[i].kind == FN_CLASS_DTOR {
             xg_emit_class_dtor(i);
+        } else if g_fns[i].kind == FN_DROP_GLUE {
+            xg_emit_drop_glue(i);
         }
         i += 1;
     }

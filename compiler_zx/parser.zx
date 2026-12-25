@@ -141,6 +141,13 @@ fn parse_type() => int {
     }
     if t.kind == TK_IDENT {
         bump();
+        str type_name = t.text;
+        if at(TK_COLONCOLON) {
+            bump();
+            ok_m, mname, mline, mcol = expect_ident();
+            if !ok_m { return -1; }
+            type_name = str_concat3(t.text, "::", mname);
+        }
         if at(TK_LT) {
             int saved = g_pos;
             int saved_gt = g_gt_pending;
@@ -166,7 +173,7 @@ fn parse_type() => int {
                 a_start, a_len = ib_commit(&args);
                 return add_type(TypeNode {
                     kind: TY_GENERIC,
-                    name: t.text,
+                    name: type_name,
                     inner: -1,
                     list_start: a_start,
                     list_len: a_len,
@@ -181,7 +188,7 @@ fn parse_type() => int {
         }
         return add_type(TypeNode {
             kind: TY_NAMED,
-            name: t.text,
+            name: type_name,
             inner: -1,
             list_start: 0,
             list_len: 0,
@@ -490,8 +497,44 @@ fn is_struct_literal_lookahead() => bool {
     return false;
 }
 
+fn parse_where_clause() => (bool, int, int) {
+    if !(at(TK_IDENT) && cur_tok().text == "where") {
+        return (true, 0, 0);
+    }
+    bump(); // contextual 'where'
+    int start = g_where_bounds_len;
+    while true {
+        tok_ok, tp_name, wl, wc = expect_ident();
+        if !tok_ok { return (false, 0, 0); }
+        if !expect(TK_COLON, "':' after type parameter in where clause") { return (false, 0, 0); }
+        while true {
+            bok, bname, bl, bc = expect_ident();
+            if !bok { return (false, 0, 0); }
+            where_bound_push(tp_name, bname, bl, bc);
+            if at(TK_PLUS) {
+                bump();
+                continue;
+            }
+            break;
+        }
+        if at(TK_COMMA) {
+            bump();
+            if at(TK_LBRACE) || at(TK_FATARROW) { break; }
+            continue;
+        }
+        break;
+    }
+    return (true, start, g_where_bounds_len - start);
+}
+
 fn parse_ret_and_body(bool is_lambda) => (bool, int, int, int) {
-    // Allow direct `{ block }` with omitted `=> Type`.
+    // Allow direct `{ block }` (with optional contextual `where ...`) when `=> Type` is omitted.
+    if !is_lambda && at(TK_IDENT) && cur_tok().text == "where" {
+        wok, ws, wl = parse_where_clause();
+        if !wok { return (false, -1, 0, -1); }
+        g_pending_where_start = ws;
+        g_pending_where_len = wl;
+    }
     if at(TK_LBRACE) {
         int blk = parse_block();
         if blk < 0 { return (false, -1, 0, -1); }
@@ -505,12 +548,19 @@ fn parse_ret_and_body(bool is_lambda) => (bool, int, int, int) {
     int saved_pos = g_pos;
     int saved_types = g_types_len;
     int saved_ints = g_ints_len;
+    int saved_wb = g_where_bounds_len;
     bool prev_silent = g_silent_speculate;
     g_silent_speculate = true;
     int ret_ty = parse_type();
     g_silent_speculate = prev_silent;
 
     if ret_ty >= 0 {
+        if !is_lambda && at(TK_IDENT) && cur_tok().text == "where" {
+            wok, ws, wl = parse_where_clause();
+            if !wok { return (false, -1, 0, -1); }
+            g_pending_where_start = ws;
+            g_pending_where_len = wl;
+        }
         if at(TK_FATARROW) {
             bump();
             if at(TK_LBRACE) {
@@ -543,6 +593,7 @@ fn parse_ret_and_body(bool is_lambda) => (bool, int, int, int) {
     // Backtrack: try tuple / pointer / slice return type followed by `=>` or `{`.
     g_pos = saved_pos;
     g_types_len = saved_types;
+    g_where_bounds_len = saved_wb;
     g_ints_len = saved_ints;
     g_silent_speculate = true;
     int ret2 = parse_non_fn_return_type();
@@ -1874,6 +1925,7 @@ fn parse_match_expr() => int {
 fn parse_reset_arenas() => void {
     g_items_len = 0;
     g_dep_attr_len = 0;
+    g_where_bounds_len = 0;
     g_mods_len = 0;
     g_imp_len = 0;
     g_cur_mod_id = 0;
@@ -1991,6 +2043,10 @@ fn parse_class_item(int vis) => bool {
             break;
         }
     }
+    cwok, cws, cwl = parse_where_clause();
+    if !cwok { return false; }
+    g_pending_where_start = cws;
+    g_pending_where_len = cwl;
     if !expect(TK_LBRACE, "'{' after class header") { return false; }
     IntBuf fbuf = ib_new();
     IntBuf mbuf = ib_new();
@@ -2016,6 +2072,34 @@ fn parse_class_item(int vis) => bool {
             ib_free(&mbuf);
             parse_err("E0105", "unexpected EOF in class");
             return false;
+        }
+        g_pending_cmethod_allow = 0;
+        while at(TK_AT) {
+            bump();
+            aok, akw, al_l, al_c = expect_ident();
+            if !aok || akw != "allow" {
+                ib_free(&fbuf); ib_free(&mbuf);
+                parse_err("E0100", "only @allow(...) is supported on class methods");
+                return false;
+            }
+            if !expect(TK_LPAREN, "'(' after @allow") { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            Token ltok = cur_tok();
+            if ltok.kind != TK_STR {
+                ib_free(&fbuf); ib_free(&mbuf);
+                parse_err("E0100", "expected string literal inside @allow(...)");
+                return false;
+            }
+            bump();
+            if !expect(TK_RPAREN, "')'") { ib_free(&fbuf); ib_free(&mbuf); return false; }
+            if ltok.text == "unwrap" {
+                g_pending_cmethod_allow = g_pending_cmethod_allow | 1;
+            } else if ltok.text == "copy" {
+                g_pending_cmethod_allow = g_pending_cmethod_allow | 2;
+            } else {
+                ib_free(&fbuf); ib_free(&mbuf);
+                parse_err("E0100", "expected \"unwrap\" or \"copy\" inside @allow(...)");
+                return false;
+            }
         }
         Token mstart = cur_tok();
         int mvis = VIS_PRIVATE;
@@ -2246,7 +2330,7 @@ fn is_valid_pkg_spec(str s, bool allow_local) => bool {
     int k = 1;
     while k < s.len {
         u8 ch = s[k];
-        bool ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95;
+        bool ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 || ch == 45;
         if !ok { return false; }
         k += 1;
     }
@@ -2284,11 +2368,14 @@ fn parse_append_items() => bool {
             bump();
             if !expect(TK_RPAREN, "')'") { return false; }
             if akw == "allow" {
-                if ltok.text != "unwrap" {
-                    parse_err("E0100", "expected \"unwrap\" inside @allow(...)");
+                if ltok.text == "unwrap" {
+                    g_pending_allow_unwrap = g_pending_allow_unwrap | 1;
+                } else if ltok.text == "copy" {
+                    g_pending_allow_unwrap = g_pending_allow_unwrap | 2;
+                } else {
+                    parse_err("E0100", "expected \"unwrap\" or \"copy\" inside @allow(...)");
                     return false;
                 }
-                g_pending_allow_unwrap = 1;
                 has_allow_attr = true;
                 has_fn_only_attr = true;
             } else if akw == "dep" {
@@ -2645,6 +2732,10 @@ fn parse_append_items() => bool {
             if !nok { return false; }
             stp_ok, stp_start, stp_len = parse_type_params();
             if !stp_ok { return false; }
+            swok, sws, swl = parse_where_clause();
+            if !swok { return false; }
+            g_pending_where_start = sws;
+            g_pending_where_len = swl;
             if !expect(TK_LBRACE, "'{'") { return false; }
             IntBuf fbuf = ib_new();
             while !at(TK_RBRACE) {
@@ -2675,12 +2766,17 @@ fn parse_append_items() => bool {
                 tp_start: stp_start,
                 tp_len: stp_len,
             });
+            clear_pending_item_attrs();
         } else if t.kind == TK_ENUM {
             bump();
             nok, ename, eline, ecol = expect_ident();
             if !nok { return false; }
             etp_ok, etp_start, etp_len = parse_type_params();
             if !etp_ok { return false; }
+            ewok, ews, ewl = parse_where_clause();
+            if !ewok { return false; }
+            g_pending_where_start = ews;
+            g_pending_where_len = ewl;
             if !expect(TK_LBRACE, "'{'") { return false; }
             IntBuf vbuf = ib_new();
             int tag = 0;
@@ -2728,6 +2824,7 @@ fn parse_append_items() => bool {
                 tp_start: etp_start,
                 tp_len: etp_len,
             });
+            clear_pending_item_attrs();
         } else {
             // Global variable declaration
             int is_val = 0;

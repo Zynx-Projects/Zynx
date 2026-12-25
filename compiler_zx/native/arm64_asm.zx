@@ -24,16 +24,34 @@ val int AX14 = 14;
 val int AX15 = 15;
 val int AX16 = 16;
 val int AX17 = 17;
+val int AX19 = 19;
+val int AX20 = 20;
+val int AX21 = 21;
+val int AX22 = 22;
+val int AX23 = 23;
+val int AX24 = 24;
+val int AX25 = 25;
+val int AX26 = 26;
+val int AX27 = 27;
+val int AX28 = 28;
 val int AX29 = 29;
 val int AX30 = 30;
 val int ASP = 31;
 val int AXZR = 32;
 
-// 64-bit FP registers (D0..D3).
+// 64-bit FP registers (D0..D3 scratch, D8..D15 callee-saved).
 val int AD0 = 0;
 val int AD1 = 1;
 val int AD2 = 2;
 val int AD3 = 3;
+val int AD8 = 8;
+val int AD9 = 9;
+val int AD10 = 10;
+val int AD11 = 11;
+val int AD12 = 12;
+val int AD13 = 13;
+val int AD14 = 14;
+val int AD15 = 15;
 
 // AArch64 condition codes.
 val int ACC_EQ = 0;
@@ -100,6 +118,21 @@ int aa_unbound = 0;
 int aa_range_err = 0;
 int aa_entry_off = 0;
 
+// Peephole state (active only when g_cli_opt > 0; cleared on labels/reset).
+int aa_peep_st_off = 0;
+int aa_peep_st_reg = -1;
+int aa_peep_st_end = -1;
+int aa_peep_b_start = -1;
+int aa_peep_b_end = -1;
+int aa_peep_b_lbl = -1;
+int aa_peep_b_fidx = -1;
+
+fn aa_peep_reset() => void {
+    aa_peep_st_end = -1;
+    aa_peep_b_end = -1;
+    aa_peep_b_lbl = -1;
+}
+
 fn aa_mask(int v, int m) => int {
     int r = v % m;
     if r < 0 {
@@ -140,6 +173,7 @@ fn aa_inv_cond(int cond) => int {
 }
 
 fn aa_reset() => void {
+    aa_peep_reset();
     aa_code_len = 0;
     aa_rodata_len = 0;
     aa_data_size = 0;
@@ -202,6 +236,11 @@ fn aa_new_label() => int {
 }
 
 fn aa_bind_label(int label) => void {
+    if g_cli_opt > 0 && aa_code_len == aa_peep_b_end && label == aa_peep_b_lbl && aa_fixups_len == aa_peep_b_fidx + 4 {
+        aa_code_len = aa_peep_b_start;
+        aa_fixups_len -= 4;
+    }
+    aa_peep_reset();
     aa_labels[label] = aa_code_len;
 }
 
@@ -315,9 +354,17 @@ fn aa_call_got(int got_idx) => void {
 }
 
 fn aa_b(int label) => void {
+    int start = aa_code_len;
+    int fidx = aa_fixups_len;
     int off = aa_code_len;
     aa_emit_u32(0x14000000);
     aa_add_fixup(off, label, ABR_B26, 0);
+    if g_cli_opt > 0 {
+        aa_peep_b_start = start;
+        aa_peep_b_end = aa_code_len;
+        aa_peep_b_lbl = label;
+        aa_peep_b_fidx = fidx;
+    }
 }
 
 fn aa_bl(int label) => void {
@@ -355,6 +402,10 @@ fn aa_ret() => void {
 // -------------------------------------------------------------------------
 
 fn aa_mov_rr(int dst, int src) => void {
+    if g_cli_opt > 0 && dst == src && dst < 31 {
+        aa_peep_st_end = -1;
+        return;
+    }
     if aa_is_sp(dst) || aa_is_sp(src) {
         aa_emit_u32(0x91000000 + aa_enc(src) * 32 + aa_enc(dst));
     } else {
@@ -452,6 +503,10 @@ fn aa_sub_rr(int dst, int lhs, int rhs) => void {
 }
 
 fn aa_add_ri64(int dst, int base, int imm) => void {
+    if g_cli_opt > 0 && imm == 0 && dst == base && dst < 31 {
+        aa_peep_reset();
+        return;
+    }
     if imm >= 0 && imm <= 4095 {
         aa_emit_u32(0x91000000 + imm * 1024 + aa_enc(base) * 32 + aa_enc(dst));
     } else if imm < 0 && imm >= -4095 {
@@ -559,6 +614,15 @@ fn aa_ldp_fp_lr_post() => void {
 }
 
 fn aa_ldr_64(int dst, int base, int off) => void {
+    if g_cli_opt > 0 && base == AX29 && aa_code_len == aa_peep_st_end && off == aa_peep_st_off && dst != AX17 && dst != ASP {
+        int sreg = aa_peep_st_reg;
+        aa_peep_st_end = -1;
+        if dst == sreg {
+            return;
+        }
+        aa_mov_rr(dst, sreg);
+        return;
+    }
     if off >= 0 && (off % 8) == 0 && (off / 8) < 4096 {
         int imm12 = off / 8;
         aa_emit_u32(0xF9400000 + imm12 * 1024 + aa_enc(base) * 32 + aa_enc(dst));
@@ -587,6 +651,11 @@ fn aa_str_64(int base, int off, int src) => void {
     } else {
         aa_mov_ri64(AX17, off);
         aa_emit_u32(0xF8206800 + AX17 * 65536 + aa_enc(base) * 32 + aa_enc(src));
+    }
+    if g_cli_opt > 0 && base == AX29 && src != AX17 && src != ASP {
+        aa_peep_st_off = off;
+        aa_peep_st_reg = src;
+        aa_peep_st_end = aa_code_len;
     }
 }
 
@@ -675,6 +744,34 @@ fn aa_strh(int base, int off, int src) => void {
 fn aa_ldr_32(int dst, int base, int off) => void {
     aa_add_ri64(AX17, base, off);
     aa_emit_u32(0xB9400000 + AX17 * 32 + aa_enc(dst));
+}
+
+fn aa_ldr_64_idx(int dst, int base, int idx) => void {
+    // LDR Xt, [Xn, Xm, LSL #3]
+    aa_emit_u32(0xF8607800 + aa_enc(idx) * 65536 + aa_enc(base) * 32 + aa_enc(dst));
+}
+
+fn aa_str_64_idx(int base, int idx, int src) => void {
+    // STR Xt, [Xn, Xm, LSL #3]
+    aa_emit_u32(0xF8207800 + aa_enc(idx) * 65536 + aa_enc(base) * 32 + aa_enc(src));
+}
+
+fn aa_ldr_d_idx(int dst_d, int base, int idx) => void {
+    // LDR Dt, [Xn, Xm, LSL #3]
+    aa_emit_u32(0xFC607800 + aa_enc(idx) * 65536 + aa_enc(base) * 32 + dst_d);
+}
+
+fn aa_str_d_idx(int base, int idx, int src_d) => void {
+    // STR Dt, [Xn, Xm, LSL #3]
+    aa_emit_u32(0xFC207800 + aa_enc(idx) * 65536 + aa_enc(base) * 32 + src_d);
+}
+
+fn aa_fmov_d(int dst_d, int src_d) => void {
+    if g_cli_opt > 0 && dst_d == src_d {
+        return;
+    }
+    // FMOV Dd, Dn
+    aa_emit_u32(0x1E604000 + src_d * 32 + dst_d);
 }
 
 // -------------------------------------------------------------------------

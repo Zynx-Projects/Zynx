@@ -14,6 +14,23 @@
 
 import "std/mem";
 import "std/result";
+import "std/sync";
+
+// Process-global mutex serializing `dl_open`/`dl_sym` + `dl_error()` reads for `openLibResult`/`loadSymResult`.
+Mutex g_dl_mutex = Mutex { state: 0 };
+
+fn cloneDlMsg(str msg) => str {
+    if msg.len == 0 {
+        return "";
+    }
+    *u8 buf = alloc(msg.len + 1);
+    if buf == null {
+        return "";
+    }
+    copy_bytes(buf, msg.ptr, msg.len);
+    buf[msg.len] = 0;
+    return str_from_parts(buf, msg.len);
+}
 
 /// Byte size of standard C `int` (32-bit signed) on supported 64-bit targets.
 pub val int C_INT_SIZE = 4;
@@ -97,39 +114,45 @@ pub fn loadSym(*u8 handle, str name) => *u8 => dl_sym(handle, name);
 pub fn closeLib(*u8 handle) => bool => dl_close(handle);
 
 /// Returns the error message from the most recent failed `dl_open`/`dl_sym` call.
-/// **NOT thread-safe** (reads a process-global static slot); read immediately after failure.
+/// Deprecated (v0.6): reads a **process-global static slot and is NOT thread-safe**.
+/// Prefer `openLibResult` / `loadSymResult`, which serialize via an internal mutex
+/// and return an owned error string.
 pub fn lastDlError() => str => dl_error();
 
 /// Loads a shared library and returns `Err(reason)` instead of bare `null` on failure.
-/// **NOT thread-safe** with concurrent `dl_open`/`dl_sym` calls (reads process-global `dl_error()`).
+/// Thread-safe: serializes `dl_open` + `dl_error()` under an internal mutex and returns
+/// an owned heap copy of the error message (callers must `str_free` non-empty `Err` strings).
 ///
 /// # Safety
 /// - Loading untrusted libraries executes their initializer routines.
 pub fn openLibResult(str path) => Result<*u8, str> {
+    Lock guard = Lock(&g_dl_mutex);
     *u8 h = dl_open(path);
     if h == null {
         str msg = dl_error();
         if msg.len == 0 {
-            return Result::Err("dl_open failed (unknown error)");
+            return Result::Err(cloneDlMsg("dl_open failed (unknown error)"));
         }
-        return Result::Err(msg);
+        return Result::Err(cloneDlMsg(msg));
     }
     return Result::Ok(h);
 }
 
 /// Resolves an exported symbol and returns `Err(reason)` instead of bare `null` on failure.
-/// **NOT thread-safe** with concurrent `dl_open`/`dl_sym` calls (reads process-global `dl_error()`).
+/// Thread-safe: serializes `dl_sym` + `dl_error()` under an internal mutex and returns
+/// an owned heap copy of the error message (callers must `str_free` non-empty `Err` strings).
 ///
 /// # Safety
 /// - `handle` must be a valid non-null handle returned by `openLib` / `openLibResult`.
 pub fn loadSymResult(*u8 handle, str name) => Result<*u8, str> {
+    Lock guard = Lock(&g_dl_mutex);
     *u8 sym = dl_sym(handle, name);
     if sym == null {
         str msg = dl_error();
         if msg.len == 0 {
-            return Result::Err("dl_sym failed (unknown error)");
+            return Result::Err(cloneDlMsg("dl_sym failed (unknown error)"));
         }
-        return Result::Err(msg);
+        return Result::Err(cloneDlMsg(msg));
     }
     return Result::Ok(sym);
 }

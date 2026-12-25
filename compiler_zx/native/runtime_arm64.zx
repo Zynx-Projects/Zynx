@@ -95,6 +95,8 @@ int art_dl_close = -1;
 int art_dl_error = -1;
 int art_ffi_call6 = -1;
 int art_linux_syscall6 = -1;
+int art_closure_retain = -1;
+int art_closure_release = -1;
 int art_str_concat_rt = -1;
 int art_panic_oob = -1;
 int art_panic_divzero = -1;
@@ -163,6 +165,8 @@ fn art_allocate() => void {
     art_dl_error = aa_new_label();
     art_ffi_call6 = aa_new_label();
     art_linux_syscall6 = aa_new_label();
+    art_closure_retain = aa_new_label();
+    art_closure_release = aa_new_label();
 }
 
 fn art_lookup_extern(str name) => int {
@@ -2469,5 +2473,65 @@ fn art_emit_process_runtime(int envp_off) => void {
     // Stub on macOS ARM64 so `std/net` uses libSystem sockets cleanly.
     aa_bind_label(art_linux_syscall6);
     aa_mov_ri64(AX0, -1);
+    aa_ret();
+
+    // closure_retain(*void env_ptr) -> void
+    aa_bind_label(art_closure_retain);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int acr_done = aa_new_label();
+    int acr_loop = aa_new_label();
+    aa_ldr_64(AX0, AX29, 16);
+    aa_cbz(AX0, acr_done);
+    aa_ldr_64(AX9, AX0, 0);
+    aa_cmp_ri(AX9, 0);
+    aa_b_cond(ACC_LE, acr_done);
+    aa_mov_ri64(AX1, 1);
+    aa_bind_label(acr_loop);
+    aa_emit_u32(0xC85FFC09); // ldaxr x9, [x0]
+    aa_add_rr(AX10, AX9, AX1);
+    aa_emit_u32(0xC80BFC0A); // stlxr w11, x10, [x0]
+    aa_cbnz(AX11, acr_loop);
+    aa_emit_u32(0xD5033BBF); // dmb ish
+    aa_bind_label(acr_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // closure_release(*void env_ptr) -> void
+    aa_bind_label(art_closure_release);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -32);
+    int acrel_done = aa_new_label();
+    int acrel_nodrop = aa_new_label();
+    int acrel_loop = aa_new_label();
+    aa_ldr_64(AX0, AX29, 16);
+    aa_cbz(AX0, acrel_done);
+    aa_ldr_64(AX9, AX0, 0);
+    aa_cmp_ri(AX9, 0);
+    aa_b_cond(ACC_LE, acrel_done);
+    aa_str_64(AX29, -8, AX0);
+    aa_mov_ri64(AX1, -1);
+    aa_bind_label(acrel_loop);
+    aa_emit_u32(0xC85FFC09); // ldaxr x9, [x0]
+    aa_add_rr(AX10, AX9, AX1);
+    aa_emit_u32(0xC80BFC0A); // stlxr w11, x10, [x0]
+    aa_cbnz(AX11, acrel_loop);
+    aa_emit_u32(0xD5033BBF); // dmb ish
+    aa_cmp_ri(AX9, 1);
+    aa_b_cond(ACC_NE, acrel_done);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_ldr_64(AX11, AX0, 8); // drop_fn
+    aa_cbz(AX11, acrel_nodrop);
+    aa_str_64(ASP, 0, AX0);
+    aa_blr(AX11);
+    aa_bind_label(acrel_nodrop);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_str_64(ASP, 0, AX0);
+    aa_bl(art_free);
+    aa_bind_label(acrel_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
     aa_ret();
 }

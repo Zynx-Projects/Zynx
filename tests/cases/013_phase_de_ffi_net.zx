@@ -17,12 +17,20 @@ struct ServerState {
 fn echoServer(*u8 arg) => void {
     *ServerState st = arg as *ServerState;
     TcpListener listener = TcpListener();
-    Result<int, IoError> br = listener.bindAndListen(127, 0, 0, 1, st.port, 4);
+    int p = st.port;
+    Result<int, IoError> br = listener.bindAndListen(127, 0, 0, 1, p, 4);
+    int tries = 0;
+    while !result_is_ok(br) && tries < 32 {
+        p += 1;
+        br = listener.bindAndListen(127, 0, 0, 1, p, 4);
+        tries += 1;
+    }
     if !result_is_ok(br) {
         st.boundOk = 0;
         atomic_add(&st.ready, 1);
         return;
     }
+    st.port = p;
     st.boundOk = 1;
     atomic_add(&st.ready, 1);
     int cfd = listener.acceptFd();

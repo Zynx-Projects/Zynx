@@ -500,7 +500,7 @@ fn dl_emit_elf64_x64_so(str soname) => XByteBuf {
     dl_push_str(&dynstr, soname);
     xb_push(&dynstr, 0);
 
-    int phnum = 3;
+    int phnum = 4;
     int headers_end = 64 + phnum * 56;
     int hash_off = x_align_up(headers_end, 8);
     int nexp = g_obj_exp_len;
@@ -592,6 +592,10 @@ fn dl_emit_elf64_x64_so(str soname) => XByteBuf {
     xb_push_u32(&out, 2); xb_push_u32(&out, 6);
     xb_push_u64(&out, dynamic_off); xb_push_u64(&out, dynamic_off); xb_push_u64(&out, dynamic_off);
     xb_push_u64(&out, dynamic_sz); xb_push_u64(&out, dynamic_sz); xb_push_u64(&out, 8);
+    // Phdr 3: PT_GNU_STACK (RW, non-executable)
+    xb_push_u32(&out, 0x6474E551); xb_push_u32(&out, 6);
+    xb_push_u64(&out, 0); xb_push_u64(&out, 0); xb_push_u64(&out, 0);
+    xb_push_u64(&out, 0); xb_push_u64(&out, 0); xb_push_u64(&out, 0x10);
 
     // .hash
     ow_pad_to(&out, hash_off);
@@ -633,7 +637,7 @@ fn dl_emit_elf64_x64_so(str soname) => XByteBuf {
     dl_push_dyn(&out, 0, 0);
 
     ow_pad_to(&out, data_off);
-    if xa_data_len > 0 { ow_push_zeros(&out, xa_data_len); }
+    if xa_data_len > 0 { ow_push_raw(&out, xa_data, xa_data_len); }
 
     free(sym_name_offs as *u8);
     free(buckets as *u8);
@@ -771,12 +775,23 @@ fn dl_emit_pe32_plus_dll(str dll_name) => XByteBuf {
     }
     ow_push_raw(&edata, str_blob.data, str_blob.len);
     int edata_raw_sz = x_align_up(edata.len, file_align);
-    int size_of_image = x_align_up(edata_rva + edata.len, sect_align);
 
-    int text_foff = file_align;
+    // Base relocation section (.reloc) backing DYNAMIC_BASE | HIGH_ENTROPY_VA.
+    XByteBuf reloc = xb_new();
+    xb_push_u32(&reloc, text_rva);
+    xb_push_u32(&reloc, 12);
+    xb_push_u16(&reloc, 0); // IMAGE_REL_BASED_ABSOLUTE
+    xb_push_u16(&reloc, 0); // IMAGE_REL_BASED_ABSOLUTE
+    int reloc_rva = x_align_up(edata_rva + edata.len, sect_align);
+    int reloc_raw_sz = x_align_up(reloc.len, file_align);
+    int size_of_image = x_align_up(reloc_rva + reloc.len, sect_align);
+
+    int headers_raw_sz = 0x400;
+    int text_foff = headers_raw_sz;
     int rdata_foff = text_foff + text_raw_sz;
     int data_foff = rdata_foff + rdata_raw_sz;
     int edata_foff = data_foff + data_raw_sz;
+    int reloc_foff = edata_foff + edata_raw_sz;
 
     XByteBuf out = xb_new();
     xb_push(&out, 77); xb_push(&out, 90); // MZ
@@ -786,7 +801,7 @@ fn dl_emit_pe32_plus_dll(str dll_name) => XByteBuf {
     // PE\0\0 + COFF
     xb_push(&out, 80); xb_push(&out, 69); xb_push(&out, 0); xb_push(&out, 0);
     xb_push_u16(&out, 0x8664);
-    xb_push_u16(&out, 4);
+    xb_push_u16(&out, 5);
     xb_push_u32(&out, 0);
     xb_push_u32(&out, 0);
     xb_push_u32(&out, 0);
@@ -798,7 +813,7 @@ fn dl_emit_pe32_plus_dll(str dll_name) => XByteBuf {
     xb_push(&out, 0);
     xb_push(&out, 1);
     xb_push_u32(&out, text_raw_sz);
-    xb_push_u32(&out, rdata_raw_sz + data_raw_sz + edata_raw_sz);
+    xb_push_u32(&out, rdata_raw_sz + data_raw_sz + edata_raw_sz + reloc_raw_sz);
     xb_push_u32(&out, 0);
     xb_push_u32(&out, text_rva);
     xb_push_u32(&out, text_rva);
@@ -810,7 +825,7 @@ fn dl_emit_pe32_plus_dll(str dll_name) => XByteBuf {
     xb_push_u16(&out, 6); xb_push_u16(&out, 0);
     xb_push_u32(&out, 0);
     xb_push_u32(&out, size_of_image);
-    xb_push_u32(&out, file_align);
+    xb_push_u32(&out, headers_raw_sz);
     xb_push_u32(&out, 0);
     xb_push_u16(&out, 3);
     xb_push_u16(&out, 0x0160);
@@ -825,8 +840,13 @@ fn dl_emit_pe32_plus_dll(str dll_name) => XByteBuf {
     xb_push_u32(&out, edata.len);
     int dd = 1;
     while dd < 16 {
-        xb_push_u32(&out, 0);
-        xb_push_u32(&out, 0);
+        if dd == 5 {
+            xb_push_u32(&out, reloc_rva);
+            xb_push_u32(&out, reloc.len);
+        } else {
+            xb_push_u32(&out, 0);
+            xb_push_u32(&out, 0);
+        }
         dd += 1;
     }
 
@@ -834,16 +854,21 @@ fn dl_emit_pe32_plus_dll(str dll_name) => XByteBuf {
     dl_pe_sect(&out, ".rdata", rodata.len, rdata_rva, rdata_raw_sz, rdata_foff, 0x40000040);
     dl_pe_sect(&out, ".data", data_len, data_rva, data_raw_sz, data_foff, 0xC0000040);
     dl_pe_sect(&out, ".edata", edata.len, edata_rva, edata_raw_sz, edata_foff, 0x40000040);
+    dl_pe_sect(&out, ".reloc", reloc.len, reloc_rva, reloc_raw_sz, reloc_foff, 0x42000040);
 
     ow_pad_to(&out, text_foff);
     ow_push_raw(&out, code.data, code.len);
     ow_pad_to(&out, rdata_foff);
     ow_push_raw(&out, rodata.data, rodata.len);
     ow_pad_to(&out, data_foff);
-    ow_push_zeros(&out, data_len);
+    if xa_data_len > 0 { ow_push_raw(&out, xa_data, xa_data_len); } else { ow_push_zeros(&out, data_len); }
     ow_pad_to(&out, edata_foff);
     ow_push_raw(&out, edata.data, edata.len);
-    ow_pad_to(&out, edata_foff + edata_raw_sz);
+    ow_pad_to(&out, reloc_foff);
+    ow_push_raw(&out, reloc.data, reloc.len);
+    ow_pad_to(&out, reloc_foff + reloc_raw_sz);
+
+    sb_free_xb(&reloc);
 
     free(order as *u8);
     free(name_rvas as *u8);

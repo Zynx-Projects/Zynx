@@ -17,6 +17,11 @@ pub class Vec<T> {
 
     ~Vec() {
         if this.data != null {
+            int i = this.count - 1;
+            while i >= 0 {
+                dropInPlace<T>(&this.data[i]);
+                i -= 1;
+            }
             free(this.data as *u8);
             this.data = null;
         }
@@ -24,6 +29,7 @@ pub class Vec<T> {
         this.cap = 0;
     }
 
+    @allow("copy")
     pub fn push(T item) => void {
         if this.count >= this.cap {
             int ncap = if this.cap == 0 { 8 } else { this.cap * 2 };
@@ -34,6 +40,7 @@ pub class Vec<T> {
         this.count += 1;
     }
 
+    @allow("copy")
     pub fn pop() => Option<T> {
         if this.count == 0 {
             return Option::None;
@@ -42,6 +49,7 @@ pub class Vec<T> {
         return Option::Some(this.data[this.count]);
     }
 
+    @allow("copy")
     pub fn get(int idx) => Option<T> {
         if idx < 0 || idx >= this.count {
             return Option::None;
@@ -49,10 +57,12 @@ pub class Vec<T> {
         return Option::Some(this.data[idx]);
     }
 
+    @allow("copy")
     pub fn set(int idx, T item) => bool {
         if idx < 0 || idx >= this.count {
             return false;
         }
+        dropInPlace<T>(&this.data[idx]);
         this.data[idx] = item;
         return true;
     }
@@ -62,6 +72,13 @@ pub class Vec<T> {
     pub fn is_empty() => bool => this.count == 0;
 
     pub fn clear() => void {
+        if this.data != null {
+            int i = this.count - 1;
+            while i >= 0 {
+                dropInPlace<T>(&this.data[i]);
+                i -= 1;
+            }
+        }
         this.count = 0;
     }
 

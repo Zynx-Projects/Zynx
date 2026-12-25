@@ -2,22 +2,50 @@
 
 [中文](README.md) | [English](README.en.md)
 
-**Zynx**（`/zɪŋks/`）是一门面向底层系统开发、独立原生工具链与可复现自举构建的静态编译型编程语言。
+**Zynx**（`/zɪŋks/`）是一门无 GC 的静态编译系统编程语言。它面向需要**直接控制内存与布局、快速产出独立原生二进制、并且不想维护重型跨平台构建链**的场景（命令行工具、系统守护进程、底层库与网络原语）。
 
-Zynx 拥有**纯手写、零外部工具链的原生编译器（支持 x86-64 与 Apple Silicon ARM64）**，能够**直接生成可运行的 Windows PE32+（`.exe`）、Linux 静态 ELF64 与 macOS ARM64 Mach-O（内置纯手写 SHA-256 ad-hoc 代码签名）可执行文件**——无需 C 编译器、无需外部汇编器、无需外部链接器、无需 `codesign`，也不依赖额外运行时或第三方库；同时已完成**从 Rust 种子编译器到纯 Zynx 自举编译器的完整可复现三阶段 SHA-256 不动点验证**。
-
-- **文件后缀规范**：`.zx`（源码文件） · `.zm`（项目/模块清单 `zynx.zm` / `mod.zm` / `std.zm`） · `.zp`（Zynx 原生预编译包）
-- **编译器命令**：`zynxc`（纯 Zynx 自举原生编译器） · `zxtest` / `zxfmt` / `zxdoc` / `zxdb` / `zxprof` / `zxpkg`（纯 Zynx 自举工具链）
+- **文件后缀**：`.zx`（源码） · `.zm`（清单 `zynx.zm` / `mod.zm` / `std.zm`） · `.zp`（离线库包）
+- **当前版本**：`v0.6.0-beta.1`（编译器与配套工具以 `zynxc` 为核心，详见 [CLI 与配套工具](#cli-与配套工具)）
 
 ---
 
-## 核心特性
+## 它解决什么问题
 
-- **零外部工具链原生编译**：默认直接输出原生 x86-64 / ARM64 机器码与确定性 PE32+ / 静态 ELF64 / Mach-O 二进制（Windows 仅调用内核 `kernel32.dll` 并原生支持全链路 UTF-8 控制台/路径/参数；Linux 直接触发 `syscall`；macOS ARM64 直接生成 16 KiB 页对齐 Mach-O + `LC_DYLD_CHAINED_FIXUPS` + 内置 SHA-256 ad-hoc `LC_CODE_SIGNATURE`，仅绑定 `/usr/lib/libSystem.B.dylib`）。
-- **极简核心 + 外置可校验标准库**：关键字（43 个）全部已在 `v0.1.0` 实现，控制台格式化（含 `printf`）、泛型容器（`Option<T>`、`Result<T, E>`、`Vec<T>`）、文件系统与进程助手全部实现于外置纯 Zynx 标准库（`std/`），按 `--std-dir` > `ZYNX_STD_DIR` > `zynx.zm` > `<exe_dir>/std`（含最多 4 级父目录） > `./std` 确定性加载（已移除源码祖先目录搜索；规范见 [module-loader.md](docs/module-loader.md)）。自举与 CI 脚本会对照 `bootstrap/bootstrap.lock` 中的 `std_hash` 校验仓库 `std/` 完整性，而用户显式 `--std-dir` / `ZYNX_STD_DIR` 覆盖则由调用方自行负责。
-- **现代系统语言语法（v0.5.0）**：支持编译期单态化泛型函数与泛型 `struct<T>` / `enum<T>` / `class<T>`、`try` 错误传播与 `Result<T, E>`（沿正常退出与 `try` 传播按 LIFO 执行 `defer` 与 RAII 析构；运行时陷阱 `101` 与 `panic` `1` **不做栈展开**，不执行 `defer`/析构）、默认开启的切片/字符串越界与除零/溢出运行时安全检查（`--unchecked` 可关闭；裸指针 `*T` 下标与悬垂访问遵循 C 语义、**不检查**）、`--strict` 严格模式禁止隐式变量声明（`E0243`）、`class`/`interface`、捕获闭包 `Fn`、变长参数 `...T`、`any` 动态箱、带载荷 `enum` 与穷尽 `match`、切片 `[]T`、元组多返回值及词法作用域 LIFO `defer`。
-- **底层精确控制与人体工学增强（Phase A–G）**：内建定宽数值类型（`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`，及别名 `i64`/`f64`）、`@repr(C)` 结构体布局、`@error("EUXXX", "msg");` 编译期用户诊断、默认参数与命名参数（`name: value`）、`this` 接收者扩展函数、元组解构声明 `val (a, b) = ...;`、非空/解包后缀 `!!`（`Option<T>` / `*T` / `[]T`）、保守 `may-be-freed` `delete` 静态检查（`E0244` 重复释放 / `E0245` 释放后使用，跨 `if`/`else`/`match` 分支合并；不含别名追踪）、逃逸 `this` 捕获告警（`W0202`）、`std/ffi` 动态库加载与 C ABI 跳板，以及基于 `std/ffi` 的 `std/net`（三端 TCP/UDP）。同时保持 C 式编写自由与渐进式 `camelCase` 风格规范（见 [style.md](docs/style.md) 与 [comments.md](docs/comments.md)）。
-- **模块化纯 Zynx 自举与 DDC 信任链**：纯 Zynx 自举编译器源码按管线拆分为 [`compiler_zx/`](compiler_zx/zynx.zm)（`core`、`diag`、`lexer`、`ast`、`parser`、`sema`、`module`、`native/*`、`main.zx`），日常开发与 CI 直接从已锁定的 `bootstrap/stage0/` 信任锚执行无 Rust、零 `cc` 三阶段不动点（`sha256(stage2) == sha256(stage3)`），并提供 `scripts/ddc_check.sh` 对照归档仓库 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git) 进行 Diverse Double-Compilation 验证。
+写底层原生程序时，开发者通常要在三件事之间做取舍：
+
+1. **构建与跨平台分发成本**：用 C/C++/Rust 面向 Windows、Linux、macOS 分发一个小工具，往往需要安装数百 MB 到数 GB 的 SDK、LLVM、MSVC/MinGW、Xcode 命令行工具及交叉 sysroot。
+2. **控制力与日常安全性**：C 简单直接、产物小，但缺少泛型、代数错误类型、作用域清理、默认边界检查和现代模块系统；Go 简化了工程和分发，但带有 GC，难以表达裸内存与 C ABI 布局。
+3. **语法负担与编译速度**：Rust 提供强内存安全保证，但在无需所有权证明的系统工具或原型上，借用检查和编译耗时成本较高。
+
+Zynx 选择的是一个更窄但清晰的折中点：
+
+| 对比维度 | C | Rust | Go | Zynx |
+| --- | --- | --- | --- | --- |
+| 内存与布局控制 | 手动管理，无 GC | 手动 / 所有权，无 GC | GC | 手动管理（裸 `*T`、`@repr(C)`、`alloc`/`free`/`delete`），无 GC |
+| 默认安全检查 | 无 | 编译期借用 + 运行时检查 | 运行时检查 | 切片/字符串越界与除零/溢出陷阱默认开启（`--unchecked` 关闭）；裸指针遵循 C 语义、不检查 |
+| 抽象与错误处理 | 宏 / 返回码 | 泛型 / `Result` / `?` | 泛型 / 多返回值 | 单态化泛型、`Option`/`Result`/`try`、`defer`/RAII、`class`/`interface`、闭包 `Fn` |
+| 交叉编译外部依赖 | 需交叉编译器与 sysroot | 需对应 target 工具链与链接器 | 内置交叉编译（无 CGO） | 单一 `zynxc` 可执行文件直接输出 Win64 / Linux x64 / macOS ARM64，无需外部 `cc`/`as`/`ld`/`codesign` |
+| 运行时形态 | 依赖 libc / CRT | 依赖 libc / CRT | 内嵌 GC 运行时 | 无 GC；目标产物直接对接各平台基础系统接口 |
+| 适合场景 | 全量底层生态 | 高安全复杂系统 | 高并发网络服务 | 轻量跨平台系统工具、底层库、确定性构建场景 |
+
+> **边界说明**：Zynx **不是** Rust 的内存安全替代品（没有借用检查器，裸 `*T` 悬垂与越界不会拦截，`delete` 静态检查为保守 `may-be-freed`、不含别名追踪），也不是面向 Web/业务后端的全能生态语言；`std/` 刻意保持克制（不内置 HTTP/DNS/TLS 客户端）。
+
+---
+
+## 核心设计特点
+
+- **开箱即用的三端交叉编译与确定性输出**：单个 `zynxc` 二进制（约 3.3–3.6 MB）内置 x86-64 与 Apple Silicon ARM64 后端，默认开启确定性输出（固定时间戳、数组序遍历，同源码两次编译产物字节一致）。优化等级支持 `-O0`（默认关闭）、`-O1`、`-O`/`-O2`、`-O3`（`-g` 自动降级为 `-O0`）。
+- **直连平台基础接口与显式边界**：
+  - **Windows x64（PE32+）**：默认可执行文件仅**静态导入 `kernel32.dll`**（无 MSVC/MinGW CRT），启用 `DYNAMIC_BASE | HIGH_ENTROPY_VA` ASLR（含 `.reloc` 节）。控制台与路径 UTF-8 通过运行时主动调用 `SetConsoleCP(65001)` / `SetConsoleOutputCP(65001)` 并经 `MultiByteToWideChar` / `WideCharToMultiByte` 转接 `*W` API 实现（旧版控制台仍取决于终端字体与系统代码页支持）；`ws2_32.dll` 等扩展库通过 `std/ffi`（`LoadLibraryW`）按需动态加载。
+  - **Linux x64（静态 ELF64）**：**不依赖 libc 与 `ld-linux`**，包含非可执行 `PT_GNU_STACK`，直接通过 x86-64 Linux `syscall` 调用内核接口。这意味着：`std/net` 在 Linux 上直接走 `syscall`（`AF_INET` TCP/UDP 与 `AF_PACKET` L2），**不依赖 `dl_open`**；但在静态 ELF64 下，`std/ffi` 的 `dl_open`/`dl_sym` **无法加载共享库**（返回 `null`，`dl_error()` 说明原因，仅 `ffi_call6` 可用于进程内函数指针）。另外，裸 `syscall` 面向标准 Linux x86-64 ABI，没有 glibc/musl 适配层，在启用严格 seccomp 或非标准 ABI 的容器环境中需放行相应系统调用。
+  - **macOS ARM64（Mach-O）**：生成 16 KiB 页对齐的 Mach-O（`LC_DYLD_CHAINED_FIXUPS` 与内置 SHA-256 ad-hoc `LC_CODE_SIGNATURE`），仅链接 `/usr/lib/libSystem.B.dylib`；`std/net` 通过 `std/ffi`（`dlopen`/`dlsym`）解析 `libSystem` 符号。
+- **可独立更新和校验的外置 `std/`**：控制台格式化、泛型容器、文件/进程、并发、网络等均在 `std/` 目录中以 Zynx 源码实现，无需重编编译器即可查阅、审计或升级。搜索顺序、`.zm` 清单与 `std_hash` 校验边界统一见 [docs/module-loader.md](docs/module-loader.md)。
+- **贴近 C 的掌控 + 现代系统语言人体工学**：
+  - 43 个关键字覆盖定宽数值（`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`，别名 `i64`/`f64`）、`@repr(C)`、裸指针 `*T`、切片 `[]T`、带载荷 `enum` 与穷尽 `match`、元组多返回值与解构 `val (a, b) = ...;`、编译期单态化泛型、`class`/`interface`、捕获闭包 `Fn`、变长参数 `...T`、`any` 动态箱、默认与命名参数、`this` 接收者扩展、后缀 `!!` 解包与 `@error("EUXXX", "msg");`。
+  - 正常返回与 `try` 传播沿词法作用域按 LIFO 执行 `defer` 与 RAII 析构；运行时安全陷阱（退出码 **101**）与 `panic`（退出码 **1**）**不做栈展开**。
+  - 可选 `--strict` 模式禁止隐式变量声明（`E0243`）；静态 `delete` 检查拦截局部明显重复释放（`E0244`）与释放后使用（`E0245`）。
+  - 编码风格鼓励渐进式 `camelCase` 并保留 C 式自由（见 [docs/style.md](docs/style.md) 与 [docs/comments.md](docs/comments.md)）。
+- **可复现构建与信任链**：日常构建从锁定的 `bootstrap/stage0/` 执行三阶段不动点校验，无需安装 Rust 或 C 编译器；必要时可通过 `scripts/ddc_check.sh` 与独立归档的 Rust 种子仓库 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git) 做 DDC 交叉核对。
 
 ---
 
@@ -54,7 +82,7 @@ fn main() => int {
     return 0;
 }
 ```
-> 若输入 `World`，输出为：`Hello, Zynx World! score = 84`。
+> 输入 `World` 时输出：`Hello, Zynx World! score = 84`。
 
 ---
 
@@ -62,53 +90,32 @@ fn main() => int {
 
 ### 环境要求
 
-- **无 Rust 日常构建**：直接从固定信任锚 `bootstrap/stage0/`（哈希锁定于 `bootstrap/bootstrap.lock`）运行三阶段自举，无需安装 Rust 或 C 编译器。
-- **可选种子对照**：仅在做 DDC 对照或维护归档种子时需要 Rust stable（零第三方 crate）；需另行检出 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。主仓库不是 Cargo workspace。
-- **支持的主机**：Windows x64、Linux x64、macOS Apple Silicon（ARM64）。其他主机不会静默回退，必须显式传 `--target` 交叉编译；`run` 只执行本机目标。
+- **支持的主机**：Windows x64、Linux x64、macOS Apple Silicon（ARM64）。其他主机不会静默回退，需显式传 `--target` 交叉编译；`run` 仅执行本机目标。
+- **构建依赖**：无需 Rust 或 C 编译器。`bootstrap/stage0/` 下的二进制被 `.gitignore` 忽略、不随仓库提交，首次从源码构建请先从 Release 下载 `stage0-zynxc-<target>` 放入 `bootstrap/stage0/zynxc-<target>`（Windows 加 `.exe`），或通过 `--stage0 <path>` / `ZYNX_STAGE0=<path>` 指定；脚本会按 `bootstrap/bootstrap.lock` 校验 SHA-256。
+- **可选种子核对**：仅在运行 `scripts/ddc_check.sh` 或维护归档种子时需要 Rust stable 与另行检出的 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。
 
-> `bootstrap/stage0/` 下的二进制被 `.gitignore` 忽略，不随仓库提交。首次构建请从 Release 产物取得 `stage0-zynxc-<target>`，放到 `bootstrap/stage0/zynxc-<target>`（Windows 加 `.exe`），或用 `--stage0 <path>` / `ZYNX_STAGE0=<path>` 指定；脚本会按 `bootstrap/bootstrap.lock` 校验其 SHA-256。
-
-### 1. 构建并复现纯 Zynx 原生编译器（`zynxc`）
-
-只需一条脚本，无需任何 C 编译器（脚本会自动清空 `PATH`），默认使用已校验的 `stage0` 执行完整三阶段自举 `stage0 → zynxc_1 → zynxc_2 == zynxc_3`：
+### 1. 从源码构建编译器
 
 ```powershell
-# Windows（默认无 Rust 自举）
+# Windows
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap_selfhosted.ps1
 
-# Linux / macOS（默认无 Rust 自举）
+# Linux / macOS
 bash scripts/bootstrap_selfhosted.sh
 ```
 
-（`scripts/bootstrap_native.{sh,ps1}` 是转发包装，默认走同一套 `stage0` 自举流程。）
+脚本会执行 `stage0 → zynxc_1 → zynxc_2 == zynxc_3` 并运行验收套件，全部通过后才发布到 `target/bootstrap-native/zynxc`（Windows 为 `zynxc.exe`），失败不会覆盖上一版。`scripts/bootstrap_native.{sh,ps1}` 为同义转发包装。
 
-完成后，通过 SHA-256 不动点验证的**纯 Zynx 自举原生编译器**位于：
-- Windows：`target/bootstrap-native/zynxc.exe`
-- Linux：`target/bootstrap-native/zynxc`
-- macOS：`target/bootstrap-native/zynxc`
-
-只有全部行为与差分检查通过后，脚本才会发布 canonical 产物；中途失败不会覆盖上一版。
-
-### 2. 编译并运行示例
+### 2. 运行与交叉编译
 
 ```powershell
-# 零 C 编译器直接编译并运行 Hello World
+# 编译并运行本机示例
 .\target\bootstrap-native\zynxc.exe run tests/hello.zx
-
-# 运行交互式控制台示例（支持输入姓名、行与字节）
 .\target\bootstrap-native\zynxc.exe run tests/console_demo.zx
-```
 
-### 3. 交叉编译 Windows 与 Linux 原生可执行文件
-
-```powershell
-# 输出 Windows x86-64 PE32+ (.exe)
+# 任意受支持主机上均可直接交叉编译三端产物（加 -O 启用优化，默认关闭）
 .\target\bootstrap-native\zynxc.exe build --target windows-x64 tests/hello.zx -o hello_win.exe
-
-# 输出 Linux x86-64 静态 ELF64 可执行文件
 .\target\bootstrap-native\zynxc.exe build --target linux-x64 tests/hello.zx -o hello_linux
-
-# 输出 macOS Apple Silicon ARM64 Mach-O 可执行文件（自签名）
 ./target/bootstrap-native/zynxc build --target macos-arm64 tests/hello.zx -o hello_macos
 ```
 
@@ -116,53 +123,54 @@ bash scripts/bootstrap_selfhosted.sh
 
 ## 标准库模块
 
-所有标准模块均以纯 Zynx 源码存放在独立 `std/` 目录中，通过 `import "std/<名称>";` 按需导入，可在不重编编译器的前提下独立更新。查找路径、`.zm` 清单与 `std_hash` 校验边界只以 [module-loader.md](docs/module-loader.md) 为准：
+标准库以纯 Zynx 源码位于 `std/`，通过 `import "std/<名称>";` 按需导入；完整语义、所有权与平台矩阵见 [docs/stdlib.md](docs/stdlib.md)，查找规则与 `std_hash` 校验边界只以 [docs/module-loader.md](docs/module-loader.md) 为准。
 
 | 模块 | 导入写法 | 主要能力 |
 | --- | --- | --- |
-| **控制台 I/O**（可选） | `import "std/console";` | `printf`（默认推荐：`printf(x)` / `printf("{x}")` / `printf("{}", x...)`）、`println`、`eprintln`、`print`、`eprint`、`input`、`read_line`、`read_byte` |
-| **基础文件与目录** | `import "std/fs";` / `import "std/dir";` | `read_file`、`try_read_file`、`write_file`、`append_file`、`file_exists`、`file_size`、`mkdir_all`、`read_dir`、`remove_dir_all`、`getcwd`、`chdir` |
-| **底层内存、区域分配与路径** | `import "std/mem";` / `import "std/arena";` / `import "std/rc";` / `import "std/path";` | `alloc`/`realloc_bytes`/`copy_bytes`/`free`/`str_free` 及 L2 泛型封装（`allocArray<T>`、`allocZeroed<T>`、`allocBytesAligned`、`sliceFromParts<T>`）、RAII `Arena`、库级 `Rc<T>`/`Arc<T>`、`path_join`/`path_basename`/`path_dirname`/`path_ext` |
-| **系统、进程与时间** | `import "std/os";` / `import "std/process";` / `import "std/time";` | `os_id`、`arch_id`、`arg_count`、`arg_get`、`env_get`、`panicCode`、`run_cmd`、`run_capture`、`ProcessOutput`/`runProcessInto`、`clock_monotonic_ns`/`monotonicNs`/`wallClockUnixSec`/`wallClockNs`/`unixToUtcDateTime`/`formatRfc3339*` |
+| **控制台 I/O** | `import "std/console";` | `printf`（推荐）、`println`、`eprintln`、`print`、`eprint`、`input`、`read_line`、`read_byte` |
+| **文件与目录** | `import "std/fs";` / `import "std/dir";` | `read_file`、`try_read_file`、`write_file`、`append_file`、`file_exists`、`file_size`、`mkdir_all`、`read_dir`、`remove_dir_all`、`getcwd`、`chdir` |
+| **内存、区域分配与路径** | `import "std/mem";` / `import "std/arena";` / `import "std/rc";` / `import "std/path";` | `alloc`/`realloc_bytes`/`copy_bytes`/`free`/`str_free`、泛型封装（`allocArray<T>`、`allocZeroed<T>`、`allocBytesAligned`、`sliceFromParts<T>`）、RAII `Arena`、库级 `Rc<T>`/`Arc<T>`、`path_*` |
+| **系统、进程与时间** | `import "std/os";` / `import "std/process";` / `import "std/time";` | `os_id`、`arch_id`、`arg_count`、`arg_get`、`env_get`、`panicCode`、`run_cmd`、`run_capture`、`ProcessOutput`/`runProcessInto`、`clock_monotonic_ns`/`monotonicNs`/`wallClock*`/`unixToUtcDateTime`/`formatRfc3339*` |
 | **并发与异步** | `import "std/sync";` / `import "std/thread";` / `import "std/async";` | `AtomicInt`、`Mutex`、RAII `Lock`、`WaitGroup`、`spawn_thread`/`join_thread`、`IntChannel`、协作式 `Executor` |
-| **高层抽象、容器与数学** | `import "std/option";` / `import "std/result";` / `import "std/vec";` / `import "std/string";` / `import "std/collections";` / `import "std/math";` / `import "std/scope";` | 泛型 `Option<T>`、`Result<T, E>`、RAII `Vec<T>`（含 `asSlice`）/`String`/`StringBuilder`/`Deque<T>`/`RingBuf<T>`/`BitSet`/`HashMap<K, V>`、字符串工具（`indexOf`/`strDup`/`split`/`join`/`replace`/`parseInt`/`parseFloat`/`formatFloat`）、基础 IEEE-754 数学（`sin`/`cos`/`tan`/`atan`/`atan2`/`exp`/`log`/`log2`/`pow`/`floor`/`ceil`/`round`/`fmod`/`isnan`/`isinf`）、作用域函数 `let`/`also`/`run`（旧 `Complex`/`Matrix`/`OptionInt`/`ResultInt`/`ResultStr`/`IntList`/`StrIntMap` 标记 deprecated） |
-| **FFI 与基础网络** | `import "std/ffi";` / `import "std/net";` | `dl_open`/`dl_sym`/`dl_close`/`ffi_call6`、基础 C/S + TCP/UDP（`TcpListener`/`TcpStream`/`UdpSocket` 含 `recvFrom`/`tcpConnectTimeout`/超时/非阻塞/`pollFds`/`pollOne`/`parseIpv4`）与二层原语（`MacAddr`/`EthHeader`/`parseMac`/`encodeEthHeader`/`decodeEthHeader`/`ifaceIndex`/`ifaceMacAddr`/`L2Socket`）；不做 DNS/HTTP 扩张（旧 `parseHttpRequestLine` 标记 deprecated） |
-| **熵源、随机与密码学** | `import "std/entropy";` / `import "std/rand";` / `import "std/crypto";` | 跨平台 OS 硬件熵源 `std/entropy`、已解耦的通用 PRNG `std/rand`（`SplitMix64`、`Xoshiro256**`、`deviceRandom*`）；`std/crypto`（Tier 1 未审计）已于 v0.6 冻结标记 deprecated，计划 v0.7 迁出为 `zx-crypto`（详见 [stdlib.md](docs/stdlib.md)） |
-| **JSON 与性能/调试** | `import "std/json";` / `import "std/prof";` / `import "std/dbg";` | 纯 Zynx JSON 解析/序列化、`ZPROF1` 追踪记录器、独立调试支持原语（仅 `zxdb` 使用） |
-| **I/O 聚合门面** | `import "std/io";` | 同时导入 `std/console` 与 `std/fs`，并提供 `readTextInto`/`writeText`/`appendText`（`Result<int, IoError>`） |
+| **容器、数学与作用域** | `import "std/option";` / `import "std/result";` / `import "std/vec";` / `import "std/string";` / `import "std/collections";` / `import "std/math";` / `import "std/scope";` | 泛型 `Option<T>`、`Result<T, E>`、RAII `Vec<T>`（含 `asSlice`）/`String`/`StringBuilder`/`Deque<T>`/`RingBuf<T>`/`BitSet`/`HashMap<K, V>`、字符串工具（`split`/`join`/`replace`/`parseInt`/`parseFloat`/`formatFloat`）、IEEE-754 基础数学（`sin`/`cos`/`tan`/`atan*`/`exp`/`log*`/`pow`/`floor`/`ceil`/`round`/`fmod`/`isnan`/`isinf`）、作用域函数 `let`/`also`/`run` |
+| **FFI** | `import "std/ffi";` | `dl_open`/`dl_sym`/`dl_close`/`dl_error`/`openLibResult`/`ffi_call6`。**平台限制**：Windows 走 `LoadLibraryW`，macOS 走 `dlopen`；Linux 静态 ELF64 无动态链接器，`dl_open`/`dl_sym` 返回 `null` 并通过 `dl_error()` 说明原因，`ffi_call6` 仅可用于进程内指针 |
+| **基础网络** | `import "std/net";` / `import "std/poll";` | C/S TCP/UDP（`TcpListener`/`TcpStream`/`UdpSocket`、`tcpConnectTimeout`、超时/非阻塞、`pollFds`/`pollOne`/`parseIpv4`）与二层原语（`MacAddr`/`EthHeader`/`ifaceIndex`/`ifaceMacAddr`/`L2Socket`）。Windows 运行时动态加载 `ws2_32.dll`（无内置原始 L2，需 Npcap/NDIS）；Linux 直接走 `syscall`（**不经过 `dl_open`**，`AF_INET` + `AF_PACKET`）；macOS 经 `std/ffi` 解析 `libSystem.B.dylib`（含 `__fcntl`/`__ioctl` 与 BPF L2）。不做 DNS/HTTP 扩张 |
+| **熵源与随机** | `import "std/entropy";` / `import "std/rand";` | 跨平台 OS 硬件熵源 `std/entropy`；独立通用 PRNG `std/rand`（`SplitMix64`、`Xoshiro256**`、`deviceRandom*`） |
+| **JSON / 调试 / 性能** | `import "std/json";` / `import "std/prof";` / `import "std/dbg";` | JSON 解析与序列化、`ZPROF1` 追踪记录器、调试辅助原语（供 `zxdb` 使用） |
+| **I/O 门面** | `import "std/io";` | 同时导出 `std/console` 与 `std/fs`，并提供 `readTextInto`/`writeText`/`appendText`（`Result<int, IoError>`） |
 
-错误语义、字符串所有权、平台差异和已知限制见 [标准库契约](docs/stdlib.md)。
+> **已弃用 / 冻结项**：`std/math` 中的旧非泛型/历史类型（`Complex`、`Matrix`、`OptionInt`、`ResultInt`、`ResultStr`、`IntList`、`StrIntMap`）与 `std/net` 中的 `parseHttpRequestLine` 已标记 deprecated；`std/crypto`（Tier 1 未审计）已于 `v0.6` 冻结并标记 deprecated，计划 `v0.7` 迁出为独立包 `zx-crypto`（详见 [docs/stdlib.md](docs/stdlib.md)）。
 
-用户多文件模块支持 `.zx` 与目录模块 `mod.zm`（如 `import "./utils";` 可解析 `utils.zx` 或 `utils/mod.zm`），也可在 `zynx.zm` 中通过 `dep <别名> "<目录>";` 声明本地依赖。
+用户本地模块支持 `.zx` 与目录模块 `mod.zm`（如 `import "./utils";`），可在 `zynx.zm` 中用 `dep <别名> "<目录>";` 声明依赖。
 
 ---
 
-## CLI 参考
+## CLI 与配套工具
 
 ```text
-zynxc build [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked] [--emit=obj|--lib=static|--lib=dynamic|--lib=zp] [--emit-header <path.h>] [-L <dir>] [-l <lib>] <file.zx|file.zm> [-o <out>]
-zynxc run   [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-g|--debug] [--timings] [-L <dir>] [-l <lib>] <file.zx|file.zm>
+zynxc build [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked] [--emit=obj|--lib=static|--lib=dynamic|--lib=zp] [--emit-header <path.h>] [-L <dir>] [-l <lib>] <file.zx|file.zm> [-o <out>]
+zynxc run   [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [-g|--debug] [--timings] [-L <dir>] [-l <lib>] <file.zx|file.zm>
 zynxc lex   <file.zx>
 zynxc parse <file.zx>
 zynxc --help | --version
 
-# 纯 Zynx 独立工具链（由 zynxc 自举构建）
-zxtest  --zynxc <bin> --std-dir <dir> --root <dir>     # 运行测试套件（含 std/ /// doctest）
-zxfmt   [--write|--check|--verify] <file.zx>           # 无损 CST 源码格式化（含注释排版规则）
-zxdoc   [--check|--deny-missing|--check-markers] <path> [-o <dir>] # API 文档提取与注释/标记检查
-zxdb    inspect|symbols|addr2line|run|dap ...          # DWARF v4 调试器与 DAP 服务端
-zxprof  chrome|flamegraph|summary <trace.zprof>        # Chrome Trace / FlameGraph 分析器
-zxpkg   init|build|pack|verify ...                     # 包管理器与增量构建缓存
+# 随发行版附带的 6 个配套工具
+zxtest  --zynxc <bin> --std-dir <dir> --root <dir> [--opt] [--binfmt-verify]  # 测试运行器（含 doctest 与产物格式门禁）
+zxfmt   [--write|--check|--verify] <file.zx>                                  # 无损 CST 源码格式化
+zxdoc   [--check|--deny-missing|--check-markers] <path> [-o <dir>]            # API 文档提取与标记检查
+zxdb    inspect|symbols|addr2line|run|dap ...                                 # DWARF v4 调试器与 DAP 服务端
+zxprof  chrome|flamegraph|summary <trace.zprof>                               # Chrome Trace / FlameGraph 分析器
+zxpkg   pack|import|verify|list ...                                           # 离线本地 .zp 库包工具（无网络功能）
 ```
 
-> 注：所有命令行输入文件必须显式带有 `.zx` 或 `.zm` 后缀；不带后缀的词元一律当作命令名，不存在该命令时报错（退出码 `2`）。`run` 只允许本机目标，跨目标请使用 `build`；`run` 当前不转发用户程序参数，需要 `argv` 时请先 `build` 再直接运行产物。
+> 注：输入文件须显式带 `.zx` 或 `.zm` 后缀，否则按未知命令报错（退出码 `2`）。`run` 仅允许本机目标且暂不转发用户程序参数（需要 `argv` 时请先 `build` 再运行产物）。优化等级默认 `-O0`（`-O` 等价于 `-O2`），`-g` 会自动降级回 `-O0`。
 
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 成功 |
 | `1` | 词法、语法、模块加载、语义或代码生成诊断错误 |
-| `2` | 命令行参数用法错误，或主机/目标组合不受支持 |
-| `3` | 输入文件读取或输出文件写入失败 |
+| `2` | 命令行参数错误，或主机/目标组合不受支持 |
+| `3` | 输入读取或输出写入失败 |
 
 ---
 
@@ -171,14 +179,14 @@ zxpkg   init|build|pack|verify ...                     # 包管理器与增量�
 | 文档 | 说明 |
 | --- | --- |
 | [形式文法参考](docs/grammar.md) | 43 个关键字、运算符优先级与完整 EBNF 文法 |
-| [编译器架构与设计](docs/design.md) | 前端管线、原生 x86-64/ARM64、PE32+ / ELF64 / Mach-O、错误码与确定性设计 |
+| [编译器架构与设计](docs/design.md) | 编译管线、x86-64/ARM64 后端、PE32+/ELF64/Mach-O、错误码与确定性设计 |
 | [标准库契约](docs/stdlib.md) | 错误/所有权/平台能力矩阵与已知限制 |
-| [模块加载器规范](docs/module-loader.md) | `std/` 查找顺序、`.zm` 清单、`std_hash` 信任边界（SSOT） |
+| [模块加载器规范](docs/module-loader.md) | `std/` 查找顺序、`.zm` 清单与 `std_hash` 信任边界（SSOT） |
 | [运行时安全语义](docs/runtime-semantics.md) | 越界/除零/溢出陷阱、`--unchecked` 与 panic 行为 |
-| [命名与代码风格规范](docs/style.md) | 命名约定、L0–L2 原语封装分层与 C 式编写自由红线 |
-| [注释规范与 `zxdoc`](docs/comments.md) | `//!`/`///` 结构化文档注释、工程标记、`zxfmt`/`zxdoc`/`zxtest` 协作 |
+| [命名与代码风格规范](docs/style.md) | 命名约定、L0–L2 分层与 C 式编写自由边界 |
+| [注释规范与 `zxdoc`](docs/comments.md) | `//!`/`///` 文档注释、工程标记与工具协作 |
 | [ABI / 对象模型 / 泛型 ADR](docs/adr-abi-v1.md) | [ABI v1](docs/adr-abi-v1.md) · [对象模型](docs/adr-object-model.md) · [泛型类型](docs/adr-generic-types.md) |
-| [性能基线](docs/performance.md) | 可复现的历史测量、结果解读与优化决策 |
+| [性能基线](docs/performance.md) | 可复现测量记录与优化决策 |
 
 ---
 
@@ -186,33 +194,33 @@ zxpkg   init|build|pack|verify ...                     # 包管理器与增量�
 
 ```text
 .
-├── bootstrap/             # 信任锚 stage0 锁定清单（bootstrap.lock）与再生说明
-├── compiler_zx/           # 模块化纯 Zynx 原生编译器源码（zynx.zm + core/diag/lexer/ast/parser/sema/module/native/* + main.zx）
-├── lib/                   # 工具共享基础库（zynx_syntax CST/parser、zynx_binfmt ELF/PE/Mach-O/DWARF 读取器）
-├── std/                   # 独立纯 Zynx 标准库（含 arena/rc/math/scope/ffi/net 等 26 个模块 + std.zm）
-├── tools/                 # 纯 Zynx 独立工具（zxtest、zxfmt、zxdoc、zxdb、zxprof、zxpkg）
-├── benchmarks/            # 工作负载基准（matmul_1024.zx、tcp_echo.zx）
-├── scripts/               # 自举脚本（bootstrap_selfhosted.{sh,ps1}）、DDC 与归档脚本
-├── tests/                 # 示例程序（hello.zx、console_demo.zx 等）与差分测试集
-└── docs/                  # 双语教学文档、文法参考、ABI/对象模型 ADR 与架构设计
+├── bootstrap/             # stage0 锁定清单（bootstrap.lock）与再生说明（二进制不随仓库提交，需从 Release 下载）
+├── compiler_zx/           # 编译器源码（zynx.zm + core/diag/lexer/ast/parser/sema/module/opt/native/* + main.zx）
+├── lib/                   # 工具共享库（zynx_syntax CST/parser、zynx_binfmt 二进制读取器）
+├── std/                   # 独立标准库（30 个模块 + std.zm）
+├── tools/                 # 配套工具源码（见「CLI 与配套工具」）
+├── benchmarks/            # 性能基准（matmul_1024.zx、tcp_echo.zx）
+├── scripts/               # 构建/自举脚本、格式校验脚本 scripts/verify_binfmt.py 与 DDC 脚本
+├── tests/                 # 示例程序与差分测试集
+└── docs/                  # 教学文档、文法参考、ADR 与架构设计
 ```
-*(Rust 种子编译器归档与差分基准已独立移至 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。)*
+*(归档的 Rust 种子编译器与差分基准位于独立仓库 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。)*
 
 ---
 
 ## 运行测试
 
 ```bash
-# 无 Rust 三阶段自举 + 不动点校验 + 全量 zxtest/zxfmt/zxdoc/zxdb/zxprof/zxpkg 验收
+# 三阶段自举 + 不动点校验 + 全套工具与格式验收
 bash scripts/bootstrap_selfhosted.sh
 
-# 单独运行纯 Zynx 测试套件（加 --fixed-point 可重复校验三阶段不动点）
+# 单独运行测试套件（可加 --opt --binfmt-verify / --fixed-point）
 ./target/bootstrap-native/zxtest --zynxc ./target/bootstrap-native/zynxc --std-dir std --root .
 
-# 检查工程标记（每次传入一个文件或目录；禁止裸 TODO/FIXME 与未知阶段标签）
+# 检查工程标记（禁止裸 TODO/FIXME 与未知阶段标签）
 ./target/bootstrap-native/zxdoc --check-markers .
 
-# 可选：与归档 Rust 种子做 DDC 对照（需要另行检出 Zynx-Seed）
+# 可选：对照归档种子做 DDC 验证（需另行检出 Zynx-Seed）
 ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh
 ```
 
@@ -220,22 +228,22 @@ ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh
 
 ## 安装包
 
-发布包默认包含 6 个核心工具（`zynxc`、`zxtest`、`zxfmt`、`zxdoc`、`zxdb`、`zxprof`）、`std/`、`bootstrap.lock`、`README*` 与双许可文件，并保留便携压缩包及 `stage0-zynxc-<target>`（目前尚无官方包服务器，`zxpkg` 默认不随安装包分发到用户电脑，仍保留在源码树中构建并参与 CI 测试，可用于本地 `ZYNXLOCK2` 与 `.zp` 校验）：
+发布包默认包含 `zynxc` 与上述 6 个配套工具、`std/`、`bootstrap.lock`、`README*` 与双许可文件，并提供便携压缩包与 `stage0-zynxc-<target>`：
 
-- **Windows x64（NSIS）**：`zynx-<VER>-windows-x64-setup.exe`（构建脚本：`packaging/windows/build_nsis.ps1`）
-  - 默认以 `asInvoker`（无 UAC）启动，支持当前用户（`%LOCALAPPDATA%\Programs\Zynx`）与系统级（`C:\Program Files\Zynx`，自动提权重启）双模式及英/简双语界面；默认勾选安全写入 `PATH` 与 `ZYNX_STD_DIR`（兼容 `cmd.exe` 裸命令）。
-  - 源码树便携开发版在已设置 `ZYNX_STD_DIR` 的机器上请显式传 `--std-dir std`。
-- **macOS ARM64（`.pkg`）**：`zynx-<VER>-macos-arm64.pkg`（构建脚本：`packaging/macos/build_pkg.sh`）
-  - 安装至 `/usr/local/lib/zynx` 并在 `/usr/local/bin` 放置 wrapper；卸载执行 `sudo /usr/local/lib/zynx/uninstall.sh`。
-  - 未签名包若被 Gatekeeper 拦截，可右键点击“打开”，或先解除隔离再安装：
+- **Windows x64（NSIS）**：`zynx-<VER>-windows-x64-setup.exe`（`packaging/windows/build_nsis.ps1`）
+  - 默认以 `asInvoker` 启动，支持当前用户（`%LOCALAPPDATA%\Programs\Zynx`）与系统级（`C:\Program Files\Zynx`）安装，提供英/简界面并可选写入 `PATH` 与 `ZYNX_STD_DIR`。
+  - 在已设置 `ZYNX_STD_DIR` 的机器上运行源码树便携版时，请显式传 `--std-dir std`。
+- **macOS ARM64（`.pkg`）**：`zynx-<VER>-macos-arm64.pkg`（`packaging/macos/build_pkg.sh`）
+  - 安装至 `/usr/local/lib/zynx`，wrapper 置于 `/usr/local/bin`；卸载执行 `sudo /usr/local/lib/zynx/uninstall.sh`。
+  - 若未签名包被 Gatekeeper 拦截，可右键“打开”或先清除隔离属性：
     ```bash
     xattr -d com.apple.quarantine zynx-<VER>-macos-arm64.pkg
     # 或命令行安装：
     sudo installer -pkg zynx-<VER>-macos-arm64.pkg -target /
     ```
-- **Linux x64（`.deb` / `.rpm`）**：`zynx_<PKG_VER>_amd64.deb`、`zynx-<PKG_VER>-1.x86_64.rpm`（构建脚本：`packaging/linux/build_deb.sh`、`packaging/linux/build_rpm.sh`）
-  - 安装至 `/usr/lib/zynx` 并在 `/usr/bin` 放置 wrapper（严禁 `strip`，完整保留静态 ELF64 二进制）。
-  - 若 `PATH` 中同时存在自行解压的便携版目录，排在前面的路径优先级更高。
+- **Linux x64（`.deb` / `.rpm`）**：`zynx_<PKG_VER>_amd64.deb`、`zynx-<PKG_VER>-1.x86_64.rpm`（`packaging/linux/build_deb.sh`、`packaging/linux/build_rpm.sh`）
+  - 安装至 `/usr/lib/zynx`，wrapper 置于 `/usr/bin`（保留未 `strip` 的静态 ELF64 二进制）。
+  - 若 `PATH` 同时包含便携目录，排在前面的路径优先。
 
 ---
 
@@ -245,6 +253,6 @@ ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh
 
 Copyright (c) 2026 Zynx-Projects, CreationWong, and contributors
 
-本项目（含 `bootstrap/seed-compat/v0/`；独立归档仓库 `Zynx-Seed` 另附同一套双许可文件）采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，你可任选其一（详见 [LICENSE](LICENSE)）。品牌与商标使用政策见 [TRADEMARK.md](TRADEMARK.md)。
+本项目（含 `bootstrap/seed-compat/v0/`；独立归档仓库 `Zynx-Seed` 另附同一套双许可文件）采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，你可任选其一（详见 [LICENSE](LICENSE)）。品牌与商标政策见 [TRADEMARK.md](TRADEMARK.md)。
 
-**编译产物说明**：用 zynxc 编译出的程序（包括其中包含的标准库代码）不受本许可约束，可按任意条款分发，无需署名。
+**编译产物说明**：用 `zynxc` 编译出的程序（包括其中包含的标准库代码）不受本许可约束，可按任意条款分发，无需署名。

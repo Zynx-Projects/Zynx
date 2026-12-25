@@ -298,6 +298,43 @@ try {
         & $ZxDocStage2Exe --check --check-markers (Join-Path $RepoRoot "tools/zxdoc")
         if ($LASTEXITCODE -ne 0) { throw "zxdoc --check-markers failed on tools/zxdoc" }
         Write-Host "  [PASS] zxdoc comment & marker verification"
+        # Pure-Zynx binary & ZXA1 .zp format gate (zero Python dependency; mirrors scripts/bootstrap_selfhosted.sh).
+        & $ZxTestStage2Exe --verify-binfmt -q `
+            $Stage2Exe $ZxTestStage2Exe $ZxFmtStage2Exe `
+            $ZxDbStage2Exe $ZxProfStage2Exe $ZxPkgStage2Exe $ZxDocStage2Exe
+        if ($LASTEXITCODE -ne 0) {
+            throw "zxtest --verify-binfmt failed on canonical Windows artifacts"
+        }
+        $ZpSmokeDir = Join-Path $VerifyDir "zp_smoke"
+        Remove-Item -Recurse -Force $ZpSmokeDir -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path (Join-Path $ZpSmokeDir "src") | Out-Null
+        try {
+            Set-Content -Path (Join-Path $ZpSmokeDir "manifest.zm") -Encoding UTF8 -Value @(
+                'name = "smoke"',
+                'version = "0.1.0"',
+                'kind = "lib"',
+                'exports = ["src/lib.zx"]',
+                '',
+                '[dependencies]'
+            )
+            Set-Content -Path (Join-Path $ZpSmokeDir "src/lib.zx") -Encoding UTF8 -Value @(
+                'pub fn add(int a, int b) => int {',
+                '    return a + b;',
+                '}'
+            )
+            $SmokeZp = Join-Path $ZpSmokeDir "smoke.zp"
+            & $ZxPkgStage2Exe pack --dir $ZpSmokeDir -o $SmokeZp | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "zxpkg pack smoke failed"
+            }
+            & $ZxTestStage2Exe --verify-binfmt -q $SmokeZp
+            if ($LASTEXITCODE -ne 0) {
+                throw "zxtest --verify-binfmt failed on zxpkg pack .zp (ZXA1) smoke artifact"
+            }
+        } finally {
+            Remove-Item -Recurse -Force $ZpSmokeDir -ErrorAction SilentlyContinue
+        }
+        Write-Host "  [PASS] pure-Zynx canonical binary & ZXA1 .zp format checks"
         $env:PATH = ""
 
         Write-Host "Publishing verified canonical compiler & tools..."

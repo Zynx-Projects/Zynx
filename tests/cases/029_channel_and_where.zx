@@ -1,0 +1,103 @@
+import "std/async";
+import "std/console";
+import "std/option";
+import "std/thread";
+
+int g_ch_drops = 0;
+int g_ch_drop_sum = 0;
+
+class Item {
+    pub int id;
+
+    pub Item(int id) {
+        this.id = id;
+    }
+
+    ~Item() {
+        g_ch_drops += 1;
+        g_ch_drop_sum += this.id;
+    }
+}
+
+interface Printable {
+    fn tag() => int;
+}
+
+class Badge : Printable {
+    pub int code;
+
+    pub Badge(int code) {
+        this.code = code;
+    }
+
+    pub fn tag() => int => this.code;
+}
+
+fn maxOrdered<T>(T a, T b) => T where T: Ord => if a > b { a } else { b };
+
+fn equalCheck<T>(T a, T b) => bool where T: Eq {
+    return a == b;
+}
+
+fn readTag<T>(*T x) => int where T: Printable {
+    return x.tag();
+}
+
+class CopyBox<T> where T: Copy {
+    pub T value;
+
+    pub CopyBox(T v) {
+        this.value = v;
+    }
+}
+
+struct ProducerCtx {
+    *Channel<int> ch;
+}
+
+fn producer(*u8 raw) => void {
+    *ProducerCtx ctx = raw as *ProducerCtx;
+    ctx.ch.send(10);
+    ctx.ch.send(20);
+    ctx.ch.send(30);
+    ctx.ch.close();
+}
+
+fn main() => int {
+    // Generic Channel<T> multi-thread send/recv
+    Channel<int> ich = Channel<int>(2);
+    ProducerCtx pctx = ProducerCtx { ch: &ich };
+    Thread th = spawn_thread(producer, &pctx as *u8);
+    int sum = 0;
+    while true {
+        Option<int> got = ich.recv();
+        match got {
+            Some(v) => { sum += v; },
+            None => { break; },
+        }
+    }
+    join_thread(th);
+    printf("ch_mt={}\n", sum);
+
+    // Generic Channel<Item> drops unread elements on scope exit
+    g_ch_drops = 0;
+    g_ch_drop_sum = 0;
+    {
+        Channel<Item> q = Channel<Item>(4);
+        q.trySend(Item(3));
+        q.trySend(Item(7));
+        q.trySend(Item(11));
+        printf("ch_len={}\n", q.len());
+    }
+    printf("ch_drop={} {}\n", g_ch_drops, g_ch_drop_sum);
+
+    // Contextual `where` constraints on functions and generic classes
+    int m = maxOrdered<int>(12, 27);
+    bool eq = equalCheck<str>("zynx", "zynx");
+    Badge b = Badge(99);
+    int tg = readTag<Badge>(&b);
+    CopyBox<int> cb = CopyBox<int>(42);
+    int where = 5; // contextual keyword must remain a valid identifier
+    printf("where={} {} {} {} {}\n", m, if eq { 1 } else { 0 }, tg, cb.value, where);
+    return 0;
+}

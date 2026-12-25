@@ -1,6 +1,7 @@
 @extern("native") fn clock_monotonic_ns() => int;
 import "./sema";
 import "./module";
+import "./opt";
 import "./native";
 
 bool g_cli_timings = false;
@@ -13,12 +14,12 @@ str g_cli_emit_header = "";
 // =========================================================================
 
 fn print_usage() => void {
-    print("zynxc 0.5.0 - Zynx native compiler\n\n");
+    print("zynxc 0.6.0-beta.1 - Zynx native compiler\n\n");
     print("Usage:\n");
     print("  zynxc lex <file.zx>\n");
     print("  zynxc parse <file.zx>\n");
-    print("  zynxc build <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [--strict] [--no-dep-lock] [-g|--debug] [--timings] [-o <exe>]\n");
-    print("  zynxc run <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [--no-dep-lock] [-g|--debug] [--timings]\n");
+    print("  zynxc build <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [--strict] [--no-dep-lock] [-g|--debug] [--timings] [-o <exe>]\n");
+    print("  zynxc run <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [--no-dep-lock] [-g|--debug] [--timings]\n");
     print("  zynxc --help\n");
     print("  zynxc --version\n");
 }
@@ -102,18 +103,45 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
         str hname = path_basename(g_cli_emit_header);
         str hdr = ow_emit_c_header(hname);
         if !write_file(g_cli_emit_header, hdr) {
-            eprint("error: failed to write header\n");
+            eprint("error: failed to write header '");
+            eprint(g_cli_emit_header);
+            eprint("'\n");
             return (3, xb_new());
         }
     }
     int t2 = if want_clock { clock_monotonic_ns() } else { 0 };
+    g_fn_live_len = 0;
+    if g_cli_opt >= 1 && g_cli_emit_kind != 3 {
+        opt_run(g_cli_opt, g_cli_emit_kind == 0);
+    }
+    int t_opt = if want_clock { clock_monotonic_ns() } else { 0 };
     g_lib_mode = g_cli_emit_kind != 0;
     g_allow_ext_c = g_lib_mode || g_link_libs_len > 0 || g_cli_link_libs_len > 0;
     XByteBuf out = xb_new();
     int t3 = 0;
     int t4 = 0;
     str mstem = path_basename(path_stem(input_path));
-    if target == XTARGET_MACOS_ARM64 {
+    if g_cli_emit_kind == 3 {
+        // Offline lib `.zp` mode: all `std/*` modules are toolchain-implicit dependencies
+        // and are not compiled into an object payload (avoids unbound runtime E0402).
+        t3 = if want_clock { clock_monotonic_ns() } else { 0 };
+        str raw_src = read_file(entry_path);
+        StrBuf norm = sb_new();
+        int ri = 0;
+        while ri < raw_src.len {
+            if raw_src[ri] == 13 && ri + 1 < raw_src.len && raw_src[ri + 1] == 10 {
+                ri += 1;
+                continue;
+            }
+            sb_push_byte(&norm, raw_src[ri]);
+            ri += 1;
+        }
+        XByteBuf empty_obj = xb_new();
+        out = zp_emit(mstem, 0, sb_as_str(&norm), &empty_obj);
+        sb_free_xb(&empty_obj);
+        sb_free(&norm);
+        t4 = if want_clock { clock_monotonic_ns() } else { 0 };
+    } else if target == XTARGET_MACOS_ARM64 {
         if !ag_compile() {
             return (1, xb_new());
         }
@@ -193,7 +221,8 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
         eprint("timings:\n");
         print_timing_line("load+parse", t1 - t0);
         print_timing_line("sema      ", t2 - t1);
-        print_timing_line("codegen   ", t3 - t2);
+        print_timing_line("opt       ", t_opt - t2);
+        print_timing_line("codegen   ", t3 - t_opt);
         print_timing_line("emit      ", t4 - t3);
         print_timing_line("total     ", t4 - t0);
     }
@@ -210,8 +239,12 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
         sb_push_int(&tr, if t1 > t0 { t1 - t0 } else { 0 });
         sb_push(&tr, " 0\nEV E sema ");
         sb_push_int(&tr, if t2 > t0 { t2 - t0 } else { 0 });
-        sb_push(&tr, " 0\nEV B codegen ");
+        sb_push(&tr, " 0\nEV B opt ");
         sb_push_int(&tr, if t2 > t0 { t2 - t0 } else { 0 });
+        sb_push(&tr, " 0\nEV E opt ");
+        sb_push_int(&tr, if t_opt > t0 { t_opt - t0 } else { 0 });
+        sb_push(&tr, " 0\nEV B codegen ");
+        sb_push_int(&tr, if t_opt > t0 { t_opt - t0 } else { 0 });
         sb_push(&tr, " 0\nEV E codegen ");
         sb_push_int(&tr, if t3 > t0 { t3 - t0 } else { 0 });
         sb_push(&tr, " 0\nEV B emit ");
@@ -223,7 +256,9 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
         sb_push(&tr, " 0\n");
         if !write_file(g_cli_profile_out, sb_as_str(&tr)) {
             sb_free(&tr);
-            eprint("error: failed to write profile trace\n");
+            eprint("error: failed to write profile trace '");
+            eprint(g_cli_profile_out);
+            eprint("'\n");
             return (3, xb_new());
         }
         sb_free(&tr);
@@ -266,7 +301,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zynxc 0.5.0\n");
+        print("zynxc 0.6.0-beta.1\n");
         return 0;
     }
 
@@ -352,6 +387,7 @@ fn main() => int {
         g_cli_profile_out = "";
         g_cli_unchecked = false;
         g_cli_strict = false;
+        g_cli_opt = 0;
         g_dwarf_enabled = false;
         g_cli_emit_kind = 0;
         g_cli_emit_header = "";
@@ -378,6 +414,14 @@ fn main() => int {
                 g_cli_timings = true;
             } else if a == "--unchecked" {
                 g_cli_unchecked = true;
+            } else if a == "-O0" {
+                g_cli_opt = 0;
+            } else if a == "-O1" {
+                g_cli_opt = 1;
+            } else if a == "-O" || a == "-O2" {
+                g_cli_opt = 2;
+            } else if a == "-O3" {
+                g_cli_opt = 3;
             } else if a == "--strict" {
                 g_cli_strict = true;
             } else if a == "--no-dep-lock" {
@@ -432,6 +476,9 @@ fn main() => int {
             i += 1;
         }
 
+        if g_dwarf_enabled {
+            g_cli_opt = 0;
+        }
         if input.len == 0 {
             eprint("error: 'build' requires a source file\n");
             return 2;
@@ -478,7 +525,16 @@ fn main() => int {
         }
         if !write_file(output, str_from_parts(bin.data, bin.len)) {
             sb_free_xb(&bin);
-            eprint("error: failed to write native executable\n");
+            str out_kind = "native executable";
+            if g_cli_emit_kind == 1 { out_kind = "object file"; }
+            else if g_cli_emit_kind == 2 { out_kind = "static library"; }
+            else if g_cli_emit_kind == 3 { out_kind = "package"; }
+            else if g_cli_emit_kind == 4 { out_kind = "shared library"; }
+            eprint("error: failed to write ");
+            eprint(out_kind);
+            eprint(" '");
+            eprint(output);
+            eprint("'\n");
             return 3;
         }
         sb_free_xb(&bin);
@@ -494,6 +550,7 @@ fn main() => int {
         g_cli_unchecked = false;
         g_cli_strict = false;
         g_cli_no_dep_lock = false;
+        g_cli_opt = 0;
         g_dwarf_enabled = false;
         g_cli_emit_kind = 0;
         g_cli_emit_header = "";
@@ -513,6 +570,14 @@ fn main() => int {
                 target_name = arg_get(i);
             } else if a == "--timings" {
                 g_cli_timings = true;
+            } else if a == "-O0" {
+                g_cli_opt = 0;
+            } else if a == "-O1" {
+                g_cli_opt = 1;
+            } else if a == "-O" || a == "-O2" {
+                g_cli_opt = 2;
+            } else if a == "-O3" {
+                g_cli_opt = 3;
             } else if a == "--no-dep-lock" {
                 g_cli_no_dep_lock = true;
                 eprint("warning: --no-dep-lock disables @dep identity hash verification; never use in CI or release builds\n");
@@ -550,6 +615,9 @@ fn main() => int {
             }
             i += 1;
         }
+        if g_dwarf_enabled {
+            g_cli_opt = 0;
+        }
         if input.len == 0 {
             eprint("error: 'run' requires a source file\n");
             return 2;
@@ -579,7 +647,9 @@ fn main() => int {
         str exe_path = if os_id() == 2 { "_zynxc_run_tmp.exe" } else { "./_zynxc_run_tmp" };
         if !write_file(exe_path, str_from_parts(bin.data, bin.len)) {
             sb_free_xb(&bin);
-            eprint("error: failed to write temporary native executable\n");
+            eprint("error: failed to write temporary native executable '");
+            eprint(exe_path);
+            eprint("'\n");
             return 3;
         }
         sb_free_xb(&bin);

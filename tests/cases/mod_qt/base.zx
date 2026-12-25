@@ -1,0 +1,19 @@
+pub struct Pair {
+    int v;
+}
+
+pub struct Box<T> {
+    T x;
+}
+
+pub fn makePair(int v) => Pair {
+    return Pair { v: v };
+}
+
+pub fn makeBox(int x) => Box<int> {
+    return Box<int> { x: x };
+}
+
+pub fn boxValue(Box<int> b) => int {
+    return b.x;
+}

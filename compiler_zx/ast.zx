@@ -268,9 +268,28 @@ int g_item_files_cap = 0;
 *int g_item_mod = null;
 int g_item_mod_cap = 0;
 
-// Per-item function attribute side-tables (`@allow("unwrap")`, `@dep("...")`, `@bind("...")`).
+// Per-item function attribute side-tables (`@allow("unwrap"|"copy")` bitmask: 1=unwrap, 2=copy; `@dep("...")`, `@bind("...")`).
 *int g_item_allow_unwrap = null;
 int g_item_allow_unwrap_cap = 0;
+*int g_cmethod_allow = null;
+int g_cmethod_allow_cap = 0;
+int g_pending_cmethod_allow = 0;
+
+struct WhereBound {
+    str tp_name;
+    str bound_name;
+    int line;
+    int col;
+}
+
+*WhereBound g_where_bounds = null;
+int g_where_bounds_len = 0;
+int g_where_bounds_cap = 0;
+*int g_item_where_start = null;
+*int g_item_where_len = null;
+int g_item_where_cap = 0;
+int g_pending_where_start = 0;
+int g_pending_where_len = 0;
 *int g_item_dep_start = null;
 *int g_item_dep_len = null;
 *str g_item_bind_spec = null;
@@ -312,6 +331,23 @@ fn dep_attr_push(str spec, int line, int col) => int {
     return idx;
 }
 
+fn where_bound_push(str tp_name, str bound_name, int line, int col) => int {
+    if g_where_bounds_len >= g_where_bounds_cap {
+        int ncap = if g_where_bounds_cap == 0 { 32 } else { g_where_bounds_cap * 2 };
+        g_where_bounds = realloc_bytes(g_where_bounds as *u8, ncap * sizeof(WhereBound)) as *WhereBound;
+        g_where_bounds_cap = ncap;
+    }
+    int idx = g_where_bounds_len;
+    g_where_bounds[idx] = WhereBound {
+        tp_name: tp_name,
+        bound_name: bound_name,
+        line: line,
+        col: col,
+    };
+    g_where_bounds_len += 1;
+    return idx;
+}
+
 fn clear_pending_item_attrs() => void {
     g_pending_allow_unwrap = 0;
     g_pending_dep_start = 0;
@@ -320,6 +356,8 @@ fn clear_pending_item_attrs() => void {
     g_pending_bind_line = 0;
     g_pending_bind_col = 0;
     g_pending_bind_mod = -1;
+    g_pending_where_start = 0;
+    g_pending_where_len = 0;
 }
 
 // Module registry & per-module import alias table (for `alias::symbol`).
@@ -491,8 +529,15 @@ fn add_cmethod(ClassMethodNode m) => int {
         g_cmethods = realloc_bytes(g_cmethods as *u8, ncap * sizeof(ClassMethodNode)) as *ClassMethodNode;
         g_cmethods_cap = ncap;
     }
+    if g_cmethods_len >= g_cmethod_allow_cap {
+        int acap = if g_cmethod_allow_cap == 0 { 64 } else { g_cmethod_allow_cap * 2 };
+        g_cmethod_allow = realloc_bytes(g_cmethod_allow as *u8, acap * sizeof(int)) as *int;
+        g_cmethod_allow_cap = acap;
+    }
     int id = g_cmethods_len;
     g_cmethods[id] = m;
+    g_cmethod_allow[id] = g_pending_cmethod_allow;
+    g_pending_cmethod_allow = 0;
     g_cmethods_len += 1;
     return id;
 }
@@ -624,6 +669,12 @@ fn add_item(ItemNode it) => int {
         g_item_bind_mod = realloc_bytes(g_item_bind_mod as *u8, xcap * sizeof(int)) as *int;
         g_item_attr_cap = xcap;
     }
+    if g_items_len >= g_item_where_cap {
+        int wcap = if g_item_where_cap == 0 { 64 } else { g_item_where_cap * 2 };
+        g_item_where_start = realloc_bytes(g_item_where_start as *u8, wcap * sizeof(int)) as *int;
+        g_item_where_len = realloc_bytes(g_item_where_len as *u8, wcap * sizeof(int)) as *int;
+        g_item_where_cap = wcap;
+    }
     int id = g_items_len;
     g_items[id] = it;
     g_item_files[id] = g_cur_file;
@@ -635,6 +686,8 @@ fn add_item(ItemNode it) => int {
     g_item_bind_line[id] = 0;
     g_item_bind_col[id] = 0;
     g_item_bind_mod[id] = -1;
+    g_item_where_start[id] = 0;
+    g_item_where_len[id] = 0;
     if it.kind == IT_FN {
         g_item_allow_unwrap[id] = g_pending_allow_unwrap;
     }
@@ -645,6 +698,10 @@ fn add_item(ItemNode it) => int {
         g_item_bind_line[id] = g_pending_bind_line;
         g_item_bind_col[id] = g_pending_bind_col;
         g_item_bind_mod[id] = g_pending_bind_mod;
+    }
+    if it.kind == IT_FN || it.kind == IT_STRUCT || it.kind == IT_ENUM || it.kind == IT_CLASS {
+        g_item_where_start[id] = g_pending_where_start;
+        g_item_where_len[id] = g_pending_where_len;
     }
     g_items_len += 1;
     return id;

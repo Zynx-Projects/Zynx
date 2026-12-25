@@ -110,6 +110,21 @@ jobs:
             # zxtest (full suite already ran inside bootstrap_selfhosted.ps1)
             & "$bin/zxtest.exe" --help
             if ($LASTEXITCODE -ne 0) { throw "zxtest --help failed" }
+            & "$bin/zxtest.exe" --zynxc "$bin/zynxc.exe" --std-dir std --root . --opt --binfmt-verify
+            if ($LASTEXITCODE -ne 0) { throw "zxtest --opt --binfmt-verify failed" }
+
+            # -O self-compile fixed point & cross-target binfmt matrix
+            & "$bin/zynxc.exe" build -O --std-dir std --target windows-x64 compiler_zx/zynx.zm -o "$tmp/zynxc_o1.exe"
+            if ($LASTEXITCODE -ne 0) { throw "-O stage1 failed" }
+            & "$tmp/zynxc_o1.exe" build -O --std-dir std --target windows-x64 compiler_zx/zynx.zm -o "$tmp/zynxc_o2.exe"
+            if ($LASTEXITCODE -ne 0) { throw "-O stage2 failed" }
+            & "$tmp/zynxc_o2.exe" build -O --std-dir std --target windows-x64 compiler_zx/zynx.zm -o "$tmp/zynxc_o3.exe"
+            if ($LASTEXITCODE -ne 0) { throw "-O stage3 failed" }
+            $h2 = (Get-FileHash "$tmp/zynxc_o2.exe" -Algorithm SHA256).Hash
+            $h3 = (Get-FileHash "$tmp/zynxc_o3.exe" -Algorithm SHA256).Hash
+            if ($h2 -ne $h3) { throw "-O fixed point mismatch: $h2 != $h3" }
+            python3 scripts/verify_binfmt.py -q "$tmp/zynxc_o2.exe"
+            if ($LASTEXITCODE -ne 0) { throw "verify_binfmt failed on -O compiler" }
 
             # zxfmt (multi-path, --recursive, --verify)
             & "$bin/zxfmt.exe" --verify tools/zxfmt/main.zx
@@ -197,7 +212,7 @@ jobs:
           $name = "zynx-$ver-${{ matrix.label }}"
           $pkg = "release/$name"
           New-Item -ItemType Directory -Force -Path "$pkg/std" | Out-Null
-          foreach ($t in @("zynxc","zxtest","zxfmt","zxdoc","zxdb","zxprof")) {
+          foreach ($t in @("zynxc","zxtest","zxfmt","zxdoc","zxdb","zxprof","zxpkg")) {
             Copy-Item "target/bootstrap-native/$t.exe" "$pkg/$t.exe"
           }
           Copy-Item "target/bootstrap-native/zynxc.exe" "release/stage0-zynxc-${{ matrix.label }}.exe"
@@ -228,10 +243,9 @@ jobs:
           $ek.Dispose()
           $p = Start-Process -FilePath $setup -ArgumentList "/CurrentUser","/S","/D=$tmpInst" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "NSIS install failed with exit $($p.ExitCode)" }
-          foreach ($t in @("zynxc","zxtest","zxfmt","zxdoc","zxdb","zxprof")) {
+          foreach ($t in @("zynxc","zxtest","zxfmt","zxdoc","zxdb","zxprof","zxpkg")) {
             if (-not (Test-Path "$tmpInst\bin\$t.exe")) { throw "missing installed $t.exe" }
           }
-          if (Test-Path "$tmpInst\bin\zxpkg.exe") { throw "zxpkg.exe must not be installed by default" }
           if (-not (Test-Path "$tmpInst\std\std.zm")) { throw "missing installed std/std.zm" }
           if (-not (Test-Path "$tmpInst\LICENSE")) { throw "missing installed LICENSE" }
           $ek = $base.OpenSubKey("Environment", $false)
@@ -318,6 +332,36 @@ jobs:
 
           # zxtest (full suite already ran inside bootstrap_selfhosted.sh)
           "$bin/zxtest" --help
+          "$bin/zxtest" --zynxc "$bin/zynxc" --std-dir std --root . --opt --binfmt-verify
+
+          # -O self-compile fixed point & binfmt matrix verification
+          host_tgt="linux-x64"
+          if [ "$(uname -s)" = "Darwin" ]; then host_tgt="macos-arm64"; fi
+          "$bin/zynxc" build -O --std-dir std --target "$host_tgt" compiler_zx/zynx.zm -o "$tmp/zynxc_o1"
+          "$tmp/zynxc_o1" build -O --std-dir std --target "$host_tgt" compiler_zx/zynx.zm -o "$tmp/zynxc_o2"
+          "$tmp/zynxc_o2" build -O --std-dir std --target "$host_tgt" compiler_zx/zynx.zm -o "$tmp/zynxc_o3"
+          if ! cmp -s "$tmp/zynxc_o2" "$tmp/zynxc_o3"; then
+            echo "error: -O self-compile fixed point mismatch" >&2
+            exit 1
+          fi
+          python3 scripts/verify_binfmt.py -q "$tmp/zynxc_o2"
+          printf '@export("c") pub fn add2(int a, int b) => int { return a + b; }\n' > "$tmp/lib_exp.zx"
+          for tgt in windows-x64 linux-x64 macos-arm64; do
+            for optf in -O0 -O; do
+              "$bin/zynxc" build $optf --target "$tgt" tests/cases/001_hello.zx -o "$tmp/h_${tgt}_${optf}.bin"
+              "$bin/zynxc" build $optf --unchecked --target "$tgt" tests/cases/031_opt_pipeline.zx -o "$tmp/o_${tgt}_${optf}.bin"
+              "$bin/zynxc" build $optf --emit=obj --target "$tgt" "$tmp/lib_exp.zx" -o "$tmp/l_${tgt}_${optf}.obj"
+              "$bin/zynxc" build $optf --lib=static --target "$tgt" "$tmp/lib_exp.zx" -o "$tmp/l_${tgt}_${optf}.a"
+              "$bin/zynxc" build $optf --lib=dynamic --target "$tgt" "$tmp/lib_exp.zx" -o "$tmp/l_${tgt}_${optf}.dyn"
+              "$bin/zynxc" build $optf --emit=zp --target "$tgt" "$tmp/lib_exp.zx" -o "$tmp/l_${tgt}_${optf}.zp"
+              python3 scripts/verify_binfmt.py -q \
+                "$tmp/h_${tgt}_${optf}.bin" "$tmp/o_${tgt}_${optf}.bin" \
+                "$tmp/l_${tgt}_${optf}.obj" "$tmp/l_${tgt}_${optf}.a" \
+                "$tmp/l_${tgt}_${optf}.dyn" "$tmp/l_${tgt}_${optf}.zp"
+            done
+            "$bin/zynxc" build -g --target "$tgt" tests/cases/003_struct_ptr.zx -o "$tmp/g_${tgt}.bin"
+            python3 scripts/verify_binfmt.py -q "$tmp/g_${tgt}.bin"
+          done
 
           # zxfmt (multi-path, --recursive, --verify)
           "$bin/zxfmt" --verify tools/zxfmt/main.zx
@@ -389,7 +433,7 @@ jobs:
           name="zynx-${ver}-${{ matrix.label }}"
           pkg="release/$name"
           mkdir -p "$pkg/std"
-          for t in zynxc zxtest zxfmt zxdoc zxdb zxprof; do
+          for t in zynxc zxtest zxfmt zxdoc zxdb zxprof zxpkg; do
             install -m 0755 "target/bootstrap-native/$t" "$pkg/$t"
           done
           install -m 0755 "target/bootstrap-native/zynxc" "release/stage0-zynxc-${{ matrix.label }}"
@@ -425,8 +469,8 @@ jobs:
           orig_sha="$(sha256sum target/bootstrap-native/zynxc | cut -d' ' -f1)"
           deb_tmp="$(mktemp -d)"
           dpkg-deb -x "$deb_file" "$deb_tmp"
-          if [ -e "$deb_tmp/usr/lib/zynx/bin/zxpkg" ] || [ -e "$deb_tmp/usr/bin/zxpkg" ]; then
-            echo "error: zxpkg must not be packaged in .deb by default" >&2
+          if [ ! -e "$deb_tmp/usr/lib/zynx/bin/zxpkg" ]; then
+            echo "error: zxpkg must be packaged in .deb" >&2
             exit 1
           fi
           deb_sha="$(sha256sum "$deb_tmp/usr/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
@@ -437,8 +481,8 @@ jobs:
           fi
           rpm_tmp="$(mktemp -d)"
           (cd "$rpm_tmp" && rpm2cpio "$rpm_file" | cpio -idmu --quiet)
-          if [ -e "$rpm_tmp/usr/lib/zynx/bin/zxpkg" ] || [ -e "$rpm_tmp/usr/bin/zxpkg" ]; then
-            echo "error: zxpkg must not be packaged in .rpm by default" >&2
+          if [ ! -e "$rpm_tmp/usr/lib/zynx/bin/zxpkg" ]; then
+            echo "error: zxpkg must be packaged in .rpm" >&2
             exit 1
           fi
           rpm_sha="$(sha256sum "$rpm_tmp/usr/lib/zynx/bin/zynxc" | cut -d' ' -f1)"
@@ -477,8 +521,8 @@ jobs:
           orig_sha="$(shasum -a 256 target/bootstrap-native/zynxc | cut -d' ' -f1)"
           exp_tmp="$(mktemp -d)"
           pkgutil --expand-full "$pkg_file" "$exp_tmp/expanded"
-          if [ -e "$exp_tmp/expanded/zynx-component.pkg/Payload/usr/local/lib/zynx/bin/zxpkg" ] || [ -e "$exp_tmp/expanded/zynx-component.pkg/Payload/usr/local/bin/zxpkg" ]; then
-            echo "error: zxpkg must not be packaged in .pkg by default" >&2
+          if [ ! -e "$exp_tmp/expanded/zynx-component.pkg/Payload/usr/local/lib/zynx/bin/zxpkg" ]; then
+            echo "error: zxpkg must be packaged in .pkg" >&2
             exit 1
           fi
           pkg_sha="$(shasum -a 256 "$exp_tmp/expanded/zynx-component.pkg/Payload/usr/local/lib/zynx/bin/zynxc" | cut -d' ' -f1)"

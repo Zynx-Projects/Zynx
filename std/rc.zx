@@ -1,60 +1,70 @@
 //! Library-level reference-counted smart pointers (`import "std/rc";`).
-//! Provides single-threaded `Rc<T>` and thread-safe atomic `Arc<T>` RAII wrappers
-//! without altering the language's default RAII memory model or ABI v1.
+//! Provides single-threaded `Rc<T>` / `Weak<T>` and thread-safe atomic
+//! `Arc<T>` / `ArcWeak<T>` RAII wrappers with recursive value destruction.
 //!
-//! Note: weak references and cycle collection are intentionally excluded; avoid
-//! reference cycles between `Rc`/`Arc` boxes.
+//! Note: cycle collection is intentionally excluded; break reference cycles
+//! using `Weak<T>` / `ArcWeak<T>`.
 
 import "std/mem";
 import "std/option";
 import "std/sync";
 
-/// Shared heap control block backing `Rc<T>`.
+/// Shared heap control block backing `Rc<T>` and `Weak<T>`.
+/// `weakCount` includes one implicit weak reference representing all strong refs.
 pub struct RcBox<T> {
     int count;
+    int weakCount;
     T value;
 }
 
-/// Shared heap control block backing `Arc<T>`.
+/// Shared heap control block backing `Arc<T>` and `ArcWeak<T>`.
+/// `weakCount` includes one implicit weak reference representing all strong refs.
 pub struct ArcBox<T> {
     int count;
+    int weakCount;
     T value;
 }
 
-/// Allocates a new `RcBox<T>` with strong reference count `1`.
+/// Allocates a new `RcBox<T>` with strong reference count `1` and implicit weak count `1`.
 ///
 /// # Ownership
 /// - Immediately wrap the returned pointer in `Rc<T>(box)` so `~Rc()` manages its lifetime.
 ///
 /// # Safety
 /// - Failing to wrap the returned pointer leaks heap memory.
+@allow("copy")
 pub fn rcNewBox<T>(T value) => *RcBox<T> {
     *RcBox<T> box = alloc(sizeof(RcBox<T>)) as *RcBox<T>;
     box.count = 1;
+    box.weakCount = 1;
     box.value = value;
     return box;
 }
 
-/// Allocates a new `ArcBox<T>` with atomic strong reference count `1`.
+/// Allocates a new `ArcBox<T>` with atomic strong reference count `1` and implicit weak count `1`.
 ///
 /// # Ownership
 /// - Immediately wrap the returned pointer in `Arc<T>(box)` so `~Arc()` manages its lifetime.
 ///
 /// # Safety
 /// - Failing to wrap the returned pointer leaks heap memory.
+@allow("copy")
 pub fn arcNewBox<T>(T value) => *ArcBox<T> {
     *ArcBox<T> box = alloc(sizeof(ArcBox<T>)) as *ArcBox<T>;
     box.count = 1;
+    box.weakCount = 1;
     box.value = value;
     return box;
 }
 
 /// Single-threaded RAII reference-counted handle over an `RcBox<T>`.
-/// Because Zynx generic classes cannot recursively mention `Rc<T>` in their own
-/// method signatures (`E0212`), clone handles via `Rc<T>(existing.share())`.
+/// Clone handles via `Rc<T>(existing.share())`, and create weak handles via
+/// `Weak<T>(existing.downgrade())`.
 ///
 /// # Ownership
-/// - Decrements the strong count on scope exit and frees the box when it reaches `0`.
+/// - Decrements the strong count on scope exit. When it reaches `0`, invokes
+///   `dropInPlace<T>` on the stored value, then releases the implicit weak ref
+///   and frees the control block when `weakCount` reaches `0`.
 ///
 /// # Safety
 /// - Not thread-safe; use `Arc<T>` when sharing across OS threads.
@@ -64,18 +74,23 @@ pub class Rc<T> {
     /// Takes ownership of one strong reference to `box`.
     ///
     /// # Safety
-    /// - `box` must originate from `rcNewBox<T>` or `Rc<T>::share`.
+    /// - `box` must originate from `rcNewBox<T>`, `Rc<T>::share`, or `Weak<T>::upgradeBox`.
     pub Rc(*RcBox<T> box) {
         this.inner = box;
     }
 
     ~Rc() {
         if this.inner != null {
-            this.inner.count -= 1;
-            if this.inner.count == 0 {
-                free(this.inner as *u8);
-            }
+            *RcBox<T> b = this.inner;
             this.inner = null;
+            b.count -= 1;
+            if b.count == 0 {
+                dropInPlace<T>(&b.value);
+                b.weakCount -= 1;
+                if b.weakCount == 0 {
+                    free(b as *u8);
+                }
+            }
         }
     }
 
@@ -83,10 +98,22 @@ pub class Rc<T> {
     /// another `Rc<T>` handle (`Rc<T>(a.share())`).
     ///
     /// # Safety
-    /// - The returned pointer carries an owning reference that must be wrapped in `Rc<T>`.
+    /// - The returned pointer carries an owning strong reference that must be wrapped in `Rc<T>`.
     pub fn share() => *RcBox<T> {
         if this.inner != null {
             this.inner.count += 1;
+        }
+        return this.inner;
+    }
+
+    /// Increments the weak count and returns the raw box pointer for constructing
+    /// a `Weak<T>` handle (`Weak<T>(a.downgrade())`).
+    ///
+    /// # Safety
+    /// - The returned pointer carries an owning weak reference that must be wrapped in `Weak<T>`.
+    pub fn downgrade() => *RcBox<T> {
+        if this.inner != null {
+            this.inner.weakCount += 1;
         }
         return this.inner;
     }
@@ -121,14 +148,84 @@ pub class Rc<T> {
         }
         return this.inner.count;
     }
+
+    /// Returns the current weak reference count including the implicit strong ref slot (`0` if empty).
+    pub fn weakCount() => int {
+        if this.inner == null {
+            return 0;
+        }
+        return this.inner.weakCount;
+    }
+}
+
+/// Non-owning single-threaded weak handle over an `RcBox<T>`.
+/// Keeps the control block allocated until all strong and weak handles drop.
+pub class Weak<T> {
+    private *RcBox<T> inner;
+
+    /// Takes ownership of one weak reference to `box` (may be `null`).
+    pub Weak(*RcBox<T> box) {
+        this.inner = box;
+    }
+
+    ~Weak() {
+        if this.inner != null {
+            *RcBox<T> b = this.inner;
+            this.inner = null;
+            b.weakCount -= 1;
+            if b.weakCount == 0 {
+                free(b as *u8);
+            }
+        }
+    }
+
+    /// Increments the weak count and returns the raw box pointer for cloning (`Weak<T>(w.share())`).
+    pub fn share() => *RcBox<T> {
+        if this.inner != null {
+            this.inner.weakCount += 1;
+        }
+        return this.inner;
+    }
+
+    /// Attempts to upgrade to a strong reference. Returns a non-null box pointer with
+    /// an incremented strong count if the value is still alive; otherwise returns `null`.
+    /// Wrap non-null results immediately in `Rc<T>(ptr)`.
+    pub fn upgradeBox() => *RcBox<T> {
+        if this.inner == null || this.inner.count <= 0 {
+            return null;
+        }
+        this.inner.count += 1;
+        return this.inner;
+    }
+
+    /// Returns `true` if at least one strong `Rc<T>` still keeps the value alive.
+    pub fn isAlive() => bool => this.inner != null && this.inner.count > 0;
+
+    /// Returns the current strong reference count (`0` if dropped or empty).
+    pub fn strongCount() => int {
+        if this.inner == null {
+            return 0;
+        }
+        return this.inner.count;
+    }
+
+    /// Returns the current weak reference count including the implicit strong ref slot (`0` if empty).
+    pub fn weakCount() => int {
+        if this.inner == null {
+            return 0;
+        }
+        return this.inner.weakCount;
+    }
 }
 
 /// Thread-safe RAII atomically reference-counted handle over an `ArcBox<T>`.
-/// Clone handles via `Arc<T>(existing.share())`.
+/// Clone handles via `Arc<T>(existing.share())`, and create weak handles via
+/// `ArcWeak<T>(existing.downgrade())`.
 ///
 /// # Ownership
-/// - Atomically decrements the strong count on scope exit and frees the box when
-///   the previous count was `1`.
+/// - Atomically decrements the strong count on scope exit. When it reaches `0`,
+///   invokes `dropInPlace<T>` on the stored value, then decrements `weakCount`
+///   and frees the box when it reaches `0`.
 ///
 /// # Safety
 /// - Concurrent mutation of the inner `T` still requires a `Mutex` or `AtomicInt`.
@@ -138,18 +235,23 @@ pub class Arc<T> {
     /// Takes ownership of one strong reference to `box`.
     ///
     /// # Safety
-    /// - `box` must originate from `arcNewBox<T>` or `Arc<T>::share`.
+    /// - `box` must originate from `arcNewBox<T>`, `Arc<T>::share`, or `ArcWeak<T>::upgradeBox`.
     pub Arc(*ArcBox<T> box) {
         this.inner = box;
     }
 
     ~Arc() {
         if this.inner != null {
-            int prev = atomic_add(&this.inner.count, -1);
-            if prev == 1 {
-                free(this.inner as *u8);
-            }
+            *ArcBox<T> b = this.inner;
             this.inner = null;
+            int prev = atomic_add(&b.count, -1);
+            if prev == 1 {
+                dropInPlace<T>(&b.value);
+                int wprev = atomic_add(&b.weakCount, -1);
+                if wprev == 1 {
+                    free(b as *u8);
+                }
+            }
         }
     }
 
@@ -161,6 +263,15 @@ pub class Arc<T> {
     pub fn share() => *ArcBox<T> {
         if this.inner != null {
             atomic_add(&this.inner.count, 1);
+        }
+        return this.inner;
+    }
+
+    /// Atomically increments the weak count and returns the raw box pointer for
+    /// constructing an `ArcWeak<T>` handle (`ArcWeak<T>(a.downgrade())`).
+    pub fn downgrade() => *ArcBox<T> {
+        if this.inner != null {
+            atomic_add(&this.inner.weakCount, 1);
         }
         return this.inner;
     }
@@ -194,5 +305,79 @@ pub class Arc<T> {
             return 0;
         }
         return atomic_add(&this.inner.count, 0);
+    }
+
+    /// Returns a sequentially consistent snapshot of the weak reference count.
+    pub fn weakCount() => int {
+        if this.inner == null {
+            return 0;
+        }
+        return atomic_add(&this.inner.weakCount, 0);
+    }
+}
+
+/// Thread-safe non-owning weak handle over an `ArcBox<T>`.
+pub class ArcWeak<T> {
+    private *ArcBox<T> inner;
+
+    /// Takes ownership of one weak reference to `box` (may be `null`).
+    pub ArcWeak(*ArcBox<T> box) {
+        this.inner = box;
+    }
+
+    ~ArcWeak() {
+        if this.inner != null {
+            *ArcBox<T> b = this.inner;
+            this.inner = null;
+            int wprev = atomic_add(&b.weakCount, -1);
+            if wprev == 1 {
+                free(b as *u8);
+            }
+        }
+    }
+
+    /// Atomically increments the weak count and returns the raw box pointer for cloning.
+    pub fn share() => *ArcBox<T> {
+        if this.inner != null {
+            atomic_add(&this.inner.weakCount, 1);
+        }
+        return this.inner;
+    }
+
+    /// Lock-free CAS upgrade to a strong reference. Returns `null` if the value has
+    /// already been dropped; otherwise wrap the returned pointer immediately in `Arc<T>(ptr)`.
+    pub fn upgradeBox() => *ArcBox<T> {
+        if this.inner == null {
+            return null;
+        }
+        while true {
+            int cur = atomic_add(&this.inner.count, 0);
+            if cur <= 0 {
+                return null;
+            }
+            if atomic_cas(&this.inner.count, cur, cur + 1) {
+                return this.inner;
+            }
+        }
+        return null;
+    }
+
+    /// Returns `true` if at least one strong `Arc<T>` still keeps the value alive.
+    pub fn isAlive() => bool => this.strongCount() > 0;
+
+    /// Returns a sequentially consistent snapshot of the strong reference count.
+    pub fn strongCount() => int {
+        if this.inner == null {
+            return 0;
+        }
+        return atomic_add(&this.inner.count, 0);
+    }
+
+    /// Returns a sequentially consistent snapshot of the weak reference count.
+    pub fn weakCount() => int {
+        if this.inner == null {
+            return 0;
+        }
+        return atomic_add(&this.inner.weakCount, 0);
     }
 }

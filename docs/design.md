@@ -1,4 +1,4 @@
-# Zynx 架构与设计（v0.5.0）
+# Zynx 架构与设计（v0.6.0-beta.1）
 
 本文件描述当前主仓库（纯 Zynx 实现，`compiler_zx/` + `lib/` + `std/` + `tools/`）的编译管线、模块划分、原生后端、错误码和验证策略。
 
@@ -116,6 +116,8 @@ error[E0001]: unexpected character '$'
 | `E0245` | 同一控制流直线路径内 `delete` 后解引用/访问字段（Phase G） |
 | `E0246` | 调用因 `@dep` 缺失（或 `zynx.lock` 哈希校验未通过）而不可用的函数，或 `main` 不可用 |
 | `E0247` | `@bind("pkg")` 指定包存在同名函数但无匹配签名的重载（绝不回退本地或其它 import） |
+| `E0248` | `--strict` 下按值拷贝或捕获带析构函数的类型（未标注 `@allow("copy")`） |
+| `E0249` | 泛型 `where` 约束不满足、未知类型参数或未知约束名 |
 
 原生后端与链接（`compiler_zx/native/*`）：
 
@@ -149,6 +151,7 @@ error[E0001]: unexpected character '$'
 | `W0202` | 逃逸闭包捕获 `this` 裸指针；若栈对象销毁后调用闭包将触发未定义行为 |
 | `W0203` | 无 `@bind`（且非 `@bind("local")`）时，本地顶层定义遮蔽了已直接 import 的同名声明 |
 | `W0204` | `--strict` 下使用后缀 `!!`（且所在顶层函数未标注 `@allow("unwrap")`） |
+| `W0205` | 按值拷贝或捕获带析构函数的类型（未标注 `@allow("copy")`；`--strict` 下升级为 `E0248`） |
 
 ## 3. 前端
 
@@ -185,24 +188,31 @@ error[E0001]: unexpected character '$'
 ### 4.1 代码生成与调用约定
 
 - 两个后端共用 `layout.zx`：所有平台为 64 位，`int`/`float`/指针 8 字节、`u8`/`bool` 1 字节、`str` 16 字节、`[]T` 24 字节（ptr/len/cap）、`any` 24 字节、裸 `fn` 8 字节、捕获 `Fn` 16 字节。
-- `codegen_x64.zx`（Windows/Linux x86-64）与 `codegen_arm64.zx`（macOS ARM64）按「永久槽 + 临时槽」的栈槽模型生成机器码；聚合类型通过隐藏 `sret` 指针返回，调用点保持 16 字节栈对齐。`codegen_x64.zx` 另外包含面向无调用/无分支内层标量 `while` 循环的寄存器提升（mini-LSRA：GPR `RBX`/`R12`–`R15`/`R8`–`R11`、XMM `XMM4`–`XMM15`、SIB `[base + idx*8]` 与直连 SSE2 `movsd`，`-g` 调试模式自动回退以保证单步行号准确）。
+- `codegen_x64.zx`（Windows/Linux x86-64）与 `codegen_arm64.zx`（macOS ARM64）按「永久槽 + 临时槽」的栈槽模型生成机器码；聚合类型通过隐藏 `sret` 指针返回，调用点保持 16 字节栈对齐。两个后端均包含面向内层标量循环的寄存器提升（mini-LSRA：x86-64 GPR `RBX`/`R12`–`R15`/`R8`–`R11`、XMM `XMM4`–`XMM15`、SIB `[base + idx*8]` 与直连 SSE2 `movsd`；ARM64 callee-saved `X19`–`X28`、`D8`–`D15` 与缩放 `[base, idx, LSL #3]`；`-g` 调试模式自动回退以保证单步行号准确）。
+- 显式优化等级 `-O0` / `-O1` / `-O2`（`-O` 别名）/ `-O3`（默认**永久关闭**为 `-O0`，`-g` 自动降级为 `-O0`；库输出默认保留全部 `pub` 符号）：
+  - `-O0`（默认）：跳过 `opt.zx`、发射层窥孔、比较分支融合、扩展 LSRA 与叶子函数寄存器分配；仅保留基础无调用/无分支标量 `while` mini-LSRA（`-g` 下禁用）。
+  - `-O1`：`opt.zx` 单轮常量折叠/代数化简/布尔短路/常量 `if`/`while`/无 `defer`/`goto` 块终止后截断 + `x64_asm.zx`/`arm64_asm.zx` 发射层窥孔（冗余 `mov`/`fmov`/`add r,0`、fallthrough 跳转、相邻栈槽 `store; load`、x64 最短 `imm8`）+ 整数比较直连分支融合。
+  - `-O` / `-O2`：在 `-O1` 基础上执行最多 2 轮收敛折叠 + 纯引用计数死代码消除（未使用纯局部 `let`/纯表达式语句；不重复执行折叠）+ 仅限可执行产物的不可达函数裁剪（`g_fn_live`）+ 扩展 `for`/简单 `if`/非变参标量调用 mini-LSRA 与纯 `TY_INT` 叶子函数寄存器提升。
+  - `-O3`：在 `-O2` 基础上增加安全的单表达式纯整数/布尔叶子函数内联（最多 4 参数 / 16 节点 / 总克隆预算 4096 节点，禁用 `/` 与 `%`，最多 2 轮增量包装链再发现）、epoch 戳记 O(1) 索引的不可变局部标量常量传播（含全部定宽整数、`bool` 及原样复制 `sval` 的 `EX_FLOAT`/`f32` 字面量；禁止浮点算术折叠与代数化简；`TY_U64` 保守跳过高位有符号敏感运算），配合每函数 flag 缓存与最多 6 轮不动点迭代并在收敛后执行纯 DCE 与函数裁剪。
+  - 通用 IR/SSA 规划见 [adr-zir-optimizer.md](./adr-zir-optimizer.md)（作为独立 Draft/WIP 里程碑在 Phase 1–3 稳定后推进）。
 - `runtime_x64.zx` / `runtime_arm64.zx` 用机器码直接实现 `_start`/入口封装、内存、文件、目录、进程、时间、线程、原子与安全陷阱桩。当前有约 40 个 `@extern("native")` 原语（`print`/`eprint`/`read_byte`、`alloc`/`free`、文件/目录、`run_cmd`、`clock_monotonic_ns`、`thread_*`、`atomic_*` 等）；`println`/`printf`/`input`/`panic` 等高层函数全部在纯 Zynx `std/` 中。
 - 运行时检查（`--unchecked` 可关闭）：切片/字符串越界、除零/取余零、`INT_MIN / -1` 触发安全陷阱，写 stderr 并以 **101** 退出。`std/os::panic` 是库函数，以 1 退出。细节见 [runtime-semantics.md](./runtime-semantics.md)。
 - Windows 只通过 IAT 调用 `kernel32.dll`；Linux 直接用 `syscall`；macOS 通过 `libSystem.B.dylib` 绑定系统接口。**不调用外部 cc/as/ld/codesign**。
 
 ### 4.2 二进制封装、对象与库
 
-- `binfmt.zx`：PE32+（`TimeDateStamp = 0`）与 ELF64 静态可执行封装；`macho.zx` + `sha256.zx`：16 KiB 页对齐 Mach-O、`LC_DYLD_CHAINED_FIXUPS` 与确定性 ad-hoc `LC_CODE_SIGNATURE`。
+- `binfmt.zx`：PE32+（`TimeDateStamp = 0`，校验和为 `0` 对普通 exe/dll 合规；启用 `DYNAMIC_BASE | HIGH_ENTROPY_VA` ASLR 并生成 `.reloc` 节）与 ELF64 静态可执行封装（含 `PT_GNU_STACK` 非可执行栈段，`XELF_TEXT_FILE_OFF = 0x200`）；`macho.zx` + `sha256.zx`：16 KiB 页对齐 Mach-O、`LC_DYLD_CHAINED_FIXUPS` 与确定性 ad-hoc `LC_CODE_SIGNATURE`。
+- 纯 Zynx 格式校验器 [lib/zynx_binfmt/verify.zx](../lib/zynx_binfmt/verify.zx)（零 Python、零第三方依赖、独立于 `compiler_zx/` 与已弃用 `std/crypto`）对 ELF64/PE32+/COFF/Mach-O（含 `LC_CODE_SIGNATURE` 逐页 SHA-256 重算）/静态归档/`.zp`（含 `ZPX1`、`ZXA1` 归档、防 Zip-Slip、符号链接拒绝与 `CHECKSUMS` 逐项重算）做严格结构、W^X、`PT_GNU_STACK`、ASLR/`.reloc` 与 SHA-256 校验，已直接接入 `zxtest --binfmt-verify`、`zxtest --verify-binfmt` 与 `bootstrap_selfhosted.{sh,ps1}`（含临时 `zxpkg pack` + `.zp` 冒烟门禁）。`scripts/verify_binfmt.py` 仅作为可选的独立跨语言 CI 对照脚本保留。
 - `obj_writer.zx`：生成 COFF/ELF64/Mach-O 目标文件；`linker.zx`：合并对象与静态库、解析符号、报 `E0400`/`E0401`/`E0410`；`dynlib.zx`：动态库封装。
 - `--lib=static` 产出 `.a`/`.lib` archive，`--lib=dynamic`（别名 `--lib=shared`）产出 `.so`/`.dylib`/`.dll`，`--emit=obj` 产出 `.o`/`.obj`。
-- `--lib=zp` / `--emit=zp` 通过 `zp.zx` 生成 `ZPX1` 包；`zxpkg pack` 同样调用该路径。`ZPX1` 包含 magic、ABI 版本、目标 id、包名、编译器版本串、接口摘要、源码、目标码与 SHA-256 校验。**当前 `import` 读取 `.zp` 时解析其中的源码载荷并重新编译**，不是直接链接目标码。`dynlib`/`linker` 当前未实现 COMDAT/弱符号去重，重复强符号会报 `E0410`。
+- `--lib=zp` / `--emit=zp` 通过 `zp.zx` 生成平台无关的 `ZPX1` 包（所有 `std/*` 视为工具链隐式依赖，不打入对象载荷，避免 `E0402`）；`zxpkg pack` 在 `ZPX1` 内封装确定性 `ZXA1` 多文件库归档（路径字典序、`mode=0o644`、`mtime=0`、LF 归一化、`CHECKSUMS`）。**当前 `import` 读取 `.zp` 时解包源码至 `deps/<name>/` 或解析源码载荷并重新编译**，不是直接链接目标码。`dynlib`/`linker` 当前未实现 COMDAT/弱符号去重，重复强符号会报 `E0410`。
 - 包查找顺序、依赖别名等见 [module-loader.md](./module-loader.md)。
 
 ### 4.3 调试、分析与打包
 
 - `-g`/`--debug` 生成 DWARF v4（`dwarf.zx`）；`zxdb` 只依赖标准 DWARF 与 `lib/zynx_binfmt` 读取器。
 - `--profile <trace>` 写出 `ZPROF1` 追踪；`zxprof` 的 `chrome`/`flamegraph`/`summary` 消费该格式。
-- `zxpkg` 维护 `zynx.pkg.json` 与 `ZYNXLOCK2` `zynx.lock`（兼容 `ZYNXLOCK1`，真实 SHA-256 复用 `compiler_zx/native/sha256.zx`），提供增量缓存、`zxpkg lock`（写入 `dep:<alias>=<sha256>`）与 `verify`。
+- `zxpkg` 是随主安装包分发的**离线本地 `.zp` 库包工具**（仅支持 `lib`，不含任何网络功能），提供 `pack`、`import <file.zp> [--sha256 <hex>]`（防路径穿越、拒绝 `0xA000` 符号链接、临时解包 + 原子替换 + 回滚）、`verify` 与 `list`，同时保留 `init`/`build`/`lock` 本地增量缓存命令。锁文件写入端采用 TOML `ZYNXLOCK2`（`lock_version = 2` + `[[package]]`），读取端与 `compiler_zx/module.zx` 均兼容旧行式 `ZYNXLOCK1`/`ZYNXLOCK2`（`dep:<alias>=<sha256>`，复用 `compiler_zx/native/sha256.zx`）。
 - `zynxc build/run --no-dep-lock` 仅用于开发调试：跳过 `@dep` 的 `zynx.lock` 哈希校验时每次构建必向 stderr 打印警告，严禁进入 CI 默认配置或发布构建。
 - `zxfmt` 支持多路径输入与 `--recursive`（`-r`）目录递归（跳过符号链接）。
 - `zxfmt` 使用共享 CST，提供 `--check`/`--write`/`--verify`（lossless、幂等、注释保留）。
@@ -213,11 +223,11 @@ error[E0001]: unexpected character '$'
 zynxc lex   <file.zx>
 zynxc parse <file.zx>
 zynxc build [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64]
-            [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked]
+            [-O|-O0|-O1|-O2|-O3] [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked]
             [--emit=obj|--lib=static|--lib=dynamic|--lib=zp]
             [--emit-header <path.h>] [-L <dir>] [-l <lib>] <file.zx|file.zm> [-o <out>]
 zynxc run   [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64]
-            [-g|--debug] [--timings] [-L <dir>] [-l <lib>] <file.zx|file.zm>
+            [-O|-O0|-O1|-O2|-O3] [-g|--debug] [--timings] [-L <dir>] [-l <lib>] <file.zx|file.zm>
 zynxc --help | --version
 ```
 
@@ -251,7 +261,7 @@ zynxc --help | --version
 - `zxfmt --verify/--check`：验证 CST 无损、格式化幂等与注释保留。
 - `zxdb inspect/symbols/addr2line/run`：在 Mach-O、ELF64 与 DWARF-in-PE 上做端到端检查。
 - `zxprof chrome/flamegraph/summary`：从真实 `--profile` trace 生成三种输出。
-- `zxpkg init/build/verify`：初始化、增量缓存命中、lockfile 校验。
+- `zxpkg pack/import/verify/list` 与 `init/build/lock`：离线 `.zp` 确定性打包、原子导入校验、增量缓存命中与双格式 lockfile 校验。
 - 归档种子的对照在 `Zynx-Seed` 进行；`scripts/ddc_check.sh` 提供跨链复核。
 
 `docs/performance.md` 中的性能数字是带日期的历史测量，不是 CI 阈值。

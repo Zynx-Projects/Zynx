@@ -1,6 +1,6 @@
-// Pure-Zynx Package Manager & Incremental Build Cache (`tools/zxpkg`).
-// Manages `zynx.pkg.json` manifests, deterministic `zynx.lock` SHA-256 lockfiles,
-// `.zp` package packing, and content-addressed incremental rebuild skipping.
+// Pure-Zynx Offline Local `.zp` Library Package Tool (`tools/zxpkg`).
+// Role: low-level local `.zp` lib pack/import/verify/list tool (no network features).
+// Retains `init`, `build`, and `lock` helpers for local incremental builds and legacy lockfiles.
 
 import "std/console";
 import "std/dir";
@@ -12,12 +12,28 @@ import "std/process";
 import "../../compiler_zx/native/sha256";
 
 // =========================================================================
-// Deterministic SHA-256 helpers (shared with `compiler_zx/module.zx`).
+// Deterministic SHA-256 & byte/string helpers
 // =========================================================================
 
 fn pkg_hash_hex(str data) => str {
     *u8 dig = alloc(32);
     xsha256_slice(data.ptr, 0, data.len, dig, 0);
+    str digits = "0123456789abcdef";
+    *u8 out = alloc(64);
+    int k = 0;
+    while k < 32 {
+        int bv = dig[k] as int;
+        out[k * 2] = digits[(bv >> 4) & 15];
+        out[k * 2 + 1] = digits[bv & 15];
+        k += 1;
+    }
+    free(dig);
+    return str_from_parts(out, 64);
+}
+
+fn pkg_hash_bytes_hex(*u8 ptr, int len) => str {
+    *u8 dig = alloc(32);
+    xsha256_slice(ptr, 0, len, dig, 0);
     str digits = "0123456789abcdef";
     *u8 out = alloc(64);
     int k = 0;
@@ -51,6 +67,490 @@ fn pkg_ends_zx_or_zm(str name) => bool {
     return a == 46 && b == 122 && (c == 120 || c == 109);
 }
 
+fn pkg_starts_with(str s, str p) => bool {
+    if s.len < p.len { return false; }
+    int i = 0;
+    while i < p.len {
+        if s[i] != p[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn pkg_ends_with(str s, str suf) => bool {
+    if s.len < suf.len { return false; }
+    int off = s.len - suf.len;
+    int i = 0;
+    while i < suf.len {
+        if s[off + i] != suf[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn pkg_is_space(u8 ch) => bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13;
+}
+
+fn pkg_is_ident_ch(u8 ch) => bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95;
+}
+
+fn pkg_is_safe_name(str s) => bool {
+    if s.len == 0 { return false; }
+    if s == "." || s == ".." { return false; }
+    int i = 0;
+    while i < s.len {
+        u8 c = s[i];
+        bool ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46;
+        if !ok { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn pkg_is_safe_rel_path(str p) => bool {
+    if p.len == 0 { return false; }
+    if p[0] == 47 || p[0] == 92 { return false; }
+    int i = 0;
+    int seg_start = 0;
+    while i <= p.len {
+        if i < p.len {
+            u8 c = p[i];
+            if c == 0 || c == 92 || c == 58 {
+                return false;
+            }
+        }
+        if i == p.len || p[i] == 47 {
+            int seg_len = i - seg_start;
+            if seg_len == 0 {
+                return false;
+            }
+            if seg_len == 2 && p[seg_start] == 46 && p[seg_start + 1] == 46 {
+                return false;
+            }
+            if seg_len == 1 && p[seg_start] == 46 {
+                return false;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn pkg_join(str a, str b) => str {
+    if a.len == 0 { return b; }
+    JsonBuf jb = jb_new();
+    jb_raw(&jb, a);
+    if a[a.len - 1] != 47 && a[a.len - 1] != 92 {
+        jb_push_byte(&jb, 47);
+    }
+    jb_raw(&jb, b);
+    return jb_as_str(&jb);
+}
+
+fn pkg_concat(str a, str b) => str {
+    JsonBuf jb = jb_new();
+    jb_raw(&jb, a);
+    jb_raw(&jb, b);
+    return jb_as_str(&jb);
+}
+
+fn pkg_normalize_slashes(str s) => str {
+    *u8 buf = alloc(s.len + 1);
+    int i = 0;
+    while i < s.len {
+        buf[i] = if s[i] == 92 { 47 } else { s[i] };
+        i += 1;
+    }
+    buf[s.len] = 0;
+    return str_from_parts(buf, s.len);
+}
+
+fn pkg_normalize_lf(str s) => str {
+    StrBuf sb = sb_new();
+    int i = 0;
+    while i < s.len {
+        if s[i] == 13 && i + 1 < s.len && s[i + 1] == 10 {
+            i += 1;
+            continue;
+        }
+        sb_push_byte(&sb, s[i]);
+        i += 1;
+    }
+    return sb_as_str(&sb);
+}
+
+fn pkg_dirname(str p) => str {
+    int slash = -1;
+    int i = 0;
+    while i < p.len {
+        if p[i] == 47 || p[i] == 92 { slash = i; }
+        i += 1;
+    }
+    if slash <= 0 { return "."; }
+    return str_from_parts(p.ptr, slash);
+}
+
+fn pkg_basename(str p) => str {
+    int slash = -1;
+    int i = 0;
+    while i < p.len {
+        if p[i] == 47 || p[i] == 92 { slash = i; }
+        i += 1;
+    }
+    return str_from_parts(&p.ptr[slash + 1], p.len - slash - 1);
+}
+
+fn pkg_stem(str name) => str {
+    int dot = -1;
+    int i = 0;
+    while i < name.len {
+        if name[i] == 46 { dot = i; }
+        i += 1;
+    }
+    if dot <= 0 { return name; }
+    return str_from_parts(name.ptr, dot);
+}
+
+fn pkg_trim(str s) => str {
+    int a = 0;
+    int b = s.len;
+    while a < b && pkg_is_space(s[a]) { a += 1; }
+    while b > a && pkg_is_space(s[b - 1]) { b -= 1; }
+    return str_from_parts(&s.ptr[a], b - a);
+}
+
+fn pkg_unquote(str s) => str {
+    str t = pkg_trim(s);
+    if t.len >= 2 && t[0] == 34 && t[t.len - 1] == 34 {
+        return str_from_parts(&t.ptr[1], t.len - 2);
+    }
+    return t;
+}
+
+fn pkg_slice(str s, int a, int b) => str {
+    if a < 0 { a = 0; }
+    if b > s.len { b = s.len; }
+    if b <= a { return ""; }
+    return str_from_parts(&s.ptr[a], b - a);
+}
+
+fn pkg_find_byte(str s, u8 ch, int start) => int {
+    int i = start;
+    while i < s.len {
+        if s[i] == ch { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn pkg_push_u32(*StrBuf sb, int v) => void {
+    sb_push_byte(sb, (v & 255) as u8);
+    sb_push_byte(sb, ((v >> 8) & 255) as u8);
+    sb_push_byte(sb, ((v >> 16) & 255) as u8);
+    sb_push_byte(sb, ((v >> 24) & 255) as u8);
+}
+
+fn pkg_read_u32(*u8 b, int off) => int {
+    return (b[off] as int)
+        | ((b[off + 1] as int) << 8)
+        | ((b[off + 2] as int) << 16)
+        | ((b[off + 3] as int) << 24);
+}
+
+fn pkg_rm_rf(str path) => void {
+    if !file_exists(path) && !is_dir(path) {
+        return;
+    }
+    if is_symlink(path) || !is_dir(path) {
+        remove_file(path);
+        return;
+    }
+    ok, entries = read_dir(path);
+    if ok {
+        int i = 0;
+        while i < entries.len {
+            str name = entries.data[i];
+            if name != "." && name != ".." {
+                str child = pkg_join(path, name);
+                pkg_rm_rf(child);
+                str_free(child);
+            }
+            i += 1;
+        }
+        dir_entries_free(&entries);
+    }
+    rmdir(path);
+}
+
+fn pkg_should_exclude_dir(str name) => bool {
+    return name == ".git" || name == "deps" || name == "target" || name == "build" || name == ".zynx_cache" || name == "std";
+}
+
+// =========================================================================
+// Deterministic ZPX1 + ZXA1 archive helpers (lib-only, mode=0o644/420, mtime=0)
+// =========================================================================
+
+struct ArchiveEntry {
+    str rel;
+    str content;
+    int mode;
+}
+
+struct ArchiveList {
+    *ArchiveEntry data;
+    int len;
+    int cap;
+}
+
+fn al_new() => ArchiveList {
+    return ArchiveList { data: null, len: 0, cap: 0 };
+}
+
+fn al_push(*ArchiveList list, str rel, str content, int mode) => void {
+    if list.len >= list.cap {
+        int ncap = if list.cap == 0 { 16 } else { list.cap * 2 };
+        list.data = realloc_bytes(list.data as *u8, ncap * sizeof(ArchiveEntry)) as *ArchiveEntry;
+        list.cap = ncap;
+    }
+    list.data[list.len] = ArchiveEntry { rel: rel, content: content, mode: mode };
+    list.len += 1;
+}
+
+fn al_sort(*ArchiveList list) => void {
+    int i = 1;
+    while i < list.len {
+        ArchiveEntry key = list.data[i];
+        int j = i - 1;
+        while j >= 0 && pkg_str_lt(key.rel, list.data[j].rel) {
+            list.data[j + 1] = list.data[j];
+            j -= 1;
+        }
+        list.data[j + 1] = key;
+        i += 1;
+    }
+}
+
+fn al_free(*ArchiveList list) => void {
+    if list.data != null {
+        free(list.data as *u8);
+        list.data = null;
+    }
+    list.len = 0;
+    list.cap = 0;
+}
+
+fn pkg_build_zxa1(*ArchiveList entries) => str {
+    al_sort(entries);
+    StrBuf out = sb_new();
+    // Magic "ZXA1" + format version 1 + entry count
+    sb_push_byte(&out, 90); sb_push_byte(&out, 88); sb_push_byte(&out, 65); sb_push_byte(&out, 49);
+    pkg_push_u32(&out, 1);
+    pkg_push_u32(&out, entries.len);
+    int i = 0;
+    while i < entries.len {
+        ArchiveEntry e = entries.data[i];
+        pkg_push_u32(&out, e.rel.len);
+        sb_push(&out, e.rel);
+        pkg_push_u32(&out, e.mode);
+        pkg_push_u32(&out, 0); // deterministic mtime = 0
+        pkg_push_u32(&out, e.content.len);
+        int bi = 0;
+        while bi < e.content.len {
+            sb_push_byte(&out, e.content[bi]);
+            bi += 1;
+        }
+        i += 1;
+    }
+    return sb_as_str(&out);
+}
+
+fn pkg_emit_zpx1(str pkg_name, str source_lf, str bundle_zxa1) => str {
+    str comp_ver = "zynxc-0.6.0-beta.1";
+    // interface_sha256 = sha256(abi_version || target_id=0 || source)
+    StrBuf iface_in = sb_new();
+    pkg_push_u32(&iface_in, 1);
+    pkg_push_u32(&iface_in, 0);
+    sb_push(&iface_in, source_lf);
+    *u8 iface_hash = alloc(32);
+    xsha256_slice(iface_in.data, 0, iface_in.len, iface_hash, 0);
+    sb_free(&iface_in);
+
+    // payload_sha256 = sha256(source || obj/bundle)
+    StrBuf pay_in = sb_new();
+    sb_push(&pay_in, source_lf);
+    int bi = 0;
+    while bi < bundle_zxa1.len {
+        sb_push_byte(&pay_in, bundle_zxa1[bi]);
+        bi += 1;
+    }
+    *u8 pay_hash = alloc(32);
+    xsha256_slice(pay_in.data, 0, pay_in.len, pay_hash, 0);
+    sb_free(&pay_in);
+
+    StrBuf out = sb_new();
+    // Magic "ZPX1"
+    sb_push_byte(&out, 90); sb_push_byte(&out, 80); sb_push_byte(&out, 88); sb_push_byte(&out, 49);
+    pkg_push_u32(&out, 1); // ABI version
+    pkg_push_u32(&out, 0); // target_id = 0 (platform-independent lib package)
+    pkg_push_u32(&out, pkg_name.len);
+    sb_push(&out, pkg_name);
+    pkg_push_u32(&out, comp_ver.len);
+    sb_push(&out, comp_ver);
+    int k = 0;
+    while k < 32 { sb_push_byte(&out, iface_hash[k]); k += 1; }
+    pkg_push_u32(&out, source_lf.len);
+    sb_push(&out, source_lf);
+    pkg_push_u32(&out, bundle_zxa1.len);
+    bi = 0;
+    while bi < bundle_zxa1.len {
+        sb_push_byte(&out, bundle_zxa1[bi]);
+        bi += 1;
+    }
+    k = 0;
+    while k < 32 { sb_push_byte(&out, pay_hash[k]); k += 1; }
+    free(iface_hash);
+    free(pay_hash);
+    return sb_as_str(&out);
+}
+
+// Parses ZPX1 + validates payload SHA-256 + parses ZXA1 entries with anti-Zip-Slip checks.
+fn pkg_read_zpx1_bundle(str raw, *ArchiveList out_entries) => (bool, str, str) {
+    *u8 b = raw.ptr;
+    int blen = raw.len;
+    if blen < 12 || b[0] != 90 || b[1] != 80 || b[2] != 88 || b[3] != 49 {
+        return (false, "", "invalid .zp header: bad ZPX1 magic");
+    }
+    int abi = pkg_read_u32(b, 4);
+    if abi != 1 {
+        return (false, "", "unsupported .zp ABI version");
+    }
+    int pos = 12;
+    if pos + 4 > blen { return (false, "", "truncated .zp package"); }
+    int pkg_len = pkg_read_u32(b, pos);
+    pos += 4;
+    if pkg_len < 0 || pos + pkg_len + 4 > blen { return (false, "", "truncated .zp package name"); }
+    str pkg_name = str_from_parts(&b[pos], pkg_len);
+    pos += pkg_len;
+    int ver_len = pkg_read_u32(b, pos);
+    pos += 4;
+    if ver_len < 0 || pos + ver_len + 32 + 4 > blen { return (false, "", "truncated .zp header"); }
+    pos += ver_len + 32;
+    int src_len = pkg_read_u32(b, pos);
+    pos += 4;
+    int src_off = pos;
+    if src_len < 0 || src_off + src_len + 4 > blen { return (false, "", "truncated .zp source"); }
+    pos = src_off + src_len;
+    int obj_len = pkg_read_u32(b, pos);
+    pos += 4;
+    int obj_off = pos;
+    if obj_len < 0 || obj_off + obj_len + 32 > blen { return (false, "", "truncated .zp payload"); }
+    int hash_off = obj_off + obj_len;
+
+    StrBuf pay = sb_new();
+    int i = 0;
+    while i < src_len { sb_push_byte(&pay, b[src_off + i]); i += 1; }
+    i = 0;
+    while i < obj_len { sb_push_byte(&pay, b[obj_off + i]); i += 1; }
+    *u8 actual = alloc(32);
+    xsha256_slice(pay.data, 0, pay.len, actual, 0);
+    sb_free(&pay);
+    bool match_ok = true;
+    i = 0;
+    while i < 32 {
+        if actual[i] != b[hash_off + i] { match_ok = false; break; }
+        i += 1;
+    }
+    free(actual);
+    if !match_ok {
+        return (false, "", "corrupted .zp package: payload SHA-256 mismatch");
+    }
+    if obj_len < 12 || b[obj_off] != 90 || b[obj_off + 1] != 88 || b[obj_off + 2] != 65 || b[obj_off + 3] != 49 {
+        return (false, "", "missing or unsupported ZXA1 archive inside .zp");
+    }
+    int apos = obj_off + 4;
+    int aver = pkg_read_u32(b, apos);
+    apos += 4;
+    if aver != 1 {
+        return (false, "", "unsupported ZXA1 archive version");
+    }
+    int count = pkg_read_u32(b, apos);
+    apos += 4;
+    if count < 0 || count > 4096 {
+        return (false, "", "invalid ZXA1 entry count");
+    }
+    int ei = 0;
+    while ei < count {
+        if apos + 4 > obj_off + obj_len { return (false, "", "truncated ZXA1 entry path length"); }
+        int rlen = pkg_read_u32(b, apos);
+        apos += 4;
+        if rlen <= 0 || apos + rlen + 12 > obj_off + obj_len { return (false, "", "truncated ZXA1 entry"); }
+        str rel = str_from_parts(&b[apos], rlen);
+        apos += rlen;
+        int mode = pkg_read_u32(b, apos);
+        apos += 4;
+        int mtime = pkg_read_u32(b, apos);
+        apos += 4;
+        int clen = pkg_read_u32(b, apos);
+        apos += 4;
+        if clen < 0 || apos + clen > obj_off + obj_len { return (false, "", "truncated ZXA1 entry data"); }
+        if !pkg_is_safe_rel_path(rel) {
+            return (false, "", "unsafe path traversal entry in .zp archive");
+        }
+        // Reject symlinks (POSIX S_IFLNK = 0xA000).
+        if (mode & 0xF000) == 0xA000 {
+            return (false, "", "symlink entry forbidden in .zp archive");
+        }
+        str content = str_from_parts(&b[apos], clen);
+        apos += clen;
+        al_push(out_entries, rel, content, mode);
+        ei += 1;
+    }
+    return (true, pkg_name, "");
+}
+
+// =========================================================================
+// Manifest (`manifest.zm` / `zynx.zm`) & dual-format `ZYNXLOCK2` helpers
+// =========================================================================
+
+struct LockPkg {
+    str name;
+    str version;
+    str kind;
+    str source;
+    str sha256;
+    str path;
+}
+
+struct LockPkgList {
+    *LockPkg data;
+    int len;
+    int cap;
+}
+
+fn lpl_new() => LockPkgList => LockPkgList { data: null, len: 0, cap: 0 };
+
+fn lpl_push(*LockPkgList list, LockPkg p) => void {
+    if list.len >= list.cap {
+        int ncap = if list.cap == 0 { 16 } else { list.cap * 2 };
+        list.data = realloc_bytes(list.data as *u8, ncap * sizeof(LockPkg)) as *LockPkg;
+        list.cap = ncap;
+    }
+    list.data[list.len] = p;
+    list.len += 1;
+}
+
+fn lpl_free(*LockPkgList list) => void {
+    if list.data != null {
+        free(list.data as *u8);
+        list.data = null;
+    }
+    list.len = 0;
+    list.cap = 0;
+}
+
 struct PkgStrList {
     *str data;
     int len;
@@ -63,6 +563,252 @@ struct PkgDepList {
     int len;
     int cap;
 }
+
+fn pkg_parse_kv(str line) => (bool, str, str) {
+    int eq = pkg_find_byte(line, 61, 0);
+    if eq <= 0 { return (false, "", ""); }
+    str k = pkg_trim(pkg_slice(line, 0, eq));
+    str v = pkg_trim(pkg_slice(line, eq + 1, line.len));
+    return (true, k, v);
+}
+
+fn pkg_parse_manifest_meta(str text) => (str, str, str) {
+    str name = "";
+    str version = "";
+    str kind = "";
+    int pos = 0;
+    bool in_section = false;
+    while pos < text.len {
+        int s0 = pos;
+        while pos < text.len && text[pos] != 10 { pos += 1; }
+        int s1 = pos;
+        if pos < text.len { pos += 1; }
+        str line = pkg_trim(pkg_slice(text, s0, s1));
+        if line.len == 0 || line[0] == 35 || pkg_starts_with(line, "//") { continue; }
+        if line[0] == 91 {
+            in_section = true;
+            continue;
+        }
+        if in_section { continue; }
+        ok, k, v = pkg_parse_kv(line);
+        if !ok { continue; }
+        str uv = pkg_unquote(v);
+        if k == "name" { name = uv; }
+        else if k == "version" { version = uv; }
+        else if k == "kind" { kind = uv; }
+    }
+    return (name, version, kind);
+}
+
+fn pkg_is_toml_lock(str text) => bool {
+    str t = pkg_trim(text);
+    return pkg_starts_with(t, "lock_version");
+}
+
+fn pkg_parse_toml_lock(str text, *LockPkgList out) => bool {
+    bool saw_ver = false;
+    bool in_pkg = false;
+    LockPkg cur = LockPkg { name: "", version: "", kind: "", source: "", sha256: "", path: "" };
+    int pos = 0;
+    while pos < text.len {
+        int s0 = pos;
+        while pos < text.len && text[pos] != 10 { pos += 1; }
+        int s1 = pos;
+        if pos < text.len { pos += 1; }
+        str line = pkg_trim(pkg_slice(text, s0, s1));
+        if line.len == 0 || line[0] == 35 { continue; }
+        if line == "[[package]]" {
+            if in_pkg && cur.name.len > 0 {
+                lpl_push(out, cur);
+            }
+            in_pkg = true;
+            cur = LockPkg { name: "", version: "", kind: "lib", source: "local", sha256: "", path: "" };
+            continue;
+        }
+        ok, k, v = pkg_parse_kv(line);
+        if !ok { continue; }
+        if !in_pkg && k == "lock_version" {
+            if pkg_trim(v) == "2" { saw_ver = true; }
+            continue;
+        }
+        if in_pkg {
+            str uv = pkg_unquote(v);
+            if k == "name" { cur.name = uv; }
+            else if k == "version" { cur.version = uv; }
+            else if k == "kind" { cur.kind = uv; }
+            else if k == "source" { cur.source = uv; }
+            else if k == "sha256" { cur.sha256 = uv; }
+            else if k == "path" { cur.path = uv; }
+        }
+    }
+    if in_pkg && cur.name.len > 0 {
+        lpl_push(out, cur);
+    }
+    return saw_ver;
+}
+
+fn pkg_write_toml_lock(str lpath, *LockPkgList pkgs) => bool {
+    StrBuf lf = sb_new();
+    sb_push(&lf, "lock_version = 2\n");
+    int i = 0;
+    while i < pkgs.len {
+        LockPkg p = pkgs.data[i];
+        sb_push(&lf, "\n[[package]]\n");
+        sb_push(&lf, "name = \""); sb_push(&lf, p.name); sb_push(&lf, "\"\n");
+        sb_push(&lf, "version = \""); sb_push(&lf, p.version); sb_push(&lf, "\"\n");
+        sb_push(&lf, "kind = \""); sb_push(&lf, if p.kind.len > 0 { p.kind } else { "lib" }); sb_push(&lf, "\"\n");
+        sb_push(&lf, "source = \""); sb_push(&lf, if p.source.len > 0 { p.source } else { "local" }); sb_push(&lf, "\"\n");
+        sb_push(&lf, "sha256 = \""); sb_push(&lf, p.sha256); sb_push(&lf, "\"\n");
+        sb_push(&lf, "path = \""); sb_push(&lf, p.path); sb_push(&lf, "\"\n");
+        i += 1;
+    }
+    bool ok = write_file(lpath, sb_as_str(&lf));
+    sb_free(&lf);
+    return ok;
+}
+
+fn pkg_parse_toml_deps(str text, *LockPkgList out) => void {
+    bool in_deps = false;
+    int pos = 0;
+    while pos < text.len {
+        int s0 = pos;
+        while pos < text.len && text[pos] != 10 { pos += 1; }
+        int s1 = pos;
+        if pos < text.len { pos += 1; }
+        str line = pkg_trim(pkg_slice(text, s0, s1));
+        if line.len == 0 || line[0] == 35 || pkg_starts_with(line, "//") { continue; }
+        if line[0] == 91 {
+            in_deps = line == "[dependencies]";
+            continue;
+        }
+        if !in_deps { continue; }
+        ok, name, rhs = pkg_parse_kv(line);
+        if !ok || name.len == 0 { continue; }
+        str ver = "";
+        str src = "local";
+        int vp = 0;
+        while vp + 7 < rhs.len {
+            if pkg_slice(rhs, vp, vp + 7) == "version" {
+                int eq = pkg_find_byte(rhs, 61, vp + 7);
+                if eq >= 0 {
+                    int q0 = pkg_find_byte(rhs, 34, eq + 1);
+                    if q0 >= 0 {
+                        int q1 = pkg_find_byte(rhs, 34, q0 + 1);
+                        if q1 > q0 { ver = pkg_slice(rhs, q0 + 1, q1); }
+                    }
+                }
+                break;
+            }
+            vp += 1;
+        }
+        lpl_push(out, LockPkg { name: name, version: ver, kind: "lib", source: src, sha256: "", path: pkg_concat("deps/", name) });
+    }
+}
+
+fn pkg_update_zynx_zm_dep(str zm_path, str name, str version) => bool {
+    str old_text = "";
+    bool has_old = false;
+    has_old, old_text = try_read_file(zm_path);
+    StrBuf out = sb_new();
+    str entry_line = pkg_concat(name, pkg_concat(" = { version = \"", pkg_concat(version, "\", source = \"local\" }\n")));
+    bool wrote_dep = false;
+    bool in_deps = false;
+    bool saw_deps_hdr = false;
+    if has_old {
+        int pos = 0;
+        while pos < old_text.len {
+            int s0 = pos;
+            while pos < old_text.len && old_text[pos] != 10 { pos += 1; }
+            int s1 = pos;
+            if pos < old_text.len { pos += 1; }
+            str raw_line = pkg_slice(old_text, s0, s1);
+            str trim_line = pkg_trim(raw_line);
+            if trim_line.len > 0 && trim_line[0] == 91 {
+                if in_deps && !wrote_dep {
+                    sb_push(&out, entry_line);
+                    wrote_dep = true;
+                }
+                in_deps = trim_line == "[dependencies]";
+                if in_deps { saw_deps_hdr = true; }
+                sb_push(&out, raw_line);
+                sb_push_byte(&out, 10);
+                continue;
+            }
+            if in_deps {
+                ok, k, v = pkg_parse_kv(trim_line);
+                if ok && k == name {
+                    sb_push(&out, entry_line);
+                    wrote_dep = true;
+                    continue;
+                }
+            }
+            sb_push(&out, raw_line);
+            sb_push_byte(&out, 10);
+        }
+        str_free(old_text);
+    }
+    if !wrote_dep {
+        if !saw_deps_hdr {
+            if out.len > 0 { sb_push_byte(&out, 10); }
+            sb_push(&out, "[dependencies]\n");
+        }
+        sb_push(&out, entry_line);
+    }
+    bool ok_w = write_file(zm_path, sb_as_str(&out));
+    sb_free(&out);
+    return ok_w;
+}
+
+fn pkg_verify_checksums_dir(str pkg_dir) => (bool, str) {
+    str cs_path = pkg_join(pkg_dir, "CHECKSUMS");
+    bool ok_cs = false;
+    str cs_text = "";
+    ok_cs, cs_text = try_read_file(cs_path);
+    if !ok_cs {
+        return (true, "");
+    }
+    int pos = 0;
+    while pos < cs_text.len {
+        int s0 = pos;
+        while pos < cs_text.len && cs_text[pos] != 10 { pos += 1; }
+        int s1 = pos;
+        if pos < cs_text.len { pos += 1; }
+        str line = pkg_trim(pkg_slice(cs_text, s0, s1));
+        if line.len == 0 { continue; }
+        if line.len < 67 || line[64] != 32 || line[65] != 32 {
+            str_free(cs_text);
+            return (false, "malformed CHECKSUMS entry");
+        }
+        str expected = pkg_slice(line, 0, 64);
+        str rel = pkg_slice(line, 66, line.len);
+        if !pkg_is_safe_rel_path(rel) {
+            str_free(cs_text);
+            return (false, "unsafe path in CHECKSUMS");
+        }
+        str full = pkg_join(pkg_dir, rel);
+        bool ok_f = false;
+        str fbytes = "";
+        ok_f, fbytes = try_read_file(full);
+        if !ok_f {
+            str_free(cs_text);
+            return (false, pkg_concat("missing file: ", rel));
+        }
+        str actual = pkg_hash_hex(fbytes);
+        str_free(fbytes);
+        bool eq = actual == expected;
+        str_free(actual);
+        if !eq {
+            str_free(cs_text);
+            return (false, pkg_concat("checksum mismatch: ", rel));
+        }
+    }
+    str_free(cs_text);
+    return (true, "");
+}
+
+// =========================================================================
+// Legacy directory hashing & `dep <alias> "<dir>";` manifest helpers
+// =========================================================================
 
 fn pkg_collect_dep_files(str base_dir, str rel_prefix, *PkgStrList out) => bool {
     str cur = if rel_prefix.len == 0 { base_dir } else { pkg_join(base_dir, rel_prefix) };
@@ -99,17 +845,50 @@ fn pkg_collect_dep_files(str base_dir, str rel_prefix, *PkgStrList out) => bool 
     return true;
 }
 
+fn pkg_collect_pack_files(str base_dir, str rel_prefix, *ArchiveList out) => bool {
+    str cur = if rel_prefix.len == 0 { base_dir } else { pkg_join(base_dir, rel_prefix) };
+    ok, entries = read_dir(cur);
+    if !ok {
+        return false;
+    }
+    int i = 0;
+    while i < entries.len {
+        str name = entries.data[i];
+        if name != "." && name != ".." {
+            str rel_raw = if rel_prefix.len == 0 { name } else { pkg_join(rel_prefix, name) };
+            str rel = pkg_normalize_slashes(rel_raw);
+            str full = pkg_join(base_dir, rel_raw);
+            if !is_symlink(full) {
+                if is_dir(full) {
+                    if !pkg_should_exclude_dir(name) {
+                        if !pkg_collect_pack_files(base_dir, rel_raw, out) {
+                            dir_entries_free(&entries);
+                            return false;
+                        }
+                    }
+                } else if is_file(full) && !pkg_ends_with(name, ".zp") && name != "CHECKSUMS" && name != "manifest.zm" {
+                    if pkg_ends_zx_or_zm(name) {
+                        ok_r, bytes = try_read_file(full);
+                        if !ok_r {
+                            dir_entries_free(&entries);
+                            return false;
+                        }
+                        al_push(out, rel, pkg_normalize_lf(bytes), 420);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    dir_entries_free(&entries);
+    return true;
+}
+
 fn pkg_hash_dep_dir(str dep_root) => (bool, str) {
     PkgStrList rels = PkgStrList { data: null, len: 0, cap: 0 };
     if is_file(dep_root) {
-        int slash = -1;
-        int pi = 0;
-        while pi < dep_root.len {
-            if dep_root[pi] == 47 || dep_root[pi] == 92 { slash = pi; }
-            pi += 1;
-        }
         rels.data = alloc(sizeof(str)) as *str;
-        rels.data[0] = str_from_parts(&dep_root.ptr[slash + 1], dep_root.len - slash - 1);
+        rels.data[0] = pkg_basename(dep_root);
         rels.len = 1;
         rels.cap = 1;
     } else {
@@ -154,31 +933,11 @@ fn pkg_hash_dep_dir(str dep_root) => (bool, str) {
         i += 1;
     }
     if rels.data != null { free(rels.data as *u8); }
-    *u8 dig = alloc(32);
-    xsha256_slice(payload.data, 0, payload.len, dig, 0);
+    str hex = pkg_hash_bytes_hex(payload.data, payload.len);
     sb_free(&payload);
-    str digits = "0123456789abcdef";
-    *u8 hex = alloc(64);
-    int k = 0;
-    while k < 32 {
-        int bv = dig[k] as int;
-        hex[k * 2] = digits[(bv >> 4) & 15];
-        hex[k * 2 + 1] = digits[bv & 15];
-        k += 1;
-    }
-    free(dig);
-    return (true, str_from_parts(hex, 64));
+    return (true, hex);
 }
 
-fn pkg_is_space(u8 ch) => bool {
-    return ch == 32 || ch == 9 || ch == 10 || ch == 13;
-}
-
-fn pkg_is_ident_ch(u8 ch) => bool {
-    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95;
-}
-
-// Parses `dep <alias> "<dir>";` directives from `zynx.zm`.
 fn pkg_parse_zm_deps(str text) => PkgDepList {
     int cap = 16;
     PkgDepList out = PkgDepList {
@@ -227,16 +986,6 @@ fn pkg_parse_zm_deps(str text) => PkgDepList {
     return out;
 }
 
-fn pkg_starts_with(str s, str p) => bool {
-    if s.len < p.len { return false; }
-    int i = 0;
-    while i < p.len {
-        if s[i] != p[i] { return false; }
-        i += 1;
-    }
-    return true;
-}
-
 fn pkg_resolve_dep_hash_target(str root, str raw_dir) => str {
     str joined = pkg_join(root, raw_dir);
     if is_dir(joined) {
@@ -249,32 +998,20 @@ fn pkg_resolve_dep_hash_target(str root, str raw_dir) => str {
     return joined;
 }
 
-fn pkg_join(str a, str b) => str {
-    if a.len == 0 { return b; }
-    JsonBuf jb = jb_new();
-    jb_raw(&jb, a);
-    if a[a.len - 1] != 47 && a[a.len - 1] != 92 {
-        jb_push_byte(&jb, 47);
-    }
-    jb_raw(&jb, b);
-    return jb_as_str(&jb);
-}
-
-fn pkg_concat(str a, str b) => str {
-    JsonBuf jb = jb_new();
-    jb_raw(&jb, a);
-    jb_raw(&jb, b);
-    return jb_as_str(&jb);
-}
+// =========================================================================
+// CLI Commands
+// =========================================================================
 
 fn print_usage() => void {
-    print("zxpkg 0.5.0 - Zynx Package Manager & Incremental Build Cache\n\n");
+    print("zxpkg 0.6.0-beta.1 - Offline local .zp library package tool (lib-only; no network features)\n\n");
     print("Usage:\n");
+    print("  zxpkg pack [<entry.zx>] [--dir <dir>] [-o <out.zp>] [--zynxc <bin>] [--std-dir <dir>] [--lock <file>]\n");
+    print("  zxpkg import <file.zp> [--dir <dir>] [--sha256 <hex>]\n");
+    print("  zxpkg verify [--dir <dir>] [--lock <file>]                   Verify TOML or legacy zynx.lock integrity\n");
+    print("  zxpkg list [--dir <dir>] [--lock <file>]                     List imported local library packages\n");
     print("  zxpkg init <name> [--dir <dir>]                              Scaffold zynx.pkg.json + src/main.zx\n");
     print("  zxpkg build [--dir <dir>] [--zynxc <bin>] [--std-dir <dir>]  Incremental cached build + lock update\n");
-    print("  zxpkg pack <entry.zx> -o <out.zp> [--zynxc <bin>] [--std-dir <dir>] [--lock <file>]\n");
-    print("  zxpkg lock [--dir <dir>] [--lock <file>]                     Update ZYNXLOCK2 dep SHA-256 entries\n");
-    print("  zxpkg verify [--dir <dir>] [--lock <file>]                   Verify zynx.lock checksums\n");
+    print("  zxpkg lock [--dir <dir>] [--lock <file>]                     Update legacy dep SHA-256 lock entries\n");
     print("  zxpkg --help | --version\n");
 }
 
@@ -343,7 +1080,6 @@ fn cmd_build(str dir, str zynxc, str std_dir, str target) => int {
         return 3;
     }
 
-    // Compute content-addressed build key from manifest + source + target
     JsonBuf key_in = jb_new();
     jb_raw(&key_in, mtext);
     jb_raw(&key_in, "\n---\n");
@@ -397,7 +1133,6 @@ fn cmd_build(str dir, str zynxc, str std_dir, str target) => int {
 
     write_file(cache_file, build_hash);
 
-    // Update zynx.lock with output artifact checksum
     bool ok_bin = false;
     str bin_bytes = "";
     ok_bin, bin_bytes = try_read_file(out_path);
@@ -422,55 +1157,384 @@ fn cmd_build(str dir, str zynxc, str std_dir, str target) => int {
     return 0;
 }
 
-fn cmd_pack(str entry, str out_zp, str zynxc, str std_dir, str lock_path) => int {
-    JsonBuf cmd = jb_new();
-    jb_raw(&cmd, if zynxc.len > 0 { zynxc } else { "zynxc" });
-    jb_raw(&cmd, " build --lib=zp");
-    if std_dir.len > 0 {
-        jb_raw(&cmd, " --std-dir ");
-        jb_raw(&cmd, std_dir);
-    }
-    jb_raw(&cmd, " ");
-    jb_raw(&cmd, entry);
-    jb_raw(&cmd, " -o ");
-    jb_raw(&cmd, out_zp);
+fn cmd_pack(str entry, str dir, str out_zp, str zynxc, str std_dir, str lock_path) => int {
+    ArchiveList files = al_new();
+    str pkg_name = "";
+    str pkg_ver = "0.1.0";
+    str primary_src = "";
+    str manifest_text = "";
+    str export_rel = "src/lib.zx";
 
-    int rc = -1;
-    str sout = "";
-    str serr = "";
-    rc, sout, serr = run_capture(jb_as_str(&cmd));
-    jb_free(&cmd);
-    if rc != 0 {
-        eprint("zxpkg: pack failed:\n");
-        eprint(serr);
-        return 1;
+    if entry.len > 0 {
+        if !file_exists(entry) {
+            eprint("zxpkg: missing entry file '");
+            eprint(entry);
+            eprint("'\n");
+            return 3;
+        }
+        // Validate entry (including implicit `std/*` imports) via zynxc --lib=zp if available.
+        str tmp_zp = pkg_concat(if out_zp.len > 0 { out_zp } else { entry }, ".check.zp");
+        JsonBuf cmd = jb_new();
+        jb_raw(&cmd, if zynxc.len > 0 { zynxc } else { "zynxc" });
+        jb_raw(&cmd, " build --lib=zp");
+        if std_dir.len > 0 {
+            jb_raw(&cmd, " --std-dir ");
+            jb_raw(&cmd, std_dir);
+        }
+        jb_raw(&cmd, " ");
+        jb_raw(&cmd, entry);
+        jb_raw(&cmd, " -o ");
+        jb_raw(&cmd, tmp_zp);
+        int rc = -1;
+        str sout = "";
+        str serr = "";
+        rc, sout, serr = run_capture(jb_as_str(&cmd));
+        jb_free(&cmd);
+        remove_file(tmp_zp);
+        if rc != 0 {
+            eprint("zxpkg: pack validation failed:\n");
+            eprint(serr);
+            return 1;
+        }
+        ok_r, raw_src = try_read_file(entry);
+        if !ok_r {
+            eprint("zxpkg: failed to read entry file\n");
+            return 3;
+        }
+        primary_src = pkg_normalize_lf(raw_src);
+        str bname = pkg_basename(entry);
+        pkg_name = pkg_stem(bname);
+        if !pkg_is_safe_name(pkg_name) { pkg_name = "pkg"; }
+        export_rel = pkg_concat("src/", bname);
+        al_push(&files, export_rel, primary_src, 420);
+    } else {
+        str root = if dir.len > 0 { dir } else { "." };
+        str mf_path = pkg_join(root, "manifest.zm");
+        bool has_mf = false;
+        str mf_raw = "";
+        has_mf, mf_raw = try_read_file(mf_path);
+        if has_mf {
+            manifest_text = pkg_normalize_lf(mf_raw);
+            m_name, m_ver, m_kind = pkg_parse_manifest_meta(manifest_text);
+            if m_name.len > 0 { pkg_name = m_name; }
+            if m_ver.len > 0 { pkg_ver = m_ver; }
+            if m_kind.len > 0 && m_kind != "lib" {
+                eprint("zxpkg: only kind = \"lib\" is supported in this version\n");
+                return 1;
+            }
+        }
+        if pkg_name.len == 0 {
+            pkg_name = pkg_basename(root);
+            if !pkg_is_safe_name(pkg_name) { pkg_name = "pkg"; }
+        }
+        if !pkg_collect_pack_files(root, "", &files) {
+            eprint("zxpkg: failed to scan directory '");
+            eprint(root);
+            eprint("'\n");
+            al_free(&files);
+            return 3;
+        }
+        al_sort(&files);
+        if files.len > 0 {
+            export_rel = files.data[0].rel;
+            primary_src = files.data[0].content;
+        }
     }
 
-    bool ok_b = false;
-    str bytes = "";
-    ok_b, bytes = try_read_file(out_zp);
-    if !ok_b {
-        eprint("zxpkg: failed to read packed .zp\n");
+    if manifest_text.len == 0 {
+        StrBuf mf = sb_new();
+        sb_push(&mf, "name = \""); sb_push(&mf, pkg_name); sb_push(&mf, "\"\n");
+        sb_push(&mf, "version = \""); sb_push(&mf, pkg_ver); sb_push(&mf, "\"\n");
+        sb_push(&mf, "kind = \"lib\"\n");
+        sb_push(&mf, "exports = [\""); sb_push(&mf, export_rel); sb_push(&mf, "\"]\n\n[dependencies]\n");
+        manifest_text = sb_as_str(&mf);
+    }
+    al_push(&files, "manifest.zm", manifest_text, 420);
+    al_sort(&files);
+
+    // Build deterministic CHECKSUMS over all entries except CHECKSUMS itself.
+    StrBuf cs = sb_new();
+    int ci = 0;
+    while ci < files.len {
+        str h = pkg_hash_hex(files.data[ci].content);
+        sb_push(&cs, h);
+        sb_push(&cs, "  ");
+        sb_push(&cs, files.data[ci].rel);
+        sb_push_byte(&cs, 10);
+        str_free(h);
+        ci += 1;
+    }
+    al_push(&files, "CHECKSUMS", sb_as_str(&cs), 420);
+
+    str bundle = pkg_build_zxa1(&files);
+    str zpx = pkg_emit_zpx1(pkg_name, primary_src, bundle);
+    str dest = if out_zp.len > 0 {
+        out_zp
+    } else {
+        pkg_concat(pkg_name, pkg_concat("-", pkg_concat(pkg_ver, ".zp")))
+    };
+    if !write_file(dest, zpx) {
+        eprint("zxpkg: failed to write package '");
+        eprint(dest);
+        eprint("'\n");
+        al_free(&files);
         return 3;
     }
-    str digest = pkg_hash_hex(bytes);
-    str_free(bytes);
+    str digest = pkg_hash_hex(zpx);
+    al_free(&files);
 
-    str lpath = if lock_path.len > 0 { lock_path } else { "zynx.lock" };
-    JsonBuf lf = jb_new();
-    jb_raw(&lf, "ZYNXLOCK1\n");
-    jb_raw(&lf, out_zp);
-    jb_raw(&lf, "=");
-    jb_raw(&lf, digest);
-    jb_raw(&lf, "\n");
-    write_file(lpath, jb_as_str(&lf));
-    jb_free(&lf);
+    if lock_path.len > 0 {
+        JsonBuf lf = jb_new();
+        jb_raw(&lf, "ZYNXLOCK1\n");
+        jb_raw(&lf, dest);
+        jb_raw(&lf, "=");
+        jb_raw(&lf, digest);
+        jb_raw(&lf, "\n");
+        write_file(lock_path, jb_as_str(&lf));
+        jb_free(&lf);
+    }
 
     print("zxpkg: packed ");
-    print(out_zp);
+    print(dest);
     print(" (checksum ");
     print(digest);
     print(")\n");
+    return 0;
+}
+
+fn cmd_import(str zp_path, str dir, str expected_sha) => int {
+    str root = if dir.len > 0 { dir } else { "." };
+    // 1. Read-only preflight
+    bool ok_rd = false;
+    str raw = "";
+    ok_rd, raw = try_read_file(zp_path);
+    if !ok_rd {
+        eprint("zxpkg: failed to read package '");
+        eprint(zp_path);
+        eprint("'\n");
+        return 3;
+    }
+    str actual_sha = pkg_hash_hex(raw);
+
+    // 2. Security & archive validation
+    ArchiveList entries = al_new();
+    ok_b, zname, zerr = pkg_read_zpx1_bundle(raw, &entries);
+    if !ok_b {
+        eprint("zxpkg: import rejected: ");
+        eprint(zerr);
+        eprint("\n");
+        al_free(&entries);
+        str_free(raw);
+        return 1;
+    }
+
+    str mf_text = "";
+    str cs_text = "";
+    int ei = 0;
+    while ei < entries.len {
+        if entries.data[ei].rel == "manifest.zm" {
+            mf_text = entries.data[ei].content;
+        } else if entries.data[ei].rel == "CHECKSUMS" {
+            cs_text = entries.data[ei].content;
+        }
+        ei += 1;
+    }
+    if mf_text.len == 0 {
+        eprint("zxpkg: import rejected: missing manifest.zm\n");
+        al_free(&entries);
+        return 1;
+    }
+    m_name, m_ver, m_kind = pkg_parse_manifest_meta(mf_text);
+    if m_name.len == 0 { m_name = zname; }
+    if m_ver.len == 0 { m_ver = "0.1.0"; }
+    if m_kind != "lib" {
+        eprint("zxpkg: import rejected: only kind = \"lib\" packages are supported\n");
+        al_free(&entries);
+        return 1;
+    }
+    if !pkg_is_safe_name(m_name) || !pkg_is_safe_name(m_ver) {
+        eprint("zxpkg: import rejected: unsafe package name or version\n");
+        al_free(&entries);
+        return 1;
+    }
+
+    if expected_sha.len > 0 && actual_sha != expected_sha {
+        eprint("zxpkg: import rejected: SHA-256 mismatch against --sha256\n");
+        al_free(&entries);
+        return 1;
+    }
+
+    // Check existing lockfile record for same (name, version).
+    str lpath = pkg_join(root, "zynx.lock");
+    LockPkgList locked_pkgs = lpl_new();
+    bool has_lock = false;
+    str old_lock = "";
+    has_lock, old_lock = try_read_file(lpath);
+    if has_lock && pkg_is_toml_lock(old_lock) {
+        pkg_parse_toml_lock(old_lock, &locked_pkgs);
+        int li = 0;
+        while li < locked_pkgs.len {
+            if locked_pkgs.data[li].name == m_name && locked_pkgs.data[li].version == m_ver {
+                if locked_pkgs.data[li].sha256.len == 64 && locked_pkgs.data[li].sha256 != actual_sha {
+                    eprint("zxpkg: import rejected: SHA-256 mismatch against existing zynx.lock record\n");
+                    lpl_free(&locked_pkgs);
+                    al_free(&entries);
+                    return 1;
+                }
+            }
+            li += 1;
+        }
+    }
+
+    // 3. Extract into temp directory under deps/
+    str deps_dir = pkg_join(root, "deps");
+    mkdir_all(deps_dir);
+    str sha8 = pkg_slice(actual_sha, 0, 8);
+    str tmp_dir = pkg_join(deps_dir, pkg_concat(".tmp-", pkg_concat(m_name, pkg_concat("-", sha8))));
+    str final_dir = pkg_join(deps_dir, m_name);
+    str bak_dir = pkg_join(deps_dir, pkg_concat(".bak-", pkg_concat(m_name, pkg_concat("-", sha8))));
+    pkg_rm_rf(tmp_dir);
+    mkdir_all(tmp_dir);
+
+    ei = 0;
+    while ei < entries.len {
+        str target = pkg_join(tmp_dir, entries.data[ei].rel);
+        mkdir_all(pkg_dirname(target));
+        if !write_file(target, entries.data[ei].content) {
+            eprint("zxpkg: import failed: could not write extracted file\n");
+            pkg_rm_rf(tmp_dir);
+            lpl_free(&locked_pkgs);
+            al_free(&entries);
+            return 3;
+        }
+        ei += 1;
+    }
+    al_free(&entries);
+
+    if cs_text.len > 0 {
+        ok_cs, cs_err = pkg_verify_checksums_dir(tmp_dir);
+        if !ok_cs {
+            eprint("zxpkg: import rejected: ");
+            eprint(cs_err);
+            eprint("\n");
+            pkg_rm_rf(tmp_dir);
+            lpl_free(&locked_pkgs);
+            return 1;
+        }
+    }
+
+    // 4. Atomic replace deps/<name>/
+    bool had_prev = is_dir(final_dir);
+    if had_prev {
+        pkg_rm_rf(bak_dir);
+        if !rename_file(final_dir, bak_dir) {
+            eprint("zxpkg: import failed: could not stage previous package backup\n");
+            pkg_rm_rf(tmp_dir);
+            lpl_free(&locked_pkgs);
+            return 3;
+        }
+    }
+    if !rename_file(tmp_dir, final_dir) {
+        if had_prev { rename_file(bak_dir, final_dir); }
+        pkg_rm_rf(tmp_dir);
+        eprint("zxpkg: import failed: atomic rename failed\n");
+        lpl_free(&locked_pkgs);
+        return 3;
+    }
+
+    // 5. Update zynx.zm and ZYNXLOCK2 (TOML); rollback on error
+    str zm_path = pkg_join(root, "zynx.zm");
+    bool ok_zm = pkg_update_zynx_zm_dep(zm_path, m_name, m_ver);
+    bool updated = false;
+    int pi = 0;
+    while pi < locked_pkgs.len {
+        if locked_pkgs.data[pi].name == m_name {
+            locked_pkgs.data[pi].version = m_ver;
+            locked_pkgs.data[pi].kind = "lib";
+            locked_pkgs.data[pi].source = "local";
+            locked_pkgs.data[pi].sha256 = actual_sha;
+            locked_pkgs.data[pi].path = pkg_concat("deps/", m_name);
+            updated = true;
+            break;
+        }
+        pi += 1;
+    }
+    if !updated {
+        lpl_push(&locked_pkgs, LockPkg {
+            name: m_name,
+            version: m_ver,
+            kind: "lib",
+            source: "local",
+            sha256: actual_sha,
+            path: pkg_concat("deps/", m_name),
+        });
+    }
+    bool ok_lk = ok_zm && pkg_write_toml_lock(lpath, &locked_pkgs);
+    lpl_free(&locked_pkgs);
+    if has_lock { str_free(old_lock); }
+    str_free(raw);
+    if !ok_lk {
+        pkg_rm_rf(final_dir);
+        if had_prev { rename_file(bak_dir, final_dir); }
+        eprint("zxpkg: import failed: could not update zynx.zm / zynx.lock (rolled back)\n");
+        return 3;
+    }
+    if had_prev {
+        pkg_rm_rf(bak_dir);
+    }
+    print("zxpkg: imported ");
+    print(m_name);
+    print(" ");
+    print(m_ver);
+    print(" -> deps/");
+    print(m_name);
+    print(" (sha256 ");
+    print(actual_sha);
+    print(")\n");
+    return 0;
+}
+
+fn cmd_list(str dir, str lock_path) => int {
+    str root = if dir.len > 0 { dir } else { "." };
+    str lpath = if lock_path.len > 0 { lock_path } else { pkg_join(root, "zynx.lock") };
+    bool ok_l = false;
+    str text = "";
+    ok_l, text = try_read_file(lpath);
+    if !ok_l {
+        print("(no zynx.lock found)\n");
+        return 0;
+    }
+    if pkg_is_toml_lock(text) {
+        LockPkgList pkgs = lpl_new();
+        pkg_parse_toml_lock(text, &pkgs);
+        int i = 0;
+        while i < pkgs.len {
+            LockPkg p = pkgs.data[i];
+            str full_dir = pkg_join(root, p.path);
+            str status = "ok";
+            if !is_dir(full_dir) {
+                status = "missing";
+            } else {
+                ok_cs, cs_err = pkg_verify_checksums_dir(full_dir);
+                if !ok_cs { status = "tampered"; }
+            }
+            print(p.name);
+            print(" ");
+            print(p.version);
+            print(" ");
+            print(p.source);
+            print(" ");
+            print(p.path);
+            print(" ");
+            print(status);
+            print("\n");
+            i += 1;
+        }
+        lpl_free(&pkgs);
+    } else {
+        print("(legacy lockfile format; run `zxpkg import` for TOML package listing)\n");
+    }
+    str_free(text);
     return 0;
 }
 
@@ -488,11 +1552,10 @@ fn cmd_lock(str dir, str lock_path) => int {
     JsonBuf lf = jb_new();
     jb_raw(&lf, "ZYNXLOCK2\n");
 
-    // Preserve existing artifact (non-`dep:`) entries from previous lockfile.
     bool has_old = false;
     str old_text = "";
     has_old, old_text = try_read_file(lpath);
-    if has_old {
+    if has_old && !pkg_is_toml_lock(old_text) {
         int pos = 0;
         while pos < old_text.len {
             int s0 = pos;
@@ -508,6 +1571,8 @@ fn cmd_lock(str dir, str lock_path) => int {
             jb_raw(&lf, line);
             jb_raw(&lf, "\n");
         }
+        str_free(old_text);
+    } else if has_old {
         str_free(old_text);
     }
 
@@ -565,6 +1630,88 @@ fn cmd_verify(str dir, str lock_path) => int {
         eprint("'\n");
         return 3;
     }
+
+    // New TOML lock_version = 2 format
+    if pkg_is_toml_lock(text) {
+        LockPkgList pkgs = lpl_new();
+        bool ok_hdr = pkg_parse_toml_lock(text, &pkgs);
+        if !ok_hdr {
+            lpl_free(&pkgs);
+            str_free(text);
+            eprint("zxpkg: verify FAILED — invalid lock_version (expected 2)\n");
+            return 1;
+        }
+        LockPkgList mdeps = lpl_new();
+        str zm_path = pkg_join(root, "zynx.zm");
+        bool ok_zm = false;
+        str zm_text = "";
+        ok_zm, zm_text = try_read_file(zm_path);
+        if ok_zm {
+            pkg_parse_toml_deps(zm_text, &mdeps);
+        }
+        int i = 0;
+        while i < pkgs.len {
+            LockPkg p = pkgs.data[i];
+            // Check zynx.zm [dependencies] consistency
+            bool found_dep = false;
+            int di = 0;
+            while di < mdeps.len {
+                if mdeps.data[di].name == p.name {
+                    found_dep = true;
+                    if mdeps.data[di].version.len > 0 && mdeps.data[di].version != p.version {
+                        eprint("zxpkg: verify FAILED — manifest version mismatch for ");
+                        eprint(p.name);
+                        eprint("\n");
+                        lpl_free(&pkgs);
+                        lpl_free(&mdeps);
+                        return 1;
+                    }
+                    break;
+                }
+                di += 1;
+            }
+            if !found_dep {
+                eprint("zxpkg: verify FAILED — manifest mismatch (missing in zynx.zm): ");
+                eprint(p.name);
+                eprint("\n");
+                lpl_free(&pkgs);
+                lpl_free(&mdeps);
+                return 1;
+            }
+            str full_dir = pkg_join(root, p.path);
+            if !is_dir(full_dir) {
+                eprint("zxpkg: verify FAILED — missing package directory: ");
+                eprint(p.path);
+                eprint("\n");
+                lpl_free(&pkgs);
+                lpl_free(&mdeps);
+                return 1;
+            }
+            ok_cs, cs_err = pkg_verify_checksums_dir(full_dir);
+            if !ok_cs {
+                eprint("zxpkg: verify FAILED — ");
+                eprint(cs_err);
+                eprint("\n");
+                lpl_free(&pkgs);
+                lpl_free(&mdeps);
+                return 1;
+            }
+            i += 1;
+        }
+        int cnt = pkgs.len;
+        lpl_free(&pkgs);
+        lpl_free(&mdeps);
+        if ok_zm { str_free(zm_text); }
+        str_free(text);
+        print("zxpkg: verified ");
+        print_int(cnt);
+        print(" package(s) in ");
+        print(lpath);
+        print("\n");
+        return 0;
+    }
+
+    // Legacy line-style ZYNXLOCK1 / ZYNXLOCK2 format
     PkgDepList deps = PkgDepList { aliases: null, dirs: null, len: 0, cap: 0 };
     str zm_path = pkg_join(root, "zynx.zm");
     bool ok_zm = false;
@@ -684,7 +1831,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxpkg 0.5.0\n");
+        print("zxpkg 0.6.0-beta.1\n");
         return 0;
     }
 
@@ -718,23 +1865,52 @@ fn main() => int {
     }
 
     if cmd == "pack" {
-        if argc < 3 { eprint("zxpkg: 'pack' requires <entry.zx> -o <out.zp>\n"); return 2; }
-        str entry = arg_get(2);
+        str entry = "";
+        str dir = "";
         str out_zp = "";
         str zynxc = "";
         str std_dir = "";
         str lock_path = "";
-        int i = 3;
+        int i = 2;
         while i < argc {
             str a = arg_get(i);
             if a == "-o" && i + 1 < argc { out_zp = arg_get(i + 1); i += 2; }
+            else if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
             else if a == "--zynxc" && i + 1 < argc { zynxc = arg_get(i + 1); i += 2; }
             else if a == "--std-dir" && i + 1 < argc { std_dir = arg_get(i + 1); i += 2; }
             else if a == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            else if entry.len == 0 && !pkg_starts_with(a, "-") { entry = a; i += 1; }
             else { i += 1; }
         }
-        if out_zp.len == 0 { eprint("zxpkg: 'pack' requires -o <out.zp>\n"); return 2; }
-        return cmd_pack(entry, out_zp, zynxc, std_dir, lock_path);
+        return cmd_pack(entry, dir, out_zp, zynxc, std_dir, lock_path);
+    }
+
+    if cmd == "import" {
+        if argc < 3 { eprint("zxpkg: 'import' requires <file.zp>\n"); return 2; }
+        str zp_file = arg_get(2);
+        str dir = "";
+        str expected_sha = "";
+        int i = 3;
+        while i < argc {
+            str a = arg_get(i);
+            if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
+            else if a == "--sha256" && i + 1 < argc { expected_sha = arg_get(i + 1); i += 2; }
+            else { i += 1; }
+        }
+        return cmd_import(zp_file, dir, expected_sha);
+    }
+
+    if cmd == "list" {
+        str dir = "";
+        str lock_path = "";
+        int i = 2;
+        while i < argc {
+            str a = arg_get(i);
+            if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
+            else if a == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            else { i += 1; }
+        }
+        return cmd_list(dir, lock_path);
     }
 
     if cmd == "lock" {

@@ -1,7 +1,152 @@
 // Zynx Standard Library: Cooperative Async Executor & Thread-Safe Channel (`import "std/async";`).
 
 import "std/mem";
+import "std/option";
 import "std/sync";
+
+/// Thread-safe bounded RAII generic channel backed by a contiguous ring buffer.
+///
+/// # Ownership
+/// - `~Channel()` calls `dropInPlace<T>` on all unread buffered elements and frees the ring buffer.
+/// - Sending transfers ownership of the item into the channel; receiving moves ownership out.
+pub class Channel<T> {
+    private Mutex lock;
+    private *T ring;
+    private int cap;
+    private int head;
+    private int tail;
+    private int count;
+    private bool closed;
+
+    /// Creates a bounded channel holding up to `capacity` items (minimum `1`).
+    pub Channel(int capacity) {
+        int c = if capacity < 1 { 1 } else { capacity };
+        this.lock = mutex_new();
+        this.ring = allocArray<T>(c);
+        this.cap = c;
+        this.head = 0;
+        this.tail = 0;
+        this.count = 0;
+        this.closed = false;
+    }
+
+    ~Channel() {
+        if this.ring != null {
+            int i = 0;
+            while i < this.count {
+                int idx = (this.head + i) % this.cap;
+                dropInPlace<T>(&this.ring[idx]);
+                i += 1;
+            }
+            free(this.ring as *u8);
+            this.ring = null;
+        }
+        this.head = 0;
+        this.tail = 0;
+        this.count = 0;
+        this.closed = true;
+    }
+
+    /// Closes the channel so subsequent sends fail and receivers drain remaining items.
+    pub fn close() => void {
+        mutex_lock(&this.lock);
+        this.closed = true;
+        mutex_unlock(&this.lock);
+    }
+
+    /// Returns `true` if the channel has been closed.
+    pub fn isClosed() => bool {
+        mutex_lock(&this.lock);
+        bool c = this.closed;
+        mutex_unlock(&this.lock);
+        return c;
+    }
+
+    /// Returns the number of buffered items waiting to be received.
+    pub fn len() => int {
+        mutex_lock(&this.lock);
+        int n = this.count;
+        mutex_unlock(&this.lock);
+        return n;
+    }
+
+    /// Returns the fixed buffer capacity.
+    pub fn capacity() => int => this.cap;
+
+    /// Attempts to enqueue `item` without blocking. Returns `false` if closed or full.
+    @allow("copy")
+    pub fn trySend(T item) => bool {
+        mutex_lock(&this.lock);
+        if this.closed || this.count >= this.cap {
+            mutex_unlock(&this.lock);
+            return false;
+        }
+        this.ring[this.tail] = item;
+        this.tail = (this.tail + 1) % this.cap;
+        this.count += 1;
+        mutex_unlock(&this.lock);
+        return true;
+    }
+
+    /// Enqueues `item`, waiting until space is available. Returns `false` if closed.
+    @allow("copy")
+    pub fn send(T item) => bool {
+        while true {
+            mutex_lock(&this.lock);
+            if this.closed {
+                mutex_unlock(&this.lock);
+                return false;
+            }
+            if this.count < this.cap {
+                this.ring[this.tail] = item;
+                this.tail = (this.tail + 1) % this.cap;
+                this.count += 1;
+                mutex_unlock(&this.lock);
+                return true;
+            }
+            mutex_unlock(&this.lock);
+            sleep_ms(1);
+        }
+        return false;
+    }
+
+    /// Attempts to dequeue the oldest item without blocking.
+    @allow("copy")
+    pub fn tryRecv() => Option<T> {
+        mutex_lock(&this.lock);
+        if this.count > 0 {
+            T item = this.ring[this.head];
+            this.head = (this.head + 1) % this.cap;
+            this.count -= 1;
+            mutex_unlock(&this.lock);
+            return Option::Some(item);
+        }
+        mutex_unlock(&this.lock);
+        return Option::None;
+    }
+
+    /// Dequeues the oldest item, waiting until one arrives or the channel closes while empty.
+    @allow("copy")
+    pub fn recv() => Option<T> {
+        while true {
+            mutex_lock(&this.lock);
+            if this.count > 0 {
+                T item = this.ring[this.head];
+                this.head = (this.head + 1) % this.cap;
+                this.count -= 1;
+                mutex_unlock(&this.lock);
+                return Option::Some(item);
+            }
+            if this.closed {
+                mutex_unlock(&this.lock);
+                return Option::None;
+            }
+            mutex_unlock(&this.lock);
+            sleep_ms(1);
+        }
+        return Option::None;
+    }
+}
 
 pub struct IntChannel {
     Mutex lock;

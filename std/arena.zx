@@ -12,6 +12,12 @@ struct ArenaChunk {
     *ArenaChunk next;
 }
 
+struct ArenaDropNode {
+    *u8 ptr;
+    fn(*u8) => void dropFn;
+    *ArenaDropNode next;
+}
+
 /// Region-based bump allocator with deterministic RAII cleanup.
 ///
 /// # Ownership
@@ -25,6 +31,7 @@ struct ArenaChunk {
 pub class Arena {
     private *ArenaChunk head;
     private *ArenaChunk current;
+    private *ArenaDropNode drops;
     private int defaultBlockSize;
     private int totalUsed;
 
@@ -32,11 +39,25 @@ pub class Arena {
     pub Arena(int blockSize) {
         this.head = null;
         this.current = null;
+        this.drops = null;
         this.defaultBlockSize = if blockSize < 256 { 256 } else { blockSize };
         this.totalUsed = 0;
     }
 
+    private fn runDrops() => void {
+        *ArenaDropNode dn = this.drops;
+        this.drops = null;
+        while dn != null {
+            *ArenaDropNode nxt = dn.next;
+            fn(*u8) => void f = dn.dropFn;
+            f(dn.ptr);
+            free(dn as *u8);
+            dn = nxt;
+        }
+    }
+
     ~Arena() {
+        this.runDrops();
         *ArenaChunk node = this.head;
         while node != null {
             *ArenaChunk nxt = node.next;
@@ -106,11 +127,25 @@ pub class Arena {
         return alignedAddr2 as *u8;
     }
 
-    /// Rewinds all chunks for immediate reuse without freeing them back to the OS.
+    /// Registers a destructor callback to run in LIFO order on `reset()` or `~Arena()`.
+    /// Zero cost when unused.
+    pub fn registerDrop(*u8 ptr, fn(*u8) => void dropFn) => void {
+        if ptr == null {
+            return;
+        }
+        *ArenaDropNode dn = alloc(sizeof(ArenaDropNode)) as *ArenaDropNode;
+        dn.ptr = ptr;
+        dn.dropFn = dropFn;
+        dn.next = this.drops;
+        this.drops = dn;
+    }
+
+    /// Runs registered drops in LIFO order and rewinds all chunks for reuse.
     ///
     /// # Safety
     /// - Invalidates every pointer previously returned by this arena.
     pub fn reset() => void {
+        this.runDrops();
         *ArenaChunk node = this.head;
         while node != null {
             node.used = 0;

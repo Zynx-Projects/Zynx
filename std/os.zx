@@ -2,6 +2,7 @@
 // Cross-platform native runtime bindings (Linux=1, Windows=2, macOS=3).
 
 import "std/console";
+import "std/mem";
 
 val int OS_LINUX = 1;
 val int OS_WINDOWS = 2;
@@ -54,6 +55,7 @@ pub fn panicCode(str code, str msg) => void {
 }
 
 // Environment/argument helpers return borrowed process-lifetime strings.
+// `env_get` caches per variable name on Windows (and borrows `envp` on Linux) so repeat calls do not leak.
 fn env_or(str name, str fallback) => str {
     str value = env_get(name);
     if value.len == 0 {
@@ -61,6 +63,27 @@ fn env_or(str name, str fallback) => str {
     }
     return value;
 }
+
+/// Returns a heap-owned copy of environment variable `name` (empty `""` if unset).
+///
+/// # Ownership
+/// - Non-empty results are heap-allocated; callers must release them with `str_free`.
+pub fn env_get_owned(str name) => str {
+    str v = env_get(name);
+    if v.len == 0 {
+        return "";
+    }
+    *u8 buf = alloc(v.len + 1);
+    if buf == null {
+        return "";
+    }
+    copy_bytes(buf, v.ptr, v.len);
+    buf[v.len] = 0;
+    return str_from_parts(buf, v.len);
+}
+
+/// CamelCase alias for `env_get_owned`.
+pub fn envGetOwned(str name) => str => env_get_owned(name);
 
 fn arg_or(int index, str fallback) => str {
     if index < 0 {

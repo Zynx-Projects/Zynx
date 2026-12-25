@@ -13,7 +13,7 @@ STD_DIR="$REPO_ROOT/std"
 OUT_DIR="$REPO_ROOT/target/installers"
 PKG_ID="com.zynx-lang.toolchain"
 HOMEPAGE="https://github.com/Zynx-Projects/Zynx"
-TOOLS=(zynxc zxtest zxfmt zxdoc zxdb zxprof)
+TOOLS=(zynxc zxtest zxfmt zxdoc zxdb zxprof zxpkg)
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -27,7 +27,7 @@ while [ "$#" -gt 0 ]; do
             cat <<'EOF'
 Usage: packaging/macos/build_pkg.sh [options]
   --version <ver>      SemVer version without leading 'v' (default: compiler_zx/zynx.zm)
-  --bin-dir <dir>      Directory with the 6 Mach-O tool binaries
+  --bin-dir <dir>      Directory with the 7 Mach-O tool binaries
   --std-dir <dir>      Standard library directory
   --out-dir <dir>      Output directory (default: target/installers)
   --identifier <id>    Package identifier (default: com.zynx-lang.toolchain)

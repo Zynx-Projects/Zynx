@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$Tools = @("zynxc", "zxtest", "zxfmt", "zxdoc", "zxdb", "zxprof")
+$Tools = @("zynxc", "zxtest", "zxfmt", "zxdoc", "zxdb", "zxprof", "zxpkg")
 
 if (-not $Version) {
     $zm = Get-Content (Join-Path $RepoRoot "compiler_zx/zynx.zm") -Raw -Encoding UTF8

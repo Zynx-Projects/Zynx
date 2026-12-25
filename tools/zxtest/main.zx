@@ -12,6 +12,7 @@ import "std/fs";
 import "std/mem";
 import "std/os";
 import "std/process";
+import "../../lib/zynx_binfmt/verify";
 
 struct StrVec {
     *str data;
@@ -400,21 +401,98 @@ fn record_fail(*SuiteStats stats, str label, str detail) => void {
     println("");
 }
 
-fn build_with_zynxc(str zynxc, str std_dir, str target, str src, str out_exe) => (int, str, str) {
+fn build_with_zynxc_opt(str zynxc, str std_dir, str target, str src, str out_exe, bool opt) => (int, str, str) {
     str q_bin = quote_arg(zynxc);
     str q_std = quote_arg(std_dir);
     str q_src = quote_arg(src);
     str q_out = quote_arg(out_exe);
-    str t1 = s_cat5(q_bin, " build --std-dir ", q_std, " --target ", target);
-    str t2 = s_cat5(t1, " ", q_src, " -o ", q_out);
-    rc, out, err = run_capture_clean(t2);
+    str opt_flag = if opt { " -O" } else { "" };
+    str t1 = s_cat5(q_bin, " build", opt_flag, " --std-dir ", q_std);
+    str t2 = s_cat5(t1, " --target ", target, " ", q_src);
+    str t3 = s_cat3(t2, " -o ", q_out);
+    rc, out, err = run_capture_clean(t3);
     str_free(t1);
     str_free(t2);
+    str_free(t3);
     str_free(q_bin);
     str_free(q_std);
     str_free(q_src);
     str_free(q_out);
     return (rc, out, err);
+}
+
+fn build_with_zynxc(str zynxc, str std_dir, str target, str src, str out_exe) => (int, str, str) {
+    return build_with_zynxc_opt(zynxc, std_dir, target, src, out_exe, false);
+}
+
+fn verify_binfmt_file(str bin_path, str label, *SuiteStats stats) => void {
+    ok, kind, sz, err = bv_verify_file(bin_path, false, false);
+    _ = sz;
+    str_free(kind);
+    if !ok {
+        record_fail(stats, label, err);
+    }
+    str_free(err);
+}
+
+fn run_verify_binfmt_cli(int start_idx, int argc) => int {
+    bool quiet = false;
+    bool allow_no_gnu_stack = false;
+    bool allow_no_aslr = false;
+    StrVec files = sv_new();
+    int i = start_idx;
+    while i < argc {
+        str arg = arg_get(i);
+        if arg == "-q" || arg == "--quiet" {
+            quiet = true;
+        } else if arg == "--allow-no-gnu-stack" {
+            allow_no_gnu_stack = true;
+        } else if arg == "--allow-no-aslr" {
+            allow_no_aslr = true;
+        } else if arg == "-h" || arg == "--help" {
+            sv_free(&files);
+            println("Usage: zxtest --verify-binfmt [-q] [--allow-no-gnu-stack] [--allow-no-aslr] <file>...");
+            return 0;
+        } else {
+            sv_push(&files, s_dup(arg));
+        }
+        i += 1;
+    }
+    if files.len == 0 {
+        sv_free(&files);
+        eprintln("error: --verify-binfmt requires at least one file path");
+        return 2;
+    }
+    int failed = 0;
+    i = 0;
+    while i < files.len {
+        str p = files.data[i];
+        ok, kind, sz, err = bv_verify_file(p, allow_no_gnu_stack, allow_no_aslr);
+        if ok {
+            if !quiet {
+                print("PASS ");
+                print(kind);
+                print(" ");
+                print_int(sz);
+                print(" B  ");
+                println(p);
+            }
+        } else {
+            eprint("FAIL ");
+            eprint(p);
+            eprint(": ");
+            eprintln(err);
+            failed += 1;
+        }
+        str_free(kind);
+        str_free(err);
+        i += 1;
+    }
+    sv_free(&files);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
 }
 
 fn run_subcmd_clean(str zynxc, str subcmd, str file_path) => (int, str, str) {
@@ -490,17 +568,19 @@ fn run_lex_parse_suite(str zynxc, str root, *SuiteStats stats) => void {
     sv_free(&files);
 }
 
-fn check_positive_fixture(str zynxc, str std_dir, str target, str work_dir, str src_path, str prefix_label, int idx, *SuiteStats stats) => void {
+fn check_positive_fixture_mode(str zynxc, str std_dir, str target, str root, str work_dir, str src_path, str prefix_label, int idx, bool use_opt, bool do_binfmt, *SuiteStats stats) => void {
     str base = s_basename(src_path);
     str stem_name = s_strip_ext(base, 3);
     str full_stem = s_strip_ext(src_path, 3);
-    str label = s_cat(prefix_label, stem_name);
+    str mode_tag = if use_opt { " [-O]" } else { "" };
+    str label = s_cat3(prefix_label, stem_name, mode_tag);
 
-    str exe_name = s_cat3("pos_", stem_name, exe_suffix());
+    str exe_prefix = if use_opt { "opt_" } else { "pos_" };
+    str exe_name = s_cat3(exe_prefix, stem_name, exe_suffix());
     str out_exe = join_path(work_dir, exe_name);
     str_free(exe_name);
 
-    rc_b, b_out, b_err = build_with_zynxc(zynxc, std_dir, target, src_path, out_exe);
+    rc_b, b_out, b_err = build_with_zynxc_opt(zynxc, std_dir, target, src_path, out_exe, use_opt);
     str_free(b_out);
     if rc_b != 0 {
         record_fail(stats, label, "build failed");
@@ -513,6 +593,12 @@ fn check_positive_fixture(str zynxc, str std_dir, str target, str work_dir, str 
         return;
     }
     str_free(b_err);
+
+    if do_binfmt {
+        str bf_lbl = s_cat("binfmt/", label);
+        verify_binfmt_file(out_exe, bf_lbl, stats);
+        str_free(bf_lbl);
+    }
 
     str q_exe = quote_arg(out_exe);
     rc_r, r_out, r_err = run_capture(q_exe);
@@ -563,15 +649,15 @@ fn check_positive_fixture(str zynxc, str std_dir, str target, str work_dir, str 
     str_free(stem_name);
 }
 
-fn run_positive_suite(str zynxc, str std_dir, str target, str root, str work_dir, *SuiteStats stats) => void {
-    println("[2/5] Positive E2E & differential runtime suite...");
+fn run_positive_suite(str zynxc, str std_dir, str target, str root, str work_dir, bool use_opt, bool do_binfmt, *SuiteStats stats) => void {
+    println(if use_opt { "[2/5] Positive E2E & differential runtime suite (-O)..." } else { "[2/5] Positive E2E & differential runtime suite..." });
     StrVec cases = sv_new();
     str d_cases = join_path(root, "tests/cases");
     collect_direct_zx(d_cases, &cases);
     str_free(d_cases);
     int i = 0;
     while i < cases.len {
-        check_positive_fixture(zynxc, std_dir, target, work_dir, cases.data[i], "cases/", i, stats);
+        check_positive_fixture_mode(zynxc, std_dir, target, root, work_dir, cases.data[i], "cases/", i, use_opt, do_binfmt, stats);
         i += 1;
     }
     sv_free(&cases);
@@ -582,10 +668,14 @@ fn run_positive_suite(str zynxc, str std_dir, str target, str root, str work_dir
     str_free(d_diff);
     i = 0;
     while i < diff_pos.len {
-        check_positive_fixture(zynxc, std_dir, target, work_dir, diff_pos.data[i], "differential/", i, stats);
+        check_positive_fixture_mode(zynxc, std_dir, target, root, work_dir, diff_pos.data[i], "differential/", i, use_opt, do_binfmt, stats);
         i += 1;
     }
     sv_free(&diff_pos);
+
+    if use_opt {
+        return;
+    }
 
     // parser_showcase.zx (expects exit 9 and banner)
     str ps_src = join_path(root, "tests/parser_showcase.zx");
@@ -727,6 +817,39 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
     }
     str_free(src_out);
     str_free(src_err);
+
+    // Verify copy of class with ~Class() emits W0205 by default and E0248 under --strict
+    str cpy_src = join_path(work_dir, "copy_dtor.zx");
+    write_file(cpy_src, "class Res {\n    pub int x;\n    pub Res(int x) { this.x = x; }\n    ~Res() {}\n}\nfn main() => int {\n    Res a = Res(1);\n    Res b = a;\n    return b.x - 1;\n}\n");
+    str cpy_out = join_path(work_dir, "copy_dtor.bin");
+    str cpy_w_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --std-dir ", quote_arg(std_dir)), " ", s_cat3(quote_arg(cpy_src), " -o ", quote_arg(cpy_out)));
+    w_rc, w_out, w_err = run_capture(cpy_w_cmd);
+    str_free(cpy_w_cmd);
+    if w_rc == 0 && s_contains(w_err, "W0205") {
+        stats.passed += 1;
+        println("  [PASS] default copy_dtor -> W0205 warning");
+    } else {
+        stats.failed += 1;
+        println("  [FAIL] default copy_dtor -> expected W0205 warning");
+        println(w_err);
+    }
+    str_free(w_out);
+    str_free(w_err);
+    str cpy_e_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --strict --std-dir ", quote_arg(std_dir)), " ", s_cat3(quote_arg(cpy_src), " -o ", quote_arg(cpy_out)));
+    e_rc, e_out, e_err = run_capture(cpy_e_cmd);
+    str_free(cpy_e_cmd);
+    str_free(cpy_out);
+    str_free(cpy_src);
+    if e_rc != 0 && s_contains(e_err, "E0248") {
+        stats.passed += 1;
+        println("  [PASS] --strict copy_dtor -> E0248");
+    } else {
+        stats.failed += 1;
+        println("  [FAIL] --strict copy_dtor -> expected E0248");
+        println(e_err);
+    }
+    str_free(e_out);
+    str_free(e_err);
 }
 
 fn run_cross_target_determinism(str zynxc, str std_dir, str root, str work_dir, *SuiteStats stats) => void {
@@ -1096,6 +1219,8 @@ fn main() => int {
     str zynxc = empty_owned();
     bool do_fixed_point = false;
     bool docs_only = false;
+    bool do_opt = false;
+    bool do_binfmt = false;
 
     int argc = arg_count();
     int i = 1;
@@ -1119,11 +1244,21 @@ fn main() => int {
         } else if arg == "--fixed-point" {
             do_fixed_point = true;
             i += 1;
+        } else if arg == "--opt" {
+            do_opt = true;
+            i += 1;
+        } else if arg == "--binfmt-verify" {
+            do_binfmt = true;
+            i += 1;
+        } else if arg == "--verify-binfmt" {
+            str_free(root); str_free(std_dir); str_free(zynxc);
+            return run_verify_binfmt_cli(i + 1, argc);
         } else if arg == "-h" || arg == "--help" {
-            println("zxtest 0.5.0 - Pure Zynx native test runner");
+            println("zxtest 0.6.0-beta.1 - Pure Zynx native test runner");
             println("");
             println("Usage:");
-            println("  zxtest [--root <dir>] [--std-dir <dir>] [--zynxc <path>] [--fixed-point]");
+            println("  zxtest [--root <dir>] [--std-dir <dir>] [--zynxc <path>] [--opt] [--binfmt-verify] [--fixed-point]");
+            println("  zxtest --verify-binfmt [-q] [--allow-no-gnu-stack] [--allow-no-aslr] <file>...");
             str_free(root); str_free(std_dir); str_free(zynxc);
             return 0;
         } else {
@@ -1187,7 +1322,10 @@ fn main() => int {
         run_doc_suite(zynxc, std_dir, target, root, work_dir, &stats);
     } else {
         run_lex_parse_suite(zynxc, root, &stats);
-        run_positive_suite(zynxc, std_dir, target, root, work_dir, &stats);
+        run_positive_suite(zynxc, std_dir, target, root, work_dir, false, do_binfmt, &stats);
+        if do_opt {
+            run_positive_suite(zynxc, std_dir, target, root, work_dir, true, do_binfmt, &stats);
+        }
         run_invalid_suite(zynxc, std_dir, target, root, work_dir, &stats);
         run_cross_target_determinism(zynxc, std_dir, root, work_dir, &stats);
         run_doc_suite(zynxc, std_dir, target, root, work_dir, &stats);

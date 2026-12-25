@@ -1,0 +1,88 @@
+import "std/console";
+
+fn sq(int x) => int {
+    return x * x;
+}
+
+fn affine(int x, int a, int b) => int {
+    return x * a + b;
+}
+
+fn flag_and(bool a, bool b) => bool {
+    return a && b;
+}
+
+fn inc_u8(u8 v) => u8 {
+    return v + (1 as u8);
+}
+
+fn unused_after_inline(int x) => int {
+    return x + 100;
+}
+
+fn id_int(int x) => int {
+    return x;
+}
+
+fn main() => int {
+    // Cascading immutable scalar constant propagation + pure leaf inlining (-O3).
+    val int c1 = 3;
+    val int c2 = c1 + 4;
+    val int c3 = affine(sq(c2), 2, c1);
+    printf("{} {} {}\n", c1, c2, c3);
+
+    // Non-reassigned mutable local and address-taken / mutated locals.
+    int mut_ok = 5;
+    mut_ok = mut_ok + 6;
+    int inc_me = 10;
+    inc_me++;
+    if inc_me != 11 { return 1; }
+    int dec_me = 5;
+    dec_me--;
+    if dec_me != 4 { return 2; }
+    int addr_me = 7;
+    *int p = &addr_me;
+    *p = 19;
+    if addr_me != 19 { return 3; }
+    printf("{} {} {}\n", mut_ok, inc_me, addr_me);
+
+    // Loop-carried reassignment must NOT be falsely constant-propagated.
+    int acc = 0;
+    int i = 0;
+    while i < 5 {
+        acc += id_int(i + 1);
+        i += 1;
+    }
+    printf("{}\n", acc);
+
+    // Bool and u8 inlining + const-prop.
+    val bool t = true;
+    val bool f = false;
+    val u8 b0 = 41 as u8;
+    val u8 b1 = inc_u8(b0);
+    bool r1 = flag_and(t, true);
+    bool r2 = flag_and(t, f);
+    printf("{} {} {}\n", r1, r2, b1 as int);
+
+    // Inline candidate with compound pure arg (uses == 1) and shadowing safety.
+    int k = 9;
+    printf("{}\n", id_int(k + 3));
+
+    // Constant-folded unused call inside dead branch.
+    val int z = 0;
+    if z == 1 {
+        printf("{}\n", unused_after_inline(12));
+    }
+
+    // Reassigned inside branch must NOT be falsely constant-propagated.
+    int cond_v = 1;
+    if k > 5 {
+        cond_v = 2;
+    }
+    printf("{}\n", cond_v);
+
+    // Destructured tuple vars must NOT be falsely constant-propagated.
+    val (ta, tb) = (11, 22);
+    printf("{} {}\n", ta, tb);
+    return 0;
+}

@@ -1,6 +1,6 @@
 # 模块加载器、`.zm` 清单与跨文档仲裁规范（SSOT）
 
-本文件是 Zynx `v0.5.0` 标准库查找路径、`.zm` 清单语义、`std_hash` 信任边界与跨文档一致性的**单一事实来源（Single Source of Truth）**。若其他文档的表述与本文件冲突，以本文件及 `compiler_zx/module.zx` / `scripts/bootstrap_selfhosted.sh` 的实际行为为准；修改加载规则时只修改本文件与实现/测试。
+本文件是 Zynx `v0.6.0-beta.1` 标准库查找路径、`.zm` 清单语义、`std_hash` 信任边界与跨文档一致性的**单一事实来源（Single Source of Truth）**。若其他文档的表述与本文件冲突，以本文件及 `compiler_zx/module.zx` / `scripts/bootstrap_selfhosted.sh` 的实际行为为准；修改加载规则时只修改本文件与实现/测试。
 
 ## 1. 跨文档权威索引
 
@@ -33,8 +33,8 @@
 对 `import "spec";`（`spec` 不是以 `std/` 开头、也不是 `./`/`../` 相对路径）：
 
 1. 先按 §2 的 5 级标准库查找规则找 `spec`（因此 `import "console";` 可命中 `std/console.zx`）；
-2. 再匹配入口项目 `zynx.zm` 的 `dep <alias> "<dir>";`：`spec == alias` 依次找 `<dir>/mod.zm`、`<dir>.zx`；`spec == alias/rest` 在 `<dir>/rest` 下找 `rest.zx` 或 `rest/mod.zm`；
-3. 再找 `.zp` 包：`-L <dir>` 指定的目录、`<入口目录>/libs/`、`<入口目录>/` 下的 `<spec>.zp`；命中后校验 `ZPX1` 头与 SHA-256，解析包内源码载荷并继续加载（不是直接链接目标码）；
+2. 再匹配入口项目 `zynx.zm` 的 `dep <alias> "<dir>";`（或 TOML `[dependencies]` 中的 `<alias> = { version = "...", source = "local" }` → `deps/<alias>`）：`spec == alias` 依次找 `<dir>/mod.zm`、`<dir>/src/lib.zx`、`<dir>.zx`；`spec == alias/rest` 在 `<dir>/rest` 下找 `rest.zx` 或 `rest/mod.zm`；
+3. 再找 `.zp` 包：`-L <dir>` 指定的目录、`<入口目录>/libs/`、`<入口目录>/` 下的 `<spec>.zp`；命中后校验 `ZPX1` 头与 SHA-256，解析包内源码载荷并继续加载（不是直接链接目标码）；`@dep("<spec>")` 与 `@bind("<spec>")` 同样按 `"local"` → `"std/..."` → `zynx.zm` `dep` 别名 → 当前文件已导入模块别名 → `.zp` 包（`-L` / `./libs/` / 当前目录，不污染 `g_imp_*`）解析；
 4. 最后按当前文件目录解析相对路径：`spec` 已带 `.zx`/`.zm` 时直接查找，否则先 `<spec>.zx` 再 `<spec>/mod.zm`。
 
 相对 import（`./` 或 `../` 开头）只走第 4 步的相对解析。任意路径均做规范路径去重；同一路径只加载一次，导入环报 `E0107`。
@@ -46,17 +46,18 @@
 
 ## 4. `.zm` 清单语法与 `dep` 别名解析
 
-`.zm` 指令关键字仅在解析 `.zm` 文件时识别，不占用 `.zx` 核心关键字表：
+`mod_parse_zm_manifest` 同时支持传统指令式 `.zm` 与离线 `.zp` 包采用的 TOML 式 `.zm`（首条非空非注释行以 `[` 开头或在 `;`/`//` 前含 `=` 时自动进入 TOML 模式，解析 `name`/`version`/`entry`/`std` 及 `[dependencies]`）。传统指令关键字仅在解析 `.zm` 文件时识别，不占用 `.zx` 核心关键字表：
 
 | 指令 | 适用文件 | 语义 |
 | --- | --- | --- |
 | `module IDENT;` | 全部 `.zm` | 声明模块/包名 |
-| `version STRING;` | 全部 `.zm` | 声明版本号（如 `"0.5.0"`） |
+| `version STRING;` | 全部 `.zm` | 声明版本号（如 `"0.6.0-beta.1"`） |
 | `entry STRING;` | `zynx.zm` | 声明默认入口文件（相对清单目录） |
 | `std STRING;` | `zynx.zm` | 指定项目级标准库目录（第 3 级优先级） |
 | `dep IDENT STRING;` | `zynx.zm` | 注册本地依赖别名 `dep foo "../foo";` |
 | `import STRING;` | `mod.zm` / `.zm` | 聚合导出子模块 |
 
+- 锁文件 `zynx.lock` 校验（`mod_verify_dep_lock`）：同时接受 TOML `lock_version = 2`（`[[package]]` 含 `name`/`sha256`（64 位十六进制）/`path`，并检查依赖目录存在）以及旧行式 `ZYNXLOCK1`/`ZYNXLOCK2`（`dep:<alias>=<sha256>`）。
 - 相对路径导入：`import "./helper";`（可省略 `.zx`）依次查找 `<dir>/helper.zx` 与 `<dir>/helper/mod.zm`。
-- 依赖别名导入：`import "foo/bar";` 命中 `dep foo "<root>";` 后按 `<root>/bar.zx` 或 `<root>/bar/mod.zm` 解析；`import "foo";` 查找 `<root>/mod.zm` 或 `<root>.zx`。
+- 依赖别名导入：`import "foo/bar";` 命中 `dep foo "<root>";` 后按 `<root>/bar.zx` 或 `<root>/bar/mod.zm` 解析；`import "foo";` 查找 `<root>/mod.zm`、`<root>/src/lib.zx` 或 `<root>.zx`。
 - 规范路径去重与循环检测：同一规范路径仅加载一次；检测到导入环或缺失文件时统一报 `E0107`。

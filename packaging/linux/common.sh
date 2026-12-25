@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Shared helpers for Linux .deb and .rpm packaging.
 
-ZYNX_TOOLS=(zynxc zxtest zxfmt zxdoc zxdb zxprof)
+ZYNX_TOOLS=(zynxc zxtest zxfmt zxdoc zxdb zxprof zxpkg)
 ZYNX_DEFAULT_HOMEPAGE="https://github.com/Zynx-Projects/Zynx"
 ZYNX_DEFAULT_MAINTAINER="CreationWong <creationwong@outlook.com>"
 

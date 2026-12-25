@@ -125,8 +125,8 @@ LangString SecPathName ${LANG_SIMPCHINESE} "将 bin 目录添加到 PATH"
 LangString SecStdDirName ${LANG_ENGLISH} "Set ZYNX_STD_DIR (recommended for cmd.exe)"
 LangString SecStdDirName ${LANG_SIMPCHINESE} "设置 ZYNX_STD_DIR（推荐，兼容 cmd.exe 裸命令）"
 
-LangString SecCoreDesc ${LANG_ENGLISH} "Installs zynxc, zxtest, zxfmt, zxdoc, zxdb, zxprof, std/, docs, and MIT/Apache-2.0 licenses."
-LangString SecCoreDesc ${LANG_SIMPCHINESE} "安装 zynxc、zxtest、zxfmt、zxdoc、zxdb、zxprof、std/ 标准库、文档及双许可文件。"
+LangString SecCoreDesc ${LANG_ENGLISH} "Installs zynxc, zxtest, zxfmt, zxdoc, zxdb, zxprof, zxpkg, std/, docs, and MIT/Apache-2.0 licenses."
+LangString SecCoreDesc ${LANG_SIMPCHINESE} "安装 zynxc、zxtest、zxfmt、zxdoc、zxdb、zxprof、zxpkg、std/ 标准库、文档及双许可文件。"
 LangString SecPathDesc ${LANG_ENGLISH} "Safely appends $INSTDIR\bin to PATH without truncating long PATH values or expanding %SystemRoot%."
 LangString SecPathDesc ${LANG_SIMPCHINESE} "安全追加 $INSTDIR\bin 到 PATH（不截断超长 PATH，保留 %SystemRoot% 等未展开变量）。"
 LangString SecStdDirDesc ${LANG_ENGLISH} "Sets ZYNX_STD_DIR to $INSTDIR\std so bare 'zynxc' works in cmd.exe. Note: explicit --std-dir still takes precedence; dev checkouts should pass --std-dir std. Planned to be retired automatically in 0.3.0."
@@ -337,6 +337,7 @@ Section "$(SecCoreName)" SecCore
   File "${STAGEDIR}\bin\zxdoc.exe"
   File "${STAGEDIR}\bin\zxdb.exe"
   File "${STAGEDIR}\bin\zxprof.exe"
+  File "${STAGEDIR}\bin\zxpkg.exe"
 
   SetOutPath "$INSTDIR\std"
   File "${STAGEDIR}\std\*"

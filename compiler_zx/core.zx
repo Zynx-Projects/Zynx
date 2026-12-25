@@ -10,6 +10,9 @@ import "std/os";
 bool g_cli_unchecked = false;
 bool g_cli_strict = false;
 bool g_cli_no_dep_lock = false;
+int g_cli_opt = 0; // 0=-O0 (default), 1=-O1, 2=-O/-O2, 3=-O3
+*int g_fn_live = null;
+int g_fn_live_len = 0;
 
 struct StrBuf {
     *u8 data;

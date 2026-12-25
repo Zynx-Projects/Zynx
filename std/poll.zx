@@ -1,0 +1,514 @@
+//! Cross-platform event-notification prototype (`import "std/poll";`).
+//! Backends:
+//! - Linux x64 (static ELF64): `epoll` (`epoll_create1`, `epoll_ctl`, `epoll_wait`, `eventfd`) via direct `linux_syscall6`.
+//! - Windows x64: `IOCP` (`CreateIoCompletionPort`, `GetQueuedCompletionStatus`, `PostQueuedCompletionStatus`, `CloseHandle`).
+//! - macOS ARM64: `kqueue` (`kqueue`, `kevent`, `close`) via `libSystem.B.dylib`.
+//!
+//! Prototype status (v0.6): standalone low-level multiplexer; not yet wired into `std/async` `Executor`.
+
+import "std/ffi";
+import "std/mem";
+import "std/os";
+
+/// Event interest / readiness flag: readable.
+pub val int POLL_READ = 1;
+/// Event interest / readiness flag: writable.
+pub val int POLL_WRITE = 2;
+/// Event readiness flag: error condition.
+pub val int POLL_ERROR = 4;
+/// Event readiness flag: hang-up / peer closed.
+pub val int POLL_HUP = 8;
+
+// Linux x86-64 syscall numbers and epoll constants.
+val int LINUX_SYS_READ = 0;
+val int LINUX_SYS_CLOSE = 3;
+val int LINUX_SYS_WRITE = 1;
+val int LINUX_SYS_EPOLL_WAIT = 232;
+val int LINUX_SYS_EPOLL_CTL = 233;
+val int LINUX_SYS_EVENTFD2 = 290;
+val int LINUX_SYS_EPOLL_CREATE1 = 291;
+val int EPOLL_CLOEXEC = 0x80000;
+val int EFD_NONBLOCK = 0x800;
+val int EFD_CLOEXEC = 0x80000;
+val int EPOLL_CTL_ADD = 1;
+val int EPOLL_CTL_DEL = 2;
+val int EPOLL_CTL_MOD = 3;
+val int EPOLLIN = 0x001;
+val int EPOLLOUT = 0x004;
+val int EPOLLERR = 0x008;
+val int EPOLLHUP = 0x010;
+
+// macOS kqueue constants.
+val int EVFILT_READ = -1;
+val int EVFILT_WRITE = -2;
+val int EVFILT_USER = -10;
+val int EV_ADD = 0x0001;
+val int EV_DELETE = 0x0002;
+val int EV_ENABLE = 0x0004;
+val int EV_CLEAR = 0x0020;
+val int EV_EOF = 0x8000;
+val int EV_ERROR = 0x4000;
+val int NOTE_TRIGGER = 0x01000000;
+
+// Windows IOCP constants.
+val int WIN_INVALID_HANDLE = -1;
+
+/// Ready event returned by `Poller::wait`.
+pub struct PollEvent {
+    int token;
+    int events;
+}
+
+struct PollApi {
+    bool ready;
+    *u8 lib;
+    // Windows kernel32
+    *u8 fnCreateIocp;
+    *u8 fnGetQueued;
+    *u8 fnPostQueued;
+    *u8 fnCloseHandle;
+    // macOS libSystem
+    *u8 fnKqueue;
+    *u8 fnKevent;
+    *u8 fnClose;
+}
+
+PollApi g_poll_api = PollApi {
+    ready: false,
+    lib: null,
+    fnCreateIocp: null,
+    fnGetQueued: null,
+    fnPostQueued: null,
+    fnCloseHandle: null,
+    fnKqueue: null,
+    fnKevent: null,
+    fnClose: null,
+};
+
+fn ensurePollApi() => bool {
+    if g_poll_api.ready {
+        return true;
+    }
+    int os = os_id();
+    if os == OS_LINUX {
+        g_poll_api.ready = true;
+        return true;
+    }
+    if os == OS_WINDOWS {
+        *u8 lib = dl_open("kernel32.dll");
+        if lib == null {
+            return false;
+        }
+        g_poll_api.lib = lib;
+        g_poll_api.fnCreateIocp = dl_sym(lib, "CreateIoCompletionPort");
+        g_poll_api.fnGetQueued = dl_sym(lib, "GetQueuedCompletionStatus");
+        g_poll_api.fnPostQueued = dl_sym(lib, "PostQueuedCompletionStatus");
+        g_poll_api.fnCloseHandle = dl_sym(lib, "CloseHandle");
+        g_poll_api.ready = g_poll_api.fnCreateIocp != null
+            && g_poll_api.fnGetQueued != null
+            && g_poll_api.fnPostQueued != null
+            && g_poll_api.fnCloseHandle != null;
+        return g_poll_api.ready;
+    }
+    if os == OS_MACOS {
+        *u8 lib = dl_open("/usr/lib/libSystem.B.dylib");
+        if lib == null {
+            return false;
+        }
+        g_poll_api.lib = lib;
+        g_poll_api.fnKqueue = dl_sym(lib, "kqueue");
+        g_poll_api.fnKevent = dl_sym(lib, "kevent");
+        g_poll_api.fnClose = dl_sym(lib, "close");
+        g_poll_api.ready = g_poll_api.fnKqueue != null
+            && g_poll_api.fnKevent != null
+            && g_poll_api.fnClose != null;
+        return g_poll_api.ready;
+    }
+    return false;
+}
+
+fn pollWriteU16(*u8 buf, int off, int val16) => void {
+    buf[off] = (val16 & 255) as u8;
+    buf[off + 1] = ((val16 >> 8) & 255) as u8;
+}
+
+fn pollReadU16(*u8 buf, int off) => int {
+    return (buf[off] as int) | ((buf[off + 1] as int) << 8);
+}
+
+fn pollReadI16(*u8 buf, int off) => int {
+    int v = pollReadU16(buf, off);
+    if v >= 32768 {
+        return v - 65536;
+    }
+    return v;
+}
+
+fn pollWriteU32(*u8 buf, int off, int val32) => void {
+    buf[off] = (val32 & 255) as u8;
+    buf[off + 1] = ((val32 >> 8) & 255) as u8;
+    buf[off + 2] = ((val32 >> 16) & 255) as u8;
+    buf[off + 3] = ((val32 >> 24) & 255) as u8;
+}
+
+fn pollReadU32(*u8 buf, int off) => int {
+    return (buf[off] as int)
+        | ((buf[off + 1] as int) << 8)
+        | ((buf[off + 2] as int) << 16)
+        | ((buf[off + 3] as int) << 24);
+}
+
+fn pollWriteI64(*u8 buf, int off, int val64) => void {
+    int i = 0;
+    while i < 8 {
+        buf[off + i] = ((val64 >> (i * 8)) & 255) as u8;
+        i += 1;
+    }
+}
+
+fn pollReadI64(*u8 buf, int off) => int {
+    int acc = 0;
+    int i = 0;
+    while i < 8 {
+        acc = acc | ((buf[off + i] as int) << (i * 8));
+        i += 1;
+    }
+    return acc;
+}
+
+fn toEpollMask(int interests) => int {
+    int m = 0;
+    if (interests & POLL_READ) != 0 { m = m | EPOLLIN; }
+    if (interests & POLL_WRITE) != 0 { m = m | EPOLLOUT; }
+    return m;
+}
+
+fn fromEpollMask(int ev) => int {
+    int m = 0;
+    if (ev & EPOLLIN) != 0 { m = m | POLL_READ; }
+    if (ev & EPOLLOUT) != 0 { m = m | POLL_WRITE; }
+    if (ev & EPOLLERR) != 0 { m = m | POLL_ERROR; }
+    if (ev & EPOLLHUP) != 0 { m = m | POLL_HUP; }
+    return m;
+}
+
+/// Cross-platform OS event multiplexer (`epoll` / `IOCP` / `kqueue`) with RAII cleanup.
+pub class Poller {
+    private int handle;
+    private int wakeFd;
+    private int wakeToken;
+    private int wakeEvents;
+    private bool closed;
+
+    /// Creates a new platform event multiplexer handle.
+    pub Poller() {
+        this.handle = -1;
+        this.wakeFd = -1;
+        this.wakeToken = 0;
+        this.wakeEvents = 0;
+        this.closed = true;
+        if !ensurePollApi() {
+            return;
+        }
+        int os = os_id();
+        if os == OS_LINUX {
+            int ep = linux_syscall6(LINUX_SYS_EPOLL_CREATE1, EPOLL_CLOEXEC, 0, 0, 0, 0, 0);
+            if ep >= 0 {
+                this.handle = ep;
+                this.closed = false;
+                int efd = linux_syscall6(LINUX_SYS_EVENTFD2, 0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0);
+                if efd >= 0 {
+                    this.wakeFd = efd;
+                    *u8 ev = allocZeroed<u8>(12);
+                    pollWriteU32(ev, 0, EPOLLIN);
+                    pollWriteI64(ev, 4, -1);
+                    linux_syscall6(LINUX_SYS_EPOLL_CTL, ep, EPOLL_CTL_ADD, efd, ev as int, 0, 0);
+                    free(ev);
+                }
+            }
+        } else if os == OS_WINDOWS {
+            int h = ffiCall4(g_poll_api.fnCreateIocp, WIN_INVALID_HANDLE, 0, 0, 0);
+            if h != 0 && h != WIN_INVALID_HANDLE {
+                this.handle = h;
+                this.closed = false;
+            }
+        } else if os == OS_MACOS {
+            int kq = ffiCall0(g_poll_api.fnKqueue);
+            if kq >= 0 {
+                this.handle = kq;
+                this.closed = false;
+                *u8 ch = allocZeroed<u8>(32);
+                pollWriteI64(ch, 0, 1);
+                pollWriteU16(ch, 8, EVFILT_USER);
+                pollWriteU16(ch, 10, EV_ADD | EV_CLEAR);
+                ffi_call6(g_poll_api.fnKevent, kq, ch as int, 1, 0, 0, 0);
+                free(ch);
+            }
+        }
+    }
+
+    ~Poller() {
+        this.close();
+    }
+
+    /// Returns `true` when the underlying OS handle is open and usable.
+    pub fn isValid() => bool => !this.closed && this.handle >= 0;
+
+    /// Returns the active backend name (`"epoll"`, `"iocp"`, `"kqueue"`, or `"unsupported"`).
+    pub fn backendName() => str {
+        int os = os_id();
+        if os == OS_LINUX { return "epoll"; }
+        if os == OS_WINDOWS { return "iocp"; }
+        if os == OS_MACOS { return "kqueue"; }
+        return "unsupported";
+    }
+
+    /// Registers descriptor/handle `fd` with user `token` and `POLL_READ`/`POLL_WRITE` mask.
+    pub fn add(int fd, int token, int interests) => bool {
+        if !this.isValid() {
+            return false;
+        }
+        int os = os_id();
+        if os == OS_LINUX {
+            *u8 ev = allocZeroed<u8>(12);
+            pollWriteU32(ev, 0, toEpollMask(interests));
+            pollWriteI64(ev, 4, token);
+            int rc = linux_syscall6(LINUX_SYS_EPOLL_CTL, this.handle, EPOLL_CTL_ADD, fd, ev as int, 0, 0);
+            free(ev);
+            return rc == 0;
+        }
+        if os == OS_WINDOWS {
+            int res = ffiCall4(g_poll_api.fnCreateIocp, fd, this.handle, token, 0);
+            return res != 0;
+        }
+        if os == OS_MACOS {
+            *u8 ch = allocZeroed<u8>(64);
+            int n = 0;
+            if (interests & POLL_READ) != 0 {
+                pollWriteI64(ch, n * 32, fd);
+                pollWriteU16(ch, n * 32 + 8, EVFILT_READ);
+                pollWriteU16(ch, n * 32 + 10, EV_ADD | EV_ENABLE);
+                pollWriteI64(ch, n * 32 + 24, token);
+                n += 1;
+            }
+            if (interests & POLL_WRITE) != 0 {
+                pollWriteI64(ch, n * 32, fd);
+                pollWriteU16(ch, n * 32 + 8, EVFILT_WRITE);
+                pollWriteU16(ch, n * 32 + 10, EV_ADD | EV_ENABLE);
+                pollWriteI64(ch, n * 32 + 24, token);
+                n += 1;
+            }
+            int rc = if n > 0 { ffi_call6(g_poll_api.fnKevent, this.handle, ch as int, n, 0, 0, 0) } else { 0 };
+            free(ch);
+            return rc >= 0;
+        }
+        return false;
+    }
+
+    /// Updates interest mask for an already-registered descriptor `fd`.
+    pub fn modify(int fd, int token, int interests) => bool {
+        if !this.isValid() {
+            return false;
+        }
+        int os = os_id();
+        if os == OS_LINUX {
+            *u8 ev = allocZeroed<u8>(12);
+            pollWriteU32(ev, 0, toEpollMask(interests));
+            pollWriteI64(ev, 4, token);
+            int rc = linux_syscall6(LINUX_SYS_EPOLL_CTL, this.handle, EPOLL_CTL_MOD, fd, ev as int, 0, 0);
+            free(ev);
+            return rc == 0;
+        }
+        if os == OS_WINDOWS {
+            return true;
+        }
+        if os == OS_MACOS {
+            *u8 ch = allocZeroed<u8>(64);
+            pollWriteI64(ch, 0, fd);
+            pollWriteU16(ch, 8, EVFILT_READ);
+            pollWriteU16(ch, 10, if (interests & POLL_READ) != 0 { EV_ADD | EV_ENABLE } else { EV_DELETE });
+            pollWriteI64(ch, 24, token);
+            pollWriteI64(ch, 32, fd);
+            pollWriteU16(ch, 40, EVFILT_WRITE);
+            pollWriteU16(ch, 42, if (interests & POLL_WRITE) != 0 { EV_ADD | EV_ENABLE } else { EV_DELETE });
+            pollWriteI64(ch, 56, token);
+            int rc = ffi_call6(g_poll_api.fnKevent, this.handle, ch as int, 2, 0, 0, 0);
+            free(ch);
+            return rc >= 0;
+        }
+        return false;
+    }
+
+    /// Removes descriptor `fd` from this poller.
+    pub fn remove(int fd) => bool {
+        if !this.isValid() {
+            return false;
+        }
+        int os = os_id();
+        if os == OS_LINUX {
+            return linux_syscall6(LINUX_SYS_EPOLL_CTL, this.handle, EPOLL_CTL_DEL, fd, 0, 0, 0) == 0;
+        }
+        if os == OS_WINDOWS {
+            return true;
+        }
+        if os == OS_MACOS {
+            *u8 ch = allocZeroed<u8>(64);
+            pollWriteI64(ch, 0, fd);
+            pollWriteU16(ch, 8, EVFILT_READ);
+            pollWriteU16(ch, 10, EV_DELETE);
+            pollWriteI64(ch, 32, fd);
+            pollWriteU16(ch, 40, EVFILT_WRITE);
+            pollWriteU16(ch, 42, EV_DELETE);
+            ffi_call6(g_poll_api.fnKevent, this.handle, ch as int, 2, 0, 0, 0);
+            free(ch);
+            return true;
+        }
+        return false;
+    }
+
+    /// Posts a synthetic completion/wakeup event carrying `token` and `events`.
+    pub fn post(int token, int events) => bool {
+        if !this.isValid() {
+            return false;
+        }
+        int os = os_id();
+        if os == OS_WINDOWS {
+            return ffiCall4(g_poll_api.fnPostQueued, this.handle, events, token, 0) != 0;
+        }
+        this.wakeToken = token;
+        this.wakeEvents = events;
+        if os == OS_LINUX {
+            if this.wakeFd < 0 {
+                return false;
+            }
+            *u8 one = allocZeroed<u8>(8);
+            pollWriteI64(one, 0, 1);
+            int w = linux_syscall6(LINUX_SYS_WRITE, this.wakeFd, one as int, 8, 0, 0, 0);
+            free(one);
+            return w == 8;
+        }
+        if os == OS_MACOS {
+            *u8 ch = allocZeroed<u8>(32);
+            pollWriteI64(ch, 0, 1);
+            pollWriteU16(ch, 8, EVFILT_USER);
+            pollWriteU32(ch, 12, NOTE_TRIGGER);
+            pollWriteI64(ch, 24, token);
+            int rc = ffi_call6(g_poll_api.fnKevent, this.handle, ch as int, 1, 0, 0, 0);
+            free(ch);
+            return rc >= 0;
+        }
+        return false;
+    }
+
+    /// Waits up to `timeoutMs` milliseconds (`< 0` = infinite) and fills `out` with ready events.
+    /// Returns the number of events written, `0` on timeout, or `-1` on error.
+    pub fn wait([]PollEvent out, int timeoutMs) => int {
+        if !this.isValid() || out.len <= 0 {
+            return -1;
+        }
+        int os = os_id();
+        if os == OS_LINUX {
+            *u8 raw = allocZeroed<u8>(out.len * 12);
+            int n = linux_syscall6(LINUX_SYS_EPOLL_WAIT, this.handle, raw as int, out.len, timeoutMs, 0, 0);
+            if n > 0 {
+                int i = 0;
+                while i < n {
+                    int ev = pollReadU32(raw, i * 12);
+                    int tok = pollReadI64(raw, i * 12 + 4);
+                    if tok == -1 && this.wakeFd >= 0 {
+                        *u8 drain = allocZeroed<u8>(8);
+                        linux_syscall6(LINUX_SYS_READ, this.wakeFd, drain as int, 8, 0, 0, 0);
+                        free(drain);
+                        out[i] = PollEvent { token: this.wakeToken, events: this.wakeEvents };
+                    } else {
+                        out[i] = PollEvent { token: tok, events: fromEpollMask(ev) };
+                    }
+                    i += 1;
+                }
+            }
+            free(raw);
+            return n;
+        }
+        if os == OS_WINDOWS {
+            *u8 bytesSlot = allocZeroed<u8>(8);
+            *u8 keySlot = allocZeroed<u8>(8);
+            *u8 ovlSlot = allocZeroed<u8>(8);
+            int effTimeout = if timeoutMs < 0 { 0xFFFFFFFF } else { timeoutMs };
+            int ok = ffiCall5(g_poll_api.fnGetQueued, this.handle, bytesSlot as int, keySlot as int, ovlSlot as int, effTimeout);
+            int ret = 0;
+            if ok != 0 {
+                int ev = pollReadU32(bytesSlot, 0);
+                int tok = pollReadI64(keySlot, 0);
+                out[0] = PollEvent { token: tok, events: ev };
+                ret = 1;
+            }
+            free(bytesSlot);
+            free(keySlot);
+            free(ovlSlot);
+            return ret;
+        }
+        if os == OS_MACOS {
+            *u8 raw = allocZeroed<u8>(out.len * 32);
+            *u8 tsPtr = null;
+            if timeoutMs >= 0 {
+                tsPtr = allocZeroed<u8>(16);
+                pollWriteI64(tsPtr, 0, timeoutMs / 1000);
+                pollWriteI64(tsPtr, 8, (timeoutMs % 1000) * 1000000);
+            }
+            int n = ffi_call6(g_poll_api.fnKevent, this.handle, 0, 0, raw as int, out.len, tsPtr as int);
+            if tsPtr != null {
+                free(tsPtr);
+            }
+            if n > 0 {
+                int i = 0;
+                while i < n {
+                    int base = i * 32;
+                    int filt = pollReadI16(raw, base + 8);
+                    int flags = pollReadU16(raw, base + 10);
+                    int tok = pollReadI64(raw, base + 24);
+                    if filt == EVFILT_USER {
+                        out[i] = PollEvent { token: tok, events: this.wakeEvents };
+                    } else {
+                        int ev = 0;
+                        if filt == EVFILT_READ { ev = ev | POLL_READ; }
+                        if filt == EVFILT_WRITE { ev = ev | POLL_WRITE; }
+                        if (flags & EV_ERROR) != 0 { ev = ev | POLL_ERROR; }
+                        if (flags & EV_EOF) != 0 { ev = ev | POLL_HUP; }
+                        out[i] = PollEvent { token: tok, events: ev };
+                    }
+                    i += 1;
+                }
+            }
+            free(raw);
+            return n;
+        }
+        return -1;
+    }
+
+    /// Closes the poller handle and any internal wakeup descriptor.
+    pub fn close() => void {
+        if this.closed {
+            return;
+        }
+        this.closed = true;
+        int os = os_id();
+        if os == OS_LINUX {
+            if this.wakeFd >= 0 {
+                linux_syscall6(LINUX_SYS_CLOSE, this.wakeFd, 0, 0, 0, 0, 0);
+                this.wakeFd = -1;
+            }
+            if this.handle >= 0 {
+                linux_syscall6(LINUX_SYS_CLOSE, this.handle, 0, 0, 0, 0, 0);
+            }
+        } else if os == OS_WINDOWS {
+            if this.handle >= 0 && g_poll_api.fnCloseHandle != null {
+                ffiCall1(g_poll_api.fnCloseHandle, this.handle);
+            }
+        } else if os == OS_MACOS {
+            if this.handle >= 0 && g_poll_api.fnClose != null {
+                ffiCall1(g_poll_api.fnClose, this.handle);
+            }
+        }
+        this.handle = -1;
+    }
+}

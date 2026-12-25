@@ -15,7 +15,7 @@
 > | 版本号（SemVer 2.0.0）、五阶段发布与 `Zynx-Seed` 兼容 | [docs/release.md](docs/release.md) |
 > | 性能测量记录 | [docs/performance.md](docs/performance.md) |
 >
-> 最后更新：2026-12-23；当前版本：**Zynx v0.5.0**。
+> 最后更新：2026-12-25；当前版本：**Zynx v0.6.0-beta.1**。
 
 ## 1. 项目概览
 
@@ -120,6 +120,7 @@ entry (.zx/.zm)
 - AST/类型/符号是全局 arena + 整数索引；Sema 把解析结果写回节点与侧表，不依赖对象图或指针归属。
 - 符号/名字查找可用开放寻址索引，但**遍历顺序必须保持数组/注册顺序**；禁止依赖哈希遍历顺序、时间戳、随机数、进程 id 或绝对路径生成输出。
 - 运行时检查默认开启：切片/字符串越界、除零/取余零、`INT_MIN / -1` 溢出陷阱，失败写 stderr 并以 **101** 退出；`zynxc build --unchecked` 可关闭。`std/os::panic` 是库函数，按 `std/os` 契约以 1 退出——两者不要混淆。
+- 优化等级支持 `-O0`（**默认永久关闭**）、`-O1`（单轮折叠+窥孔）、`-O`/`-O2`（2 轮折叠+DCE+可执行产物函数裁剪+扩展 LSRA/叶子寄存器提升）、`-O3`（纯标量单表达式叶子内联+不可变局部常量传播+最多 6 轮不动点收敛）；`-g` 自动降级为 `-O0`，库输出默认保留全部 `pub` 符号。二进制产物格式由零依赖脚本 `scripts/verify_binfmt.py` 校验（支持 `zxtest --opt --binfmt-verify`）；任何涉及 `binfmt.zx`/`dynlib.zx`/`x64_asm.zx`/`arm64_asm.zx` 或寄存器分配的改动合入前均须重跑格式校验。
 - `--strict` 禁止隐式变量声明（`E0243`）。CLI 细节、退出码与完整错误码表见 [docs/design.md](docs/design.md)。
 - 标准库搜索顺序与 `std_hash` 信任边界**只在** [docs/module-loader.md](docs/module-loader.md) 维护；不要在 README/其它文档重复另一套顺序。
 - `compiler_zx/` 不允许循环 import（会报 `E0107`）；模块依赖保持 DAG。

@@ -1,0 +1,57 @@
+import "std/console";
+
+fn leaf_add(int a, int b) => int {
+    return a + b;
+}
+
+fn wrap_affine(int x, int y) => int {
+    return leaf_add(x, y) * 2;
+}
+
+fn add_i32(i32 a, i32 b) => i32 {
+    return a + b;
+}
+
+fn wrap_i32(i32 x) => i32 {
+    return add_i32(x, 7 as i32) * (2 as i32);
+}
+
+fn main() => int {
+    // 2-level pure scalar leaf wrapper chain (-O3 iterative inline discovery).
+    val int w = wrap_affine(3, 5);
+    val i32 wi = wrap_i32(4 as i32);
+    printf("{} {}\n", w, wi as int);
+
+    // Fixed-width integer folding, wrapping, shifts, and signed division.
+    val i8 a8 = 120 as i8;
+    val i8 b8 = 20 as i8;
+    val i8 sum8 = a8 + b8; // wraps to -116
+    val i8 neg8 = -((5 as i8));
+    val i8 not8 = ~((0 as i8));
+    val i16 s16 = (30000 as i16) + (10000 as i16); // wraps to -25536
+    val i32 neg_div = (-7 as i32) / (2 as i32); // -3, NOT -4
+    val i32 neg_rem = (-7 as i32) % (2 as i32); // -1
+    printf("{} {} {} {} {} {}\n", sum8 as int, neg8 as int, not8 as int, s16 as int, neg_div as int, neg_rem as int);
+
+    // Unsigned fixed-width folding, shifts, and power-of-2 division.
+    val u16 u16a = 50000 as u16;
+    val u16 u16b = 20000 as u16;
+    val u16 u16_sum = u16a + u16b; // wraps to 4464
+    val u16 u16_div = u16a / (4 as u16); // 12500
+    val u32 u32_sh = (1 as u32) << (16 as u32); // 65536
+    val u32 u32_shr = u32_sh >> (4 as u32); // 4096
+    val u32 u32_not = ~((0 as u32));
+    val u64 u64_add = (100 as u64) + (23 as u64);
+    printf("{} {} {} {} {} {}\n", u16_sum as int, u16_div as int, u32_sh as int, u32_shr as int, u32_not as int, u64_add as int);
+
+    // Immutable f64/f32 literal propagation preserving IEEE-754 NaN and -0.0 semantics.
+    val float z = 0.0;
+    val float nz = -0.0;
+    val float nan_v = z / z;
+    bool nan_neq_self = nan_v != nan_v;
+    bool nan_mul_zero_is_nan = (nan_v * 0.0) != (nan_v * 0.0);
+    bool neg_zero_sign = (1.0 / nz) < 0.0;
+    printf("{} {} {}\n", nan_neq_self, nan_mul_zero_is_nan, neg_zero_sign);
+
+    return 0;
+}

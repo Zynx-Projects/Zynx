@@ -1,4 +1,4 @@
-# Zynx v0.5.0 形式文法
+# Zynx v0.6.0-beta.1 形式文法
 
 > 状态：已由自举 `compiler_zx/` 与工具共享库 `lib/zynx_syntax/` 实现，涵盖核心语法、§10 的面向对象/闭包/链接/泛型类型/`try` 错误传播/`--strict` 约束，以及 §10.5 的 Phase B/C 定宽类型、属性诊断、默认/命名参数、扩展函数、解构声明与 `!!` 解包。
 
@@ -138,9 +138,9 @@ InterfaceMethod := "fn" IDENT "(" ParamList? ")" ( "=>" Type )? ";"
 - 全局初始化器限制为常量表达式。
 - 多文件模块导入与模块限定名：
   - `import` 语法：`import "path" ("as" IDENT)?;`。省略 `as` 时默认别名为路径最后一段（去掉 `.zx`/`.zm`/`.zp` 后缀；`foo/mod.zm` 取父目录名 `foo`）。同一模块内两个不同目标共享同一别名报 `E0107`。
-  - 模块限定访问复用 `::`：`alias::fn(args...)`、`alias::fn<T...>(args...)`、`alias::GLOBAL`、`alias::Class(...)`；同模块内的 `enum`/`class` 优先于同名模块别名。
-  - `std` 是目录前缀而非模块：禁止 `import "..." as std;`（`E0107`）与 `std::X` 限定写法（`E0200`）；应写 `crypto::sha256`、`math::floor` 等模块别名。
-  - Sema 符号表以 `(module_id, name)` 为键，**重载集仅在同一模块内成立**。无限定调用优先解析当前模块；若当前模块无定义，则仅在全局唯一模块定义时可用，跨模块重名时报错（调用报 `E0206`，符号/类型报 `E0200`/`E0210`/`E0211`）并提示两种 `alias::name` 限定写法。
+  - 模块限定访问复用 `::`：`alias::fn(args...)`、`alias::fn<T...>(args...)`、`alias::GLOBAL`、`alias::Class(...)`，以及类型注解位置 `alias::Type` / `alias::Type<T...>`；同模块内的 `enum`/`class` 优先于同名模块别名。
+  - `std` 是目录前缀而非模块：禁止 `import "..." as std;`（`E0107`）与 `std::X` 限定写法（`E0200`，含表达式与类型位置）；应写 `crypto::sha256`、`math::floor` 等模块别名。
+  - Sema 符号表以 `(module_id, name)` 为键，**重载集仅在同一模块内成立**。无限定调用/类型优先解析 `@bind(...)` 与当前模块；若当前模块无定义，则仅在可见模块中唯一时可用，跨模块重名时报错（调用报 `E0206`，符号/类型报 `E0200`/`E0210`/`E0211`）并提示两种 `alias::name` 限定写法或 `@bind(...)`。
   - `import "std/console";` 的标准库加载优先级（5 级确定性查找，**不搜索源码祖先目录**）及 `std_hash` 信任边界详见唯一权威规范 [module-loader.md](./module-loader.md)；
   - `import "./helper";`（可省略 `.zx`）按当前文件相对路径加载：先查 `<path>.zx`，不存在再查 `<path>/mod.zm`（或显式 `.zm`）；`zynx.zm` 可通过 `dep <alias> "<dir>";` 映射本地包前缀。
 
@@ -148,7 +148,7 @@ InterfaceMethod := "fn" IDENT "(" ParamList? ")" ( "=>" Type )? ";"
 
 ```ebnf
 Type       := "int" | "u8" | "float" | "bool" | "str" | "void" | "any"
-            | IDENT ( "<" TypeList ">" )?
+            | IDENT ( "::" IDENT )? ( "<" TypeList ">" )?
             | "*" Type
             | "[" "]" Type
             | "fn"? "(" TypeList? ")" "=>" Type
@@ -344,7 +344,7 @@ Literal := INT | FLOAT | STRING | "true" | "false" | "null"
 - `IDENT(binding)` 匹配带载荷的变体，并把载荷绑定到 `binding`。
 - 字面量模式匹配整数、浮点、布尔、字符串、null。
 - 变体模式不写枚举名；由 scrutinee 类型解析。构造时必须写 `Enum::Variant`。
-- v0.5.0 不支持嵌套模式、范围模式和 `|` 或模式。
+- v0.6.0-beta.1 不支持嵌套模式、范围模式和 `|` 或模式。
 
 ## 7. 歧义消解
 

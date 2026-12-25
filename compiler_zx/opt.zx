@@ -1,0 +1,2166 @@
+import "./sema";
+
+// =========================================================================
+// Section 6b: Opt-in AST Optimizer (default -O0 / -g disables all passes)
+//   -O1: 1-pass constant folding, algebraic simplification, short-circuit,
+//        constant if/while folding, post-terminator truncation.
+//   -O / -O2: 2-pass folding + unused pure local/expr DCE + executable-only
+//             unreachable function pruning (`g_fn_live`).
+//   -O3: safe single-expression pure scalar leaf-function inlining +
+//        immutable local scalar constant propagation + up to 6 fixed-point
+//        iterations + DCE + unreachable function pruning.
+// =========================================================================
+
+bool g_opt_changed = false;
+
+fn opt_int_min() => int {
+    return (-9223372036854775807) - 1;
+}
+
+fn opt_is_pow2_pos(int v) => int {
+    // Returns log2(v) in [1..62] if v is a positive power of two >= 2, else -1.
+    if v < 2 { return -1; }
+    if (v & (v - 1)) != 0 { return -1; }
+    int sh = 0;
+    int x = v;
+    while x > 1 {
+        x = x >> 1;
+        sh += 1;
+    }
+    return sh;
+}
+
+fn opt_ty_kind(int ty) => int {
+    if ty < 0 || ty >= g_types_len { return TY_VOID; }
+    return g_types[ty].kind;
+}
+
+fn opt_is_pure_prim_ty(int ty) => bool {
+    int k = opt_ty_kind(ty);
+    return k == TY_INT || k == TY_BOOL || k == TY_U8 || k == TY_FLOAT
+        || k == TY_I8 || k == TY_I16 || k == TY_I32
+        || k == TY_U16 || k == TY_U32 || k == TY_U64 || k == TY_F32;
+}
+
+fn opt_is_int_ty(int ty) => bool {
+    int k = opt_ty_kind(ty);
+    return k == TY_INT || k == TY_U8 || k == TY_I8 || k == TY_I16
+        || k == TY_I32 || k == TY_U16 || k == TY_U32 || k == TY_U64;
+}
+
+fn opt_is_signed_int_ty(int ty) => bool {
+    int k = opt_ty_kind(ty);
+    return k == TY_INT || k == TY_I8 || k == TY_I16 || k == TY_I32;
+}
+
+fn opt_int_bits(int ty) => int {
+    int k = opt_ty_kind(ty);
+    if k == TY_I8 || k == TY_U8 { return 8; }
+    if k == TY_I16 || k == TY_U16 { return 16; }
+    if k == TY_I32 || k == TY_U32 { return 32; }
+    return 64;
+}
+
+// Normalizes an integer value to match backend load/store extension semantics.
+fn opt_int_norm(int v, int ty) => int {
+    int k = opt_ty_kind(ty);
+    if k == TY_U8 { return v & 255; }
+    if k == TY_I8 {
+        int m = v & 255;
+        return if m >= 128 { m - 256 } else { m };
+    }
+    if k == TY_U16 { return v & 65535; }
+    if k == TY_I16 {
+        int m = v & 65535;
+        return if m >= 32768 { m - 65536 } else { m };
+    }
+    if k == TY_U32 { return v & 4294967295; }
+    if k == TY_I32 {
+        int m = v & 4294967295;
+        return if m >= 2147483648 { m - 4294967296 } else { m };
+    }
+    return v;
+}
+
+fn opt_int_signed_min(int ty) => int {
+    int k = opt_ty_kind(ty);
+    if k == TY_I8 { return -128; }
+    if k == TY_I16 { return -32768; }
+    if k == TY_I32 { return -2147483648; }
+    return opt_int_min();
+}
+
+fn opt_int_all_ones(int v, int ty) => bool {
+    int k = opt_ty_kind(ty);
+    if k == TY_U8 { return (v & 255) == 255; }
+    if k == TY_U16 { return (v & 65535) == 65535; }
+    if k == TY_U32 { return (v & 4294967295) == 4294967295; }
+    return v == -1;
+}
+
+fn opt_is_pure(int e_id) => bool {
+    if e_id < 0 || e_id >= g_exprs_len { return true; }
+    ExprNode e = g_exprs[e_id];
+    int k = e.kind;
+    if k == EX_INT || k == EX_FLOAT || k == EX_BOOL || k == EX_STR
+        || k == EX_NULL || k == EX_CHAR || k == EX_SIZEOF || k == EX_THIS {
+        return true;
+    }
+    if k == EX_IDENT {
+        if e.sym_id < 0 || e.sym_id >= g_syms_len { return false; }
+        SymInfo si = g_syms[e.sym_id];
+        return si.kind == SYM_LOCAL || si.kind == SYM_PARAM || si.kind == SYM_PAT || si.kind == SYM_GLOBAL;
+    }
+    if k == EX_UNARY {
+        if e.a == TK_MINUS || e.a == TK_BANG || e.a == TK_TILDE {
+            return opt_is_pure(e.b);
+        }
+        return false; // *, ++, --, etc. are not pure
+    }
+    if k == EX_BINARY {
+        int op = e.a;
+        if op == TK_PLUS || op == TK_MINUS || op == TK_STAR
+            || op == TK_AMP || op == TK_PIPE || op == TK_CARET
+            || op == TK_LTLT || op == TK_GTGT
+            || op == TK_EQEQ || op == TK_NOTEQ || op == TK_LT || op == TK_LTEQ || op == TK_GT || op == TK_GTEQ
+            || op == TK_AMPAMP || op == TK_PIPEPIPE {
+            return opt_is_pure(e.b) && opt_is_pure(e.c);
+        }
+        return false;
+    }
+    return false;
+}
+
+fn opt_same_simple_ident(int a_id, int b_id) => bool {
+    if a_id < 0 || b_id < 0 { return false; }
+    ExprNode ea = g_exprs[a_id];
+    ExprNode eb = g_exprs[b_id];
+    if ea.kind != EX_IDENT || eb.kind != EX_IDENT { return false; }
+    if ea.sym_id < 0 || ea.sym_id != eb.sym_id { return false; }
+    SymInfo si = g_syms[ea.sym_id];
+    if si.kind != SYM_LOCAL && si.kind != SYM_PARAM { return false; }
+    return si.is_boxed == 0;
+}
+
+fn opt_make_empty_block(int line, int col) => int {
+    return add_block(BlockNode {
+        stmts_start: 0,
+        stmts_len: 0,
+        tail_expr: -1,
+        line: line,
+        col: col,
+    });
+}
+
+fn opt_set_int_lit(int e_id, int v, int orig_ty) => void {
+    ExprNode e = g_exprs[e_id];
+    e.kind = EX_INT;
+    e.ival = opt_int_norm(v, orig_ty);
+    e.sval = "";
+    e.a = 0;
+    e.b = 0;
+    e.c = 0;
+    e.d = -1;
+    e.ty = orig_ty;
+    g_exprs[e_id] = e;
+    g_opt_changed = true;
+}
+
+fn opt_set_float_lit(int e_id, str sval, int orig_ty) => void {
+    ExprNode e = g_exprs[e_id];
+    e.kind = EX_FLOAT;
+    e.ival = 0;
+    e.sval = sval;
+    e.a = 0;
+    e.b = 0;
+    e.c = 0;
+    e.d = -1;
+    e.ty = orig_ty;
+    g_exprs[e_id] = e;
+    g_opt_changed = true;
+}
+
+fn opt_set_bool_lit(int e_id, int v, int orig_ty) => void {
+    ExprNode e = g_exprs[e_id];
+    e.kind = EX_BOOL;
+    e.ival = if v != 0 { 1 } else { 0 };
+    e.sval = "";
+    e.a = 0;
+    e.b = 0;
+    e.c = 0;
+    e.d = -1;
+    e.ty = orig_ty;
+    g_exprs[e_id] = e;
+    g_opt_changed = true;
+}
+
+fn opt_replace_with_child(int e_id, int child_id) => void {
+    int orig_ty = g_exprs[e_id].ty;
+    int orig_line = g_exprs[e_id].line;
+    int orig_col = g_exprs[e_id].col;
+    ExprNode ce = g_exprs[child_id];
+    ce.ty = orig_ty;
+    ce.line = orig_line;
+    ce.col = orig_col;
+    g_exprs[e_id] = ce;
+    g_opt_changed = true;
+}
+
+// Per-function flag tracking whether a block/function uses defer/label/goto.
+bool g_opt_fn_has_label_goto = false;
+bool g_opt_fn_has_defer = false;
+
+fn opt_scan_block_flags(int blk_id) => void {
+    if blk_id < 0 || blk_id >= g_blocks_len { return; }
+    BlockNode blk = g_blocks[blk_id];
+    int k = 0;
+    while k < blk.stmts_len {
+        opt_scan_stmt_flags(g_ints[blk.stmts_start + k]);
+        k += 1;
+    }
+    if blk.tail_expr >= 0 { opt_scan_expr_flags(blk.tail_expr); }
+}
+
+fn opt_scan_stmt_flags(int s_id) => void {
+    if s_id < 0 || s_id >= g_stmts_len { return; }
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_DEFER {
+        g_opt_fn_has_defer = true;
+        opt_scan_expr_flags(st.a);
+        return;
+    }
+    if st.kind == ST_LABEL || st.kind == ST_GOTO {
+        g_opt_fn_has_label_goto = true;
+        return;
+    }
+    if st.kind == ST_BLOCK { opt_scan_block_flags(st.a); return; }
+    if st.kind == ST_WHILE { opt_scan_expr_flags(st.a); opt_scan_block_flags(st.b); return; }
+    if st.kind == ST_LOOP { opt_scan_block_flags(st.a); return; }
+    if st.kind == ST_FOR_C {
+        if st.a >= 0 { opt_scan_stmt_flags(st.a); }
+        if st.b >= 0 { opt_scan_expr_flags(st.b); }
+        if st.c >= 0 { opt_scan_stmt_flags(st.c); }
+        opt_scan_block_flags(st.d);
+        return;
+    }
+    if st.kind == ST_FOR_RANGE {
+        opt_scan_expr_flags(st.b);
+        opt_scan_block_flags(st.d);
+        return;
+    }
+    if st.kind == ST_LET { if st.b >= 0 { opt_scan_expr_flags(st.b); } return; }
+    if st.kind == ST_ASSIGN { opt_scan_expr_flags(st.a); opt_scan_expr_flags(st.c); return; }
+    if st.kind == ST_MULTI { opt_scan_expr_flags(st.a); return; }
+    if st.kind == ST_RETURN { if st.a >= 0 { opt_scan_expr_flags(st.a); } return; }
+    if st.kind == ST_EXPR || st.kind == ST_DELETE { opt_scan_expr_flags(st.a); return; }
+}
+
+fn opt_scan_expr_flags(int e_id) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK { opt_scan_block_flags(e.a); return; }
+    if e.kind == EX_IF {
+        opt_scan_expr_flags(e.a);
+        opt_scan_block_flags(e.b);
+        if e.d == 0 { opt_scan_block_flags(e.c); }
+        else if e.d == 1 { opt_scan_expr_flags(e.c); }
+        return;
+    }
+    if e.kind == EX_MATCH {
+        opt_scan_expr_flags(e.a);
+        int k = 0;
+        while k < e.list_len {
+            opt_scan_expr_flags(g_arms[g_ints[e.list_start + k]].body_expr);
+            k += 1;
+        }
+        return;
+    }
+    if e.kind == EX_UNARY {
+        opt_scan_expr_flags(e.b);
+        return;
+    }
+    if e.kind == EX_CAST || e.kind == EX_IS || e.kind == EX_TRY || e.kind == EX_UNWRAP || e.kind == EX_FIELD {
+        opt_scan_expr_flags(e.a);
+        return;
+    }
+    if e.kind == EX_BINARY {
+        opt_scan_expr_flags(e.b);
+        opt_scan_expr_flags(e.c);
+        return;
+    }
+    if e.kind == EX_INDEX {
+        opt_scan_expr_flags(e.a);
+        opt_scan_expr_flags(e.b);
+        return;
+    }
+    if e.kind == EX_CALL {
+        if e.call_kind == 2 || e.call_kind == 3 || e.call_kind == 5 || e.call_kind == 6 {
+            opt_scan_expr_flags(e.a);
+        }
+        int k = 0;
+        while k < e.list_len { opt_scan_expr_flags(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+    if e.kind == EX_STRUCT {
+        int k = 0;
+        while k < e.list_len { opt_scan_expr_flags(g_finits[g_ints[e.list_start + k]].expr_id); k += 1; }
+        return;
+    }
+    if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE || e.kind == EX_NEW {
+        int k = 0;
+        while k < e.list_len { opt_scan_expr_flags(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+}
+
+fn opt_block_has_defer(int blk_id) => bool {
+    if blk_id < 0 || blk_id >= g_blocks_len { return false; }
+    BlockNode blk = g_blocks[blk_id];
+    int k = 0;
+    while k < blk.stmts_len {
+        if g_stmts[g_ints[blk.stmts_start + k]].kind == ST_DEFER { return true; }
+        k += 1;
+    }
+    return false;
+}
+
+fn opt_fold_binary(int e_id) => void {
+    ExprNode e = g_exprs[e_id];
+    int op = e.a;
+    int lhs_id = e.b;
+    int rhs_id = e.c;
+    if lhs_id < 0 || rhs_id < 0 { return; }
+    ExprNode le = g_exprs[lhs_id];
+    ExprNode re = g_exprs[rhs_id];
+    int ltk = opt_ty_kind(le.ty);
+    int rtk = opt_ty_kind(re.ty);
+    int otk = opt_ty_kind(e.ty);
+
+    // 1. Both sides boolean literal
+    if le.kind == EX_BOOL && re.kind == EX_BOOL && ltk == TY_BOOL && rtk == TY_BOOL {
+        int lv = if le.ival != 0 { 1 } else { 0 };
+        int rv = if re.ival != 0 { 1 } else { 0 };
+        if op == TK_AMPAMP { opt_set_bool_lit(e_id, if lv != 0 && rv != 0 { 1 } else { 0 }, e.ty); return; }
+        if op == TK_PIPEPIPE { opt_set_bool_lit(e_id, if lv != 0 || rv != 0 { 1 } else { 0 }, e.ty); return; }
+        if op == TK_EQEQ { opt_set_bool_lit(e_id, if lv == rv { 1 } else { 0 }, e.ty); return; }
+        if op == TK_NOTEQ { opt_set_bool_lit(e_id, if lv != rv { 1 } else { 0 }, e.ty); return; }
+    }
+
+    // 2. Boolean short-circuit & identity
+    if otk == TY_BOOL && ltk == TY_BOOL && rtk == TY_BOOL {
+        if op == TK_AMPAMP {
+            if le.kind == EX_BOOL {
+                if le.ival != 0 { opt_replace_with_child(e_id, rhs_id); }
+                else { opt_set_bool_lit(e_id, 0, e.ty); }
+                return;
+            }
+            if re.kind == EX_BOOL {
+                if re.ival != 0 { opt_replace_with_child(e_id, lhs_id); return; }
+                if opt_is_pure(lhs_id) { opt_set_bool_lit(e_id, 0, e.ty); return; }
+            }
+        }
+        if op == TK_PIPEPIPE {
+            if le.kind == EX_BOOL {
+                if le.ival != 0 { opt_set_bool_lit(e_id, 1, e.ty); }
+                else { opt_replace_with_child(e_id, rhs_id); }
+                return;
+            }
+            if re.kind == EX_BOOL {
+                if re.ival == 0 { opt_replace_with_child(e_id, lhs_id); return; }
+                if opt_is_pure(lhs_id) { opt_set_bool_lit(e_id, 1, e.ty); return; }
+            }
+        }
+    }
+
+    // 3. Both sides integer literal (all fixed-width integer types; TY_U64 skips high-bit signed-sensitive ops)
+    if le.kind == EX_INT && re.kind == EX_INT && ltk == rtk && opt_is_int_ty(le.ty) {
+        int lv = opt_int_norm(le.ival, le.ty);
+        int rv = opt_int_norm(re.ival, re.ty);
+        bool u64_high = ltk == TY_U64 && (lv < 0 || rv < 0);
+        int max_sh = opt_int_bits(le.ty);
+        if otk == TY_BOOL {
+            if op == TK_EQEQ { opt_set_bool_lit(e_id, if lv == rv { 1 } else { 0 }, e.ty); return; }
+            if op == TK_NOTEQ { opt_set_bool_lit(e_id, if lv != rv { 1 } else { 0 }, e.ty); return; }
+            if !u64_high {
+                if op == TK_LT { opt_set_bool_lit(e_id, if lv < rv { 1 } else { 0 }, e.ty); return; }
+                if op == TK_LTEQ { opt_set_bool_lit(e_id, if lv <= rv { 1 } else { 0 }, e.ty); return; }
+                if op == TK_GT { opt_set_bool_lit(e_id, if lv > rv { 1 } else { 0 }, e.ty); return; }
+                if op == TK_GTEQ { opt_set_bool_lit(e_id, if lv >= rv { 1 } else { 0 }, e.ty); return; }
+            }
+        }
+        if otk == ltk {
+            if op == TK_PLUS { opt_set_int_lit(e_id, lv + rv, e.ty); return; }
+            if op == TK_MINUS { opt_set_int_lit(e_id, lv - rv, e.ty); return; }
+            if op == TK_STAR { opt_set_int_lit(e_id, lv * rv, e.ty); return; }
+            if op == TK_AMP { opt_set_int_lit(e_id, lv & rv, e.ty); return; }
+            if op == TK_PIPE { opt_set_int_lit(e_id, lv | rv, e.ty); return; }
+            if op == TK_CARET { opt_set_int_lit(e_id, lv ^ rv, e.ty); return; }
+            if op == TK_LTLT {
+                if rv >= 0 && rv < max_sh {
+                    opt_set_int_lit(e_id, lv << rv, e.ty);
+                    return;
+                }
+            }
+            if op == TK_GTGT {
+                if !u64_high && rv >= 0 && rv < max_sh {
+                    opt_set_int_lit(e_id, lv >> rv, e.ty);
+                    return;
+                }
+            }
+            if op == TK_SLASH {
+                if rv != 0 && !u64_high && !(opt_is_signed_int_ty(le.ty) && lv == opt_int_signed_min(le.ty) && rv == -1) {
+                    opt_set_int_lit(e_id, lv / rv, e.ty);
+                    return;
+                }
+            }
+            if op == TK_PERCENT {
+                if rv != 0 && !u64_high && !(opt_is_signed_int_ty(le.ty) && lv == opt_int_signed_min(le.ty) && rv == -1) {
+                    opt_set_int_lit(e_id, lv % rv, e.ty);
+                    return;
+                }
+            }
+        }
+        return;
+    }
+
+    // 4. Algebraic identities & strength reduction on integer types (never floats)
+    if ltk == rtk && otk == ltk && opt_is_int_ty(le.ty) {
+        int bits = opt_int_bits(le.ty);
+        int max_sh = if bits >= 64 { 62 } else { bits - 1 };
+        if op == TK_PLUS {
+            if re.kind == EX_INT && opt_int_norm(re.ival, re.ty) == 0 { opt_replace_with_child(e_id, lhs_id); return; }
+            if le.kind == EX_INT && opt_int_norm(le.ival, le.ty) == 0 { opt_replace_with_child(e_id, rhs_id); return; }
+        } else if op == TK_MINUS {
+            if re.kind == EX_INT && opt_int_norm(re.ival, re.ty) == 0 { opt_replace_with_child(e_id, lhs_id); return; }
+            if opt_same_simple_ident(lhs_id, rhs_id) { opt_set_int_lit(e_id, 0, e.ty); return; }
+        } else if op == TK_STAR {
+            if re.kind == EX_INT {
+                int rnv = opt_int_norm(re.ival, re.ty);
+                if rnv == 1 { opt_replace_with_child(e_id, lhs_id); return; }
+                if rnv == 0 && opt_is_pure(lhs_id) { opt_set_int_lit(e_id, 0, e.ty); return; }
+                int sh = opt_is_pow2_pos(rnv);
+                if sh >= 1 && sh <= max_sh {
+                    e.a = TK_LTLT;
+                    g_exprs[e_id] = e;
+                    opt_set_int_lit(rhs_id, sh, re.ty);
+                    return;
+                }
+            }
+            if le.kind == EX_INT {
+                int lnv = opt_int_norm(le.ival, le.ty);
+                if lnv == 1 { opt_replace_with_child(e_id, rhs_id); return; }
+                if lnv == 0 && opt_is_pure(rhs_id) { opt_set_int_lit(e_id, 0, e.ty); return; }
+                int sh = opt_is_pow2_pos(lnv);
+                if sh >= 1 && sh <= max_sh {
+                    e.a = TK_LTLT;
+                    e.b = rhs_id;
+                    e.c = lhs_id;
+                    g_exprs[e_id] = e;
+                    opt_set_int_lit(lhs_id, sh, le.ty);
+                    return;
+                }
+            }
+        } else if op == TK_SLASH {
+            if re.kind == EX_INT {
+                int rnv = opt_int_norm(re.ival, re.ty);
+                if rnv == 1 { opt_replace_with_child(e_id, lhs_id); return; }
+                // TY_U8/TY_U16/TY_U32 are zero-extended in 64-bit regs in both backends, so arithmetic shift == logical shift.
+                if ltk == TY_U8 || ltk == TY_U16 || ltk == TY_U32 {
+                    int sh = opt_is_pow2_pos(rnv);
+                    if sh >= 1 && sh <= max_sh {
+                        e.a = TK_GTGT;
+                        g_exprs[e_id] = e;
+                        opt_set_int_lit(rhs_id, sh, re.ty);
+                        return;
+                    }
+                }
+            }
+        } else if op == TK_LTLT || op == TK_GTGT {
+            if re.kind == EX_INT && opt_int_norm(re.ival, re.ty) == 0 { opt_replace_with_child(e_id, lhs_id); return; }
+        } else if op == TK_PIPE || op == TK_CARET {
+            if re.kind == EX_INT && opt_int_norm(re.ival, re.ty) == 0 { opt_replace_with_child(e_id, lhs_id); return; }
+            if le.kind == EX_INT && opt_int_norm(le.ival, le.ty) == 0 { opt_replace_with_child(e_id, rhs_id); return; }
+            if op == TK_CARET && opt_same_simple_ident(lhs_id, rhs_id) { opt_set_int_lit(e_id, 0, e.ty); return; }
+        } else if op == TK_AMP {
+            if re.kind == EX_INT {
+                int rnv = opt_int_norm(re.ival, re.ty);
+                if opt_int_all_ones(rnv, re.ty) {
+                    opt_replace_with_child(e_id, lhs_id);
+                    return;
+                }
+                if rnv == 0 && opt_is_pure(lhs_id) { opt_set_int_lit(e_id, 0, e.ty); return; }
+            }
+            if le.kind == EX_INT {
+                int lnv = opt_int_norm(le.ival, le.ty);
+                if opt_int_all_ones(lnv, le.ty) {
+                    opt_replace_with_child(e_id, rhs_id);
+                    return;
+                }
+                if lnv == 0 && opt_is_pure(rhs_id) { opt_set_int_lit(e_id, 0, e.ty); return; }
+            }
+        }
+    }
+}
+
+fn opt_expr(int e_id) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id];
+    int k = e.kind;
+    if k == EX_INT || k == EX_FLOAT || k == EX_BOOL || k == EX_STR
+        || k == EX_NULL || k == EX_CHAR || k == EX_IDENT || k == EX_SIZEOF
+        || k == EX_THIS || k == EX_SUPER || k == EX_LAMBDA {
+        return;
+    }
+    if k == EX_UNARY {
+        opt_expr(e.b);
+        ExprNode oe = g_exprs[e.b];
+        int otk = opt_ty_kind(e.ty);
+        if e.a == TK_MINUS && oe.kind == EX_INT && opt_is_int_ty(e.ty) && opt_ty_kind(oe.ty) == otk {
+            int nv = opt_int_norm(oe.ival, oe.ty);
+            if !(opt_is_signed_int_ty(e.ty) && nv == opt_int_signed_min(e.ty)) {
+                opt_set_int_lit(e_id, 0 - nv, e.ty);
+            }
+        } else if e.a == TK_BANG && oe.kind == EX_BOOL && otk == TY_BOOL {
+            opt_set_bool_lit(e_id, if oe.ival != 0 { 0 } else { 1 }, e.ty);
+        } else if e.a == TK_TILDE && oe.kind == EX_INT && opt_is_int_ty(e.ty) && opt_ty_kind(oe.ty) == otk {
+            opt_set_int_lit(e_id, oe.ival ^ (-1), e.ty);
+        }
+        return;
+    }
+    if k == EX_BINARY {
+        opt_expr(e.b);
+        opt_expr(e.c);
+        opt_fold_binary(e_id);
+        return;
+    }
+    if k == EX_BLOCK || k == EX_TRY_BLOCK {
+        opt_block(e.a);
+        return;
+    }
+    if k == EX_IF {
+        opt_expr(e.a);
+        opt_block(e.b);
+        if e.d == 0 { opt_block(e.c); }
+        else if e.d == 1 { opt_expr(e.c); }
+        ExprNode cond = g_exprs[e.a];
+        if cond.kind == EX_BOOL {
+            if cond.ival != 0 {
+                ExprNode ne = g_exprs[e_id];
+                ne.kind = EX_BLOCK;
+                ne.a = e.b;
+                ne.b = 0;
+                ne.c = 0;
+                ne.d = -1;
+                g_exprs[e_id] = ne;
+                g_opt_changed = true;
+            } else if e.d == 0 {
+                ExprNode ne = g_exprs[e_id];
+                ne.kind = EX_BLOCK;
+                ne.a = e.c;
+                ne.b = 0;
+                ne.c = 0;
+                ne.d = -1;
+                g_exprs[e_id] = ne;
+                g_opt_changed = true;
+            } else if e.d == 1 {
+                opt_replace_with_child(e_id, e.c);
+            } else {
+                int empty_b = opt_make_empty_block(e.line, e.col);
+                ExprNode ne = g_exprs[e_id];
+                ne.kind = EX_BLOCK;
+                ne.a = empty_b;
+                ne.b = 0;
+                ne.c = 0;
+                ne.d = -1;
+                g_exprs[e_id] = ne;
+                g_opt_changed = true;
+            }
+        }
+        return;
+    }
+    if k == EX_MATCH {
+        opt_expr(e.a);
+        int i = 0;
+        while i < e.list_len {
+            opt_expr(g_arms[g_ints[e.list_start + i]].body_expr);
+            i += 1;
+        }
+        return;
+    }
+    if k == EX_CALL {
+        if e.call_kind == 2 || e.call_kind == 3 || e.call_kind == 5 || e.call_kind == 6 {
+            opt_expr(e.a);
+        }
+        int i = 0;
+        while i < e.list_len {
+            opt_expr(g_ints[e.list_start + i]);
+            i += 1;
+        }
+        return;
+    }
+    if k == EX_INDEX {
+        opt_expr(e.a);
+        opt_expr(e.b);
+        return;
+    }
+    if k == EX_FIELD || k == EX_CAST || k == EX_IS || k == EX_TRY || k == EX_UNWRAP {
+        opt_expr(e.a);
+        return;
+    }
+    if k == EX_STRUCT {
+        int i = 0;
+        while i < e.list_len {
+            opt_expr(g_finits[g_ints[e.list_start + i]].expr_id);
+            i += 1;
+        }
+        return;
+    }
+    if k == EX_ENUM || k == EX_SLICE || k == EX_TUPLE || k == EX_NEW {
+        int i = 0;
+        while i < e.list_len {
+            opt_expr(g_ints[e.list_start + i]);
+            i += 1;
+        }
+        return;
+    }
+}
+
+fn opt_stmt(int s_id) => void {
+    if s_id < 0 || s_id >= g_stmts_len { return; }
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_BLOCK { opt_block(st.a); return; }
+    if st.kind == ST_WHILE {
+        opt_expr(st.a);
+        opt_block(st.b);
+        ExprNode cond = g_exprs[st.a];
+        if cond.kind == EX_BOOL && cond.ival == 0 {
+            int eb = opt_make_empty_block(st.line, st.col);
+            st.kind = ST_BLOCK;
+            st.a = eb;
+            st.b = 0;
+            g_stmts[s_id] = st;
+            g_opt_changed = true;
+        }
+        return;
+    }
+    if st.kind == ST_LOOP { opt_block(st.a); return; }
+    if st.kind == ST_FOR_C {
+        if st.a >= 0 { opt_stmt(st.a); }
+        if st.b >= 0 { opt_expr(st.b); }
+        if st.c >= 0 { opt_stmt(st.c); }
+        opt_block(st.d);
+        return;
+    }
+    if st.kind == ST_FOR_RANGE {
+        opt_expr(st.b);
+        opt_block(st.d);
+        return;
+    }
+    if st.kind == ST_LET {
+        if st.b >= 0 { opt_expr(st.b); }
+        return;
+    }
+    if st.kind == ST_ASSIGN {
+        opt_expr(st.a);
+        opt_expr(st.c);
+        return;
+    }
+    if st.kind == ST_MULTI { opt_expr(st.a); return; }
+    if st.kind == ST_DEFER {
+        opt_expr(st.a);
+        return;
+    }
+    if st.kind == ST_RETURN {
+        if st.a >= 0 { opt_expr(st.a); }
+        return;
+    }
+    if st.kind == ST_EXPR || st.kind == ST_DELETE {
+        opt_expr(st.a);
+        return;
+    }
+}
+
+fn opt_block(int blk_id) => void {
+    if blk_id < 0 || blk_id >= g_blocks_len { return; }
+    BlockNode blk = g_blocks[blk_id];
+    int k = 0;
+    while k < blk.stmts_len {
+        opt_stmt(g_ints[blk.stmts_start + k]);
+        k += 1;
+    }
+    if blk.tail_expr >= 0 {
+        opt_expr(blk.tail_expr);
+    }
+    // Truncate unreachable statements after return/break/continue when safe.
+    if !g_opt_fn_has_label_goto && !opt_block_has_defer(blk_id) {
+        k = 0;
+        while k < blk.stmts_len {
+            int sk = g_stmts[g_ints[blk.stmts_start + k]].kind;
+            if sk == ST_RETURN || sk == ST_BREAK || sk == ST_CONTINUE {
+                if k + 1 < blk.stmts_len || blk.tail_expr >= 0 {
+                    blk.stmts_len = k + 1;
+                    blk.tail_expr = -1;
+                    g_blocks[blk_id] = blk;
+                    g_opt_changed = true;
+                }
+                break;
+            }
+            k += 1;
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// Phase 2b: Reference counting & unused pure local / pure expr stmt DCE
+// -------------------------------------------------------------------------
+
+*int g_opt_sym_refs = null;
+int g_opt_sym_refs_len = 0;
+
+fn opt_ref_sym(int sym) => void {
+    if sym >= 0 && sym < g_opt_sym_refs_len {
+        g_opt_sym_refs[sym] += 1;
+    }
+}
+
+fn opt_count_expr(int e_id) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_IDENT || e.kind == EX_THIS || e.kind == EX_SUPER {
+        opt_ref_sym(e.sym_id);
+        return;
+    }
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK { opt_count_block(e.a); return; }
+    if e.kind == EX_IF {
+        opt_count_expr(e.a);
+        opt_count_block(e.b);
+        if e.d == 0 { opt_count_block(e.c); }
+        else if e.d == 1 { opt_count_expr(e.c); }
+        return;
+    }
+    if e.kind == EX_MATCH {
+        opt_count_expr(e.a);
+        int k = 0;
+        while k < e.list_len {
+            ArmNode arm = g_arms[g_ints[e.list_start + k]];
+            opt_ref_sym(arm.res_sym_id);
+            opt_count_expr(arm.body_expr);
+            k += 1;
+        }
+        return;
+    }
+    if e.kind == EX_LAMBDA {
+        int lfid = e.call_fn_id;
+        if lfid >= 0 && lfid < g_fns_len {
+            FnInfo lf = g_fns[lfid];
+            int ci = 0;
+            while ci < lf.cap_len {
+                opt_ref_sym(g_ints[lf.cap_start + ci]);
+                ci += 1;
+            }
+        }
+        return;
+    }
+    if e.kind == EX_UNARY {
+        opt_count_expr(e.b);
+        return;
+    }
+    if e.kind == EX_CAST || e.kind == EX_IS || e.kind == EX_TRY || e.kind == EX_UNWRAP || e.kind == EX_FIELD {
+        opt_count_expr(e.a);
+        return;
+    }
+    if e.kind == EX_BINARY {
+        opt_count_expr(e.b);
+        opt_count_expr(e.c);
+        return;
+    }
+    if e.kind == EX_INDEX {
+        opt_count_expr(e.a);
+        opt_count_expr(e.b);
+        return;
+    }
+    if e.kind == EX_CALL {
+        if e.call_kind == 2 || e.call_kind == 3 || e.call_kind == 5 || e.call_kind == 6 {
+            opt_count_expr(e.a);
+        }
+        int k = 0;
+        while k < e.list_len { opt_count_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+    if e.kind == EX_STRUCT {
+        int k = 0;
+        while k < e.list_len { opt_count_expr(g_finits[g_ints[e.list_start + k]].expr_id); k += 1; }
+        return;
+    }
+    if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE || e.kind == EX_NEW {
+        if e.kind == EX_ENUM && e.field_kind == 1 {
+            opt_ref_sym(e.sym_id);
+        }
+        int k = 0;
+        while k < e.list_len { opt_count_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+}
+
+fn opt_count_stmt(int s_id) => void {
+    if s_id < 0 || s_id >= g_stmts_len { return; }
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_BLOCK { opt_count_block(st.a); return; }
+    if st.kind == ST_WHILE { opt_count_expr(st.a); opt_count_block(st.b); return; }
+    if st.kind == ST_LOOP { opt_count_block(st.a); return; }
+    if st.kind == ST_FOR_C {
+        if st.a >= 0 { opt_count_stmt(st.a); }
+        if st.b >= 0 { opt_count_expr(st.b); }
+        if st.c >= 0 { opt_count_stmt(st.c); }
+        opt_count_block(st.d);
+        return;
+    }
+    if st.kind == ST_FOR_RANGE {
+        opt_ref_sym(st.sym_id);
+        opt_count_expr(st.b);
+        opt_count_block(st.d);
+        return;
+    }
+    if st.kind == ST_LET {
+        // Do NOT count ST_LET's own sym_id; only count its initializer.
+        if st.b >= 0 { opt_count_expr(st.b); }
+        return;
+    }
+    if st.kind == ST_ASSIGN {
+        if st.assign_is_decl == 1 { opt_ref_sym(st.sym_id); }
+        opt_count_expr(st.a);
+        opt_count_expr(st.c);
+        return;
+    }
+    if st.kind == ST_MULTI {
+        int k = 0;
+        while k < st.list_len {
+            opt_ref_sym(g_ints[st.multi_syms_start + k]);
+            k += 1;
+        }
+        opt_count_expr(st.a);
+        return;
+    }
+    if st.kind == ST_DEFER {
+        opt_count_expr(st.a);
+        return;
+    }
+    if st.kind == ST_RETURN { if st.a >= 0 { opt_count_expr(st.a); } return; }
+    if st.kind == ST_EXPR || st.kind == ST_DELETE { opt_count_expr(st.a); return; }
+}
+
+fn opt_count_block(int blk_id) => void {
+    if blk_id < 0 || blk_id >= g_blocks_len { return; }
+    BlockNode blk = g_blocks[blk_id];
+    int k = 0;
+    while k < blk.stmts_len {
+        opt_count_stmt(g_ints[blk.stmts_start + k]);
+        k += 1;
+    }
+    if blk.tail_expr >= 0 { opt_count_expr(blk.tail_expr); }
+}
+
+fn opt_count_all_refs() => void {
+    g_opt_sym_refs_len = g_syms_len;
+    if g_opt_sym_refs_len <= 0 { return; }
+    g_opt_sym_refs = realloc_bytes(g_opt_sym_refs as *u8, g_opt_sym_refs_len * 8) as *int;
+    int i = 0;
+    while i < g_opt_sym_refs_len { g_opt_sym_refs[i] = 0; i += 1; }
+
+    // Count printf plans and destructor cleanups
+    i = 0;
+    while i < g_pplans_len {
+        PrintfPlan pp = g_pplans[i];
+        int k = 0;
+        while k < pp.args_len {
+            opt_ref_sym(g_ints[pp.args_start + k * 2]);
+            k += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < g_dtor_cleanups_len {
+        opt_ref_sym(g_dtor_cleanups[i].sym_id);
+        i += 1;
+    }
+    // Count global initializers
+    i = 0;
+    while i < g_items_len {
+        if g_items[i].kind == IT_GLOBAL && g_items[i].body_id >= 0 {
+            opt_count_expr(g_items[i].body_id);
+        }
+        i += 1;
+    }
+    // Count all function bodies, ctors, dtors, lambdas
+    i = 0;
+    while i < g_fns_len {
+        FnInfo f = g_fns[i];
+        if f.kind == FN_LAMBDA {
+            int eid = f.item_or_expr;
+            if g_exprs[eid].c != 0 { opt_count_expr(g_exprs[eid].b); }
+            else { opt_count_block(g_exprs[eid].b); }
+        } else if f.kind == FN_MONO {
+            MonoRecord mr = g_monos[f.item_or_expr];
+            if mr.body_is_expr != 0 { opt_count_expr(mr.body_id); }
+            else { opt_count_block(mr.body_id); }
+        } else if f.kind == FN_CLASS_METHOD && f.tp_len == 0 {
+            ClassMethodNode cmn = g_cmethods[f.item_or_expr];
+            if cmn.body_is_expr != 0 { opt_count_expr(cmn.body_id); }
+            else { opt_count_block(cmn.body_id); }
+        } else if f.kind == FN_NORMAL && f.tp_len == 0 {
+            ItemNode it = g_items[f.item_or_expr];
+            if it.body_is_expr != 0 { opt_count_expr(it.body_id); }
+            else { opt_count_block(it.body_id); }
+        } else if f.kind == FN_CLASS_CTOR {
+            int cid = f.item_or_expr;
+            ClassInfo c = g_classes[cid];
+            ClassDeclNode decl = g_cdecls[c.decl_id];
+            if decl.ctor_has_super != 0 {
+                int k = 0;
+                while k < decl.ctor_super_args_len { opt_count_expr(g_ints[decl.ctor_super_args_start + k]); k += 1; }
+            }
+            int fk = 0;
+            while fk < c.fields_len {
+                ClassFieldInfo cf = g_sem_cfields[c.fields_start + fk];
+                if cf.declaring_class == cid && cf.init_expr >= 0 { opt_count_expr(cf.init_expr); }
+                fk += 1;
+            }
+            if decl.has_ctor != 0 && decl.ctor_body_block >= 0 { opt_count_block(decl.ctor_body_block); }
+        } else if f.kind == FN_CLASS_DTOR {
+            ClassInfo c = g_classes[f.item_or_expr];
+            ClassDeclNode decl = g_cdecls[c.decl_id];
+            if decl.has_dtor != 0 && decl.dtor_body_block >= 0 { opt_count_block(decl.dtor_body_block); }
+        }
+        i += 1;
+    }
+}
+
+fn opt_can_drop_stmt(int s_id) => bool {
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_EXPR {
+        return opt_is_pure(st.a);
+    }
+    if st.kind == ST_LET {
+        if st.sym_id < 0 || st.sym_id >= g_opt_sym_refs_len { return false; }
+        SymInfo si = g_syms[st.sym_id];
+        if si.kind != SYM_LOCAL || si.is_boxed != 0 { return false; }
+        if !opt_is_pure_prim_ty(si.ty) { return false; }
+        if g_opt_sym_refs[st.sym_id] != 0 { return false; }
+        if st.b >= 0 && !opt_is_pure(st.b) { return false; }
+        return true;
+    }
+    return false;
+}
+
+fn opt_dce_block(int blk_id) => void {
+    if blk_id < 0 || blk_id >= g_blocks_len { return; }
+    BlockNode blk = g_blocks[blk_id];
+    if g_opt_fn_has_defer || g_opt_fn_has_label_goto { return; }
+    int k = 0;
+    while k < blk.stmts_len {
+        int s_id = g_ints[blk.stmts_start + k];
+        StmtNode st = g_stmts[s_id];
+        if st.kind == ST_BLOCK { opt_dce_block(st.a); }
+        else if st.kind == ST_WHILE { opt_dce_expr(st.a); opt_dce_block(st.b); }
+        else if st.kind == ST_LOOP { opt_dce_block(st.a); }
+        else if st.kind == ST_FOR_C {
+            if st.a >= 0 {
+                StmtNode ist = g_stmts[st.a];
+                if ist.kind == ST_LET && ist.b >= 0 { opt_dce_expr(ist.b); }
+                else if ist.kind == ST_ASSIGN { opt_dce_expr(ist.a); opt_dce_expr(ist.c); }
+                else if ist.kind == ST_EXPR { opt_dce_expr(ist.a); }
+            }
+            if st.b >= 0 { opt_dce_expr(st.b); }
+            if st.c >= 0 {
+                StmtNode sst = g_stmts[st.c];
+                if sst.kind == ST_ASSIGN { opt_dce_expr(sst.a); opt_dce_expr(sst.c); }
+                else if sst.kind == ST_EXPR { opt_dce_expr(sst.a); }
+            }
+            opt_dce_block(st.d);
+        }
+        else if st.kind == ST_FOR_RANGE { opt_dce_expr(st.b); opt_dce_block(st.d); }
+        else if st.kind == ST_DEFER { opt_dce_expr(st.a); }
+        else if st.kind == ST_LET { if st.b >= 0 { opt_dce_expr(st.b); } }
+        else if st.kind == ST_ASSIGN { opt_dce_expr(st.a); opt_dce_expr(st.c); }
+        else if st.kind == ST_EXPR { opt_dce_expr(st.a); }
+        else if st.kind == ST_RETURN { if st.a >= 0 { opt_dce_expr(st.a); } }
+        k += 1;
+    }
+    if blk.tail_expr >= 0 { opt_dce_expr(blk.tail_expr); }
+
+    bool any_drop = false;
+    k = 0;
+    while k < blk.stmts_len {
+        if opt_can_drop_stmt(g_ints[blk.stmts_start + k]) {
+            any_drop = true;
+            break;
+        }
+        k += 1;
+    }
+    if any_drop {
+        int new_start = g_ints_len;
+        int new_len = 0;
+        k = 0;
+        while k < blk.stmts_len {
+            int s_id = g_ints[blk.stmts_start + k];
+            if !opt_can_drop_stmt(s_id) {
+                pool_push_int(s_id);
+                new_len += 1;
+            }
+            k += 1;
+        }
+        blk.stmts_start = new_start;
+        blk.stmts_len = new_len;
+        g_blocks[blk_id] = blk;
+    }
+}
+
+fn opt_dce_expr(int e_id) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK { opt_dce_block(e.a); return; }
+    if e.kind == EX_IF {
+        opt_dce_expr(e.a);
+        opt_dce_block(e.b);
+        if e.d == 0 { opt_dce_block(e.c); }
+        else if e.d == 1 { opt_dce_expr(e.c); }
+        return;
+    }
+    if e.kind == EX_MATCH {
+        opt_dce_expr(e.a);
+        int k = 0;
+        while k < e.list_len { opt_dce_expr(g_arms[g_ints[e.list_start + k]].body_expr); k += 1; }
+        return;
+    }
+    if e.kind == EX_UNARY { opt_dce_expr(e.b); return; }
+    if e.kind == EX_BINARY { opt_dce_expr(e.b); opt_dce_expr(e.c); return; }
+    if e.kind == EX_INDEX { opt_dce_expr(e.a); opt_dce_expr(e.b); return; }
+    if e.kind == EX_FIELD || e.kind == EX_CAST || e.kind == EX_IS || e.kind == EX_TRY || e.kind == EX_UNWRAP {
+        opt_dce_expr(e.a);
+        return;
+    }
+    if e.kind == EX_CALL {
+        if e.call_kind == 2 || e.call_kind == 3 || e.call_kind == 5 || e.call_kind == 6 { opt_dce_expr(e.a); }
+        int k = 0;
+        while k < e.list_len { opt_dce_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+    if e.kind == EX_STRUCT {
+        int k = 0;
+        while k < e.list_len { opt_dce_expr(g_finits[g_ints[e.list_start + k]].expr_id); k += 1; }
+        return;
+    }
+    if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE || e.kind == EX_NEW {
+        int k = 0;
+        while k < e.list_len { opt_dce_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+}
+
+// -------------------------------------------------------------------------
+// Phase 2c: Unreachable function pruning (executable builds only)
+// -------------------------------------------------------------------------
+
+*int g_opt_wl = null;
+int g_opt_wl_head = 0;
+int g_opt_wl_tail = 0;
+int g_opt_wl_cap = 0;
+
+fn opt_mark_fn_live(int fid) => void {
+    if fid < 0 || fid >= g_fn_live_len { return; }
+    if g_fn_live[fid] != 0 { return; }
+    g_fn_live[fid] = 1;
+    if g_opt_wl_tail >= g_opt_wl_cap {
+        int ncap = if g_opt_wl_cap == 0 { 128 } else { g_opt_wl_cap * 2 };
+        g_opt_wl = realloc_bytes(g_opt_wl as *u8, ncap * 8) as *int;
+        g_opt_wl_cap = ncap;
+    }
+    g_opt_wl[g_opt_wl_tail] = fid;
+    g_opt_wl_tail += 1;
+}
+
+fn opt_reach_expr(int e_id) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id];
+    if (e.kind == EX_CALL && e.call_kind != 7)
+        || e.kind == EX_LAMBDA
+        || e.kind == EX_NEW
+        || (e.kind == EX_ENUM && e.field_kind == 2) {
+        if e.call_fn_id >= 0 && e.call_fn_id < g_fn_live_len {
+            opt_mark_fn_live(e.call_fn_id);
+        }
+    }
+    if e.kind == EX_IDENT {
+        if e.sym_id >= 0 && e.sym_id < g_syms_len && g_syms[e.sym_id].kind == SYM_FN {
+            opt_mark_fn_live(g_syms[e.sym_id].ref_id);
+        }
+        return;
+    }
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK { opt_reach_block(e.a); return; }
+    if e.kind == EX_IF {
+        opt_reach_expr(e.a);
+        opt_reach_block(e.b);
+        if e.d == 0 { opt_reach_block(e.c); }
+        else if e.d == 1 { opt_reach_expr(e.c); }
+        return;
+    }
+    if e.kind == EX_MATCH {
+        opt_reach_expr(e.a);
+        int k = 0;
+        while k < e.list_len { opt_reach_expr(g_arms[g_ints[e.list_start + k]].body_expr); k += 1; }
+        return;
+    }
+    if e.kind == EX_UNARY {
+        opt_reach_expr(e.b);
+        return;
+    }
+    if e.kind == EX_CAST || e.kind == EX_IS || e.kind == EX_TRY || e.kind == EX_UNWRAP || e.kind == EX_FIELD {
+        opt_reach_expr(e.a);
+        return;
+    }
+    if e.kind == EX_BINARY {
+        opt_reach_expr(e.b);
+        opt_reach_expr(e.c);
+        return;
+    }
+    if e.kind == EX_INDEX {
+        opt_reach_expr(e.a);
+        opt_reach_expr(e.b);
+        return;
+    }
+    if e.kind == EX_CALL {
+        if e.call_kind == 2 || e.call_kind == 3 || e.call_kind == 5 || e.call_kind == 6 {
+            opt_reach_expr(e.a);
+        }
+        int k = 0;
+        while k < e.list_len { opt_reach_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+    if e.kind == EX_STRUCT {
+        int k = 0;
+        while k < e.list_len { opt_reach_expr(g_finits[g_ints[e.list_start + k]].expr_id); k += 1; }
+        return;
+    }
+    if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE || e.kind == EX_NEW {
+        int k = 0;
+        while k < e.list_len { opt_reach_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+}
+
+fn opt_reach_stmt(int s_id) => void {
+    if s_id < 0 || s_id >= g_stmts_len { return; }
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_BLOCK { opt_reach_block(st.a); return; }
+    if st.kind == ST_WHILE { opt_reach_expr(st.a); opt_reach_block(st.b); return; }
+    if st.kind == ST_LOOP { opt_reach_block(st.a); return; }
+    if st.kind == ST_FOR_C {
+        if st.a >= 0 { opt_reach_stmt(st.a); }
+        if st.b >= 0 { opt_reach_expr(st.b); }
+        if st.c >= 0 { opt_reach_stmt(st.c); }
+        opt_reach_block(st.d);
+        return;
+    }
+    if st.kind == ST_FOR_RANGE { opt_reach_expr(st.b); opt_reach_block(st.d); return; }
+    if st.kind == ST_LET { if st.b >= 0 { opt_reach_expr(st.b); } return; }
+    if st.kind == ST_ASSIGN { opt_reach_expr(st.a); opt_reach_expr(st.c); return; }
+    if st.kind == ST_MULTI { opt_reach_expr(st.a); return; }
+    if st.kind == ST_DEFER {
+        opt_reach_expr(st.a);
+        return;
+    }
+    if st.kind == ST_RETURN { if st.a >= 0 { opt_reach_expr(st.a); } return; }
+    if st.kind == ST_DELETE {
+        if st.range_elem_ty >= 0 && st.range_elem_ty < g_fn_live_len {
+            opt_mark_fn_live(st.range_elem_ty);
+        }
+        opt_reach_expr(st.a);
+        return;
+    }
+    if st.kind == ST_EXPR { opt_reach_expr(st.a); return; }
+}
+
+fn opt_reach_block(int blk_id) => void {
+    if blk_id < 0 || blk_id >= g_blocks_len { return; }
+    BlockNode blk = g_blocks[blk_id];
+    int k = 0;
+    while k < blk.stmts_len { opt_reach_stmt(g_ints[blk.stmts_start + k]); k += 1; }
+    if blk.tail_expr >= 0 { opt_reach_expr(blk.tail_expr); }
+}
+
+fn opt_compute_live_fns() => void {
+    g_fn_live_len = g_fns_len;
+    if g_fn_live_len <= 0 { return; }
+    g_fn_live = realloc_bytes(g_fn_live as *u8, g_fn_live_len * 8) as *int;
+    int i = 0;
+    while i < g_fn_live_len { g_fn_live[i] = 0; i += 1; }
+    g_opt_wl_head = 0;
+    g_opt_wl_tail = 0;
+
+    // Entry point
+    if g_entry_fn >= 0 { opt_mark_fn_live(g_entry_fn); }
+
+    // Keep externs, @export("c"), ctors, dtors, drop glue, vtables, iface impls, dtor cleanups
+    i = 0;
+    while i < g_fns_len {
+        FnInfo f = g_fns[i];
+        if f.kind == FN_EXTERN || (f.kind == FN_NORMAL && f.abi == "c")
+            || f.kind == FN_CLASS_CTOR || f.kind == FN_CLASS_DTOR || f.kind == FN_DROP_GLUE {
+            opt_mark_fn_live(i);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < g_classes_len {
+        ClassInfo c = g_classes[i];
+        if c.ctor_fn >= 0 { opt_mark_fn_live(c.ctor_fn); }
+        if c.dtor_fn >= 0 { opt_mark_fn_live(c.dtor_fn); }
+        int vi = 0;
+        while vi < c.vtable_len {
+            opt_mark_fn_live(g_ints[c.vtable_start + vi]);
+            vi += 1;
+        }
+        int ii = 0;
+        while ii < c.ifaces_len {
+            ClassIfaceImpl cif = g_sem_cifaces[c.ifaces_start + ii];
+            int mi = 0;
+            while mi < cif.methods_len {
+                opt_mark_fn_live(g_ints[cif.methods_start + mi]);
+                mi += 1;
+            }
+            ii += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < g_drop_glue_len { opt_mark_fn_live(g_drop_glue_fns[i]); i += 1; }
+    i = 0;
+    while i < g_dtor_cleanups_len {
+        if g_dtor_cleanups[i].dtor_fn >= 0 { opt_mark_fn_live(g_dtor_cleanups[i].dtor_fn); }
+        i += 1;
+    }
+
+    // Global initializers
+    i = 0;
+    while i < g_items_len {
+        if g_items[i].kind == IT_GLOBAL && g_items[i].body_id >= 0 {
+            opt_reach_expr(g_items[i].body_id);
+        }
+        i += 1;
+    }
+
+    // Worklist BFS
+    while g_opt_wl_head < g_opt_wl_tail {
+        int fid = g_opt_wl[g_opt_wl_head];
+        g_opt_wl_head += 1;
+        FnInfo f = g_fns[fid];
+        if f.kind == FN_LAMBDA {
+            int eid = f.item_or_expr;
+            if g_exprs[eid].c != 0 { opt_reach_expr(g_exprs[eid].b); }
+            else { opt_reach_block(g_exprs[eid].b); }
+        } else if f.kind == FN_MONO {
+            MonoRecord mr = g_monos[f.item_or_expr];
+            if mr.body_is_expr != 0 { opt_reach_expr(mr.body_id); }
+            else { opt_reach_block(mr.body_id); }
+        } else if f.kind == FN_CLASS_METHOD && f.tp_len == 0 {
+            ClassMethodNode cmn = g_cmethods[f.item_or_expr];
+            if cmn.body_is_expr != 0 { opt_reach_expr(cmn.body_id); }
+            else { opt_reach_block(cmn.body_id); }
+        } else if f.kind == FN_NORMAL && f.tp_len == 0 {
+            ItemNode it = g_items[f.item_or_expr];
+            if it.body_is_expr != 0 { opt_reach_expr(it.body_id); }
+            else { opt_reach_block(it.body_id); }
+        } else if f.kind == FN_CLASS_CTOR {
+            int cid = f.item_or_expr;
+            ClassInfo c = g_classes[cid];
+            ClassDeclNode decl = g_cdecls[c.decl_id];
+            if decl.ctor_has_super != 0 {
+                int k = 0;
+                while k < decl.ctor_super_args_len { opt_reach_expr(g_ints[decl.ctor_super_args_start + k]); k += 1; }
+            }
+            int fk = 0;
+            while fk < c.fields_len {
+                ClassFieldInfo cf = g_sem_cfields[c.fields_start + fk];
+                if cf.declaring_class == cid && cf.init_expr >= 0 { opt_reach_expr(cf.init_expr); }
+                fk += 1;
+            }
+            if decl.has_ctor != 0 && decl.ctor_body_block >= 0 { opt_reach_block(decl.ctor_body_block); }
+        } else if f.kind == FN_CLASS_DTOR {
+            ClassInfo c = g_classes[f.item_or_expr];
+            ClassDeclNode decl = g_cdecls[c.decl_id];
+            if decl.has_dtor != 0 && decl.dtor_body_block >= 0 { opt_reach_block(decl.dtor_body_block); }
+        }
+    }
+}
+
+// Per-function flag cache (valid for entire opt_run because inlining only inserts pure scalar expressions).
+*int g_opt_fn_flags = null; // -1=uncached, bit0=has_label_goto, bit1=has_defer
+int g_opt_fn_flags_len = 0;
+
+fn opt_flags_reset() => void {
+    g_opt_fn_flags_len = g_fns_len;
+    if g_opt_fn_flags_len <= 0 { return; }
+    g_opt_fn_flags = realloc_bytes(g_opt_fn_flags as *u8, g_opt_fn_flags_len * 8) as *int;
+    int i = 0;
+    while i < g_opt_fn_flags_len {
+        g_opt_fn_flags[i] = -1;
+        i += 1;
+    }
+}
+
+fn opt_load_fn_flags(int fid, int is_expr, int body_id) => void {
+    if fid >= 0 && fid < g_opt_fn_flags_len && g_opt_fn_flags[fid] >= 0 {
+        int mask = g_opt_fn_flags[fid];
+        g_opt_fn_has_label_goto = (mask & 1) != 0;
+        g_opt_fn_has_defer = (mask & 2) != 0;
+        return;
+    }
+    g_opt_fn_has_label_goto = false;
+    g_opt_fn_has_defer = false;
+    if is_expr != 0 { opt_scan_expr_flags(body_id); }
+    else { opt_scan_block_flags(body_id); }
+    if fid >= 0 && fid < g_opt_fn_flags_len {
+        int mask = (if g_opt_fn_has_label_goto { 1 } else { 0 }) | (if g_opt_fn_has_defer { 2 } else { 0 });
+        g_opt_fn_flags[fid] = mask;
+    }
+}
+
+fn opt_run_body(int fid, int is_expr, int body_id, bool do_fold, bool do_dce) => void {
+    opt_load_fn_flags(fid, is_expr, body_id);
+    if is_expr != 0 {
+        if do_fold { opt_expr(body_id); }
+        if do_dce { opt_dce_expr(body_id); }
+    } else {
+        if do_fold { opt_block(body_id); }
+        if do_dce { opt_dce_block(body_id); }
+    }
+}
+
+// -------------------------------------------------------------------------
+// Phase 3 (-O3): Immutable local scalar constant propagation & safe
+//                single-expression pure scalar leaf-function inlining
+// -------------------------------------------------------------------------
+
+*int g_opt_cp_kind = null; // 0=EX_INT, 1=EX_BOOL, 2=EX_FLOAT (val holds source literal expr_id)
+*int g_opt_cp_val = null;
+*int g_opt_cp_ty = null;
+*int g_opt_cp_dup = null;
+int g_opt_cp_len = 0;
+int g_opt_cp_cap = 0;
+
+// O(1) epoch-stamped symbol lookup tables (never iterated; determinism preserved).
+int g_opt_cp_epoch = 0;
+int g_opt_cp_sym_cap = 0;
+*int g_opt_cp_sym_epoch = null;
+*int g_opt_cp_slot = null;
+*int g_opt_cp_dirty_epoch = null;
+
+fn opt_cp_ensure_sym(int sym) => void {
+    if sym < g_opt_cp_sym_cap { return; }
+    int ncap = if g_opt_cp_sym_cap == 0 { 256 } else { g_opt_cp_sym_cap };
+    while ncap <= sym { ncap = ncap * 2; }
+    g_opt_cp_sym_epoch = realloc_bytes(g_opt_cp_sym_epoch as *u8, ncap * 8) as *int;
+    g_opt_cp_slot = realloc_bytes(g_opt_cp_slot as *u8, ncap * 8) as *int;
+    g_opt_cp_dirty_epoch = realloc_bytes(g_opt_cp_dirty_epoch as *u8, ncap * 8) as *int;
+    int i = g_opt_cp_sym_cap;
+    while i < ncap {
+        g_opt_cp_sym_epoch[i] = 0;
+        g_opt_cp_slot[i] = -1;
+        g_opt_cp_dirty_epoch[i] = 0;
+        i += 1;
+    }
+    g_opt_cp_sym_cap = ncap;
+}
+
+fn opt_cp_reset() => void {
+    g_opt_cp_len = 0;
+    g_opt_cp_epoch += 1;
+    if g_opt_cp_epoch >= 1073741824 {
+        int i = 0;
+        while i < g_opt_cp_sym_cap {
+            g_opt_cp_sym_epoch[i] = 0;
+            g_opt_cp_dirty_epoch[i] = 0;
+            i += 1;
+        }
+        g_opt_cp_epoch = 1;
+    }
+}
+
+fn opt_cp_mark_dirty(int sym) => void {
+    if sym < 0 { return; }
+    opt_cp_ensure_sym(sym);
+    g_opt_cp_dirty_epoch[sym] = g_opt_cp_epoch;
+}
+
+fn opt_cp_is_dirty(int sym) => bool {
+    if sym < 0 || sym >= g_opt_cp_sym_cap { return false; }
+    return g_opt_cp_dirty_epoch[sym] == g_opt_cp_epoch;
+}
+
+fn opt_cp_find(int sym) => int {
+    if sym < 0 || sym >= g_opt_cp_sym_cap { return -1; }
+    if g_opt_cp_sym_epoch[sym] != g_opt_cp_epoch { return -1; }
+    return g_opt_cp_slot[sym];
+}
+
+fn opt_cp_add_cand(int sym, int kind, int val_in, int ty) => void {
+    if sym < 0 { return; }
+    int existing = opt_cp_find(sym);
+    if existing >= 0 {
+        g_opt_cp_dup[existing] = 1;
+        opt_cp_mark_dirty(sym);
+        return;
+    }
+    if g_opt_cp_len >= g_opt_cp_cap {
+        int ncap = if g_opt_cp_cap == 0 { 64 } else { g_opt_cp_cap * 2 };
+        g_opt_cp_kind = realloc_bytes(g_opt_cp_kind as *u8, ncap * 8) as *int;
+        g_opt_cp_val = realloc_bytes(g_opt_cp_val as *u8, ncap * 8) as *int;
+        g_opt_cp_ty = realloc_bytes(g_opt_cp_ty as *u8, ncap * 8) as *int;
+        g_opt_cp_dup = realloc_bytes(g_opt_cp_dup as *u8, ncap * 8) as *int;
+        g_opt_cp_cap = ncap;
+    }
+    int idx = g_opt_cp_len;
+    g_opt_cp_kind[idx] = kind;
+    g_opt_cp_val[idx] = val_in;
+    g_opt_cp_ty[idx] = ty;
+    g_opt_cp_dup[idx] = 0;
+    g_opt_cp_len += 1;
+    opt_cp_ensure_sym(sym);
+    g_opt_cp_sym_epoch[sym] = g_opt_cp_epoch;
+    g_opt_cp_slot[sym] = idx;
+}
+
+fn opt_cp_collect_block(int blk_id) => void {
+    if blk_id < 0 || blk_id >= g_blocks_len { return; }
+    BlockNode blk = g_blocks[blk_id];
+    int k = 0;
+    while k < blk.stmts_len {
+        opt_cp_collect_stmt(g_ints[blk.stmts_start + k]);
+        k += 1;
+    }
+    if blk.tail_expr >= 0 { opt_cp_collect_expr(blk.tail_expr); }
+}
+
+fn opt_cp_collect_stmt(int s_id) => void {
+    if s_id < 0 || s_id >= g_stmts_len { return; }
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_BLOCK { opt_cp_collect_block(st.a); return; }
+    if st.kind == ST_WHILE { opt_cp_collect_expr(st.a); opt_cp_collect_block(st.b); return; }
+    if st.kind == ST_LOOP { opt_cp_collect_block(st.a); return; }
+    if st.kind == ST_FOR_C {
+        if st.a >= 0 { opt_cp_collect_stmt(st.a); }
+        if st.b >= 0 { opt_cp_collect_expr(st.b); }
+        if st.c >= 0 { opt_cp_collect_stmt(st.c); }
+        opt_cp_collect_block(st.d);
+        return;
+    }
+    if st.kind == ST_FOR_RANGE {
+        opt_cp_mark_dirty(st.sym_id);
+        opt_cp_collect_expr(st.b);
+        opt_cp_collect_block(st.d);
+        return;
+    }
+    if st.kind == ST_LET {
+        if st.sym_id >= 0 && st.sym_id < g_syms_len && st.b >= 0 {
+            SymInfo si = g_syms[st.sym_id];
+            if si.kind == SYM_LOCAL && si.is_boxed == 0 {
+                int stk = opt_ty_kind(si.ty);
+                ExprNode init = g_exprs[st.b];
+                if opt_is_int_ty(si.ty) && init.kind == EX_INT && opt_ty_kind(init.ty) == stk {
+                    opt_cp_add_cand(st.sym_id, 0, opt_int_norm(init.ival, si.ty), si.ty);
+                } else if stk == TY_BOOL && init.kind == EX_BOOL && opt_ty_kind(init.ty) == TY_BOOL {
+                    opt_cp_add_cand(st.sym_id, 1, if init.ival != 0 { 1 } else { 0 }, si.ty);
+                } else if (stk == TY_FLOAT || stk == TY_F32) && init.kind == EX_FLOAT && opt_ty_kind(init.ty) == stk {
+                    // Copy immutable literal expr_id so `sval` is propagated verbatim (zero rounding drift).
+                    opt_cp_add_cand(st.sym_id, 2, st.b, si.ty);
+                }
+            }
+        } else if st.sym_id >= 0 {
+            opt_cp_mark_dirty(st.sym_id);
+        }
+        if st.b >= 0 { opt_cp_collect_expr(st.b); }
+        return;
+    }
+    if st.kind == ST_ASSIGN {
+        if st.assign_is_decl == 1 { opt_cp_mark_dirty(st.sym_id); }
+        if st.a >= 0 && g_exprs[st.a].kind == EX_IDENT {
+            opt_cp_mark_dirty(g_exprs[st.a].sym_id);
+        }
+        opt_cp_collect_expr(st.a);
+        opt_cp_collect_expr(st.c);
+        return;
+    }
+    if st.kind == ST_MULTI {
+        int k = 0;
+        while k < st.list_len {
+            opt_cp_mark_dirty(g_ints[st.multi_syms_start + k]);
+            k += 1;
+        }
+        opt_cp_collect_expr(st.a);
+        return;
+    }
+    if st.kind == ST_DEFER { opt_cp_collect_expr(st.a); return; }
+    if st.kind == ST_RETURN { if st.a >= 0 { opt_cp_collect_expr(st.a); } return; }
+    if st.kind == ST_DELETE {
+        if st.a >= 0 && g_exprs[st.a].kind == EX_IDENT {
+            opt_cp_mark_dirty(g_exprs[st.a].sym_id);
+        }
+        opt_cp_collect_expr(st.a);
+        return;
+    }
+    if st.kind == ST_EXPR { opt_cp_collect_expr(st.a); return; }
+}
+
+fn opt_cp_collect_expr(int e_id) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_LAMBDA { return; }
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK { opt_cp_collect_block(e.a); return; }
+    if e.kind == EX_IF {
+        opt_cp_collect_expr(e.a);
+        opt_cp_collect_block(e.b);
+        if e.d == 0 { opt_cp_collect_block(e.c); }
+        else if e.d == 1 { opt_cp_collect_expr(e.c); }
+        return;
+    }
+    if e.kind == EX_MATCH {
+        opt_cp_collect_expr(e.a);
+        int k = 0;
+        while k < e.list_len {
+            opt_cp_collect_expr(g_arms[g_ints[e.list_start + k]].body_expr);
+            k += 1;
+        }
+        return;
+    }
+    if e.kind == EX_UNARY {
+        if e.a != TK_MINUS && e.a != TK_BANG && e.a != TK_TILDE {
+            if e.b >= 0 && g_exprs[e.b].kind == EX_IDENT {
+                opt_cp_mark_dirty(g_exprs[e.b].sym_id);
+            }
+        }
+        opt_cp_collect_expr(e.b);
+        return;
+    }
+    if e.kind == EX_BINARY {
+        opt_cp_collect_expr(e.b);
+        opt_cp_collect_expr(e.c);
+        return;
+    }
+    if e.kind == EX_INDEX {
+        opt_cp_collect_expr(e.a);
+        opt_cp_collect_expr(e.b);
+        return;
+    }
+    if e.kind == EX_FIELD || e.kind == EX_CAST || e.kind == EX_IS || e.kind == EX_TRY || e.kind == EX_UNWRAP {
+        opt_cp_collect_expr(e.a);
+        return;
+    }
+    if e.kind == EX_CALL {
+        if e.call_kind == 2 || e.call_kind == 3 || e.call_kind == 5 || e.call_kind == 6 {
+            opt_cp_collect_expr(e.a);
+        }
+        int k = 0;
+        while k < e.list_len { opt_cp_collect_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+    if e.kind == EX_STRUCT {
+        int k = 0;
+        while k < e.list_len { opt_cp_collect_expr(g_finits[g_ints[e.list_start + k]].expr_id); k += 1; }
+        return;
+    }
+    if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE || e.kind == EX_NEW {
+        int k = 0;
+        while k < e.list_len { opt_cp_collect_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+}
+
+fn opt_cp_apply_block(int blk_id) => void {
+    if blk_id < 0 || blk_id >= g_blocks_len { return; }
+    BlockNode blk = g_blocks[blk_id];
+    int k = 0;
+    while k < blk.stmts_len {
+        opt_cp_apply_stmt(g_ints[blk.stmts_start + k]);
+        k += 1;
+    }
+    if blk.tail_expr >= 0 { opt_cp_apply_expr(blk.tail_expr); }
+}
+
+fn opt_cp_apply_stmt(int s_id) => void {
+    if s_id < 0 || s_id >= g_stmts_len { return; }
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_BLOCK { opt_cp_apply_block(st.a); return; }
+    if st.kind == ST_WHILE { opt_cp_apply_expr(st.a); opt_cp_apply_block(st.b); return; }
+    if st.kind == ST_LOOP { opt_cp_apply_block(st.a); return; }
+    if st.kind == ST_FOR_C {
+        if st.a >= 0 { opt_cp_apply_stmt(st.a); }
+        if st.b >= 0 { opt_cp_apply_expr(st.b); }
+        if st.c >= 0 { opt_cp_apply_stmt(st.c); }
+        opt_cp_apply_block(st.d);
+        return;
+    }
+    if st.kind == ST_FOR_RANGE {
+        opt_cp_apply_expr(st.b);
+        opt_cp_apply_block(st.d);
+        return;
+    }
+    if st.kind == ST_LET {
+        if st.b >= 0 { opt_cp_apply_expr(st.b); }
+        return;
+    }
+    if st.kind == ST_ASSIGN {
+        if st.a >= 0 && g_exprs[st.a].kind != EX_IDENT {
+            opt_cp_apply_expr(st.a);
+        }
+        opt_cp_apply_expr(st.c);
+        return;
+    }
+    if st.kind == ST_MULTI { opt_cp_apply_expr(st.a); return; }
+    if st.kind == ST_DEFER { opt_cp_apply_expr(st.a); return; }
+    if st.kind == ST_RETURN { if st.a >= 0 { opt_cp_apply_expr(st.a); } return; }
+    if st.kind == ST_EXPR { opt_cp_apply_expr(st.a); return; }
+}
+
+fn opt_cp_apply_expr(int e_id) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_LAMBDA { return; }
+    if e.kind == EX_IDENT {
+        int idx = opt_cp_find(e.sym_id);
+        if idx >= 0 && g_opt_cp_dup[idx] == 0 && !opt_cp_is_dirty(e.sym_id) {
+            if opt_ty_kind(e.ty) == opt_ty_kind(g_opt_cp_ty[idx]) {
+                if g_opt_cp_kind[idx] == 0 {
+                    opt_set_int_lit(e_id, g_opt_cp_val[idx], e.ty);
+                } else if g_opt_cp_kind[idx] == 1 {
+                    opt_set_bool_lit(e_id, g_opt_cp_val[idx], e.ty);
+                } else {
+                    opt_set_float_lit(e_id, g_exprs[g_opt_cp_val[idx]].sval, e.ty);
+                }
+            }
+        }
+        return;
+    }
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK { opt_cp_apply_block(e.a); return; }
+    if e.kind == EX_IF {
+        opt_cp_apply_expr(e.a);
+        opt_cp_apply_block(e.b);
+        if e.d == 0 { opt_cp_apply_block(e.c); }
+        else if e.d == 1 { opt_cp_apply_expr(e.c); }
+        return;
+    }
+    if e.kind == EX_MATCH {
+        opt_cp_apply_expr(e.a);
+        int k = 0;
+        while k < e.list_len {
+            opt_cp_apply_expr(g_arms[g_ints[e.list_start + k]].body_expr);
+            k += 1;
+        }
+        return;
+    }
+    if e.kind == EX_UNARY {
+        if e.a == TK_MINUS || e.a == TK_BANG || e.a == TK_TILDE {
+            opt_cp_apply_expr(e.b);
+        }
+        return;
+    }
+    if e.kind == EX_BINARY {
+        opt_cp_apply_expr(e.b);
+        opt_cp_apply_expr(e.c);
+        return;
+    }
+    if e.kind == EX_INDEX {
+        opt_cp_apply_expr(e.a);
+        opt_cp_apply_expr(e.b);
+        return;
+    }
+    if e.kind == EX_FIELD || e.kind == EX_CAST || e.kind == EX_IS || e.kind == EX_TRY || e.kind == EX_UNWRAP {
+        opt_cp_apply_expr(e.a);
+        return;
+    }
+    if e.kind == EX_CALL {
+        if e.call_kind == 2 || e.call_kind == 3 || e.call_kind == 5 || e.call_kind == 6 {
+            opt_cp_apply_expr(e.a);
+        }
+        int k = 0;
+        while k < e.list_len { opt_cp_apply_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+    if e.kind == EX_STRUCT {
+        int k = 0;
+        while k < e.list_len { opt_cp_apply_expr(g_finits[g_ints[e.list_start + k]].expr_id); k += 1; }
+        return;
+    }
+    if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE || e.kind == EX_NEW {
+        int k = 0;
+        while k < e.list_len { opt_cp_apply_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+}
+
+fn opt_cp_run_body(int fid, int is_expr, int body_id) => void {
+    opt_load_fn_flags(fid, is_expr, body_id);
+    if g_opt_fn_has_label_goto { return; }
+    opt_cp_reset();
+    if is_expr != 0 { opt_cp_collect_expr(body_id); }
+    else { opt_cp_collect_block(body_id); }
+    if g_opt_cp_len == 0 { return; }
+    if is_expr != 0 { opt_cp_apply_expr(body_id); }
+    else { opt_cp_apply_block(body_id); }
+}
+
+// --- Safe single-expression pure scalar leaf-function inlining ---
+
+*int g_opt_inl_fn = null; // maps fid -> cand_idx (-1 if not inlineable)
+int g_opt_inl_fn_len = 0;
+*int g_opt_inl_root = null;
+*int g_opt_inl_nodes = null;
+*int g_opt_inl_plen = null;
+*int g_opt_inl_psym = null; // flat cand_idx * 4 + pi
+*int g_opt_inl_puse = null; // flat cand_idx * 4 + pi
+int g_opt_inl_len = 0;
+int g_opt_inl_cap = 0;
+int g_opt_inl_cloned = 0;
+
+fn opt_inl_is_scalar_ty(int ty) => bool {
+    return opt_is_int_ty(ty) || opt_ty_kind(ty) == TY_BOOL;
+}
+
+fn opt_inl_check_expr(int e_id, int plen, *int psyms, *int puses, *int node_cnt) => bool {
+    if e_id < 0 || e_id >= g_exprs_len { return false; }
+    *node_cnt += 1;
+    if *node_cnt > 16 { return false; }
+    ExprNode e = g_exprs[e_id];
+    int tk = opt_ty_kind(e.ty);
+    if !opt_inl_is_scalar_ty(e.ty) { return false; }
+    if e.kind == EX_INT { return opt_is_int_ty(e.ty); }
+    if e.kind == EX_BOOL { return tk == TY_BOOL; }
+    if e.kind == EX_IDENT {
+        int pi = 0;
+        while pi < plen {
+            if psyms[pi] == e.sym_id {
+                puses[pi] += 1;
+                return true;
+            }
+            pi += 1;
+        }
+        return false;
+    }
+    if e.kind == EX_UNARY {
+        if e.a == TK_MINUS || e.a == TK_BANG || e.a == TK_TILDE {
+            return opt_inl_check_expr(e.b, plen, psyms, puses, node_cnt);
+        }
+        return false;
+    }
+    if e.kind == EX_BINARY {
+        int op = e.a;
+        if op == TK_PLUS || op == TK_MINUS || op == TK_STAR
+            || op == TK_AMP || op == TK_PIPE || op == TK_CARET
+            || op == TK_LTLT || op == TK_GTGT
+            || op == TK_EQEQ || op == TK_NOTEQ || op == TK_LT || op == TK_LTEQ || op == TK_GT || op == TK_GTEQ
+            || op == TK_AMPAMP || op == TK_PIPEPIPE {
+            return opt_inl_check_expr(e.b, plen, psyms, puses, node_cnt)
+                && opt_inl_check_expr(e.c, plen, psyms, puses, node_cnt);
+        }
+        return false;
+    }
+    return false;
+}
+
+fn opt_inl_discover(bool reset_all) => void {
+    if reset_all {
+        g_opt_inl_len = 0;
+        g_opt_inl_cloned = 0;
+        g_opt_inl_fn_len = g_fns_len;
+        if g_opt_inl_fn_len <= 0 { return; }
+        g_opt_inl_fn = realloc_bytes(g_opt_inl_fn as *u8, g_opt_inl_fn_len * 8) as *int;
+        int ri = 0;
+        while ri < g_opt_inl_fn_len { g_opt_inl_fn[ri] = -1; ri += 1; }
+    } else if g_opt_inl_fn_len <= 0 {
+        return;
+    }
+
+    *int psyms = alloc(4 * 8) as *int;
+    *int puses = alloc(4 * 8) as *int;
+
+    int i = 0;
+    while i < g_fns_len {
+        if !reset_all && g_opt_inl_fn[i] >= 0 {
+            i += 1;
+            continue;
+        }
+        FnInfo f = g_fns[i];
+        if i == g_entry_fn || (f.kind != FN_NORMAL && f.kind != FN_MONO)
+            || f.tp_len != 0 || f.has_variadic != 0 || f.cap_len != 0
+            || f.abi == "c" || f.params_len > 4
+            || !opt_inl_is_scalar_ty(f.ret_ty)
+            || sema_fn_unavail_pkg(i).len > 0 {
+            i += 1;
+            continue;
+        }
+        bool ok_p = true;
+        int pi = 0;
+        while pi < f.params_len {
+            ParamNode pn = g_params[g_ints[f.params_start + pi]];
+            if pn.sym_id < 0 || !opt_inl_is_scalar_ty(pn.ty) || g_syms[pn.sym_id].is_boxed != 0 {
+                ok_p = false;
+                break;
+            }
+            psyms[pi] = pn.sym_id;
+            puses[pi] = 0;
+            pi += 1;
+        }
+        if !ok_p { i += 1; continue; }
+
+        int body_is_expr = 0;
+        int body_id = -1;
+        if f.kind == FN_NORMAL {
+            ItemNode it = g_items[f.item_or_expr];
+            body_is_expr = it.body_is_expr;
+            body_id = it.body_id;
+        } else {
+            MonoRecord mr = g_monos[f.item_or_expr];
+            body_is_expr = mr.body_is_expr;
+            body_id = mr.body_id;
+        }
+        int root_e = -1;
+        if body_is_expr != 0 {
+            root_e = body_id;
+        } else if body_id >= 0 && body_id < g_blocks_len {
+            BlockNode blk = g_blocks[body_id];
+            if blk.stmts_len == 0 && blk.tail_expr >= 0 {
+                root_e = blk.tail_expr;
+            } else if blk.stmts_len == 1 && blk.tail_expr < 0 {
+                StmtNode st = g_stmts[g_ints[blk.stmts_start]];
+                if st.kind == ST_RETURN && st.a >= 0 {
+                    root_e = st.a;
+                }
+            }
+        }
+        if root_e < 0 || opt_ty_kind(g_exprs[root_e].ty) != opt_ty_kind(f.ret_ty) {
+            i += 1;
+            continue;
+        }
+        int node_cnt = 0;
+        if !opt_inl_check_expr(root_e, f.params_len, psyms, puses, &node_cnt) {
+            i += 1;
+            continue;
+        }
+        if g_opt_inl_len >= g_opt_inl_cap {
+            int ncap = if g_opt_inl_cap == 0 { 64 } else { g_opt_inl_cap * 2 };
+            g_opt_inl_root = realloc_bytes(g_opt_inl_root as *u8, ncap * 8) as *int;
+            g_opt_inl_nodes = realloc_bytes(g_opt_inl_nodes as *u8, ncap * 8) as *int;
+            g_opt_inl_plen = realloc_bytes(g_opt_inl_plen as *u8, ncap * 8) as *int;
+            g_opt_inl_psym = realloc_bytes(g_opt_inl_psym as *u8, ncap * 4 * 8) as *int;
+            g_opt_inl_puse = realloc_bytes(g_opt_inl_puse as *u8, ncap * 4 * 8) as *int;
+            g_opt_inl_cap = ncap;
+        }
+        int ci = g_opt_inl_len;
+        g_opt_inl_fn[i] = ci;
+        g_opt_inl_root[ci] = root_e;
+        g_opt_inl_nodes[ci] = node_cnt;
+        g_opt_inl_plen[ci] = f.params_len;
+        pi = 0;
+        while pi < f.params_len {
+            g_opt_inl_psym[ci * 4 + pi] = psyms[pi];
+            g_opt_inl_puse[ci * 4 + pi] = puses[pi];
+            pi += 1;
+        }
+        g_opt_inl_len += 1;
+        i += 1;
+    }
+    free(psyms as *u8);
+    free(puses as *u8);
+}
+
+fn opt_inl_clone_expr(int src_id, int ci, int args_start) => int {
+    ExprNode src = g_exprs[src_id];
+    if src.kind == EX_INT || src.kind == EX_BOOL {
+        return add_expr(src);
+    }
+    if src.kind == EX_IDENT {
+        int plen = g_opt_inl_plen[ci];
+        int pi = 0;
+        while pi < plen {
+            if g_opt_inl_psym[ci * 4 + pi] == src.sym_id {
+                int arg_id = g_ints[args_start + pi];
+                ExprNode ae = g_exprs[arg_id];
+                if ae.kind == EX_INT || ae.kind == EX_BOOL || ae.kind == EX_IDENT {
+                    return add_expr(ae);
+                }
+                return arg_id;
+            }
+            pi += 1;
+        }
+        return add_expr(src);
+    }
+    if src.kind == EX_UNARY {
+        int nb = opt_inl_clone_expr(src.b, ci, args_start);
+        src.b = nb;
+        return add_expr(src);
+    }
+    if src.kind == EX_BINARY {
+        int nb = opt_inl_clone_expr(src.b, ci, args_start);
+        int nc = opt_inl_clone_expr(src.c, ci, args_start);
+        src.b = nb;
+        src.c = nc;
+        return add_expr(src);
+    }
+    return add_expr(src);
+}
+
+fn opt_inl_try_call(int e_id) => void {
+    ExprNode e = g_exprs[e_id];
+    if e.kind != EX_CALL || e.call_kind != 0 { return; }
+    int fid = e.call_fn_id;
+    if fid < 0 || fid >= g_opt_inl_fn_len { return; }
+    int ci = g_opt_inl_fn[fid];
+    if ci < 0 { return; }
+    FnInfo f = g_fns[fid];
+    int plen = g_opt_inl_plen[ci];
+    if e.list_len != plen { return; }
+    if opt_ty_kind(e.ty) != opt_ty_kind(f.ret_ty) { return; }
+    int nodes = g_opt_inl_nodes[ci];
+    if g_opt_inl_cloned + nodes > 4096 { return; }
+    int pi = 0;
+    while pi < plen {
+        int arg_id = g_ints[e.list_start + pi];
+        ExprNode ae = g_exprs[arg_id];
+        int pty = g_params[g_ints[f.params_start + pi]].ty;
+        if opt_ty_kind(ae.ty) != opt_ty_kind(pty) { return; }
+        int uses = g_opt_inl_puse[ci * 4 + pi];
+        bool ok_arg = false;
+        if ae.kind == EX_INT || ae.kind == EX_BOOL {
+            ok_arg = true;
+        } else if ae.kind == EX_IDENT && ae.sym_id >= 0 && ae.sym_id < g_syms_len {
+            SymInfo si = g_syms[ae.sym_id];
+            if (si.kind == SYM_LOCAL || si.kind == SYM_PARAM) && si.is_boxed == 0 {
+                ok_arg = true;
+            }
+        }
+        if !ok_arg && uses <= 1 && opt_is_pure(arg_id) {
+            ok_arg = true;
+        }
+        if !ok_arg { return; }
+        pi += 1;
+    }
+    int cloned_id = opt_inl_clone_expr(g_opt_inl_root[ci], ci, e.list_start);
+    ExprNode ne = g_exprs[cloned_id];
+    ne.ty = e.ty;
+    ne.line = e.line;
+    ne.col = e.col;
+    g_exprs[e_id] = ne;
+    g_opt_inl_cloned += nodes;
+    g_opt_changed = true;
+}
+
+fn opt_inl_apply_block(int blk_id) => void {
+    if blk_id < 0 || blk_id >= g_blocks_len { return; }
+    BlockNode blk = g_blocks[blk_id];
+    int k = 0;
+    while k < blk.stmts_len {
+        opt_inl_apply_stmt(g_ints[blk.stmts_start + k]);
+        k += 1;
+    }
+    if blk.tail_expr >= 0 { opt_inl_apply_expr(blk.tail_expr); }
+}
+
+fn opt_inl_apply_stmt(int s_id) => void {
+    if s_id < 0 || s_id >= g_stmts_len { return; }
+    StmtNode st = g_stmts[s_id];
+    if st.kind == ST_BLOCK { opt_inl_apply_block(st.a); return; }
+    if st.kind == ST_WHILE { opt_inl_apply_expr(st.a); opt_inl_apply_block(st.b); return; }
+    if st.kind == ST_LOOP { opt_inl_apply_block(st.a); return; }
+    if st.kind == ST_FOR_C {
+        if st.a >= 0 { opt_inl_apply_stmt(st.a); }
+        if st.b >= 0 { opt_inl_apply_expr(st.b); }
+        if st.c >= 0 { opt_inl_apply_stmt(st.c); }
+        opt_inl_apply_block(st.d);
+        return;
+    }
+    if st.kind == ST_FOR_RANGE {
+        opt_inl_apply_expr(st.b);
+        opt_inl_apply_block(st.d);
+        return;
+    }
+    if st.kind == ST_LET { if st.b >= 0 { opt_inl_apply_expr(st.b); } return; }
+    if st.kind == ST_ASSIGN { opt_inl_apply_expr(st.a); opt_inl_apply_expr(st.c); return; }
+    if st.kind == ST_MULTI { opt_inl_apply_expr(st.a); return; }
+    if st.kind == ST_DEFER { opt_inl_apply_expr(st.a); return; }
+    if st.kind == ST_RETURN { if st.a >= 0 { opt_inl_apply_expr(st.a); } return; }
+    if st.kind == ST_EXPR || st.kind == ST_DELETE { opt_inl_apply_expr(st.a); return; }
+}
+
+fn opt_inl_apply_expr(int e_id) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK { opt_inl_apply_block(e.a); return; }
+    if e.kind == EX_IF {
+        opt_inl_apply_expr(e.a);
+        opt_inl_apply_block(e.b);
+        if e.d == 0 { opt_inl_apply_block(e.c); }
+        else if e.d == 1 { opt_inl_apply_expr(e.c); }
+        return;
+    }
+    if e.kind == EX_MATCH {
+        opt_inl_apply_expr(e.a);
+        int k = 0;
+        while k < e.list_len {
+            opt_inl_apply_expr(g_arms[g_ints[e.list_start + k]].body_expr);
+            k += 1;
+        }
+        return;
+    }
+    if e.kind == EX_UNARY { opt_inl_apply_expr(e.b); return; }
+    if e.kind == EX_BINARY { opt_inl_apply_expr(e.b); opt_inl_apply_expr(e.c); return; }
+    if e.kind == EX_INDEX { opt_inl_apply_expr(e.a); opt_inl_apply_expr(e.b); return; }
+    if e.kind == EX_FIELD || e.kind == EX_CAST || e.kind == EX_IS || e.kind == EX_TRY || e.kind == EX_UNWRAP {
+        opt_inl_apply_expr(e.a);
+        return;
+    }
+    if e.kind == EX_CALL {
+        if e.call_kind == 2 || e.call_kind == 3 || e.call_kind == 5 || e.call_kind == 6 {
+            opt_inl_apply_expr(e.a);
+        }
+        int k = 0;
+        while k < e.list_len { opt_inl_apply_expr(g_ints[e.list_start + k]); k += 1; }
+        opt_inl_try_call(e_id);
+        return;
+    }
+    if e.kind == EX_STRUCT {
+        int k = 0;
+        while k < e.list_len { opt_inl_apply_expr(g_finits[g_ints[e.list_start + k]].expr_id); k += 1; }
+        return;
+    }
+    if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE || e.kind == EX_NEW {
+        int k = 0;
+        while k < e.list_len { opt_inl_apply_expr(g_ints[e.list_start + k]); k += 1; }
+        return;
+    }
+}
+
+fn opt_run_all_bodies(int mode) => void {
+    // mode: 0=fold/simplify, 1=dce, 2=const-prop, 3=inline
+    int i = 0;
+    if mode == 0 || mode == 3 {
+        while i < g_items_len {
+            if g_items[i].kind == IT_GLOBAL && g_items[i].body_id >= 0 {
+                if mode == 0 { opt_expr(g_items[i].body_id); }
+                else { opt_inl_apply_expr(g_items[i].body_id); }
+            }
+            i += 1;
+        }
+    }
+    i = 0;
+    while i < g_fns_len {
+        FnInfo f = g_fns[i];
+        if sema_fn_unavail_pkg(i).len > 0 {
+            i += 1;
+            continue;
+        }
+        int is_expr = -1;
+        int body_id = -1;
+        if f.kind == FN_LAMBDA {
+            int eid = f.item_or_expr;
+            is_expr = g_exprs[eid].c;
+            body_id = g_exprs[eid].b;
+        } else if f.kind == FN_MONO {
+            MonoRecord mr = g_monos[f.item_or_expr];
+            is_expr = mr.body_is_expr;
+            body_id = mr.body_id;
+        } else if f.kind == FN_CLASS_METHOD && f.tp_len == 0 {
+            ClassMethodNode cmn = g_cmethods[f.item_or_expr];
+            is_expr = cmn.body_is_expr;
+            body_id = cmn.body_id;
+        } else if f.kind == FN_NORMAL && f.tp_len == 0 {
+            ItemNode it = g_items[f.item_or_expr];
+            is_expr = it.body_is_expr;
+            body_id = it.body_id;
+        } else if f.kind == FN_CLASS_CTOR {
+            ClassInfo c = g_classes[f.item_or_expr];
+            ClassDeclNode decl = g_cdecls[c.decl_id];
+            if decl.has_ctor != 0 && decl.ctor_body_block >= 0 {
+                is_expr = 0;
+                body_id = decl.ctor_body_block;
+            }
+        } else if f.kind == FN_CLASS_DTOR {
+            ClassInfo c = g_classes[f.item_or_expr];
+            ClassDeclNode decl = g_cdecls[c.decl_id];
+            if decl.has_dtor != 0 && decl.dtor_body_block >= 0 {
+                is_expr = 0;
+                body_id = decl.dtor_body_block;
+            }
+        }
+        if is_expr >= 0 && body_id >= 0 {
+            if mode == 0 { opt_run_body(i, is_expr, body_id, true, false); }
+            else if mode == 1 { opt_run_body(i, is_expr, body_id, false, true); }
+            else if mode == 2 { opt_cp_run_body(i, is_expr, body_id); }
+            else if is_expr != 0 { opt_inl_apply_expr(body_id); }
+            else { opt_inl_apply_block(body_id); }
+        }
+        i += 1;
+    }
+}
+
+fn opt_run(int level, bool prune_fns) => void {
+    if level <= 0 {
+        g_fn_live_len = 0;
+        return;
+    }
+    opt_flags_reset();
+
+    // -O1: single pass folding/simplification/truncation only.
+    if level == 1 {
+        g_opt_changed = false;
+        opt_run_all_bodies(0);
+        g_fn_live_len = 0;
+        return;
+    }
+
+    // -O / -O2: <=2-pass folding + refcount DCE only + executable-only fn pruning.
+    if level == 2 {
+        int pass = 0;
+        while pass < 2 {
+            g_opt_changed = false;
+            opt_run_all_bodies(0);
+            if !g_opt_changed { break; }
+            pass += 1;
+        }
+        opt_count_all_refs();
+        opt_run_all_bodies(1);
+        if prune_fns {
+            opt_compute_live_fns();
+        } else {
+            g_fn_live_len = 0;
+        }
+        return;
+    }
+
+    // -O3: initial fold -> collect pure leaf inline candidates ->
+    //      up to 6 fixed-point iterations of (inline + O(1) epoch const-prop + fold,
+    //      with up to 2 incremental wrapper-chain rediscovery rounds) ->
+    //      DCE only -> executable-only fn pruning.
+    g_opt_changed = false;
+    opt_run_all_bodies(0);
+    opt_inl_discover(true);
+    int inl_rounds = 0;
+    int pass = 0;
+    while pass < 6 {
+        g_opt_changed = false;
+        if g_opt_inl_len > 0 { opt_run_all_bodies(3); }
+        opt_run_all_bodies(2);
+        opt_run_all_bodies(0);
+        if !g_opt_changed { break; }
+        if inl_rounds < 2 {
+            opt_inl_discover(false);
+            inl_rounds += 1;
+        }
+        pass += 1;
+    }
+    opt_count_all_refs();
+    opt_run_all_bodies(1);
+    if prune_fns {
+        opt_compute_live_fns();
+    } else {
+        g_fn_live_len = 0;
+    }
+}

@@ -1,0 +1,180 @@
+import "std/console";
+import "std/mem";
+import "std/os";
+import "std/rc";
+import "std/vec";
+import "std/collections";
+import "std/arena";
+
+int g_dtor_count = 0;
+int g_drop_sum = 0;
+
+class Tracked {
+    pub int id;
+
+    pub Tracked(int id) {
+        this.id = id;
+    }
+
+    ~Tracked() {
+        g_dtor_count += 1;
+        g_drop_sum += this.id;
+    }
+}
+
+fn makeMultiplier(int factor) => Fn(int) => int {
+    return (int x) => int => x * factor;
+}
+
+fn testClosureEnv() => void {
+    int base = 7;
+    Fn(int) => int mul = (int x) => int => x * base;
+    *int fat = (&mul) as *int;
+    *int envPtr = fat[1] as *int;
+    int hasEnv = if envPtr != null { 1 } else { 0 };
+    int hasDropFn = if envPtr != null && envPtr[1] != 0 { 1 } else { 0 };
+    printf("clos_meta={} {} {}\n", hasEnv, hasDropFn, mul(6));
+
+    // Nested closure capture: outer env holds retained ref to inner closure.
+    Fn(int) => int inner = makeMultiplier(5);
+    Fn(int) => int outer = (int x) => int => inner(x) + 1;
+    Fn(int) => int outerCopy = outer;
+    printf("clos_nested={} {}\n", outer(4), outerCopy(5));
+}
+
+fn testRcWeak() => void {
+    g_dtor_count = 0;
+    g_drop_sum = 0;
+    Weak<Tracked> w = Weak<Tracked>(null);
+    {
+        Rc<Tracked> r1 = Rc<Tracked>(rcNewBox<Tracked>(Tracked(10)));
+        {
+            Rc<Tracked> r2 = Rc<Tracked>(r1.share());
+            Weak<Tracked> w2 = Weak<Tracked>(r1.downgrade());
+            w = Weak<Tracked>(w2.share());
+            printf("rc_mid={} {} {}\n", r1.strongCount(), w.weakCount(), g_dtor_count);
+            *RcBox<Tracked> up = w.upgradeBox();
+            if up != null {
+                Rc<Tracked> r3 = Rc<Tracked>(up);
+                printf("rc_up={} {}\n", r3.strongCount(), r3.get().id);
+            }
+        }
+        printf("rc_after_inner={} {}\n", r1.strongCount(), g_dtor_count);
+    }
+    printf("rc_after_all={} {} {} {}\n", g_dtor_count, g_drop_sum, w.strongCount(), if w.upgradeBox() == null { 1 } else { 0 });
+}
+
+fn testArcWeak() => void {
+    g_dtor_count = 0;
+    g_drop_sum = 0;
+    ArcWeak<Tracked> aw = ArcWeak<Tracked>(null);
+    {
+        Arc<Tracked> a1 = Arc<Tracked>(arcNewBox<Tracked>(Tracked(20)));
+        ArcWeak<Tracked> aw2 = ArcWeak<Tracked>(a1.downgrade());
+        aw = ArcWeak<Tracked>(aw2.share());
+        *ArcBox<Tracked> up = aw.upgradeBox();
+        if up != null {
+            Arc<Tracked> a2 = Arc<Tracked>(up);
+            printf("arc_up={} {}\n", a2.strongCount(), a2.get().id);
+        }
+    }
+    printf("arc_after={} {} {}\n", g_dtor_count, g_drop_sum, if aw.upgradeBox() == null { 1 } else { 0 });
+}
+
+fn testContainers() => void {
+    g_dtor_count = 0;
+    g_drop_sum = 0;
+    {
+        Vec<Tracked> v = Vec<Tracked>();
+        v.push(Tracked(1));
+        v.push(Tracked(2));
+        v.push(Tracked(3));
+        v.clear();
+        printf("vec_clear={} {}\n", g_dtor_count, g_drop_sum);
+        v.push(Tracked(4));
+        v.push(Tracked(5));
+    }
+    printf("vec_drop={} {}\n", g_dtor_count, g_drop_sum);
+
+    g_dtor_count = 0;
+    g_drop_sum = 0;
+    {
+        Deque<Tracked> dq = Deque<Tracked>();
+        dq.pushBack(Tracked(6));
+        dq.pushFront(Tracked(7));
+        dq.clear();
+        printf("dq_clear={} {}\n", g_dtor_count, g_drop_sum);
+        dq.pushBack(Tracked(8));
+    }
+    printf("dq_drop={} {}\n", g_dtor_count, g_drop_sum);
+
+    g_dtor_count = 0;
+    g_drop_sum = 0;
+    {
+        RingBuf<Tracked> rb = RingBuf<Tracked>(4);
+        rb.push(Tracked(9));
+        rb.push(Tracked(10));
+        rb.clear();
+        printf("rb_clear={} {}\n", g_dtor_count, g_drop_sum);
+        rb.push(Tracked(11));
+    }
+    printf("rb_drop={} {}\n", g_dtor_count, g_drop_sum);
+
+    g_dtor_count = 0;
+    g_drop_sum = 0;
+    {
+        HashMap<int, Tracked> hm = HashMap<int, Tracked>(hashInt, eqInt);
+        hm.put(1, Tracked(100));
+        hm.put(1, Tracked(200));
+        hm.put(2, Tracked(300));
+        hm.remove(2);
+        printf("hm_mid={} {}\n", g_dtor_count, g_drop_sum);
+    }
+    printf("hm_drop={} {}\n", g_dtor_count, g_drop_sum);
+}
+
+int g_arena_seq = 0;
+
+fn dropA(*u8 p) => void {
+    g_arena_seq = g_arena_seq * 10 + 1;
+}
+
+fn dropB(*u8 p) => void {
+    g_arena_seq = g_arena_seq * 10 + 2;
+}
+
+fn testArenaDrops() => void {
+    g_arena_seq = 0;
+    {
+        Arena ar = Arena(256);
+        *u8 a = ar.allocBytes(16, 8);
+        *u8 b = ar.allocBytes(16, 8);
+        ar.registerDrop(a, dropA);
+        ar.registerDrop(b, dropB);
+        ar.reset();
+        printf("arena_reset={}\n", g_arena_seq);
+        *u8 c = ar.allocBytes(16, 8);
+        ar.registerDrop(c, dropA);
+    }
+    printf("arena_drop={}\n", g_arena_seq);
+}
+
+fn testEnvGet() => void {
+    str first = env_get("PATH");
+    str second = env_get("PATH");
+    int samePtr = if first.len > 0 && first.ptr == second.ptr && first.len == second.len { 1 } else { 0 };
+    str owned = env_get_owned("PATH");
+    int ownedOk = if owned.len == first.len && owned.ptr != first.ptr { 1 } else { 0 };
+    str_free(owned);
+    printf("env_ok={} {}\n", samePtr, ownedOk);
+}
+
+fn main() => int {
+    testClosureEnv();
+    testRcWeak();
+    testArcWeak();
+    testContainers();
+    testArenaDrops();
+    testEnvGet();
+    return 0;
+}

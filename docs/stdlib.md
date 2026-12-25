@@ -155,7 +155,7 @@ import "std/os";
 - **macOS**：固定 `/bin/sh -c`。
 - 启动失败返回 `-1`；POSIX 子进程被信号终止时返回 `1`。
 
-`env_get` 的平台差异：POSIX 返回指向环境块的借用指针；Windows 内部会分配 UTF-8 缓冲后返回。无论哪个平台，都**不要** `str_free` 它。当前 Windows 上反复轮询环境变量会泄漏内部缓冲；后续可通过 `str_dup`/owned-env API 统一。
+`env_get` 的平台差异：Linux 直接返回指向 `envp` 环境变量块的借用指针（零分配）；Windows 内部通过自旋锁保护的进程级缓存复用 UTF-8 缓冲，消除重复轮询时的泄漏。无论哪个平台，都**不要** `str_free` `env_get` 的返回值。若需要独立可释放的副本，请调用 `env_get_owned`（使用完调用 `str_free`）。
 
 ### `std/process`
 
@@ -200,7 +200,7 @@ import "std/os";
 | 参数/环境变量 | 是 | 是 | 是 | `env_get` 所有权见上 |
 | 子进程 | 是 | 是 | 是 | shell 语义不同 |
 | 网络（C/S、TCP/UDP 与二层） | 部分（TCP/UDP/poll/超时/非阻塞；无内置原始 L2） | 是（`AF_INET` + `AF_PACKET`） | 是（`libSystem` + BPF） | 仅基础 C/S、TCP/UDP 与二层，无 DNS/HTTP 扩张；Linux/macOS L2 需相应权限 |
-| 动态库 / C ABI 跳板（`std/ffi`） | 是（`LoadLibraryW` + `GetLastError()`） | 部分（静态 ELF64 不可动态加载；`dl_error()` 返回原因） | 是（`libSystem` + `dlerror()`） | 见下方 `dl_open` / `dl_error` 矩阵；`dl_error()` 为进程级静态槽、非线程安全 |
+| 动态库 / C ABI 跳板（`std/ffi`） | 是（`LoadLibraryW` + `GetLastError()`） | 部分（静态 ELF64 不可动态加载；`dl_error()` 返回原因） | 是（`libSystem` + `dlerror()`） | `openLibResult`/`loadSymResult` 通过内置互斥锁串行化并返回堆所有权错误串（线程安全）；`dl_error()` / `lastDlError()` 已标记 **deprecated (v0.6)**（非线程安全） |
 | OS 硬件熵源（`std/entropy` / `std/crypto` / `std/rand::deviceRandom*`） | 是 | 是 | 是 | Windows `bcrypt.dll` `BCryptGenRandom` / Linux `SYS_getrandom(318)`（`ENOSYS`/`EPERM` 回退 `/dev/urandom`） / macOS `libSystem` `arc4random_buf` |
 | 目录遍历/创建 | 是 | 是 | 是 | 不跟随符号链接；`DirEntries` 需显式释放 |
 | 线程/并发/原子 | 是 | 是 | 是 | 原生 OS 线程（`pthread` / `clone`+`futex` / `CreateThread`）与原子指令（`std/thread` / `std/sync` / `std/async`） |
@@ -213,9 +213,9 @@ import "std/os";
 | macOS ARM64 | 是 | `libSystem` `_dlerror()` 副本 | `openLibResult` / `loadSymResult` |
 | Linux x64（静态 ELF64） | 否 | 固定原因 `"dynamic loading is unavailable in static Linux ELF64 binaries (use in-process ffi_call6 or linux_syscall6)"` | 进程内函数指针 `ffi_call6`、`std/os::linux_syscall6` |
 
-- `dl_error()` / `lastDlError()`（以及调用它们的 `openLibResult` / `loadSymResult`）读取**进程级全局静态槽，非线程安全**；失败后须在同一线程立即读取，多线程并发加载须由调用方加锁（`std/entropy`、`std/net` 与冻结期 `std/crypto` 在 Windows/macOS 上依赖 `std/ffi` 加载系统库）。
+- `openLibResult` / `loadSymResult` 通过 `std/ffi` 内置互斥锁串行化调用并返回堆所有权 `Err(str)`（非空须 `str_free`），**线程安全**。旧接口 `dl_error()` / `lastDlError()` 已标记 **deprecated (v0.6)**，读取进程级全局静态槽且**非线程安全**（`std/entropy`、`std/net` 与冻结期 `std/crypto` 在 Windows/macOS 上依赖 `std/ffi` 加载系统库）。
 
-### `std/` 裸 `null` 返回审计表（v0.5.0，非破坏性策略）
+### `std/` 裸 `null` 返回审计表（v0.6.0-beta.1，非破坏性策略）
 
 底层裸指针原语保持签名不变（避免破坏 `compiler_zx/` 自举依赖与 C ABI 零开销），在文档注释中明示保留原因并提供高层安全包装：
 
@@ -241,21 +241,22 @@ import "std/os";
 | --- | --- | --- |
 | `std/sync` | `sleep_ms`、`AtomicInt`（`atomic_new`/`atomic_load`/`atomic_fetch_add`/`atomic_compare_exchange`）、`Mutex`（`mutex_new`/`mutex_lock`/`mutex_unlock`）、RAII `Lock` 守卫、`WaitGroup`（`wg_new`/`wg_add`/`wg_done`/`wg_wait`） | 基于原生原子指令（x64 `lock xadd`/`lock cmpxchg`、ARM64 `ldaxr`/`stlxr`）；`Mutex`/`WaitGroup` 本身是自旋等待原语，自动解锁需配合 `Lock` RAII 守卫 |
 | `std/thread` | `Thread`、`spawn_thread(entry, arg)`、`join_thread(t)` | 原生 OS 线程（macOS `pthread`、Linux `clone`+`futex`、Win64 `CreateThread`） |
-| `std/async` | `IntChannel`（`chan_new`/`chan_try_send`/`chan_send`/`chan_recv`/`chan_close`/`chan_free`）、`Executor`（`exec_new`/`exec_spawn`/`exec_run`/`exec_free`） | 线程安全有界通道与协作式轮询执行器 |
+| `std/async` | 泛型 RAII `Channel<T>`（`trySend`/`send`/`tryRecv`/`recv`/`close`/`isClosed`/`len`/`capacity`，`~Channel()` 析构未读元素）；保留旧 `IntChannel`（`chan_new`/`chan_try_send`/`chan_send`/`chan_recv`/`chan_close`/`chan_free`）与 `Executor`（`exec_new`/`exec_spawn`/`exec_run`/`exec_free`） | 线程安全有界通道与协作式轮询执行器 |
 | `std/option` | `Option<T>`（`Some(T)` / `None`）、`option_is_some`、`option_is_none`、`option_unwrap_or` | 编译期单态化泛型可选值 |
 | `std/result` | `Result<T, E>`（`Ok(T)` / `Err(E)`）、`IoError`、`result_is_ok`、`result_is_err`、`result_unwrap_or`、`fs_read_file`、`fs_write_file`；兼容旧类型 `OptionInt`/`ResultInt`/`ResultStr` | 泛型结果类型，配合 `try` 传播错误并在提前返回时按 LIFO 执行 `defer` 与 RAII 析构；旧类型已标记 deprecated |
-| `std/vec` | 泛型 RAII `Vec<T>`（`push` / `pop` / `get` / `set` / `len` / `is_empty` / `clear` / `asSlice`） | 单态化动态数组；`pop`/`get` 返回 `Option<T>`，`asSlice()` 返回借用切片视图，`~Vec()` 自动释放底层缓冲区 |
+| `std/vec` | 泛型 RAII `Vec<T>`（`push` / `pop` / `get` / `set` / `len` / `is_empty` / `clear` / `asSlice`） | 单态化动态数组；`pop`/`get` 返回 `Option<T>`，`asSlice()` 返回借用切片视图，`~Vec()`、`clear()`、`set()` 覆盖均通过 `dropInPlace<T>` 析构元素 |
 | `std/string` | `str_starts_with`/`str_ends_with`/`str_contains`/`str_trim`，Phase 2 新增 `indexOf`/`strDup`/`split`/`join`/`replace`/`parseInt`/`parseFloat`/`formatFloat`，RAII `String` 与 `StringBuilder` | `strDup`/`join`/`replace`/`formatFloat` 返回堆所有权 `str` 须 `str_free`；`split(s, sep, &out)` 写入借用切片至 `Vec<str>` 无需释放元素；`parseInt` 精确检测 `i64` 溢出 |
-| `std/collections` | 泛型 RAII `Deque<T>`、`RingBuf<T>`、`BitSet`、`HashMap<K, V>`（附 `hashInt`/`eqInt`/`hashStr`/`eqStr`）；兼容旧 `IntList`、`StrIntMap`（已标记 deprecated） | 离开作用域时通过 `~Class()` 自动释放底层数组 |
+| `std/collections` | 泛型 RAII `Deque<T>`、`RingBuf<T>`、`BitSet`、`HashMap<K, V>`（附 `hashInt`/`eqInt`/`hashStr`/`eqStr`）；兼容旧 `IntList`、`StrIntMap`（已标记 deprecated） | 离开作用域、`clear()`、`HashMap::remove()` 与值覆盖时通过 `dropInPlace<T>` 析构元素 |
 | `std/path` | `path_is_abs`、`path_basename`、`path_dirname`、`path_ext`、`path_join` | `path_join` 返回堆分配字符串，需 `str_free` |
 | `std/json` | `JsonBuf`、`jb_new`/`jb_as_str`/`jb_free`、`json_find_raw`、`json_get_str`、`json_get_int` | **冻结不再扩张**（完整值树解析移至 `zx-json`）；`json_get_str` 返回 `(true, s)` 时 `s` 为堆分配解码字符串，需 `str_free`；`(false, "")` 无需释放 |
 | `std/prof` | `prof_reset`、`prof_begin`、`prof_end`、`prof_flush` | 记录 `ZPROF1` 追踪文件，供独立工具 `zxprof` 消费 |
 | `std/dbg` | `dbg_validate_range`、`dbg_read_checked`、`dbg_write_checked`、`dbg_launch_child` | 仅由 `tools/zxdb` 导入的隔离调试原语，不进入普通用户产物 |
-| `std/arena` | RAII `Arena`（`allocBytes`、`reset`、`bytesUsed`）、`arenaAlloc<T>`、`arenaAllocZeroed<T>` | 分块 bump 分配器，离开作用域整块释放；返回指针不得传入 `free` 或在 `reset()` 后访问 |
-| `std/rc` | `Rc<T>` / `Arc<T>`、`RcBox<T>` / `ArcBox<T>`、`rcNewBox<T>`、`arcNewBox<T>`、`Rc::tryGet`/`Arc::tryGet` | 库级引用计数智能指针；克隆使用 `Rc<T>(a.share())` / `Arc<T>(a.share())`；`get()` 保留裸指针原语，安全访问推荐 `tryGet() => Option<*T>`；不含弱引用与环检测 |
+| `std/arena` | RAII `Arena`（`allocBytes`、`registerDrop`、`reset`、`bytesUsed`）、`arenaAlloc<T>`、`arenaAllocZeroed<T>` | 分块 bump 分配器，离开作用域整块释放；可选 `registerDrop` 在 `reset()`/`~Arena()` 按 LIFO 调用析构回调；返回指针不得传入 `free` 或在 `reset()` 后访问 |
+| `std/rc` | `Rc<T>` / `Weak<T>` / `Arc<T>` / `ArcWeak<T>`、`RcBox<T>` / `ArcBox<T>`、`rcNewBox<T>`、`arcNewBox<T>`、`Rc::tryGet`/`Arc::tryGet` | 库级引用计数智能指针；强引用归零时调用 `dropInPlace<T>` 递归析构 `T`；支持 `downgrade()` / `Weak::upgradeBox()` / `ArcWeak::upgradeBox()`（CAS 无锁升级）；不含环检测 |
 | `std/math` | `PI`/`E`、基础标量运算、`isnan`/`isinf`/`floor`/`ceil`/`round`/`fmod`/`exp`/`log`/`log2`/`pow`/`sin`/`cos`/`tan`/`atan`/`atan2`；兼容旧 `Complex` 与 RAII `Matrix`（**deprecated v0.6**，计划 v0.7 迁至 `zx-matrix`，标量函数无反向依赖） | 纯 Zynx IEEE-754 双精度 FDLIBM 内核；实测最坏 ULP 误差见下方精度表 |
 | `std/scope` | `let(value, transform)`、`also(value, action)`、`run(block)` | Kotlin 风格作用域辅助函数（`let` 不是 Zynx 关键字；`apply`/`with` 后置） |
-| `std/ffi` | `C_INT_SIZE`/`C_SIZE_T_BYTES`/`C_CHAR_SIZE`、`dl_open`/`dl_sym`/`dl_close`/`dl_error`/`ffi_call6`、`openLib`/`loadSym`/`closeLib`/`lastDlError`/`openLibResult`/`loadSymResult`/`ffiCall0..5` | Windows x64 (`kernel32.dll` + `GetLastError`) 与 macOS ARM64 (`libSystem` + `dlerror`) 动态加载及 C ABI 跳板；Linux 静态 ELF64 `dl_open` 返回 `null` 并填充 `dl_error()`；`dl_error()` 非线程安全 |
+| `std/ffi` | `C_INT_SIZE`/`C_SIZE_T_BYTES`/`C_CHAR_SIZE`、`dl_open`/`dl_sym`/`dl_close`/`dl_error`（deprecated）/`ffi_call6`、`openLib`/`loadSym`/`closeLib`/`lastDlError`（deprecated）/`openLibResult`/`loadSymResult`/`ffiCall0..5` | Windows x64 (`kernel32.dll` + `GetLastError`) 与 macOS ARM64 (`libSystem` + `dlerror`) 动态加载及 C ABI 跳板；Linux 静态 ELF64 `dl_open` 返回 `null`；`openLibResult`/`loadSymResult` 加锁并返回堆所有权 `Err(str)`（线程安全，非空须 `str_free`）；旧 `dl_error()`/`lastDlError()` 保留但非线程安全 |
+| `std/poll` | RAII `Poller`（`isValid`/`backendName`/`add`/`modify`/`remove`/`post`/`wait`/`close`）、`PollEvent`、`POLL_READ`/`POLL_WRITE`/`POLL_ERROR`/`POLL_HUP` | v0.6 原型事件多路复用：Linux x64 `epoll`（直连 `linux_syscall6`）、Windows x64 `IOCP`（`kernel32.dll`）、macOS ARM64 `kqueue`（`libSystem`）；暂未接入 `std/async` `Executor` |
 | `std/net` | 基础 C/S、TCP/UDP 与二层原语（见上文 `std/net` 专节）；旧 `HttpRequestLine`/`parseHttpRequestLine` 已标记 **deprecated (v0.6)** | 仅限基础 C/S、TCP/UDP 与二层，不做 DNS 或 HTTP 扩张 |
 | `std/entropy` | `EntropyError`、`entropyBackendName`、`entropyBytesRaw`/`entropyBytes`/`entropyBytesOrPanic`/`entropyU64`、`zeroSensitiveRaw` | 从 `std/crypto` 抽离的最小跨平台 OS 硬件熵源与清零原语，无弱 PRNG 回退，供 `std/rand` 与兼容期 `std/crypto` 共用 |
 | `std/crypto` | **Deprecated (v0.6)**，冻结不再扩张，计划 v0.7 迁出为 `zx-crypto`；现有 API 完整保留，OS CSPRNG 与 `secureZeroRaw` 已委托至 `std/entropy` | 纯 Zynx Tier 1（无第三方依赖、**尚未经独立安全审计**）；`[]u8` 切片为主推零分配接口（`*Hex` 返回堆所有权 `str` 须 `str_free`）；`ctEqual`/`secureZero` 为实现意图（未来激进优化器需屏障） |

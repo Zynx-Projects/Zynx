@@ -1,0 +1,29 @@
+import "std/console";
+import "./mod_qt/base" as base;
+import "./mod_qt/wrapper" as wrap;
+
+fn convertPair(base::Pair p) => wrap::Pair {
+    return wrap::makePair(p.v);
+}
+
+fn readBasePtr(*base::Pair p) => int {
+    return p.v;
+}
+
+fn main() => int {
+    base::Pair bp = base::makePair(7);
+    wrap::Pair wp = wrap::makePair(7);
+    wrap::Pair cp = convertPair(bp);
+    if bp.v != 7 || wp.w != 107 || cp.w != 107 { return 1; }
+    if readBasePtr(&bp) != 7 { return 2; }
+
+    base::Box<int> bb = base::makeBox(11);
+    wrap::Box<int> wb = wrap::makeBox(22);
+    if base::boxValue(bb) != 11 || wrap::boxValue(wb) != 32 { return 3; }
+
+    fn(base::Pair) => wrap::Pair fp = convertPair;
+    if fp(bp).w != 107 { return 4; }
+
+    println("qualified_types: OK");
+    return 0;
+}

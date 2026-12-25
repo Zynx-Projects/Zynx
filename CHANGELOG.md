@@ -6,6 +6,63 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0-beta.1] - 2026-12-25
+
+### Added
+- **Pure-Zynx binary format verifier** (`lib/zynx_binfmt/verify.zx`): zero-Python, zero-`compiler_zx/`-dependency verifier (embedded FIPS 180-4 SHA-256) covering ELF64, PE32+ (incl. ASLR/`.reloc`/imports/exports), COFF64, Mach-O 64 (incl. page-level SHA-256 `LC_CODE_SIGNATURE`), static archives, `ZPX1` `.zp`, and `ZXA1` (anti-Zip-Slip, symlink/non-regular mode rejection, no trailing bytes, full `CHECKSUMS` validation). Wired into `zxtest --binfmt-verify`, standalone `zxtest --verify-binfmt`, and both `scripts/bootstrap_selfhosted.{sh,ps1}` (with temporary `zxpkg pack` `.zp` smoke gate). `scripts/verify_binfmt.py` remains only as an optional external CI cross-check script.
+- **Module-qualified type annotations & `.zp` `@dep`/`@bind` lookup**: added `alias::Type` / `alias::Type<T...>` resolution in `parser.zx` / `sema.zx` (with `std::Type` rejected as `E0200`), `.zp` resolution for `@dep` / `@bind` in `module.zx`, and tests `tests/cases/034_qualified_types.*` and `tests/invalid/{ambiguous_type,std_dir_type_qualifier}.*`.
+- **Optimizer coverage & regression suite**: extended `compiler_zx/opt.zx` to fixed-width integers (`i8`/`u8`/`i16`/`u16`/`i32`/`u32`/`u64`/`int`, conservatively skipping high-bit signed-sensitive `TY_U64` ops and preserving exit-101 traps), verbatim `EX_FLOAT` literal propagation (zero rounding drift, no float algebraic simplification), and up to 2 incremental wrapper-chain inline rediscovery rounds; added `tests/cases/033_opt_fixed_width_and_inlining.{zx,out}`.
+
+### Changed
+- **AST optimizer compile-time speedups** (`compiler_zx/opt.zx`): replaced linear-scan `opt_cp_*` lookups with O(1) epoch-stamped `sym_id` tables, cached per-function `goto`/`defer` flags, switched `-O2`/`-O3` finalization to pure DCE, and completed `opt_dce_block` recursion into loop/`defer` sub-expressions (Windows x64 3x median `opt` time: `-O2` `539.6 -> 410.7 ms` / `-23.9%`, `-O3` `1,377.4 -> 1,050.2 ms` / `-23.8%`; baseline recorded in `docs/performance.md`).
+- **Exit-code-3 write diagnostics** (`compiler_zx/main.zx`): unified all write-failure messages to `error: failed to write <kind> '<path>'` (header, profile trace, executable/object/static/shared/package, and `run` temp executable).
+
+### Fixed
+- Added `ZXA1` archive and `CHECKSUMS` validation (anti-Zip-Slip, symlink rejection, trailing bytes, duplicate paths) to `scripts/verify_binfmt.py`.
+
+## [0.6.0-alpha.3] - 2026-12-24
+
+### Added
+- **Four-tier optimization levels `-O0` / `-O1` / `-O2` (`-O`) / `-O3`** (default remains `-O0`; `-g` forces `-O0`; libraries keep all `pub` symbols):
+  - `-O1`: single-pass AST folding/simplification/short-circuit/terminator truncation, asm peepholes, and compare-branch fusion.
+  - `-O` / `-O2`: 2-pass folding, refcount DCE, executable-only unreachable function pruning, extended `for`/simple `if`/direct scalar call mini-LSRA, and pure `TY_INT` leaf-function regalloc.
+  - `-O3`: adds safe single-expression pure scalar leaf-function inlining (`<= 4` params, `<= 16` nodes, `4096`-node clone budget, excluding `/` and `%`), immutable local scalar constant propagation (strict unary whitelist incl. `UN_POST_INC`/`UN_POST_DEC`), and up to 6 fixed-point iterations before DCE and pruning.
+  - Added `tests/cases/032_opt_levels.{zx,out}` covering cascading const-prop, leaf inlining, and mutation/address-taken/`++`/`--`/destructuring guards.
+
+## [0.6.0-alpha.2] - 2026-12-24
+
+### Added
+- **Opt-in `-O` / `-O1` optimization pipeline** (permanently default OFF as `-O0`; `-g` / `--debug` auto-downgrades to `-O0`):
+  - `compiler_zx/opt.zx`: constant folding (preserving exit-101 runtime traps for div/mod-by-zero and `INT_MIN / -1`), algebraic simplification (`x / 2^n -> x >> n` strictly restricted to `TY_U8`), boolean short-circuiting, constant `if`/`while` simplification, dead-code truncation after terminators (skipping blocks with `defer`/`goto`), pure unused local/expression elimination, and executable-only unreachable function pruning (`g_fn_live`, keeping all `pub` symbols in libraries).
+  - Peephole optimizations in `x64_asm.zx` / `arm64_asm.zx` (redundant `mov`/`fmov`/`add 0`/fallthrough jump/adjacent stack `store; load` elimination, shortest x64 `imm8` encodings for `add`/`and`/`cmp`) and direct integer compare-branch fusion in `codegen_x64.zx` / `codegen_arm64.zx`.
+  - `tests/cases/031_opt_pipeline.{zx,out}`, `zxtest --opt --binfmt-verify`, `-O` 3-stage self-compile fixed point & cross-target binary matrix checks in `verify-and-package.yml`.
+- **Zero-dependency binary format verifier** (`scripts/verify_binfmt.py`): validates ELF64, PE32+, COFF64 `.obj`, Mach-O 64 ARM64 (including page-level SHA-256 recomputation of `LC_CODE_SIGNATURE`), static archives, and `.zp` (`ZPX1`); wired into `bootstrap_selfhosted.sh`, `zxtest --binfmt-verify`, and CI.
+
+### Changed
+- **PE32+ ASLR & ELF64 `PT_GNU_STACK` hardening**: PE `.exe`/`.dll` expand headers to `0x400`, emit `.reloc` section, and enable `DYNAMIC_BASE | HIGH_ENTROPY_VA` (`0x8160`); ELF `.exe`/`.so` bump `XELF_TEXT_FILE_OFF` to `0x200` and add non-executable `PT_GNU_STACK` (`RW`); `dynlib.zx` copies non-empty `xa_data`.
+- **Extended register allocation (x64 & ARM64)**: expanded ARM64 mini-LSRA GPR pool from 5 (`X19`–`X23`) to 10 (`X19`–`X28`), added `ST_FOR_C`, simple scalar `if`/`else`, non-variadic direct scalar calls, and pure `TY_INT` leaf-function regalloc on both backends (`matmul_1024` `--unchecked` on macOS ARM64 improved from `3,674 ms` to `199 ms`).
+- **READMEs rewritten** (`README.md`, `README.en.md`) to lead with problem statement, C/Rust/Go/Zynx trade-offs, and accurate Windows `kernel32.dll`/UTF-8 and Linux static ELF64 `std/ffi`/`std/net` boundaries.
+
+### Fixed
+- Avoided macOS `TIME_WAIT` port collisions when running `zxtest --opt` back-to-back by adding port fallback loops in `tests/cases/013_phase_de_ffi_net.zx` and `tests/cases/023_time_net_entropy.zx` (keeping `std/net.zx` unchanged).
+
+## [0.6.0-alpha.1] - 2026-12-23
+
+### Added
+- **Resource safety (M1)**: Move-only destructor copy warning `W0205` (upgraded to `E0248` under `--strict`), `@allow("copy")`, atomic RC + per-lambda `drop_fn` stubs for `Fn` closures (ABI v1 16B layout preserved), `dropInPlace<T>(*T)` intrinsic, recursive `Rc<T>`/`Arc<T>` destructors with `Weak<T>`/`ArcWeak<T>`, element drops in `Vec`/`Deque`/`RingBuf`/`HashMap` + `Arena::registerDrop`, and Windows spinlock-cached `env_get` / Linux zero-alloc `envp` + `env_get_owned`.
+- **Generics & concurrency (M2)**: Generic `Channel<T>`, contextual `where T: Bound` constraints (`Eq`, `Ord`, `Copy`, declared `interface`, error `E0249`, still 43 keywords), and [docs/adr-async-await.md](docs/adr-async-await.md) / [docs/adr-generic-constraints.md](docs/adr-generic-constraints.md).
+- **Async I/O & FFI thread-safety (M3)**: `std/poll` prototype (`epoll` / `IOCP` / `kqueue`) + `benchmarks/poll_echo.zx` (10,000 IOCP events in ~56 ms on Windows x64), and mutex-serialized `openLibResult` / `loadSymResult` returning owned `Err(str)` (`dl_error` / `lastDlError` marked deprecated).
+- **Offline `.zp` tooling & ARM64 mini-LSRA (M4)**: Repositioned `zxpkg` as an offline, deterministic `lib`-only `.zp` package tool (`pack`, `import <file.zp> [--sha256 <hex>]`, `verify`, `list`; zero network features) using `ZPX1` + `ZXA1` (`mode=0o644`, `mtime=0`, LF normalization, anti-Zip-Slip, symlink rejection, `CHECKSUMS`, atomic extract/rename/rollback), TOML `ZYNXLOCK2` (`lock_version = 2` + `[[package]]`, backwards-compatible with legacy line-style `ZYNXLOCK1`/`ZYNXLOCK2`) and TOML `.zm` manifest parsing + `src/lib.zx` `@dep` fallback, ARM64 mini-LSRA (`ag_try_emit_reg_loop` using `X19..X23` and `D8..D15`), [docs/adr-zir-optimizer.md](docs/adr-zir-optimizer.md), and [docs/roadmap-v07-migration.md](docs/roadmap-v07-migration.md) (v0.7 extraction blueprint; deprecated stdlib items remain intact in v0.6).
+
+### Changed
+- **`zxpkg` re-included in default installers & release archives**: With `zxpkg` repositioned as an offline local `.zp` library tool (no official package server required), Windows NSIS, macOS `.pkg`, Linux `.deb`/`.rpm`, and CI packaging checks now ship all 7 tools (`zynxc`, `zxtest`, `zxfmt`, `zxdoc`, `zxdb`, `zxprof`, `zxpkg`).
+
+### Fixed
+- Fixed `E0402` when running `zynxc build --emit=zp` / `zxpkg pack` on modules importing `std/*` (including `std/console`) by treating all `std/*` modules as toolchain-implicit dependencies without bundling their runtime code into `.zp`.
+- Fixed `DEF_BLOCK` vs `DEF_BLK_ID` arena collision in `sema.zx` / `codegen_*.zx` so destructors execute cleanly across `if`/`while`/`loop`/`for`/`for-range` blocks.
+- Fixed Windows `xrt_env_get` stack frame overwrite (`WideCharToMultiByte` stack slot) and use-after-free bugs in `tools/zxpkg/main.zx` `cmd_import` / `cmd_verify`.
+- Fixed infinite loop (`while pos <= ltext.len`) and post-free read of `cur_path` when verifying TOML `ZYNXLOCK2` in `compiler_zx/module.zx`.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added

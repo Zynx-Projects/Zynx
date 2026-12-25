@@ -1,0 +1,21 @@
+import "./base" as base;
+
+pub struct Pair {
+    int w;
+}
+
+pub struct Box<T> {
+    T y;
+}
+
+pub fn makePair(int w) => Pair {
+    return Pair { w: w + 100 };
+}
+
+pub fn makeBox(int y) => Box<int> {
+    return Box<int> { y: y };
+}
+
+pub fn boxValue(Box<int> b) => int {
+    return b.y + 10;
+}

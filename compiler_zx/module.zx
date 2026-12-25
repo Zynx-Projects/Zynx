@@ -248,11 +248,88 @@ fn mod_parse_zm_manifest(str src, str base_dir, bool record_deps) => (bool, ZmMa
         version: "",
         entry: "",
         std_dir: "",
-        imp_start: 0,
+        imp_start: g_strs_len,
         imp_len: 0,
         imp_line_start: 0,
         imp_col_start: 0,
     };
+    // Detect TOML-style `.zm` manifest (used by offline `.zp` `manifest.zm` / `zynx.zm`).
+    bool is_toml = false;
+    int tp = 0;
+    while tp < src.len {
+        int l0 = tp;
+        while tp < src.len && src[tp] != 10 { tp += 1; }
+        int l1 = tp;
+        if tp < src.len { tp += 1; }
+        while l0 < l1 && (src[l0] == 32 || src[l0] == 9 || src[l0] == 13) { l0 += 1; }
+        while l1 > l0 && (src[l1 - 1] == 32 || src[l1 - 1] == 9 || src[l1 - 1] == 13) { l1 -= 1; }
+        if l1 <= l0 || src[l0] == 35 { continue; }
+        if src[l0] == 47 && l0 + 1 < l1 && src[l0 + 1] == 47 { continue; }
+        if src[l0] == 91 {
+            is_toml = true;
+        } else {
+            int si = l0;
+            while si < l1 {
+                if src[si] == 59 { break; }
+                if src[si] == 47 && si + 1 < l1 && src[si + 1] == 47 { break; }
+                if src[si] == 61 { is_toml = true; break; }
+                si += 1;
+            }
+        }
+        break;
+    }
+    if is_toml {
+        bool in_deps = false;
+        bool in_other_sec = false;
+        int pos = 0;
+        while pos < src.len {
+            int l0 = pos;
+            while pos < src.len && src[pos] != 10 { pos += 1; }
+            int l1 = pos;
+            if pos < src.len { pos += 1; }
+            while l0 < l1 && (src[l0] == 32 || src[l0] == 9 || src[l0] == 13) { l0 += 1; }
+            while l1 > l0 && (src[l1 - 1] == 32 || src[l1 - 1] == 9 || src[l1 - 1] == 13) { l1 -= 1; }
+            if l1 <= l0 || src[l0] == 35 { continue; }
+            if src[l0] == 47 && l0 + 1 < l1 && src[l0 + 1] == 47 { continue; }
+            str line = str_slice(src, l0, l1);
+            if line[0] == 91 {
+                in_deps = line == "[dependencies]";
+                in_other_sec = !in_deps;
+                continue;
+            }
+            int eq = -1;
+            int ei = 0;
+            while ei < line.len {
+                if line[ei] == 61 { eq = ei; break; }
+                ei += 1;
+            }
+            if eq <= 0 { continue; }
+            int k1 = eq;
+            while k1 > 0 && (line[k1 - 1] == 32 || line[k1 - 1] == 9) { k1 -= 1; }
+            int v0 = eq + 1;
+            while v0 < line.len && (line[v0] == 32 || line[v0] == 9) { v0 += 1; }
+            int v1 = line.len;
+            while v1 > v0 && (line[v1 - 1] == 32 || line[v1 - 1] == 9) { v1 -= 1; }
+            str key = str_slice(line, 0, k1);
+            str raw_v = str_slice(line, v0, v1);
+            str uv = raw_v;
+            if raw_v.len >= 2 && raw_v[0] == 34 && raw_v[raw_v.len - 1] == 34 {
+                uv = str_slice(raw_v, 1, raw_v.len - 1);
+            }
+            if in_deps {
+                if record_deps && key.len > 0 {
+                    str dep_rel = if raw_v.len > 0 && raw_v[0] == 123 { str_concat("deps/", key) } else { mod_norm_slashes(uv) };
+                    mod_deps_push(key, mod_normalize_path(mod_join(base_dir, dep_rel)));
+                }
+            } else if !in_other_sec {
+                if key == "name" { empty.name = uv; }
+                else if key == "version" { empty.version = uv; }
+                else if key == "entry" { empty.entry = mod_normalize_path(mod_join(base_dir, mod_norm_slashes(uv))); }
+                else if key == "std" { empty.std_dir = mod_normalize_path(mod_join(base_dir, mod_norm_slashes(uv))); }
+            }
+        }
+        return (true, empty);
+    }
     if !lex_source(src) {
         return (false, empty);
     }
@@ -820,6 +897,79 @@ fn mod_verify_dep_lock(str alias, str dep_root) => bool {
     if !ok_l {
         return false;
     }
+    // Support both TOML `lock_version = 2` (`[[package]]`) and legacy line-style `ZYNXLOCK1`/`ZYNXLOCK2`.
+    bool is_toml = false;
+    int probe = 0;
+    while probe < ltext.len && (ltext[probe] == 32 || ltext[probe] == 9 || ltext[probe] == 10 || ltext[probe] == 13) {
+        probe += 1;
+    }
+    if probe + 12 <= ltext.len && str_slice(ltext, probe, probe + 12) == "lock_version" {
+        is_toml = true;
+    }
+
+    if is_toml {
+        bool in_pkg = false;
+        str cur_name = "";
+        str cur_sha = "";
+        str cur_path = "";
+        bool matched_pkg = false;
+        int pos = 0;
+        while pos < ltext.len {
+            int s0 = pos;
+            while pos < ltext.len && ltext[pos] != 10 { pos += 1; }
+            int s1 = pos;
+            if pos < ltext.len { pos += 1; }
+            while s0 < s1 && (ltext[s0] == 32 || ltext[s0] == 9) { s0 += 1; }
+            while s1 > s0 && (ltext[s1 - 1] == 13 || ltext[s1 - 1] == 32 || ltext[s1 - 1] == 9) { s1 -= 1; }
+            if s1 <= s0 { continue; }
+            str line = str_slice(ltext, s0, s1);
+            if line[0] == 35 { continue; }
+            if line == "[[package]]" {
+                if in_pkg && cur_name == alias && cur_sha.len == 64 {
+                    matched_pkg = true;
+                    break;
+                }
+                in_pkg = true;
+                cur_name = "";
+                cur_sha = "";
+                cur_path = "";
+                continue;
+            }
+            if in_pkg {
+                int eq = -1;
+                int ei = 0;
+                while ei < line.len {
+                    if line[ei] == 61 { eq = ei; break; }
+                    ei += 1;
+                }
+                if eq <= 0 { continue; }
+                int k1 = eq;
+                while k1 > 0 && (line[k1 - 1] == 32 || line[k1 - 1] == 9) { k1 -= 1; }
+                int v0 = eq + 1;
+                while v0 < line.len && (line[v0] == 32 || line[v0] == 9) { v0 += 1; }
+                int v1 = line.len;
+                if v1 - v0 >= 2 && line[v0] == 34 && line[v1 - 1] == 34 {
+                    v0 += 1;
+                    v1 -= 1;
+                }
+                str key = str_slice(line, 0, k1);
+                str val_s = str_slice(line, v0, v1);
+                if key == "name" { cur_name = val_s; }
+                else if key == "sha256" { cur_sha = val_s; }
+                else if key == "path" { cur_path = val_s; }
+            }
+        }
+        if !matched_pkg && in_pkg && cur_name == alias && cur_sha.len == 64 {
+            matched_pkg = true;
+        }
+        bool bad_path = cur_path.len > 0 && (cur_path[0] == 47 || cur_path[0] == 92);
+        str_free(ltext);
+        if !matched_pkg || bad_path {
+            return false;
+        }
+        return is_dir(dep_root) || is_file(dep_root);
+    }
+
     str want_key = str_concat("dep:", alias);
     str expected = "";
     bool saw_hdr = false;
@@ -866,7 +1016,7 @@ fn mod_verify_dep_lock(str alias, str dep_root) => bool {
 // Resolves a `@dep("spec")` or `@bind("spec")` package silently (never emits E0107 on missing dep).
 // Returns: >= 0 target mod_id, -2 for "local", or -1 if missing / failed lock verification.
 // Never mutates `g_imp_*` so sibling unannotated functions are not polluted.
-fn mod_resolve_attr_pkg(str spec) => int {
+fn mod_resolve_attr_pkg(str spec, str cur_dir, int owner_mod) => int {
     if spec.len == 0 { return -1; }
     if spec == "local" { return -2; }
     if str_has_prefix(spec, "std/") {
@@ -887,11 +1037,14 @@ fn mod_resolve_attr_pkg(str spec) => int {
         if g_dep_aliases[di] == spec {
             str droot = g_dep_roots[di];
             str mzm = mod_normalize_path(mod_join(droot, "mod.zm"));
+            str slib = mod_normalize_path(mod_join(droot, "src/lib.zx"));
             str izx = mod_normalize_path(str_concat(droot, ".zx"));
             str target = "";
             str hash_root = droot;
             if file_exists(mzm) {
                 target = mzm;
+            } else if file_exists(slib) {
+                target = slib;
             } else if file_exists(izx) {
                 target = izx;
                 hash_root = izx;
@@ -910,6 +1063,40 @@ fn mod_resolve_attr_pkg(str spec) => int {
             return tmod;
         }
         di += 1;
+    }
+    // 4. Already-imported module alias in the current file (matches E0200/E0206 @bind hints).
+    if owner_mod >= 0 {
+        int amod = mod_find_alias(owner_mod, spec);
+        if amod >= 0 { return amod; }
+    }
+    // 5. Third-party `.zp` package lookup in `-L` pkg dirs, `./libs`, and current dir.
+    str zp_rel = str_concat(spec, ".zp");
+    str zp_path = "";
+    int pi = 0;
+    while pi < g_mod_pkg_dirs_len {
+        str cand = mod_normalize_path(mod_join(g_mod_pkg_dirs[pi], zp_rel));
+        if file_exists(cand) { zp_path = cand; break; }
+        pi += 1;
+    }
+    if zp_path.len == 0 && cur_dir.len > 0 {
+        str c1 = mod_normalize_path(mod_join(mod_join(cur_dir, "libs"), zp_rel));
+        if file_exists(c1) { zp_path = c1; }
+    }
+    if zp_path.len == 0 && cur_dir.len > 0 {
+        str c2 = mod_normalize_path(mod_join(cur_dir, zp_rel));
+        if file_exists(c2) { zp_path = c2; }
+    }
+    if zp_path.len > 0 {
+        if mod_list_contains(g_mod_loading, g_mod_loading_len, zp_path)
+            || mod_list_contains(g_mod_visited, g_mod_visited_len, zp_path) {
+            return mod_find_by_key(zp_path);
+        }
+        str raw_zp = read_file(zp_path);
+        zok, zsrc = zp_read_source(raw_zp, 0, 0);
+        if !zok { return -1; }
+        ok, tmod = mod_load_unit(zp_path, zp_path, zsrc, path_dir(zp_path));
+        if !ok { return -1; }
+        return tmod;
     }
     return -1;
 }
@@ -953,6 +1140,8 @@ fn mod_load_unit(str key, str display_name, str src, str cur_dir) => (bool, int)
     *int own_bind_line = null;
     *int own_bind_col = null;
     *int own_bind_mod = null;
+    *int own_where_start = null;
+    *int own_where_len = null;
     int own_len = 0;
     *str imps = null;
     *str imp_aliases = null;
@@ -968,6 +1157,8 @@ fn mod_load_unit(str key, str display_name, str src, str cur_dir) => (bool, int)
         own_bind_line = alloc(count * sizeof(int)) as *int;
         own_bind_col = alloc(count * sizeof(int)) as *int;
         own_bind_mod = alloc(count * sizeof(int)) as *int;
+        own_where_start = alloc(count * sizeof(int)) as *int;
+        own_where_len = alloc(count * sizeof(int)) as *int;
         imps = alloc(count * sizeof(str)) as *str;
         imp_aliases = alloc(count * sizeof(str)) as *str;
         imp_lines = alloc(count * sizeof(int)) as *int;
@@ -991,6 +1182,8 @@ fn mod_load_unit(str key, str display_name, str src, str cur_dir) => (bool, int)
             own_bind_line[own_len] = g_item_bind_line[start_item + k];
             own_bind_col[own_len] = g_item_bind_col[start_item + k];
             own_bind_mod[own_len] = -1;
+            own_where_start[own_len] = g_item_where_start[start_item + k];
+            own_where_len[own_len] = g_item_where_len[start_item + k];
             own_len += 1;
         }
         k += 1;
@@ -1008,6 +1201,8 @@ fn mod_load_unit(str key, str display_name, str src, str cur_dir) => (bool, int)
             if own_bind_line != null { free(own_bind_line as *u8); }
             if own_bind_col != null { free(own_bind_col as *u8); }
             if own_bind_mod != null { free(own_bind_mod as *u8); }
+            if own_where_start != null { free(own_where_start as *u8); }
+            if own_where_len != null { free(own_where_len as *u8); }
             if imps != null { free(imps as *u8); }
             if imp_aliases != null { free(imp_aliases as *u8); }
             if imp_lines != null { free(imp_lines as *u8); }
@@ -1027,11 +1222,11 @@ fn mod_load_unit(str key, str display_name, str src, str cur_dir) => (bool, int)
         int dl = own_dep_len[aj];
         int dk = 0;
         while dk < dl {
-            g_dep_attr_mod[ds + dk] = mod_resolve_attr_pkg(g_dep_attr_spec[ds + dk]);
+            g_dep_attr_mod[ds + dk] = mod_resolve_attr_pkg(g_dep_attr_spec[ds + dk], cur_dir, this_mod);
             dk += 1;
         }
         if own_bind_spec[aj].len > 0 {
-            own_bind_mod[aj] = mod_resolve_attr_pkg(own_bind_spec[aj]);
+            own_bind_mod[aj] = mod_resolve_attr_pkg(own_bind_spec[aj], cur_dir, this_mod);
         }
         aj += 1;
     }
@@ -1047,6 +1242,8 @@ fn mod_load_unit(str key, str display_name, str src, str cur_dir) => (bool, int)
         g_pending_bind_line = own_bind_line[j];
         g_pending_bind_col = own_bind_col[j];
         g_pending_bind_mod = own_bind_mod[j];
+        g_pending_where_start = own_where_start[j];
+        g_pending_where_len = own_where_len[j];
         add_item(own[j]);
         clear_pending_item_attrs();
         j += 1;
@@ -1059,6 +1256,8 @@ fn mod_load_unit(str key, str display_name, str src, str cur_dir) => (bool, int)
     if own_bind_line != null { free(own_bind_line as *u8); }
     if own_bind_col != null { free(own_bind_col as *u8); }
     if own_bind_mod != null { free(own_bind_mod as *u8); }
+    if own_where_start != null { free(own_where_start as *u8); }
+    if own_where_len != null { free(own_where_len as *u8); }
     if imps != null { free(imps as *u8); }
     if imp_aliases != null { free(imp_aliases as *u8); }
     if imp_lines != null { free(imp_lines as *u8); }

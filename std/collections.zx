@@ -145,6 +145,7 @@ pub class Deque<T> {
     }
 
     ~Deque() {
+        this.clear();
         if this.data != null {
             free(this.data as *u8);
             this.data = null;
@@ -154,6 +155,7 @@ pub class Deque<T> {
         this.cap = 0;
     }
 
+    @allow("copy")
     private fn grow() => void {
         int ncap = if this.cap == 0 { 8 } else { this.cap * 2 };
         *T next = allocArray<T>(ncap);
@@ -171,6 +173,7 @@ pub class Deque<T> {
     }
 
     /// Appends `item` to the back of the deque.
+    @allow("copy")
     pub fn pushBack(T item) => void {
         if this.count >= this.cap {
             this.grow();
@@ -181,6 +184,7 @@ pub class Deque<T> {
     }
 
     /// Prepends `item` to the front of the deque.
+    @allow("copy")
     pub fn pushFront(T item) => void {
         if this.count >= this.cap {
             this.grow();
@@ -191,6 +195,7 @@ pub class Deque<T> {
     }
 
     /// Removes and returns the back element, or `Option::None` if empty.
+    @allow("copy")
     pub fn popBack() => Option<T> {
         if this.count == 0 {
             return Option::None;
@@ -201,6 +206,7 @@ pub class Deque<T> {
     }
 
     /// Removes and returns the front element, or `Option::None` if empty.
+    @allow("copy")
     pub fn popFront() => Option<T> {
         if this.count == 0 {
             return Option::None;
@@ -212,6 +218,7 @@ pub class Deque<T> {
     }
 
     /// Returns the element at logical index `idx` from the front, or `Option::None`.
+    @allow("copy")
     pub fn get(int idx) => Option<T> {
         if idx < 0 || idx >= this.count {
             return Option::None;
@@ -225,8 +232,15 @@ pub class Deque<T> {
     /// Returns `true` when the deque contains no elements.
     pub fn isEmpty() => bool => this.count == 0;
 
-    /// Removes all elements while keeping allocated capacity.
+    /// Removes and drops all elements while keeping allocated capacity.
     pub fn clear() => void {
+        if this.data != null && this.cap > 0 {
+            int i = this.count - 1;
+            while i >= 0 {
+                dropInPlace<T>(&this.data[(this.head + i) % this.cap]);
+                i -= 1;
+            }
+        }
         this.head = 0;
         this.count = 0;
     }
@@ -251,6 +265,7 @@ pub class RingBuf<T> {
     }
 
     ~RingBuf() {
+        this.clear();
         if this.data != null {
             free(this.data as *u8);
             this.data = null;
@@ -261,6 +276,7 @@ pub class RingBuf<T> {
     }
 
     /// Pushes `item` at the tail. Returns `false` if the buffer is already full.
+    @allow("copy")
     pub fn push(T item) => bool {
         if this.count >= this.cap {
             return false;
@@ -272,6 +288,7 @@ pub class RingBuf<T> {
     }
 
     /// Pops and returns the oldest element, or `Option::None` if empty.
+    @allow("copy")
     pub fn pop() => Option<T> {
         if this.count == 0 {
             return Option::None;
@@ -283,6 +300,7 @@ pub class RingBuf<T> {
     }
 
     /// Returns the oldest element without removing it, or `Option::None` if empty.
+    @allow("copy")
     pub fn peek() => Option<T> {
         if this.count == 0 {
             return Option::None;
@@ -302,8 +320,15 @@ pub class RingBuf<T> {
     /// Returns `true` when at full capacity.
     pub fn isFull() => bool => this.count >= this.cap;
 
-    /// Clears all elements without releasing memory.
+    /// Clears and drops all elements without releasing memory.
     pub fn clear() => void {
+        if this.data != null && this.cap > 0 {
+            int i = this.count - 1;
+            while i >= 0 {
+                dropInPlace<T>(&this.data[(this.head + i) % this.cap]);
+                i -= 1;
+            }
+        }
         this.head = 0;
         this.count = 0;
     }
@@ -444,6 +469,7 @@ pub class HashMap<K, V> {
     }
 
     ~HashMap() {
+        this.clear();
         if this.slots != null {
             free(this.slots as *u8);
             this.slots = null;
@@ -453,6 +479,24 @@ pub class HashMap<K, V> {
         this.tombstones = 0;
     }
 
+    /// Drops and removes all live entries while keeping allocated capacity.
+    pub fn clear() => void {
+        if this.slots != null {
+            int i = this.cap - 1;
+            while i >= 0 {
+                if this.slots[i].state == 1 {
+                    dropInPlace<K>(&this.slots[i].key);
+                    dropInPlace<V>(&this.slots[i].value);
+                }
+                this.slots[i].state = 0;
+                i -= 1;
+            }
+        }
+        this.count = 0;
+        this.tombstones = 0;
+    }
+
+    @allow("copy")
     private fn rehash(int newCap) => void {
         *MapSlot<K, V> next = allocZeroed<MapSlot<K, V>>(newCap);
         int oldCap = this.cap;
@@ -473,6 +517,7 @@ pub class HashMap<K, V> {
         }
     }
 
+    @allow("copy")
     private fn insertRaw(K key, V value) => void {
         int mask = this.cap - 1;
         int idx = (this.hashFn(key) & 0x7FFFFFFFFFFFFFFF) & mask;
@@ -490,6 +535,7 @@ pub class HashMap<K, V> {
                 return;
             }
             if st == 1 && this.eqFn(this.slots[idx].key, key) {
+                dropInPlace<V>(&this.slots[idx].value);
                 this.slots[idx].value = value;
                 return;
             }
@@ -502,6 +548,7 @@ pub class HashMap<K, V> {
     }
 
     /// Inserts or updates `(key, value)`. Rehashes automatically above ~62% load.
+    @allow("copy")
     pub fn put(K key, V value) => void {
         if this.cap == 0 {
             this.rehash(16);
@@ -513,6 +560,7 @@ pub class HashMap<K, V> {
     }
 
     /// Looks up `key`, returning `Option::Some(value)` if present or `Option::None`.
+    @allow("copy")
     pub fn get(K key) => Option<V> {
         if this.cap == 0 {
             return Option::None;
@@ -556,6 +604,8 @@ pub class HashMap<K, V> {
                 return false;
             }
             if st == 1 && this.eqFn(this.slots[idx].key, key) {
+                dropInPlace<K>(&this.slots[idx].key);
+                dropInPlace<V>(&this.slots[idx].value);
                 this.slots[idx].state = 2;
                 this.count -= 1;
                 this.tombstones += 1;

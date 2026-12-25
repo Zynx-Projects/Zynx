@@ -28,6 +28,7 @@ val int FN_MONO = 3;
 val int FN_CLASS_METHOD = 4;
 val int FN_CLASS_CTOR = 5;
 val int FN_CLASS_DTOR = 6;
+val int FN_DROP_GLUE = 7;
 
 struct DtorCleanup {
     int sym_id;
@@ -164,6 +165,8 @@ val int DEF_BLOCK = 1;
 val int DEF_RETURN = 2;
 val int DEF_GOTO = 3;
 val int DEF_TRY = 4;
+val int DEF_EXPR_BLOCK = 5;
+val int DEF_BLK_ID = 6;
 
 struct DeferPlan {
     int exit_kind;
@@ -408,11 +411,221 @@ fn check_member_vis(int declaring_class, int vis, str desc, int line, int col) =
 }
 
 fn maybe_push_class_dtor(int sym_id, int ty_id) => void {
-    if ty_id < 0 || g_types[ty_id].kind != TY_CLASS { return; }
-    int cid = g_types[ty_id].inner;
-    if cid >= 0 && g_classes[cid].dtor_fn >= 0 {
-        int rec = add_dtor_cleanup(sym_id, g_classes[cid].dtor_fn);
+    if ty_id < 0 { return; }
+    int tk = g_types[ty_id].kind;
+    if tk == TY_CLOSURE {
+        // dtor_fn == -2 signals closure env release on scope exit.
+        int rec = add_dtor_cleanup(sym_id, -2);
         dstack_push(-(rec + 1));
+        return;
+    }
+    if tk == TY_CLASS {
+        int cid = g_types[ty_id].inner;
+        if cid >= 0 && g_classes[cid].dtor_fn >= 0 {
+            int rec = add_dtor_cleanup(sym_id, g_classes[cid].dtor_fn);
+            dstack_push(-(rec + 1));
+        }
+        return;
+    }
+    if (tk == TY_STRUCT || tk == TY_TUPLE || tk == TY_ENUM) && ty_needs_drop(ty_id) {
+        int gfid = ensure_drop_glue_fn(ty_id);
+        int rec = add_dtor_cleanup(sym_id, gfid);
+        dstack_push(-(rec + 1));
+    }
+}
+
+*str g_drop_glue_keys = null;
+*int g_drop_glue_fns = null;
+int g_drop_glue_len = 0;
+int g_drop_glue_cap = 0;
+
+fn ty_has_dtor_depth(int ty_id, int depth) => bool {
+    if ty_id < 0 || depth > 16 { return false; }
+    TypeNode t = g_types[ty_id];
+    if t.kind == TY_CLASS {
+        int cid = t.inner;
+        if cid < 0 || cid >= g_classes_len { return false; }
+        if g_classes[cid].dtor_fn >= 0 { return true; }
+        if g_cdecls[g_classes[cid].decl_id].has_dtor != 0 { return true; }
+        ClassInfo c = g_classes[cid];
+        int fi = 0;
+        while fi < c.fields_len {
+            if ty_has_dtor_depth(g_sem_cfields[c.fields_start + fi].ty, depth + 1) { return true; }
+            fi += 1;
+        }
+        return false;
+    }
+    if t.kind == TY_STRUCT {
+        int it = t.inner;
+        if it < 0 || it >= g_items_len { return false; }
+        int fi = 0;
+        while fi < g_items[it].list_len {
+            int fid = g_ints[g_items[it].list_start + fi];
+            if ty_has_dtor_depth(g_fields[fid].ty, depth + 1) { return true; }
+            fi += 1;
+        }
+        return false;
+    }
+    if t.kind == TY_TUPLE {
+        int i = 0;
+        while i < t.list_len {
+            if ty_has_dtor_depth(g_ints[t.list_start + i], depth + 1) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+    if t.kind == TY_ENUM {
+        int it = t.inner;
+        if it < 0 || it >= g_items_len { return false; }
+        int vi = 0;
+        while vi < g_items[it].list_len {
+            int vid = g_ints[g_items[it].list_start + vi];
+            int pty = g_variants[vid].payload_ty;
+            if pty >= 0 && ty_has_dtor_depth(pty, depth + 1) { return true; }
+            vi += 1;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn ty_has_dtor(int ty_id) => bool => ty_has_dtor_depth(ty_id, 0);
+
+fn ty_needs_drop_depth(int ty_id, int depth) => bool {
+    if ty_id < 0 || depth > 16 { return false; }
+    TypeNode t = g_types[ty_id];
+    if t.kind == TY_CLOSURE { return true; }
+    if t.kind == TY_CLASS {
+        int cid = t.inner;
+        if cid < 0 || cid >= g_classes_len { return false; }
+        if g_classes[cid].dtor_fn >= 0 { return true; }
+        if g_cdecls[g_classes[cid].decl_id].has_dtor != 0 { return true; }
+        ClassInfo c = g_classes[cid];
+        int fi = 0;
+        while fi < c.fields_len {
+            if ty_needs_drop_depth(g_sem_cfields[c.fields_start + fi].ty, depth + 1) { return true; }
+            fi += 1;
+        }
+        return false;
+    }
+    if t.kind == TY_STRUCT {
+        int it = t.inner;
+        if it < 0 || it >= g_items_len { return false; }
+        int fi = 0;
+        while fi < g_items[it].list_len {
+            int fid = g_ints[g_items[it].list_start + fi];
+            if ty_needs_drop_depth(g_fields[fid].ty, depth + 1) { return true; }
+            fi += 1;
+        }
+        return false;
+    }
+    if t.kind == TY_TUPLE {
+        int i = 0;
+        while i < t.list_len {
+            if ty_needs_drop_depth(g_ints[t.list_start + i], depth + 1) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+    if t.kind == TY_ENUM {
+        int it = t.inner;
+        if it < 0 || it >= g_items_len { return false; }
+        int vi = 0;
+        while vi < g_items[it].list_len {
+            int vid = g_ints[g_items[it].list_start + vi];
+            int pty = g_variants[vid].payload_ty;
+            if pty >= 0 && ty_needs_drop_depth(pty, depth + 1) { return true; }
+            vi += 1;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn ty_needs_drop(int ty_id) => bool => ty_needs_drop_depth(ty_id, 0);
+
+fn class_own_field_needs_drop(int cid) => bool {
+    if cid < 0 || cid >= g_classes_len { return false; }
+    ClassInfo c = g_classes[cid];
+    int fi = 0;
+    while fi < c.fields_len {
+        ClassFieldInfo cf = g_sem_cfields[c.fields_start + fi];
+        if cf.declaring_class == cid && ty_needs_drop(cf.ty) {
+            return true;
+        }
+        fi += 1;
+    }
+    return false;
+}
+
+fn ensure_drop_glue_fn(int ty_id) => int {
+    str key = ty_mangle_name(ty_id);
+    int i = 0;
+    while i < g_drop_glue_len {
+        if g_drop_glue_keys[i] == key {
+            return g_drop_glue_fns[i];
+        }
+        i += 1;
+    }
+    if g_drop_glue_len >= g_drop_glue_cap {
+        int ncap = if g_drop_glue_cap == 0 { 16 } else { g_drop_glue_cap * 2 };
+        g_drop_glue_keys = realloc_bytes(g_drop_glue_keys as *u8, ncap * sizeof(str)) as *str;
+        g_drop_glue_fns = realloc_bytes(g_drop_glue_fns as *u8, ncap * sizeof(int)) as *int;
+        g_drop_glue_cap = ncap;
+    }
+    int ptr_ty = add_type(TypeNode { kind: TY_PTR, name: "", inner: ty_id, list_start: 0, list_len: 0, line: 0, col: 0 });
+    int pid = add_param(ParamNode { name: "p", ty: ptr_ty, is_variadic: 0, line: 0, col: 0, sym_id: -1 });
+    IntBuf pbuf = ib_new();
+    ib_push(&pbuf, pid);
+    ps, pl = ib_commit(&pbuf);
+    int fid = add_fn_info(FnInfo {
+        name: str_concat("__zynx_drop__", key),
+        kind: FN_DROP_GLUE,
+        abi: "",
+        item_or_expr: ty_id,
+        sym_id: -1,
+        params_start: ps,
+        params_len: pl,
+        ret_ty: make_prim_ty(TY_VOID, 0, 0),
+        is_main: 0,
+        line: 0,
+        col: 0,
+        tp_start: 0,
+        tp_len: 0,
+        has_variadic: 0,
+        var_elem_ty: -1,
+        checked_state: 2,
+        inferred_ret: -1,
+        cap_start: 0,
+        cap_len: 0,
+    });
+    g_drop_glue_keys[g_drop_glue_len] = key;
+    g_drop_glue_fns[g_drop_glue_len] = fid;
+    g_drop_glue_len += 1;
+    return fid;
+}
+
+fn expr_is_copy_source(int e_id) => bool {
+    if e_id < 0 { return false; }
+    int k = g_exprs[e_id].kind;
+    if k == EX_IDENT || k == EX_FIELD || k == EX_INDEX || k == EX_THIS {
+        return true;
+    }
+    if k == EX_UNARY && g_exprs[e_id].a == TK_STAR {
+        return true;
+    }
+    return false;
+}
+
+fn warn_if_copy_dtor(int e_id, int ty_id, int line, int col) => void {
+    if g_cur_allow_copy != 0 { return; }
+    if e_id < 0 || ty_id < 0 { return; }
+    if !expr_is_copy_source(e_id) { return; }
+    if !ty_has_dtor(ty_id) { return; }
+    if g_cli_strict {
+        diag_error("E0248", "copying value of type with destructor may cause double-free; share via pointer or Rc<T>/Arc<T>, or mark with @allow(\"copy\")", line, col);
+    } else {
+        diag_warning("W0205", "copying value of type with destructor may cause double-free; share via pointer or Rc<T>/Arc<T>, or mark with @allow(\"copy\")", line, col);
     }
 }
 
@@ -479,6 +692,7 @@ int g_scope_floor = 0;
 int g_fn_scope_base = 0;
 int g_cur_fn_id = -1;
 int g_cur_allow_unwrap = 0;
+int g_cur_allow_copy = 0;
 int g_cur_bind_mod = -1;
 int g_cur_fn_item = -1;
 int g_try_blk_active = 0;
@@ -547,6 +761,13 @@ fn record_capture(int sym_id, int sym_depth) => bool {
     }
     if g_syms[sym_id].is_val == 0 {
         g_syms[sym_id].is_boxed = 1;
+    }
+    if g_cur_allow_copy == 0 && g_syms[sym_id].kind != SYM_GLOBAL && ty_has_dtor(g_syms[sym_id].ty) {
+        if g_cli_strict {
+            diag_error("E0248", "capturing value of type with destructor by value may cause double-free; share via pointer or Rc<T>/Arc<T>, or mark with @allow(\"copy\")", g_syms[sym_id].line, g_syms[sym_id].col);
+        } else {
+            diag_warning("W0205", "capturing value of type with destructor by value may cause double-free; share via pointer or Rc<T>/Arc<T>, or mark with @allow(\"copy\")", g_syms[sym_id].line, g_syms[sym_id].col);
+        }
     }
     return true;
 }
@@ -1949,6 +2170,67 @@ fn ty_mangle_name(int ty_id) => str {
     return "err";
 }
 
+fn check_where_bounds(int item_id, *int arg_tys, int arg_len, int line, int col) => void {
+    if item_id < 0 || item_id >= g_item_where_cap { return; }
+    int w_start = g_item_where_start[item_id];
+    int w_len = g_item_where_len[item_id];
+    if w_len <= 0 { return; }
+    ItemNode base = g_items[item_id];
+    int wi = 0;
+    while wi < w_len {
+        WhereBound wb = g_where_bounds[w_start + wi];
+        int tp_idx = -1;
+        int ti = 0;
+        while ti < base.tp_len {
+            if g_strs[base.tp_start + ti] == wb.tp_name {
+                tp_idx = ti;
+                break;
+            }
+            ti += 1;
+        }
+        if tp_idx < 0 || tp_idx >= arg_len {
+            diag_error("E0249", str_concat("unknown type parameter in where clause: ", wb.tp_name), wb.line, wb.col);
+            wi += 1;
+            continue;
+        }
+        int cty = arg_tys[tp_idx];
+        int tk = if cty >= 0 { g_types[cty].kind } else { TY_ERROR };
+        if tk == TY_ERROR || tk == TY_TYPE_PARAM {
+            wi += 1;
+            continue;
+        }
+        int found_iid = -1;
+        int ii = 0;
+        while ii < g_ifaces_len {
+            if g_ifaces[ii].name == wb.bound_name {
+                found_iid = ii;
+                break;
+            }
+            ii += 1;
+        }
+        bool ok = false;
+        if found_iid >= 0 {
+            ok = tk == TY_CLASS && class_implements_iface(g_types[cty].inner, found_iid) >= 0;
+        } else if wb.bound_name == "Eq" {
+            ok = ty_is_int_kind(tk) || tk == TY_FLOAT || tk == TY_F32 || tk == TY_BOOL || tk == TY_STR || tk == TY_PTR;
+        } else if wb.bound_name == "Ord" {
+            ok = ty_is_int_kind(tk) || tk == TY_FLOAT || tk == TY_F32 || tk == TY_STR;
+        } else if wb.bound_name == "Copy" {
+            ok = !ty_has_dtor(cty);
+        } else {
+            diag_error("E0249", str_concat("unknown generic constraint bound: ", wb.bound_name), wb.line, wb.col);
+            wi += 1;
+            continue;
+        }
+        if !ok {
+            str msg = str_concat3("type argument for '", wb.tp_name, "' does not satisfy bound '");
+            msg = str_concat3(msg, wb.bound_name, "'");
+            diag_error("E0249", msg, line, col);
+        }
+        wi += 1;
+    }
+}
+
 fn instantiate_generic_type(int base_item, *int arg_tys, int arg_len, int line, int col) => int {
     if base_item < 0 || base_item >= g_items_len { return -1; }
     ItemNode base = g_items[base_item];
@@ -1956,6 +2238,7 @@ fn instantiate_generic_type(int base_item, *int arg_tys, int arg_len, int line, 
         diag_error("E0212", str_concat("wrong generic argument count for ", base.name), line, col);
         return -1;
     }
+    check_where_bounds(base_item, arg_tys, arg_len, line, col);
     str mangled = base.name;
     int i = 0;
     while i < arg_len {
@@ -2162,6 +2445,9 @@ fn instantiate_generic_type(int base_item, *int arg_tys, int arg_len, int line, 
                 line: cm.line,
                 col: cm.col,
             });
+            if cmid < g_cmethod_allow_cap && ncmid < g_cmethod_allow_cap {
+                g_cmethod_allow[ncmid] = g_cmethod_allow[cmid];
+            }
             ib_push(&mbuf, ncmid);
             k += 1;
         }
@@ -2305,6 +2591,49 @@ fn instantiate_generic_type(int base_item, *int arg_tys, int arg_len, int line, 
     return -1;
 }
 
+// Finds index of `::` in `name`, or -1 if unqualified.
+fn sema_find_qual_sep(str name) => int {
+    int i = 0;
+    while i + 1 < name.len {
+        if name[i] == 58 && name[i + 1] == 58 {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Resolves a type item name (supports `alias::Type`; returns -1 if missing, -2 if error already emitted).
+fn sema_find_type_item(str name, int line, int col, bool emit_err) => int {
+    int sep = sema_find_qual_sep(name);
+    if sep >= 0 {
+        str alias = str_slice(name, 0, sep);
+        str tname = str_slice(name, sep + 2, name.len);
+        if alias == "std" {
+            if emit_err {
+                int hit_it = find_item_global_by_name(tname);
+                str hint_alias = if hit_it >= 0 { mod_alias_for_target(g_cur_mod, sema_item_mod(hit_it)) } else { "" };
+                str std_hint = if hint_alias.len > 0 { str_concat3(hint_alias, "::", tname) } else { str_concat("crypto::", tname) };
+                diag_error("E0200", str_concat3("'std' is a directory, not a module; use a module alias instead (e.g. '", std_hint, "')"), line, col);
+            }
+            return -2;
+        }
+        int qmod = mod_find_alias(g_cur_mod, alias);
+        if qmod < 0 {
+            if emit_err {
+                diag_error("E0200", str_concat3("unknown module alias '", alias, str_concat("' in type ", name)), line, col);
+            }
+            return -2;
+        }
+        return find_item_in_mod(qmod, tname);
+    }
+    int hit = find_item_unqual(name, line, col, emit_err, "E0200");
+    if hit >= 0 || hit == -2 {
+        return hit;
+    }
+    return find_item_global_by_name(name);
+}
+
 fn resolve_type_id(int ty_id) => int {
     if ty_id < 0 { return make_prim_ty(TY_ERROR, 0, 0); }
     TypeNode t = g_types[ty_id];
@@ -2324,10 +2653,12 @@ fn resolve_type_id(int ty_id) => int {
             ib_free(&args);
             return ty_id;
         }
-        int base_item = find_item_by_name(t.name);
+        int base_item = sema_find_type_item(t.name, t.line, t.col, true);
         if base_item < 0 {
             ib_free(&args);
-            diag_error("E0200", str_concat("unknown generic type ", t.name), t.line, t.col);
+            if base_item == -1 {
+                diag_error("E0200", str_concat("unknown generic type ", t.name), t.line, t.col);
+            }
             g_types[ty_id].kind = TY_ERROR;
             return ty_id;
         }
@@ -2377,9 +2708,11 @@ fn resolve_type_id(int ty_id) => int {
             g_types[ty_id].kind = pk;
             return ty_id;
         }
-        int item_id = find_item_by_name(t.name);
+        int item_id = sema_find_type_item(t.name, t.line, t.col, true);
         if item_id < 0 {
-            diag_error("E0200", str_concat("unknown type ", t.name), t.line, t.col);
+            if item_id == -1 {
+                diag_error("E0200", str_concat("unknown type ", t.name), t.line, t.col);
+            }
             g_types[ty_id].kind = TY_ERROR;
             return ty_id;
         }
@@ -2391,21 +2724,25 @@ fn resolve_type_id(int ty_id) => int {
         if g_items[item_id].kind == IT_STRUCT {
             g_types[ty_id].kind = TY_STRUCT;
             g_types[ty_id].inner = item_id;
+            g_types[ty_id].name = g_items[item_id].name;
             return ty_id;
         }
         if g_items[item_id].kind == IT_ENUM {
             g_types[ty_id].kind = TY_ENUM;
             g_types[ty_id].inner = item_id;
+            g_types[ty_id].name = g_items[item_id].name;
             return ty_id;
         }
         if g_items[item_id].kind == IT_CLASS {
             g_types[ty_id].kind = TY_CLASS;
             g_types[ty_id].inner = g_items[item_id].sem_id;
+            g_types[ty_id].name = g_items[item_id].name;
             return ty_id;
         }
         if g_items[item_id].kind == IT_INTERFACE {
             g_types[ty_id].kind = TY_INTERFACE;
             g_types[ty_id].inner = g_items[item_id].sem_id;
+            g_types[ty_id].name = g_items[item_id].name;
             return ty_id;
         }
         diag_error("E0212", str_concat(t.name, " is not a type"), t.line, t.col);
@@ -3259,9 +3596,9 @@ fn resolve_class_by_id(int cid) => void {
         g_classes[cid].ctor_params_len = cp_len;
     }
 
-    // Destructor FnInfo (always synthesize if has_dtor or base has dtor)
+    // Destructor FnInfo (synthesize if has_dtor, base has dtor, or own field needs drop)
     bool base_has_dtor = base_cid >= 0 && g_classes[base_cid].dtor_fn >= 0;
-    if decl.has_dtor != 0 || base_has_dtor {
+    if decl.has_dtor != 0 || base_has_dtor || class_own_field_needs_drop(cid) {
         IntBuf dparams = ib_new();
         int this_pid = add_param(ParamNode { name: "this", ty: this_ty, is_variadic: 0, line: decl.line, col: decl.col, sym_id: -1 });
         ib_push(&dparams, this_pid);
@@ -3340,6 +3677,7 @@ fn sema_class_ctor_body(int cid) => void {
     int saved_class = g_cur_class_id;
     int saved_fn = g_cur_fn_id;
     int saved_allow_unwrap = g_cur_allow_unwrap;
+    int saved_allow_copy = g_cur_allow_copy;
     int saved_bind = g_cur_bind_mod;
     int saved_fitem = g_cur_fn_item;
     int saved_ret = g_cur_ret_ty;
@@ -3359,6 +3697,7 @@ fn sema_class_ctor_body(int cid) => void {
     g_cur_class_id = cid;
     g_cur_fn_id = fn_id;
     g_cur_allow_unwrap = 0;
+    g_cur_allow_copy = 0;
     g_cur_bind_mod = -1;
     g_cur_fn_item = -1;
     g_cur_ret_ty = g_fns[fn_id].ret_ty;
@@ -3411,6 +3750,7 @@ fn sema_class_ctor_body(int cid) => void {
     g_cur_class_id = saved_class;
     g_cur_fn_id = saved_fn;
     g_cur_allow_unwrap = saved_allow_unwrap;
+    g_cur_allow_copy = saved_allow_copy;
     g_cur_bind_mod = saved_bind;
     g_cur_fn_item = saved_fitem;
     g_cur_ret_ty = saved_ret;
@@ -3433,6 +3773,7 @@ fn sema_class_dtor_body(int cid) => void {
     int saved_class = g_cur_class_id;
     int saved_fn = g_cur_fn_id;
     int saved_allow_unwrap = g_cur_allow_unwrap;
+    int saved_allow_copy = g_cur_allow_copy;
     int saved_bind = g_cur_bind_mod;
     int saved_fitem = g_cur_fn_item;
     int saved_ret = g_cur_ret_ty;
@@ -3452,6 +3793,7 @@ fn sema_class_dtor_body(int cid) => void {
     g_cur_class_id = cid;
     g_cur_fn_id = fn_id;
     g_cur_allow_unwrap = 0;
+    g_cur_allow_copy = 0;
     g_cur_bind_mod = -1;
     g_cur_fn_item = -1;
     g_cur_ret_ty = g_fns[fn_id].ret_ty;
@@ -3480,6 +3822,7 @@ fn sema_class_dtor_body(int cid) => void {
     g_cur_class_id = saved_class;
     g_cur_fn_id = saved_fn;
     g_cur_allow_unwrap = saved_allow_unwrap;
+    g_cur_allow_copy = saved_allow_copy;
     g_cur_bind_mod = saved_bind;
     g_cur_fn_item = saved_fitem;
     g_cur_ret_ty = saved_ret;
@@ -3525,6 +3868,7 @@ fn sema_analyze() => bool {
     g_monos_len = 0;
     g_pplans_len = 0;
     g_dtor_cleanups_len = 0;
+    g_drop_glue_len = 0;
     g_ifaces_len = 0;
     g_sem_imethods_len = 0;
     g_classes_len = 0;
@@ -3837,6 +4181,54 @@ fn sema_analyze() => bool {
         i += 1;
     }
 
+    // Pass 2.5: Ensure classes whose own fields need drop (transitively) have synthesized dtors.
+    bool dtor_changed = true;
+    while dtor_changed {
+        dtor_changed = false;
+        int dci = 0;
+        while dci < g_classes_len {
+            if g_classes[dci].dtor_fn < 0 {
+                int bc = g_classes[dci].base_class;
+                bool need = (bc >= 0 && g_classes[bc].dtor_fn >= 0) || class_own_field_needs_drop(dci);
+                if need {
+                    ClassDeclNode dd = g_cdecls[g_classes[dci].decl_id];
+                    int t_ty = add_type(TypeNode { kind: TY_PTR, name: "", inner: add_type(TypeNode { kind: TY_CLASS, name: g_classes[dci].name, inner: dci, list_start: 0, list_len: 0, line: dd.line, col: dd.col }), list_start: 0, list_len: 0, line: dd.line, col: dd.col });
+                    IntBuf dparams = ib_new();
+                    int this_pid = add_param(ParamNode { name: "this", ty: t_ty, is_variadic: 0, line: dd.line, col: dd.col, sym_id: -1 });
+                    ib_push(&dparams, this_pid);
+                    dfp_s, dfp_l = ib_commit(&dparams);
+                    int dfid = add_fn_info(FnInfo {
+                        name: str_concat(dd.name, "__dtor"),
+                        kind: FN_CLASS_DTOR,
+                        abi: "",
+                        item_or_expr: dci,
+                        sym_id: -1,
+                        params_start: dfp_s,
+                        params_len: dfp_l,
+                        ret_ty: make_prim_ty(TY_VOID, dd.line, dd.col),
+                        is_main: 0,
+                        line: dd.line,
+                        col: dd.col,
+                        tp_start: 0,
+                        tp_len: 0,
+                        has_variadic: 0,
+                        var_elem_ty: -1,
+                        checked_state: 0,
+                        inferred_ret: -1,
+                        cap_start: 0,
+                        cap_len: 0,
+                    });
+                    int psym = add_sym("this", t_ty, 1, SYM_PARAM, dfid, dd.line, dd.col);
+                    g_params[this_pid].sym_id = psym;
+                    g_classes[dci].dtor_fn = dfid;
+                    g_classes[dci].dtor_vis = VIS_PUB;
+                    dtor_changed = true;
+                }
+            }
+            dci += 1;
+        }
+    }
+
     // Pass 3: Function bodies (skipping generic templates; specialized on demand)
     i = 0;
     while i < orig_items_len {
@@ -3915,33 +4307,48 @@ fn record_inferred_return(int actual, int line, int col) => void {
     diag_error("E0202", "incompatible inferred return types", line, col);
 }
 
-fn sema_item_allow_unwrap(int item_idx) => int {
+fn sema_item_allow_flags(int item_idx) => int {
     if item_idx < 0 || item_idx >= g_item_allow_unwrap_cap {
         return 0;
     }
     return g_item_allow_unwrap[item_idx];
 }
 
-fn sema_fn_allows_unwrap(int fn_id) => int {
+fn sema_fn_allow_flags(int fn_id) => int {
     if fn_id < 0 || fn_id >= g_fns_len {
         return 0;
     }
     FnInfo f = g_fns[fn_id];
     if f.kind == FN_NORMAL {
-        return sema_item_allow_unwrap(f.item_or_expr);
+        return sema_item_allow_flags(f.item_or_expr);
     }
     if f.kind == FN_MONO {
         int bfn = g_monos[f.item_or_expr].base_fn;
         if bfn >= 0 && bfn < g_fns_len && g_fns[bfn].kind == FN_NORMAL {
-            return sema_item_allow_unwrap(g_fns[bfn].item_or_expr);
+            return sema_item_allow_flags(g_fns[bfn].item_or_expr);
+        }
+    }
+    if f.kind == FN_CLASS_METHOD {
+        int cmid = f.item_or_expr;
+        if cmid >= 0 && cmid < g_cmethod_allow_cap {
+            return g_cmethod_allow[cmid];
         }
     }
     return 0;
 }
 
+fn sema_fn_allows_unwrap(int fn_id) => int {
+    return if (sema_fn_allow_flags(fn_id) & 1) != 0 { 1 } else { 0 };
+}
+
+fn sema_fn_allows_copy(int fn_id) => int {
+    return if (sema_fn_allow_flags(fn_id) & 2) != 0 { 1 } else { 0 };
+}
+
 fn sema_fn_body(int fn_id, int body_is_expr, int body_id) => void {
     int saved_fn = g_cur_fn_id;
     int saved_allow_unwrap = g_cur_allow_unwrap;
+    int saved_allow_copy = g_cur_allow_copy;
     int saved_bind = g_cur_bind_mod;
     int saved_fitem = g_cur_fn_item;
     int saved_ret = g_cur_ret_ty;
@@ -3965,12 +4372,14 @@ fn sema_fn_body(int fn_id, int body_is_expr, int body_id) => void {
 
     g_cur_fn_id = fn_id;
     if g_fns[fn_id].kind == FN_LAMBDA {
-        // Lambdas inherit `@allow("unwrap")` and `@bind`/`@dep` from their enclosing function.
+        // Lambdas inherit `@allow("unwrap"|"copy")` and `@bind`/`@dep` from their enclosing function.
         g_cur_allow_unwrap = saved_allow_unwrap;
+        g_cur_allow_copy = saved_allow_copy;
         g_cur_bind_mod = saved_bind;
         g_cur_fn_item = saved_fitem;
     } else {
         g_cur_allow_unwrap = sema_fn_allows_unwrap(fn_id);
+        g_cur_allow_copy = sema_fn_allows_copy(fn_id);
         g_cur_bind_mod = sema_fn_bind_mod(fn_id);
         g_cur_fn_item = sema_fn_item_id(fn_id);
     }
@@ -4064,6 +4473,7 @@ fn sema_fn_body(int fn_id, int body_is_expr, int body_id) => void {
     g_dstack_len = saved_dlen;
     g_cur_fn_id = saved_fn;
     g_cur_allow_unwrap = saved_allow_unwrap;
+    g_cur_allow_copy = saved_allow_copy;
     g_cur_bind_mod = saved_bind;
     g_cur_fn_item = saved_fitem;
     g_cur_ret_ty = saved_ret;
@@ -4180,7 +4590,7 @@ fn sema_stmt(int stmt_id) => void {
         FreedSnap loop_base = freed_snap_take();
         g_loop_depth += 1;
         g_cf_depth += 1;
-        sema_block(s.a, -1, -1, -1);
+        sema_block(s.a, -1, DEF_BLK_ID, s.a);
         g_loop_depth -= 1;
         g_cf_depth -= 1;
         if g_blk_terminated {
@@ -4198,7 +4608,7 @@ fn sema_stmt(int stmt_id) => void {
         FreedSnap loop_base = freed_snap_take();
         g_loop_depth += 1;
         g_cf_depth += 1;
-        sema_block(s.b, -1, -1, -1);
+        sema_block(s.b, -1, DEF_BLK_ID, s.b);
         g_loop_depth -= 1;
         g_cf_depth -= 1;
         if g_blk_terminated {
@@ -4222,7 +4632,7 @@ fn sema_stmt(int stmt_id) => void {
         FreedSnap loop_base = freed_snap_take();
         g_loop_depth += 1;
         g_cf_depth += 1;
-        sema_block(s.d, -1, -1, -1);
+        sema_block(s.d, -1, DEF_BLK_ID, s.d);
         if s.c >= 0 {
             sema_stmt(s.c);
         }
@@ -4285,7 +4695,7 @@ fn sema_stmt(int stmt_id) => void {
         FreedSnap loop_base = freed_snap_take();
         g_loop_depth += 1;
         g_cf_depth += 1;
-        sema_block(s.d, -1, -1, -1);
+        sema_block(s.d, -1, DEF_BLK_ID, s.d);
         g_loop_depth -= 1;
         g_cf_depth -= 1;
         if g_blk_terminated {
@@ -4377,6 +4787,7 @@ fn sema_stmt(int stmt_id) => void {
         }
         scope_push_entry(s.name, sym);
         g_stmts[stmt_id].sym_id = sym;
+        warn_if_copy_dtor(s.b, dty, s.line, s.col);
         if expr_captures_this(s.b) {
             this_clos_mark(sym);
         }
@@ -4453,6 +4864,7 @@ fn sema_stmt(int stmt_id) => void {
         }
         g_stmts[stmt_id].assign_is_decl = 0;
         if s.b == TK_EQ {
+            warn_if_copy_dtor(s.c, rty, s.line, s.col);
             int ak = g_exprs[s.a].kind;
             if ak == EX_FIELD || ak == EX_INDEX {
                 warn_if_escaping_this_closure(s.c, s.line, s.col);
@@ -4564,6 +4976,7 @@ fn sema_stmt(int stmt_id) => void {
             } else if r_exp >= 0 && rty >= 0 && g_types[rty].kind == TY_CLOSURE && g_types[r_exp].kind == TY_FN {
                 diag_error("E0217", "capturing closure cannot be converted to bare function pointer", s.line, s.col);
             }
+            warn_if_copy_dtor(s.a, rty, s.line, s.col);
             warn_if_escaping_this_closure(s.a, s.line, s.col);
         }
         // Snapshot all active defers inside current function in LIFO order
@@ -4795,7 +5208,7 @@ fn unify_pattern_ty(int pat, int act, int arg_expr_id, *int subst, int tp_len, b
         return 1;
     }
     if pt.kind == TY_GENERIC {
-        int base_item = find_item_by_name(pt.name);
+        int base_item = sema_find_type_item(pt.name, pt.line, pt.col, false);
         if base_item < 0 { return -1; }
         int act_item = -1;
         if at.kind == TY_STRUCT || at.kind == TY_ENUM {
@@ -4877,6 +5290,7 @@ fn instantiate_generic_fn(int base_fn, *int subst, int tp_len) => int {
 
     FnInfo bf = g_fns[base_fn];
     ItemNode it = g_items[bf.item_or_expr];
+    check_where_bounds(bf.item_or_expr, subst, tp_len, bf.line, bf.col);
 
     int saved_stp_s = g_subst_tp_start;
     int saved_stp_l = g_subst_tp_len;
@@ -5439,6 +5853,24 @@ fn sema_call_expr(int expr_id, int expected_ty) => int {
             // - Format strings must be literals or constant `val str` (no literal-vs-runtime split).
             // - Supports `{{`/`}}`, `%%`, `{name}`, `{}`, `{%.N}`, `{name%spec}`, and bare C `%spec`.
             // - Mixing `{name}` and positional `{}`/`%spec` is valid only when explicit args match positional slots exactly.
+            if callee.sval == "dropInPlace" && e.type_args_len == 1 && e.list_len == 1 {
+                int elem_ty = resolve_type_id(g_ints[e.type_args_start]);
+                int ptr_exp = add_type(TypeNode { kind: TY_PTR, name: "", inner: elem_ty, list_start: 0, list_len: 0, line: e.line, col: e.col });
+                int arg0 = g_ints[e.list_start];
+                int aty = sema_expr(arg0, ptr_exp);
+                if aty >= 0 && g_types[aty].kind != TY_PTR && g_types[aty].kind != TY_ERROR {
+                    diag_error("E0202", "dropInPlace<T> requires a pointer argument *T", g_exprs[arg0].line, g_exprs[arg0].col);
+                }
+                if !ty_needs_drop(elem_ty) {
+                    g_exprs[expr_id].call_kind = 7;
+                    g_exprs[expr_id].call_fn_id = -1;
+                } else {
+                    int gfid = ensure_drop_glue_fn(elem_ty);
+                    g_exprs[expr_id].call_kind = 0;
+                    g_exprs[expr_id].call_fn_id = gfid;
+                }
+                return make_prim_ty(TY_VOID, e.line, e.col);
+            }
             if callee.sval == "printf" && e.type_args_len == 0 && e.list_len >= 1 {
                 int arg0 = g_ints[e.list_start];
                 ok_cs, cs_val = sema_resolve_const_str(arg0);
@@ -5721,6 +6153,7 @@ fn sema_resolve_fn_call(int expr_id, str display_name, *IntBuf cands, bool from_
         if exp_ty >= 0 && aty >= 0 && g_types[aty].kind == TY_CLOSURE && g_types[exp_ty].kind == TY_FN {
             diag_error("E0217", "capturing closure cannot be converted to bare function pointer", e.line, e.col);
         }
+        warn_if_copy_dtor(arg_id, aty, g_exprs[arg_id].line, g_exprs[arg_id].col);
         k += 1;
     }
     if ff.has_variadic == 1 {
@@ -6538,7 +6971,7 @@ fn sema_expr(int expr_id, int expected_ty) => int {
 
         bool outer_term = g_blk_terminated;
         int blk_exp_ok = if has_exp_res { exp_ok } else { -1 };
-        int tail_ty = sema_block(e.a, blk_exp_ok, DEF_BLOCK, expr_id);
+        int tail_ty = sema_block(e.a, blk_exp_ok, DEF_EXPR_BLOCK, expr_id);
         bool blk_term = g_blk_terminated;
         int inf_err = g_try_blk_err_ty;
         int had_try = g_try_blk_has_try;
@@ -6669,7 +7102,7 @@ fn sema_expr(int expr_id, int expected_ty) => int {
         int lkind = if g_fns[fid].cap_len > 0 { TY_CLOSURE } else { TY_FN };
         res = make_fn_type_kind(lkind, e.list_start, e.list_len, g_fns[fid].ret_ty);
     } else if e.kind == EX_BLOCK {
-        res = sema_block(e.a, expected_ty, DEF_BLOCK, expr_id);
+        res = sema_block(e.a, expected_ty, DEF_EXPR_BLOCK, expr_id);
     } else if e.kind == EX_IF {
         int bty = make_prim_ty(TY_BOOL, e.line, e.col);
         sema_expr(e.a, bty);
@@ -6678,7 +7111,7 @@ fn sema_expr(int expr_id, int expected_ty) => int {
         FreedSnap base_freed = freed_snap_take();
         if e.d < 0 {
             g_blk_terminated = false;
-            sema_block(e.b, -1, -1, -1);
+            sema_block(e.b, -1, DEF_BLK_ID, e.b);
             if g_blk_terminated {
                 freed_snap_restore(base_freed);
             } else {
@@ -6689,7 +7122,7 @@ fn sema_expr(int expr_id, int expected_ty) => int {
             res = make_prim_ty(TY_VOID, e.line, e.col);
         } else {
             g_blk_terminated = false;
-            int tty = sema_block(e.b, expected_ty, -1, -1);
+            int tty = sema_block(e.b, expected_ty, DEF_BLK_ID, e.b);
             bool then_term = g_blk_terminated;
             FreedSnap then_freed = freed_snap_take();
             freed_snap_restore(base_freed);
@@ -6698,7 +7131,7 @@ fn sema_expr(int expr_id, int expected_ty) => int {
             int ety = if e.d == 1 {
                 sema_expr(e.c, e_exp)
             } else {
-                sema_block(e.c, e_exp, -1, -1)
+                sema_block(e.c, e_exp, DEF_BLK_ID, e.c)
             };
             bool else_term = g_blk_terminated;
             if !then_term && !else_term {

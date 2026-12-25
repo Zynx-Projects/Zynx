@@ -9,7 +9,7 @@ Homepage: @HOMEPAGE@
 Description: Zynx native compiler toolchain and standard library
  Pure-Zynx zero-dependency native compiler (zynxc) with PE32+/ELF64/Mach-O
  backends, pure-Zynx standard library, and companion tools (zxtest, zxfmt,
- zxdoc, zxdb, zxprof).
+ zxdoc, zxdb, zxprof, zxpkg).
  .
  Dual-licensed under MIT OR Apache-2.0.
  Programs compiled with zynxc, including any standard library code

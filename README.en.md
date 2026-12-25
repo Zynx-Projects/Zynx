@@ -2,22 +2,50 @@
 
 [中文](README.md) | [English](README.en.md)
 
-**Zynx** (`/zɪŋks/`) is a statically compiled systems programming language designed for low-level tooling, portable standalone binaries, and reproducible self-hosted builds.
+**Zynx** (`/zɪŋks/`) is a statically compiled systems programming language without a garbage collector. It targets developers who want **direct memory and layout control, fast standalone native binaries, and no heavy cross-platform toolchain to maintain**—CLI tools, system daemons, low-level libraries, and socket primitives.
 
-Zynx ships with a **hand-written, zero-dependency native compiler (`x86-64` & Apple Silicon `arm64`)** that **directly produces runnable Windows PE32+ (`.exe`), static Linux ELF64, and ad-hoc signed macOS ARM64 Mach-O executables**—no C compiler, no external assembler, no external linker, and no `codesign` required. Its **self-hosting bootstrap chain** from a pinned `stage0` is verified to a byte-identical SHA-256 fixed point (`stage2 == stage3`).
-
-- **File extensions**: `.zx` (source code) · `.zm` (project/module manifests `zynx.zm` / `mod.zm` / `std.zm`) · `.zp` (native Zynx precompiled package)
-- **Toolchain CLI**: `zynxc` (self-hosted native compiler) · `zxtest` / `zxfmt` / `zxdoc` / `zxdb` / `zxprof` / `zxpkg` (pure-Zynx toolchain)
+- **File extensions**: `.zx` (source) · `.zm` (manifests `zynx.zm` / `mod.zm` / `std.zm`) · `.zp` (offline library package)
+- **Current version**: `v0.6.0-beta.1` (centered on `zynxc`; see [CLI & Companion Tools](#cli--companion-tools))
 
 ---
 
-## Highlights
+## What Problem It Solves
 
-- **Zero-Toolchain Native Backend**: Produces hand-encoded x86-64 / ARM64 machine code and deterministic PE32+ / static ELF64 / Mach-O binaries directly by default (Windows imports only OS `kernel32.dll` with full-chain UTF-8 console/path/argument support; Linux invokes raw kernel `syscall`s with zero shared libraries; macOS ARM64 emits 16 KiB-aligned Mach-O with `LC_DYLD_CHAINED_FIXUPS` and built-in SHA-256 ad-hoc `LC_CODE_SIGNATURE` linking only `/usr/lib/libSystem.B.dylib`).
-- **Minimal Core + Verifiable External Standard Library**: All 43 keywords are implemented in `v0.1.0`; console formatting (`printf`), generic containers (`Option<T>`, `Result<T, E>`, `Vec<T>`), filesystem, and process helpers live in the external pure-Zynx `std/` library resolved deterministically via `--std-dir` > `ZYNX_STD_DIR` > `zynx.zm` > `<exe_dir>/std` (and up to four parent directories of the executable) > `./std` (source-ancestor search is removed; see [module-loader.md](docs/module-loader.md)). Bootstrap/CI scripts enforce `std_hash` in `bootstrap/bootstrap.lock` on the repo `std/` tree, while explicit caller overrides (`--std-dir` / `ZYNX_STD_DIR`) remain caller-controlled.
-- **Modern Systems Syntax (v0.5.0)**: Compile-time monomorphized generic functions and generic `struct<T>` / `enum<T>` / `class<T>`, `try` error propagation with `Result<T, E>` (running LIFO `defer` and RAII destructors on normal exit and `try` early return; runtime traps `101` and `panic` `1` do **not** unwind the stack or run `defer`/destructors), checked slice/string bounds and div/mod-by-zero/`INT_MIN / -1` runtime traps (opt-out via `--unchecked`; raw pointer `*T` indexing and dangling accesses follow C semantics and are **unchecked**), `--strict` mode rejecting implicit variable declarations (`E0243`), `class`/`interface`, capturing closures `Fn`, variadic `...T`, boxed `any`, tagged `enum`s with exhaustive `match`, slices `[]T`, multi-return tuples, and lexical LIFO `defer`.
-- **Low-Level Control & Ergonomics (Phase A–G)**: Built-in fixed-width numeric types (`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`, aliases `i64`/`f64`), `@repr(C)` struct layout, compile-time `@error("EUXXX", "msg");` user diagnostics, default and named call arguments (`name: value`), `this`-receiver extension functions, destructuring `val (a, b) = ...;`, postfix `!!` unwrap (`Option<T>` / `*T` / `[]T`), conservative `may-be-freed` `delete` diagnostics (`E0244` double delete / `E0245` use-after-delete, merged across `if`/`else`/`match` branches; no alias tracking), escaping `this`-capture warning (`W0202`), `std/ffi` dynamic loading and C ABI trampolines, and `std/net` TCP/UDP (all three targets). Preserves C-style freedom alongside progressive `camelCase` conventions (see [style.md](docs/style.md) and [comments.md](docs/comments.md)).
-- **Modular Rust-Free Self-Hosting & DDC Trust Chain**: The self-hosted native compiler is split cleanly under [`compiler_zx/zynx.zm`](compiler_zx/zynx.zm) (`core`, `diag`, `lexer`, `ast`, `parser`, `sema`, `module`, `native/*`, `main.zx`) and bootstraps without Rust or `cc` from the pinned `bootstrap/stage0/` trust anchor to a fixed point (`sha256(stage2) == sha256(stage3)`). `scripts/ddc_check.sh` cross-checks against the archived Rust seed in [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git) for Diverse Double-Compilation verification.
+Building native tools typically forces a trade-off among three pain points:
+
+1. **Cross-platform toolchain weight**: Shipping a small utility in C/C++/Rust for Windows, Linux, and macOS usually means gigabytes of SDKs, LLVM, MSVC/MinGW, Xcode CLT, and cross-compilation sysroots.
+2. **Low-level control vs. sane defaults**: C is small and direct, yet lacks generics, algebraic error types, scoped cleanup, default bounds checks, and a module system. Go streamlines packaging and cross-compilation, yet embeds a GC and limits raw memory/ABI layout control.
+3. **Ceremony and compile time**: Rust delivers strong memory safety guarantees, at the cost of borrow-checker overhead and slower compilation when you only need a pragmatic system tool or prototype.
+
+Zynx aims at a narrower middle ground:
+
+| Aspect | C | Rust | Go | Zynx |
+| --- | --- | --- | --- | --- |
+| Memory & layout | Manual, no GC | Manual / ownership, no GC | GC | Manual (raw `*T`, `@repr(C)`, `alloc`/`free`/`delete`), no GC |
+| Default safety checks | None | Borrow checker + runtime checks | Runtime checks | Checked `[]T`/`str` bounds & div/mod-zero/`INT_MIN / -1` traps by default (`--unchecked` opts out); raw `*T` follows C semantics (unchecked) |
+| Abstraction & errors | Macros / status codes | Generics / `Result` / `?` | Generics / multi-return | Monomorphized generics, `Option`/`Result`/`try`, `defer`/RAII, `class`/`interface`, closures `Fn` |
+| Cross-compilation deps | Cross-compiler + sysroot | Target toolchain + linker | Built-in (without CGO) | Single `zynxc` binary emits Win64 / Linux x64 / macOS ARM64 with no external `cc`/`as`/`ld`/`codesign` |
+| Runtime model | libc / CRT | libc / CRT | Embedded GC runtime | No GC; executables bind directly to base OS interfaces |
+| Sweet spot | Existing C ecosystem | High-assurance complex systems | Networked services | Lightweight cross-platform CLI/system tools, low-level libs, deterministic builds |
+
+> **Scope & limits**: Zynx is **not** a memory-safety replacement for Rust (there is no borrow checker; dangling or out-of-bounds raw `*T` accesses are unchecked, and static `delete` checks are conservative `may-be-freed` without alias tracking), nor an all-in-one web ecosystem (`std/` deliberately omits HTTP/DNS/TLS clients).
+
+---
+
+## Key Design Decisions
+
+- **Single-binary 3-target cross-compilation & deterministic output**: One `zynxc` binary (~3.3–3.6 MB) emits x86-64 and Apple Silicon ARM64 machine code deterministically (zeroed timestamps, insertion-order traversal, byte-identical repeat builds). Optimization levels `-O0` (default, off), `-O1`, `-O`/`-O2`, and `-O3` are supported (`-g` downgrades to `-O0`).
+- **Direct OS interfaces with explicit platform boundaries**:
+  - **Windows x64 (PE32+)**: Default executables **statically import only `kernel32.dll`** (no MSVC/MinGW CRT) with `DYNAMIC_BASE | HIGH_ENTROPY_VA` ASLR (`.reloc` section). UTF-8 console and path I/O work by calling `SetConsoleCP(65001)` / `SetConsoleOutputCP(65001)` and converting via `MultiByteToWideChar` / `WideCharToMultiByte` for `*W` APIs (legacy consoles still depend on font/codepage support). Extensions such as `ws2_32.dll` are loaded on demand at runtime via `std/ffi` (`LoadLibraryW`).
+  - **Linux x64 (static ELF64)**: Ships with **no libc and no `ld-linux`**, includes non-executable `PT_GNU_STACK`, and issues x86-64 Linux `syscall`s directly. Consequently, `std/net` on Linux uses direct `syscall`s (`AF_INET` TCP/UDP and `AF_PACKET` L2) and **does not use `dl_open`**, whereas `std/ffi`'s `dl_open`/`dl_sym` **cannot load shared libraries** in static ELF64 executables (they return `null` and populate `dl_error()`; `ffi_call6` works on in-process function pointers only). Raw `syscall`s target the standard Linux x86-64 ABI directly without a glibc/musl layer, so strict seccomp profiles or non-standard ABIs must permit the syscalls used.
+  - **macOS ARM64 (Mach-O)**: Emits 16 KiB-aligned Mach-O binaries (`LC_DYLD_CHAINED_FIXUPS` and built-in SHA-256 ad-hoc `LC_CODE_SIGNATURE`) linking only `/usr/lib/libSystem.B.dylib`; `std/net` resolves `libSystem` symbols through `std/ffi` (`dlopen`/`dlsym`).
+- **Inspectable, independently updatable `std/`**: Console formatting, generic containers, filesystem/process helpers, concurrency, and networking live in `std/` as Zynx source so they can be audited or updated without rebuilding the compiler. Search order, `.zm` manifests, and the `std_hash` trust boundary are defined solely in [docs/module-loader.md](docs/module-loader.md).
+- **C-level directness with modern systems ergonomics**:
+  - 43 keywords cover fixed-width numbers (`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`, aliases `i64`/`f64`), `@repr(C)`, raw `*T`, slices `[]T`, tagged `enum`s with exhaustive `match`, tuple multi-returns and destructuring `val (a, b) = ...;`, monomorphized generics, `class`/`interface`, capturing closures `Fn`, variadic `...T`, boxed `any`, default/named arguments, `this`-receiver extensions, postfix `!!` unwrap, and `@error("EUXXX", "msg");`.
+  - Normal returns and `try` propagation run LIFO `defer` and RAII destructors; runtime traps (exit **101**) and `panic` (exit **1**) do **not** unwind the stack.
+  - `--strict` forbids implicit variable declarations (`E0243`); conservative static `delete` analysis flags obvious double deletes (`E0244`) and use-after-delete (`E0245`).
+  - Progressive `camelCase` conventions sit alongside C-style freedom (see [docs/style.md](docs/style.md) and [docs/comments.md](docs/comments.md)).
+- **Reproducible builds**: Routine builds run a 3-stage fixed-point bootstrap from the pinned `bootstrap/stage0/` anchor without Rust or a C compiler; optional Diverse Double-Compilation checks against the archived Rust seed in [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git) are available via `scripts/ddc_check.sh`.
 
 ---
 
@@ -62,51 +90,32 @@ fn main() => int {
 
 ### Prerequisites
 
-- **Rust-free default build**: Reproducible 3-stage self-hosted build starts from the pinned `bootstrap/stage0/` trust anchor verified against `bootstrap/bootstrap.lock` — no Rust toolchain and no C compiler required.
-- **Optional seed comparison**: Rust stable (`cargo`, `rustc`, zero third-party crates) is only needed for DDC comparison or maintaining the archived seed. Check out [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git) separately; this repository is not a Cargo workspace.
-- **Supported hosts**: Windows x86-64, Linux x86-64, macOS Apple Silicon (ARM64). Other hosts fail explicitly; use `--target` to cross-compile, and note that `run` executes host-target binaries only.
+- **Supported hosts**: Windows x64, Linux x64, macOS Apple Silicon (ARM64). Other hosts fail explicitly unless `--target` is passed; `run` executes host-target binaries only.
+- **Build requirements**: No Rust or C compiler required. Binaries under `bootstrap/stage0/` are gitignored and not committed—download `stage0-zynxc-<target>` from a Release and place it at `bootstrap/stage0/zynxc-<target>` (`.exe` on Windows), or pass `--stage0 <path>` / `ZYNX_STAGE0=<path>`. The script verifies its SHA-256 against `bootstrap/bootstrap.lock`.
+- **Optional seed check**: Rust stable and a separate [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git) checkout are only needed for `scripts/ddc_check.sh` or maintaining the archived seed.
 
-> The binaries under `bootstrap/stage0/` are gitignored and are not committed. For the first build, obtain `stage0-zynxc-<target>` from the release artifacts and place it at `bootstrap/stage0/zynxc-<target>` (`.exe` on Windows), or pass `--stage0 <path>` / set `ZYNX_STAGE0=<path>`. The script verifies its SHA-256 against `bootstrap/bootstrap.lock`.
-
-### 1. Build & Bootstrap the Pure Zynx Native Compiler (`zynxc`)
-
-With a single command and **zero C compiler / zero Rust toolchain** (the script clears `PATH` during compiler stages), reproduce `stage0 → zynxc_1 → zynxc_2 == zynxc_3`:
+### 1. Build from Source
 
 ```powershell
-# Windows (Rust-free stage0 bootstrap)
+# Windows
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap_selfhosted.ps1
 
-# Linux / macOS (Rust-free stage0 bootstrap)
+# Linux / macOS
 bash scripts/bootstrap_selfhosted.sh
 ```
 
-The verified standalone **pure-Zynx native compiler** is written to:
-- Windows: `target/bootstrap-native/zynxc.exe`
-- Linux: `target/bootstrap-native/zynxc`
-- macOS: `target/bootstrap-native/zynxc`
+The script verifies `stage0 → zynxc_1 → zynxc_2 == zynxc_3` and runs the acceptance suite before publishing to `target/bootstrap-native/zynxc` (`zynxc.exe` on Windows). A failed run leaves the previous binary intact. `scripts/bootstrap_native.{sh,ps1}` forward to the same workflow.
 
-The canonical compiler is published only after every behavioral and differential check passes; a failed run leaves the previous canonical artifact untouched.
-
-### 2. Compile and Run Examples
+### 2. Run & Cross-Compile
 
 ```powershell
-# Compile and run Hello World with zero C compiler
+# Build and run host examples
 .\target\bootstrap-native\zynxc.exe run tests/hello.zx
-
-# Run the interactive console I/O demo
 .\target\bootstrap-native\zynxc.exe run tests/console_demo.zx
-```
 
-### 3. Cross-Compile Native Windows & Linux Executables
-
-```powershell
-# Build a Windows x86-64 PE32+ console executable
+# Cross-compile to all three targets from any supported host (pass -O to enable optimizations; off by default)
 .\target\bootstrap-native\zynxc.exe build --target windows-x64 tests/hello.zx -o hello_win.exe
-
-# Build a static Linux x86-64 ELF64 executable
 .\target\bootstrap-native\zynxc.exe build --target linux-x64 tests/hello.zx -o hello_linux
-
-# Build a self-signed macOS Apple Silicon ARM64 Mach-O executable
 ./target/bootstrap-native/zynxc build --target macos-arm64 tests/hello.zx -o hello_macos
 ```
 
@@ -114,52 +123,53 @@ The canonical compiler is published only after every behavioral and differential
 
 ## Standard Library Modules
 
-All standard modules are implemented in pure Zynx inside an external `std/` directory and loaded via `import "std/<name>";`, so `std/` can be updated independently without rebuilding the compiler. Search order, `.zm` manifests, and the `std_hash` trust boundary are specified only in [module-loader.md](docs/module-loader.md):
+Standard modules live in `std/` as Zynx source and are loaded via `import "std/<name>";`. See [docs/stdlib.md](docs/stdlib.md) for error/ownership semantics and platform matrices, and [docs/module-loader.md](docs/module-loader.md) for search order and the `std_hash` trust boundary.
 
 | Module | Import | Provided APIs |
 | --- | --- | --- |
-| **Console I/O** (optional) | `import "std/console";` | `printf` (recommended: `printf(x)` / `printf("{x}")` / `printf("{}", x...)`), `println`, `eprintln`, `print`, `eprint`, `input`, `read_line`, `read_byte` |
+| **Console I/O** | `import "std/console";` | `printf` (recommended), `println`, `eprintln`, `print`, `eprint`, `input`, `read_line`, `read_byte` |
 | **Files & Directories** | `import "std/fs";` / `import "std/dir";` | `read_file`, `try_read_file`, `write_file`, `append_file`, `file_exists`, `file_size`, `mkdir_all`, `read_dir`, `remove_dir_all`, `getcwd`, `chdir` |
-| **Memory, Arenas & Paths** | `import "std/mem";` / `import "std/arena";` / `import "std/rc";` / `import "std/path";` | `alloc`/`realloc_bytes`/`copy_bytes`/`free`/`str_free` plus L2 helpers (`allocArray<T>`, `allocZeroed<T>`, `allocBytesAligned`, `sliceFromParts<T>`), RAII `Arena`, library `Rc<T>`/`Arc<T>`, `path_join`/`path_basename`/`path_dirname`/`path_ext` |
-| **OS, Process & Time** | `import "std/os";` / `import "std/process";` / `import "std/time";` | `os_id`, `arch_id`, `arg_count`, `arg_get`, `env_get`, `panicCode`, `run_cmd`, `run_capture`, `ProcessOutput`/`runProcessInto`, `clock_monotonic_ns`/`monotonicNs`/`wallClockUnixSec`/`wallClockNs`/`unixToUtcDateTime`/`formatRfc3339*` |
+| **Memory, Arenas & Paths** | `import "std/mem";` / `import "std/arena";` / `import "std/rc";` / `import "std/path";` | `alloc`/`realloc_bytes`/`copy_bytes`/`free`/`str_free`, generic helpers (`allocArray<T>`, `allocZeroed<T>`, `allocBytesAligned`, `sliceFromParts<T>`), RAII `Arena`, library `Rc<T>`/`Arc<T>`, `path_*` |
+| **OS, Process & Time** | `import "std/os";` / `import "std/process";` / `import "std/time";` | `os_id`, `arch_id`, `arg_count`, `arg_get`, `env_get`, `panicCode`, `run_cmd`, `run_capture`, `ProcessOutput`/`runProcessInto`, `clock_monotonic_ns`/`monotonicNs`/`wallClock*`/`unixToUtcDateTime`/`formatRfc3339*` |
 | **Concurrency & Async** | `import "std/sync";` / `import "std/thread";` / `import "std/async";` | `AtomicInt`, `Mutex`, RAII `Lock`, `WaitGroup`, `spawn_thread`/`join_thread`, `IntChannel`, cooperative `Executor` |
-| **Containers, Math & Scope** | `import "std/option";` / `import "std/result";` / `import "std/vec";` / `import "std/string";` / `import "std/collections";` / `import "std/math";` / `import "std/scope";` | Generic `Option<T>`, `Result<T, E>`, RAII `Vec<T>` (with `asSlice`)/`String`/`StringBuilder`/`Deque<T>`/`RingBuf<T>`/`BitSet`/`HashMap<K, V>`, string helpers (`indexOf`/`strDup`/`split`/`join`/`replace`/`parseInt`/`parseFloat`/`formatFloat`), IEEE-754 math (`sin`/`cos`/`tan`/`atan`/`atan2`/`exp`/`log`/`log2`/`pow`/`floor`/`ceil`/`round`/`fmod`/`isnan`/`isinf`), scope helpers `let`/`also`/`run` (legacy `Complex`/`Matrix`/`OptionInt`/`ResultInt`/`ResultStr`/`IntList`/`StrIntMap` deprecated) |
-| **FFI & Basic Networking** | `import "std/ffi";` / `import "std/net";` | `dl_open`/`dl_sym`/`dl_close`/`ffi_call6`, basic C/S & TCP/UDP (`TcpListener`/`TcpStream`/`UdpSocket` with `recvFrom`/`tcpConnectTimeout`/timeouts/non-blocking/`pollFds`/`pollOne`/`parseIpv4`), and Layer-2 primitives (`MacAddr`/`EthHeader`/`parseMac`/`encodeEthHeader`/`decodeEthHeader`/`ifaceIndex`/`ifaceMacAddr`/`L2Socket`); no DNS/HTTP expansion (legacy `parseHttpRequestLine` deprecated) |
-| **Entropy, Random & Crypto** | `import "std/entropy";` / `import "std/rand";` / `import "std/crypto";` | Cross-platform OS entropy `std/entropy`, decoupled PRNG `std/rand` (`SplitMix64`, `Xoshiro256**`, `deviceRandom*`); `std/crypto` (Tier 1 unaudited) is frozen/deprecated in v0.6 pending migration to `zx-crypto` in v0.7 (see [stdlib.md](docs/stdlib.md)) |
-| **JSON, Profiling & Debug** | `import "std/json";` / `import "std/prof";` / `import "std/dbg";` | Pure-Zynx JSON parser/serializer, `ZPROF1` trace recorder, isolated debugger helpers (for `zxdb` only) |
+| **Containers, Math & Scope** | `import "std/option";` / `import "std/result";` / `import "std/vec";` / `import "std/string";` / `import "std/collections";` / `import "std/math";` / `import "std/scope";` | Generic `Option<T>`, `Result<T, E>`, RAII `Vec<T>` (`asSlice`)/`String`/`StringBuilder`/`Deque<T>`/`RingBuf<T>`/`BitSet`/`HashMap<K, V>`, string helpers (`split`/`join`/`replace`/`parseInt`/`parseFloat`/`formatFloat`), IEEE-754 math (`sin`/`cos`/`tan`/`atan*`/`exp`/`log*`/`pow`/`floor`/`ceil`/`round`/`fmod`/`isnan`/`isinf`), scope helpers `let`/`also`/`run` |
+| **FFI** | `import "std/ffi";` | `dl_open`/`dl_sym`/`dl_close`/`dl_error`/`openLibResult`/`ffi_call6`. **Platform limits**: Windows uses `LoadLibraryW`, macOS uses `dlopen`; static ELF64 on Linux has no dynamic loader, so `dl_open`/`dl_sym` return `null` with a `dl_error()` message, and `ffi_call6` accepts in-process pointers only |
+| **Basic Networking** | `import "std/net";` / `import "std/poll";` | C/S TCP/UDP (`TcpListener`/`TcpStream`/`UdpSocket`, `tcpConnectTimeout`, timeouts/non-blocking, `pollFds`/`pollOne`/`parseIpv4`) and Layer-2 primitives (`MacAddr`/`EthHeader`/`ifaceIndex`/`ifaceMacAddr`/`L2Socket`). Windows loads `ws2_32.dll` dynamically (no raw L2 without Npcap/NDIS); Linux calls `syscall` directly (**without `dl_open`**, `AF_INET` + `AF_PACKET`); macOS resolves `libSystem.B.dylib` via `std/ffi` (`__fcntl`/`__ioctl`, BPF L2). No DNS/HTTP expansion |
+| **Entropy & Random** | `import "std/entropy";` / `import "std/rand";` | Cross-platform OS entropy `std/entropy`; decoupled PRNG `std/rand` (`SplitMix64`, `Xoshiro256**`, `deviceRandom*`) |
+| **JSON, Profiling & Debug** | `import "std/json";` / `import "std/prof";` / `import "std/dbg";` | JSON parser/serializer, `ZPROF1` trace recorder, isolated debugger helpers (for `zxdb`) |
 | **I/O Facade** | `import "std/io";` | Re-exports `std/console` and `std/fs`, plus `readTextInto`/`writeText`/`appendText` (`Result<int, IoError>`) |
 
-See the [standard library contract](docs/stdlib.md) for error semantics, string ownership, platform differences, and known limitations.
+> **Deprecated / frozen**: Legacy `std/math` types (`Complex`, `Matrix`, `OptionInt`, `ResultInt`, `ResultStr`, `IntList`, `StrIntMap`) and `parseHttpRequestLine` in `std/net` are deprecated. `std/crypto` (Tier 1 unaudited) is frozen and deprecated as of `v0.6`, scheduled to move to `zx-crypto` in `v0.7` (see [docs/stdlib.md](docs/stdlib.md)).
 
-Local modules resolve `.zx` files or `mod.zm` directory manifests (e.g., `import "./utils";` checks `utils.zx` then `utils/mod.zm`), and `zynx.zm` supports named local dependencies via `dep <alias> "<dir>";`.
+Local modules resolve `.zx` files or `mod.zm` directory manifests (e.g., `import "./utils";`), and `zynx.zm` declares local dependencies with `dep <alias> "<dir>";`.
 
 ---
 
-## CLI Reference
+## CLI & Companion Tools
 
 ```text
-zynxc build [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked] [--emit=obj|--lib=static|--lib=dynamic|--lib=zp] [--emit-header <path.h>] [-L <dir>] [-l <lib>] <file.zx|file.zm> [-o <out>]
-zynxc run   [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-g|--debug] [--timings] [-L <dir>] [-l <lib>] <file.zx|file.zm>
+zynxc build [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked] [--emit=obj|--lib=static|--lib=dynamic|--lib=zp] [--emit-header <path.h>] [-L <dir>] [-l <lib>] <file.zx|file.zm> [-o <out>]
+zynxc run   [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [-g|--debug] [--timings] [-L <dir>] [-l <lib>] <file.zx|file.zm>
 zynxc lex   <file.zx>
 zynxc parse <file.zx>
 zynxc --help | --version
 
-# Pure-Zynx standalone tools (built by self-hosted zynxc)
-zxtest  --zynxc <bin> --std-dir <dir> --root <dir>     # Native test runner (incl. std/ /// doctests)
-zxfmt   [--write|--check|--verify] <file.zx>           # Lossless CST source formatter (comment rules)
-zxdoc   [--check|--deny-missing|--check-markers] <path> [-o <dir>] # API doc extractor & marker checker
-zxdb    inspect|symbols|addr2line|run|dap ...          # DWARF v4 debugger & DAP server
-zxprof  chrome|flamegraph|summary <trace.zprof>        # Chrome Trace / FlameGraph profiler
-zxpkg   init|build|pack|verify ...                     # Package manager & incremental build cache
+# 6 companion tools shipped alongside zynxc
+zxtest  --zynxc <bin> --std-dir <dir> --root <dir> [--opt] [--binfmt-verify]  # Native test runner (incl. doctests & binfmt checks)
+zxfmt   [--write|--check|--verify] <file.zx>                                  # Lossless CST source formatter
+zxdoc   [--check|--deny-missing|--check-markers] <path> [-o <dir>]            # API doc extractor & marker checker
+zxdb    inspect|symbols|addr2line|run|dap ...                                 # DWARF v4 debugger & DAP server
+zxprof  chrome|flamegraph|summary <trace.zprof>                               # Chrome Trace / FlameGraph profiler
+zxpkg   pack|import|verify|list ...                                           # Offline local .zp lib pack/import/verify (no network)
 ```
 
-> Note: Source inputs must explicitly end in `.zx` or `.zm`; any extensionless token is treated as a command name and fails with exit code `2` if unknown. `run` accepts the host target only; use `build` for cross-compilation. `run` does not forward program arguments yet — `build` first and invoke the produced binary directly if you need `argv`.
+> Note: Source inputs must explicitly end in `.zx` or `.zm`; extensionless tokens are treated as commands and fail with exit code `2` if unknown. `run` accepts the host target only and does not forward program arguments yet (`build` first if you need `argv`). Optimization defaults to `-O0` (`-O` aliases `-O2`); `-g` forces `-O0`.
 
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Success |
 | `1` | Lexical, syntax, module, semantic, or codegen diagnostic error |
-| `2` | Invalid CLI usage, or unsupported host/target combination |
+| `2` | Invalid CLI usage or unsupported host/target combination |
 | `3` | Input read or output write failure |
 
 ---
@@ -169,14 +179,14 @@ zxpkg   init|build|pack|verify ...                     # Package manager & incre
 | Document | Description |
 | --- | --- |
 | [Formal Grammar](docs/grammar.md) | 43 keywords, operator precedence, and complete EBNF grammar |
-| [Architecture & Design](docs/design.md) | Compiler pipeline, native x86-64/ARM64, PE32+ / ELF64 / Mach-O, error codes, and determinism |
+| [Architecture & Design](docs/design.md) | Pipeline, x86-64/ARM64 backends, PE32+/ELF64/Mach-O, error codes, and determinism |
 | [Standard Library Contract](docs/stdlib.md) | Error/ownership semantics, platform capability matrix, and known limitations |
 | [Module Loader Spec](docs/module-loader.md) | `std/` search order, `.zm` manifests, and `std_hash` trust boundary (SSOT) |
 | [Runtime Safety Semantics](docs/runtime-semantics.md) | Bounds/div-zero/overflow traps, `--unchecked`, and panic behavior |
 | [Naming & Style Guide](docs/style.md) | Naming conventions, L0–L2 layering, and C-style freedom guarantees |
-| [Comments & `zxdoc` Spec](docs/comments.md) | `//!`/`///` doc comments, marker tags, and `zxfmt`/`zxdoc`/`zxtest` integration |
+| [Comments & `zxdoc` Spec](docs/comments.md) | `//!`/`///` doc comments, marker tags, and tool integration |
 | [ABI / Object Model / Generics ADRs](docs/adr-abi-v1.md) | [ABI v1](docs/adr-abi-v1.md) · [Object model](docs/adr-object-model.md) · [Generic types](docs/adr-generic-types.md) |
-| [Performance Baseline](docs/performance.md) | Reproducible historical measurements, interpretation, and optimization decisions |
+| [Performance Baseline](docs/performance.md) | Reproducible measurements and optimization decisions |
 
 ---
 
@@ -184,15 +194,15 @@ zxpkg   init|build|pack|verify ...                     # Package manager & incre
 
 ```text
 .
-├── bootstrap/             # Pinned stage0 lock manifest (bootstrap.lock) & regeneration guide
-├── compiler_zx/           # Modular pure-Zynx native compiler (`zynx.zm` + pipeline modules)
-├── lib/                   # Shared pure-Zynx libraries (`zynx_syntax` CST/parser, `zynx_binfmt` ELF/PE/Mach-O/DWARF reader)
-├── std/                   # External pure-Zynx standard library (26 modules incl. arena/rc/math/scope/ffi/net + std.zm)
-├── tools/                 # Standalone pure-Zynx tools (`zxtest`, `zxfmt`, `zxdoc`, `zxdb`, `zxprof`, `zxpkg`)
+├── bootstrap/             # stage0 lock manifest (bootstrap.lock) & guide (binaries are not committed; download from Release)
+├── compiler_zx/           # Compiler source (`zynx.zm` + core/diag/lexer/ast/parser/sema/module/opt/native/* + main.zx)
+├── lib/                   # Shared tool libraries (`zynx_syntax` CST/parser, `zynx_binfmt` binary reader)
+├── std/                   # External standard library (30 modules + std.zm)
+├── tools/                 # Companion tool sources (see CLI & Companion Tools)
 ├── benchmarks/            # Workload benchmarks (`matmul_1024.zx`, `tcp_echo.zx`)
-├── scripts/               # Self-hosted bootstrap scripts, DDC, and archive helpers
-├── tests/                 # Example programs (`hello.zx`, `console_demo.zx`) & differential test suite
-└── docs/                  # Grammar reference, ABI/object-model ADRs & architecture docs
+├── scripts/               # Bootstrap scripts, binary verifier `scripts/verify_binfmt.py`, and DDC helpers
+├── tests/                 # Example programs and differential test suite
+└── docs/                  # Tutorials, grammar reference, ADRs, and architecture docs
 ```
 *(The archived Rust seed compiler and differential oracle live in [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git).)*
 
@@ -201,16 +211,16 @@ zxpkg   init|build|pack|verify ...                     # Package manager & incre
 ## Running Tests
 
 ```bash
-# Rust-free 3-stage self-hosted bootstrap + fixed-point check + full zxtest/zxfmt/zxdoc/zxdb/zxprof/zxpkg suite
+# 3-stage bootstrap + fixed-point check + full tool & binary-format verification
 bash scripts/bootstrap_selfhosted.sh
 
-# Run the pure-Zynx test suite directly (add --fixed-point to re-check the 3-stage fixed point)
+# Run the test suite directly (optional --opt --binfmt-verify / --fixed-point)
 ./target/bootstrap-native/zxtest --zynxc ./target/bootstrap-native/zynxc --std-dir std --root .
 
-# Validate engineering markers (one file or directory per call; forbids bare TODO/FIXME and unknown tags)
+# Validate engineering markers (forbids bare TODO/FIXME and unknown tags)
 ./target/bootstrap-native/zxdoc --check-markers .
 
-# Optional: DDC against the archived Rust seed (requires a separate Zynx-Seed checkout)
+# Optional: DDC against the archived Rust seed (separate Zynx-Seed checkout required)
 ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh
 ```
 
@@ -218,22 +228,22 @@ ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh
 
 ## Installers
 
-Release assets ship the 6 core tools (`zynxc`, `zxtest`, `zxfmt`, `zxdoc`, `zxdb`, `zxprof`), `std/`, `bootstrap.lock`, `README*`, and dual-license files by default, alongside portable archives and raw `stage0-zynxc-<target>` binaries (`zxpkg` is omitted from default user installs while no official package server exists, and remains built from source and tested in CI for local `ZYNXLOCK2` / `.zp` workflows):
+Release packages bundle `zynxc` with the 6 companion tools, `std/`, `bootstrap.lock`, `README*`, and dual-license files, alongside portable archives and `stage0-zynxc-<target>`:
 
 - **Windows x64 (NSIS)**: `zynx-<VER>-windows-x64-setup.exe` (`packaging/windows/build_nsis.ps1`)
-  - Launches as `asInvoker` (no UAC prompt for per-user installs under `%LOCALAPPDATA%\Programs\Zynx`), supports machine-wide installs under `C:\Program Files\Zynx` via elevated relaunch, English/Simplified Chinese UI, and safe `PATH` + `ZYNX_STD_DIR` updates (for bare `zynxc` in `cmd.exe`).
-  - When running a portable dev checkout on a machine where `ZYNX_STD_DIR` is set, pass `--std-dir std` explicitly.
+  - Launches as `asInvoker`, supports per-user (`%LOCALAPPDATA%\Programs\Zynx`) and machine-wide (`C:\Program Files\Zynx`) installs with English/Simplified Chinese UI and optional `PATH` / `ZYNX_STD_DIR` registration.
+  - Pass `--std-dir std` explicitly when running a portable checkout on a machine with `ZYNX_STD_DIR` set.
 - **macOS ARM64 (`.pkg`)**: `zynx-<VER>-macos-arm64.pkg` (`packaging/macos/build_pkg.sh`)
   - Installs to `/usr/local/lib/zynx` with wrappers in `/usr/local/bin`; uninstall with `sudo /usr/local/lib/zynx/uninstall.sh`.
-  - If Gatekeeper blocks an unsigned downloaded `.pkg`, right-click and choose *Open*, or clear quarantine first:
+  - If Gatekeeper blocks an unsigned `.pkg`, right-click and choose *Open*, or clear quarantine first:
     ```bash
     xattr -d com.apple.quarantine zynx-<VER>-macos-arm64.pkg
     # or install from Terminal:
     sudo installer -pkg zynx-<VER>-macos-arm64.pkg -target /
     ```
 - **Linux x64 (`.deb` / `.rpm`)**: `zynx_<PKG_VER>_amd64.deb`, `zynx-<PKG_VER>-1.x86_64.rpm` (`packaging/linux/build_deb.sh`, `packaging/linux/build_rpm.sh`)
-  - Installs to `/usr/lib/zynx` with wrappers in `/usr/bin` (static ELF64 binaries preserved unstripped).
-  - If a portable Zynx directory is also on `PATH`, whichever entry appears earlier takes precedence over `/usr/bin`.
+  - Installs to `/usr/lib/zynx` with wrappers in `/usr/bin` (static ELF64 binaries remain unstripped).
+  - If a portable Zynx directory is also on `PATH`, the earlier entry takes precedence.
 
 ---
 
@@ -245,4 +255,4 @@ Copyright (c) 2026 Zynx-Projects, CreationWong, and contributors
 
 This project (including `bootstrap/seed-compat/v0/`; the standalone `Zynx-Seed` archive ships its own copy of the same dual license) is dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option (see [LICENSE](LICENSE)). See [TRADEMARK.md](TRADEMARK.md) for trademark and brand usage policy.
 
-**Compiler Output Clarification**: Programs compiled with zynxc, including any standard library code incorporated into them, are not subject to this license and may be distributed under any terms, without attribution.
+**Compiler Output Clarification**: Programs compiled with `zynxc`, including any standard library code incorporated into them, are not subject to this license and may be distributed under any terms, without attribution.

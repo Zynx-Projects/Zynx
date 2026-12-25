@@ -1,3 +1,4 @@
 module zynx_binfmt;
 import "./reader";
 import "./dwarf_reader";
+import "./verify";

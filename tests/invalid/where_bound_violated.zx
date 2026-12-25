@@ -1,0 +1,14 @@
+class Owned {
+    pub int id;
+    pub Owned(int id) { this.id = id; }
+    ~Owned() {}
+}
+
+fn cloneOnly<T>(T x) => int where T: Copy {
+    return 1;
+}
+
+fn main() => int {
+    Owned o = Owned(1);
+    return cloneOnly<Owned>(o);
+}

@@ -105,6 +105,8 @@ int xrt_dl_close = -1;
 int xrt_dl_error = -1;
 int xrt_ffi_call6 = -1;
 int xrt_linux_syscall6 = -1;
+int xrt_closure_retain = -1;
+int xrt_closure_release = -1;
 int xrt_str_concat_rt = -1;
 int xrt_panic_oob = -1;
 int xrt_panic_divzero = -1;
@@ -130,6 +132,8 @@ int xrt_linux_slab_end = 0;
 int xrt_dl_err_ptr = 0;
 int xrt_dl_err_len = 0;
 int xrt_dl_err_buf = 0;
+int xrt_env_cache_off = 0;
+int xrt_env_lock_off = 0;
 
 fn xin_add_rodata_raw(str s) => int {
     int off = xa_rodata_len;
@@ -193,6 +197,8 @@ fn xrt_allocate() => void {
     xrt_dl_error = xin_new_label();
     xrt_ffi_call6 = xin_new_label();
     xrt_linux_syscall6 = xin_new_label();
+    xrt_closure_retain = xin_new_label();
+    xrt_closure_release = xin_new_label();
     xrt_str_concat_rt = xin_new_label();
     xrt_panic_oob = xin_new_label();
     xrt_panic_divzero = xin_new_label();
@@ -355,6 +361,8 @@ fn xrt_emit(int target, int init_globals_label, int main_label, bool main_return
     xrt_dl_err_ptr = xin_alloc_data(8, 8);
     xrt_dl_err_len = xin_alloc_data(8, 8);
     xrt_dl_err_buf = xin_alloc_data(512, 8);
+    xrt_env_cache_off = xin_alloc_data(8, 8);
+    xrt_env_lock_off = xin_alloc_data(8, 8);
 
     xin_bind_label(xrt_entry_start);
     xrt_emit_entry(target, init_globals_label, main_label, main_returns_int);
@@ -1087,13 +1095,19 @@ fn xrt_emit_extended(int target) => void {
     xin_ret();
 
     // env_get(str name) => str   sret at [rbp+16], name at [rbp+24..32]
+    // Windows caches values per variable name under a spinlock so repeated lookups do not leak.
+    // Linux returns a borrowed slice directly into `envp` with zero heap allocation.
     xin_bind_label(xrt_env_get);
     xin_push(XRBP);
     xin_mov_rr(XRBP, XRSP);
     int eg_empty = xin_new_label();
     int eg_done = xin_new_label();
     if target == XTARGET_WINDOWS {
-        xin_sub_ri32_patchable(XRSP, 112);
+        xin_sub_ri32_patchable(XRSP, 160);
+        xin_mov_mr64(XRBP, -72, XRBX);
+        xin_mov_mr64(XRBP, -80, XRSI);
+        xin_mov_mr64(XRBP, -88, XRDI);
+
         xin_mov_rm64(XRAX, XRBP, 24);
         xin_test_rr(XRAX, XRAX);
         xin_jcc(XCC_E, eg_empty);
@@ -1101,6 +1115,63 @@ fn xrt_emit_extended(int target) => void {
         xin_cmp_ri32(XRCX, 0);
         xin_jcc(XCC_LE, eg_empty);
 
+        int eg_spin = xin_new_label();
+        int eg_locked = xin_new_label();
+        int eg_unlock_empty = xin_new_label();
+        int eg_unlock_done = xin_new_label();
+        xin_lea_rip_reloc(XRCX, XREL_DATA, xrt_env_lock_off);
+        xin_bind_label(eg_spin);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_ri64(XRDX, 1);
+        xin_emit(0xF0); xin_emit(0x48); xin_emit(0x0F); xin_emit(0xB1); xin_emit(0x11);
+        xin_jcc(XCC_E, eg_locked);
+        xin_emit(0xF3); xin_emit(0x90);
+        xin_jmp(eg_spin);
+        xin_bind_label(eg_locked);
+
+        // Cache node layout: { next@0, name_ptr@8, name_len@16, val_ptr@24, val_len@32 }
+        xin_mov_r_rip_data(XRBX, xrt_env_cache_off);
+        int eg_walk = xin_new_label();
+        int eg_walk_next = xin_new_label();
+        int eg_cmp_loop = xin_new_label();
+        int eg_cache_miss = xin_new_label();
+        xin_bind_label(eg_walk);
+        xin_test_rr(XRBX, XRBX);
+        xin_jcc(XCC_E, eg_cache_miss);
+        xin_mov_rm64(XRAX, XRBX, 16);
+        xin_mov_rm64(XRCX, XRBP, 32);
+        xin_cmp_rr(XRAX, XRCX);
+        xin_jcc(XCC_NE, eg_walk_next);
+        xin_mov_rm64(XRSI, XRBX, 8);
+        xin_mov_rm64(XRDI, XRBP, 24);
+        xin_bind_label(eg_cmp_loop);
+        xin_test_rr(XRCX, XRCX);
+        int eg_cache_hit = xin_new_label();
+        xin_jcc(XCC_E, eg_cache_hit);
+        xin_movzx_rm8(XRAX, XRSI, 0);
+        xin_movzx_rm8(XRDX, XRDI, 0);
+        xin_cmp_rr(XRAX, XRDX);
+        xin_jcc(XCC_NE, eg_walk_next);
+        xin_add_ri32(XRSI, 1);
+        xin_add_ri32(XRDI, 1);
+        xin_add_ri32(XRCX, -1);
+        xin_jmp(eg_cmp_loop);
+
+        xin_bind_label(eg_cache_hit);
+        xin_mov_rm64(XRAX, XRBP, 16);
+        xin_mov_rm64(XRCX, XRBX, 24);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_rm64(XRDX, XRBX, 32);
+        xin_mov_mr64(XRAX, 8, XRDX);
+        xin_jmp(eg_unlock_done);
+
+        xin_bind_label(eg_walk_next);
+        xin_mov_rm64(XRBX, XRBX, 0);
+        xin_jmp(eg_walk);
+
+        xin_bind_label(eg_cache_miss);
+        xin_mov_rm64(XRAX, XRBP, 24);
+        xin_mov_rm64(XRCX, XRBP, 32);
         xin_mov_mr64(XRSP, 0, XRAX);
         xin_mov_mr64(XRSP, 8, XRCX);
         xin_call_label(xrt_cstr_copy);
@@ -1116,7 +1187,7 @@ fn xrt_emit_extended(int target) => void {
         xin_mov_rm64(XRCX, XRBP, -8);
         xin_mov_mr64(XRSP, 0, XRCX);
         xin_call_label(xrt_free);
-        xin_jmp(eg_empty);
+        xin_jmp(eg_unlock_empty);
 
         xin_bind_label(eg_win_have_len);
         xin_mov_mr64(XRBP, -16, XRAX);
@@ -1142,7 +1213,7 @@ fn xrt_emit_extended(int target) => void {
         xin_mov_rm64(XRCX, XRBP, -24);
         xin_mov_mr64(XRSP, 0, XRCX);
         xin_call_label(xrt_free);
-        xin_jmp(eg_empty);
+        xin_jmp(eg_unlock_empty);
 
         xin_bind_label(eg_win_nonempty);
         xin_mov_ri64(XRCX, 65001);
@@ -1161,7 +1232,7 @@ fn xrt_emit_extended(int target) => void {
         xin_mov_rm64(XRCX, XRBP, -24);
         xin_mov_mr64(XRSP, 0, XRCX);
         xin_call_label(xrt_free);
-        xin_jmp(eg_empty);
+        xin_jmp(eg_unlock_empty);
 
         xin_bind_label(eg_win_utf8_ok);
         xin_mov_mr64(XRBP, -40, XRAX);
@@ -1187,11 +1258,52 @@ fn xrt_emit_extended(int target) => void {
         xin_mov_mr64(XRSP, 0, XRCX);
         xin_call_label(xrt_free);
 
+        xin_mov_rm64(XRAX, XRBP, 32);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_mr64(XRBP, -56, XRAX);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(XRCX, XRBP, 24);
+        xin_mov_mr64(XRSP, 8, XRCX);
+        xin_mov_rm64(XRDX, XRBP, 32);
+        xin_mov_mr64(XRSP, 16, XRDX);
+        xin_call_label(xrt_copy_bytes);
+
+        xin_mov_ri64(XRAX, 40);
+        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_call_label(xrt_alloc);
+        xin_mov_r_rip_data(XRCX, xrt_env_cache_off);
+        xin_mov_mr64(XRAX, 0, XRCX);
+        xin_mov_rm64(XRCX, XRBP, -56);
+        xin_mov_mr64(XRAX, 8, XRCX);
+        xin_mov_rm64(XRCX, XRBP, 32);
+        xin_mov_mr64(XRAX, 16, XRCX);
+        xin_mov_rm64(XRCX, XRBP, -48);
+        xin_mov_mr64(XRAX, 24, XRCX);
+        xin_mov_rm64(XRCX, XRBP, -40);
+        xin_mov_mr64(XRAX, 32, XRCX);
+        xin_mov_rip_data_r(xrt_env_cache_off, XRAX);
+
         xin_mov_rm64(XRAX, XRBP, 16);
         xin_mov_rm64(XRCX, XRBP, -48);
         xin_mov_mr64(XRAX, 0, XRCX);
         xin_mov_rm64(XRDX, XRBP, -40);
         xin_mov_mr64(XRAX, 8, XRDX);
+        xin_jmp(eg_unlock_done);
+
+        xin_bind_label(eg_unlock_empty);
+        xin_lea_rip_reloc(XRCX, XREL_DATA, xrt_env_lock_off);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRCX, 0, XRAX);
+        xin_jmp(eg_empty);
+
+        xin_bind_label(eg_unlock_done);
+        xin_lea_rip_reloc(XRCX, XREL_DATA, xrt_env_lock_off);
+        xin_mov_ri64(XRAX, 0);
+        xin_mov_mr64(XRCX, 0, XRAX);
+        xin_mov_rm64(XRBX, XRBP, -72);
+        xin_mov_rm64(XRSI, XRBP, -80);
+        xin_mov_rm64(XRDI, XRBP, -88);
         xin_jmp(eg_done);
     } else {
         xin_sub_ri32_patchable(XRSP, 64);
@@ -1243,22 +1355,10 @@ fn xrt_emit_extended(int target) => void {
         xin_call_label(xrt_str_len);
         xin_cmp_ri32(XRAX, 0);
         xin_jcc(XCC_LE, eg_empty);
-        xin_mov_mr64(XRBP, -24, XRAX);
-        xin_add_ri32(XRAX, 1);
-        xin_mov_mr64(XRSP, 0, XRAX);
-        xin_call_label(xrt_alloc);
-        xin_mov_mr64(XRBP, -32, XRAX);
-        xin_mov_mr64(XRSP, 0, XRAX);
         xin_mov_rm64(XRCX, XRBP, -16);
-        xin_mov_mr64(XRSP, 8, XRCX);
-        xin_mov_rm64(XRDX, XRBP, -24);
-        xin_mov_mr64(XRSP, 16, XRDX);
-        xin_call_label(xrt_copy_bytes);
-
+        xin_mov_rr(XRDX, XRAX);
         xin_mov_rm64(XRAX, XRBP, 16);
-        xin_mov_rm64(XRCX, XRBP, -32);
         xin_mov_mr64(XRAX, 0, XRCX);
-        xin_mov_rm64(XRDX, XRBP, -24);
         xin_mov_mr64(XRAX, 8, XRDX);
         xin_jmp(eg_done);
 
@@ -1269,6 +1369,11 @@ fn xrt_emit_extended(int target) => void {
         xin_jmp(eg_loop);
     }
     xin_bind_label(eg_empty);
+    if target == XTARGET_WINDOWS {
+        xin_mov_rm64(XRBX, XRBP, -72);
+        xin_mov_rm64(XRSI, XRBP, -80);
+        xin_mov_rm64(XRDI, XRBP, -88);
+    }
     xin_mov_rm64(XRAX, XRBP, 16);
     xin_mov_ri64(XRCX, 0);
     xin_mov_mr64(XRAX, 0, XRCX);
@@ -4656,6 +4761,59 @@ fn xrt_emit_process_runtime(int target) => void {
         xin_mov_rm64(XR9, XRBP, 64);
         xin_syscall();
     }
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // closure_retain(*void env_ptr) => void
+    // Atomically increments env.rc if env_ptr != null and rc > 0 (sentinel 0 = static/stack).
+    xin_bind_label(xrt_closure_retain);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    int cr_done = xin_new_label();
+    xin_mov_rm64(XRCX, XRBP, 16);
+    xin_test_rr(XRCX, XRCX);
+    xin_jcc(XCC_E, cr_done);
+    xin_mov_rm64(XRAX, XRCX, 0);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_LE, cr_done);
+    xin_mov_ri64(XRAX, 1);
+    xin_emit(0xF0); xin_emit(0x48); xin_emit(0x0F); xin_emit(0xC1); xin_emit(0x01);
+    xin_bind_label(cr_done);
+    xin_mov_rr(XRSP, XRBP);
+    xin_pop(XRBP);
+    xin_ret();
+
+    // closure_release(*void env_ptr) => void
+    // Atomically decrements env.rc; when prev == 1, calls env.drop_fn(env_ptr) (if non-null) then free(env_ptr).
+    xin_bind_label(xrt_closure_release);
+    xin_push(XRBP);
+    xin_mov_rr(XRBP, XRSP);
+    xin_sub_ri32_patchable(XRSP, 32);
+    int crel_done = xin_new_label();
+    int crel_nodrop = xin_new_label();
+    xin_mov_rm64(XRCX, XRBP, 16);
+    xin_test_rr(XRCX, XRCX);
+    xin_jcc(XCC_E, crel_done);
+    xin_mov_rm64(XRAX, XRCX, 0);
+    xin_cmp_ri32(XRAX, 0);
+    xin_jcc(XCC_LE, crel_done);
+    xin_mov_mr64(XRBP, -8, XRCX);
+    xin_mov_ri64(XRAX, -1);
+    xin_emit(0xF0); xin_emit(0x48); xin_emit(0x0F); xin_emit(0xC1); xin_emit(0x01);
+    xin_cmp_ri32(XRAX, 1);
+    xin_jcc(XCC_NE, crel_done);
+    xin_mov_rm64(XRCX, XRBP, -8);
+    xin_mov_rm64(XR11, XRCX, 8);
+    xin_test_rr(XR11, XR11);
+    xin_jcc(XCC_E, crel_nodrop);
+    xin_mov_mr64(XRSP, 0, XRCX);
+    xin_call_reg(XR11);
+    xin_bind_label(crel_nodrop);
+    xin_mov_rm64(XRCX, XRBP, -8);
+    xin_mov_mr64(XRSP, 0, XRCX);
+    xin_call_label(xrt_free);
+    xin_bind_label(crel_done);
     xin_mov_rr(XRSP, XRBP);
     xin_pop(XRBP);
     xin_ret();

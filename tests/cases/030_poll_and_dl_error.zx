@@ -1,0 +1,56 @@
+import "std/console";
+import "std/ffi";
+import "std/mem";
+import "std/os";
+import "std/poll";
+import "std/result";
+import "std/vec";
+
+fn main() => int {
+    Poller p = Poller();
+    int valid = if p.isValid() { 1 } else { 0 };
+    str expectedBackend = if os_id() == OS_WINDOWS {
+        "iocp"
+    } else if os_id() == OS_LINUX {
+        "epoll"
+    } else {
+        "kqueue"
+    };
+    int backendOk = if p.backendName() == expectedBackend { 1 } else { 0 };
+
+    Vec<PollEvent> buf = Vec<PollEvent>();
+    buf.push(PollEvent { token: 0, events: 0 });
+    []PollEvent evs = buf.asSlice();
+
+    // Empty wait should time out cleanly returning 0.
+    int n0 = p.wait(evs, 5);
+    // Synthetic post -> wait round-trip on native OS multiplexer (IOCP / epoll / kqueue).
+    bool posted = p.post(777, POLL_READ | POLL_WRITE);
+    int n1 = p.wait(evs, 500);
+    int roundtripOk = if posted && n1 >= 1 && evs[0].token == 777 && evs[0].events == (POLL_READ | POLL_WRITE) { 1 } else { 0 };
+    p.close();
+    int closedOk = if !p.isValid() { 1 } else { 0 };
+    printf("poll={} {} {} {} {}\n", valid, backendOk, n0, roundtripOk, closedOk);
+
+    // Thread-safe openLibResult returns owned Err(str) that survives subsequent calls.
+    Result<*u8, str> r1 = openLibResult("definitely_missing_zynx_m3_lib_1.dll");
+    Result<*u8, str> r2 = openLibResult("definitely_missing_zynx_m3_lib_2.dll");
+    int errOk = 0;
+    match r1 {
+        Ok(h) => { closeLib(h); },
+        Err(m1) => {
+            match r2 {
+                Ok(h2) => { closeLib(h2); },
+                Err(m2) => {
+                    if m1.len > 0 && m2.len > 0 && m1.ptr != m2.ptr {
+                        errOk = 1;
+                    }
+                    str_free(m2);
+                },
+            }
+            str_free(m1);
+        },
+    }
+    printf("dl_safe={}\n", errOk);
+    return 0;
+}

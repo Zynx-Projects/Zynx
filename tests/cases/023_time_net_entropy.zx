@@ -17,10 +17,19 @@ struct NetTestCfg {
 fn tcpPollServer(*u8 arg) => void {
     *NetTestCfg cfg = arg as *NetTestCfg;
     TcpListener ln = TcpListener();
-    if !result_is_ok(ln.bindAndListen(127, 0, 0, 1, cfg.port, 4)) {
+    int p = cfg.port;
+    Result<int, IoError> br = ln.bindAndListen(127, 0, 0, 1, p, 4);
+    int tries = 0;
+    while !result_is_ok(br) && tries < 32 {
+        p += 1;
+        br = ln.bindAndListen(127, 0, 0, 1, p, 4);
+        tries += 1;
+    }
+    if !result_is_ok(br) {
         atomic_add(&cfg.ready, 1);
         return;
     }
+    cfg.port = p;
     atomic_add(&cfg.ready, 1);
     int ev = pollOne(ln.rawFd(), POLL_IN, 2000);
     if (ev & POLL_IN) == 0 {
@@ -114,7 +123,7 @@ fn main() => int {
     if !udpOk { return 17; }
 
     // std/net: TCP loopback with pollOne + tcpConnectTimeout + non-blocking toggle
-    NetTestCfg cfg = NetTestCfg { port: 49182, ready: 0, ok: 0 };
+    NetTestCfg cfg = NetTestCfg { port: 49210, ready: 0, ok: 0 };
     Thread t = spawn_thread(tcpPollServer, (&cfg) as *u8);
     int spins = 0;
     while atomic_add(&cfg.ready, 0) == 0 && spins < 500 {

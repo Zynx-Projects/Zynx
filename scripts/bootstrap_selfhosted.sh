@@ -304,6 +304,30 @@ echo "  [PASS] zxpkg init/build/incremental-cache-hit/lock-verify"
 "$ZXDOC_STAGE2_EXE" --check --check-markers "$REPO_ROOT/lib/zynx_syntax"
 "$ZXDOC_STAGE2_EXE" --check --check-markers "$REPO_ROOT/tools/zxdoc"
 echo "  [PASS] zxdoc comment & marker verification"
+# Pure-Zynx binary & ZXA1 .zp format gate (zero Python dependency; mirrors scripts/bootstrap_selfhosted.ps1).
+"$ZXTEST_STAGE2_EXE" --verify-binfmt -q \
+    "$STAGE2_EXE" "$ZXTEST_STAGE2_EXE" "$ZXFMT_STAGE2_EXE" \
+    "$ZXDB_STAGE2_EXE" "$ZXPROF_STAGE2_EXE" "$ZXPKG_STAGE2_EXE" "$ZXDOC_STAGE2_EXE"
+ZP_SMOKE_DIR="$VERIFY_DIR/zp_smoke"
+rm -rf "$ZP_SMOKE_DIR"
+mkdir -p "$ZP_SMOKE_DIR/src"
+cat > "$ZP_SMOKE_DIR/manifest.zm" <<'EOF'
+name = "smoke"
+version = "0.1.0"
+kind = "lib"
+exports = ["src/lib.zx"]
+
+[dependencies]
+EOF
+cat > "$ZP_SMOKE_DIR/src/lib.zx" <<'EOF'
+pub fn add(int a, int b) => int {
+    return a + b;
+}
+EOF
+"$ZXPKG_STAGE2_EXE" pack --dir "$ZP_SMOKE_DIR" -o "$ZP_SMOKE_DIR/smoke.zp" >/dev/null
+"$ZXTEST_STAGE2_EXE" --verify-binfmt -q "$ZP_SMOKE_DIR/smoke.zp"
+rm -rf "$ZP_SMOKE_DIR"
+echo "  [PASS] pure-Zynx canonical binary & ZXA1 .zp format checks"
 
 echo "Publishing verified canonical compiler & tools..."
 PUBLISH_DIR="$OUT_ROOT/.publish"

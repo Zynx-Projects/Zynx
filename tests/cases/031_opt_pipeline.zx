@@ -1,0 +1,134 @@
+import "std/console";
+
+int g_side = 0;
+
+fn bump() => bool {
+    g_side += 1;
+    return true;
+}
+
+fn dead_unused_helper() => int {
+    return 999999;
+}
+
+fn accum_step(int cur, int v) => int {
+    return cur + (v ^ 3);
+}
+
+fn leaf_mix(int a, int b, int n) => int {
+    int x = a;
+    int y = b;
+    int acc = 0;
+    for int i = 0; i < n; i += 1 {
+        if i < n / 2 {
+            x += y;
+            acc += x;
+        } else {
+            y += 3;
+            acc ^= y;
+        }
+    }
+    return acc + x + y;
+}
+
+fn defer_after_return(bool early) => int {
+    defer print("D1");
+    if early {
+        return 7;
+    }
+    defer print("D2");
+    return 9;
+}
+
+fn loop_with_if_and_call(int n) => int {
+    int sum = 0;
+    int calls = 0;
+    for int i = 0; i < n; i += 1 {
+        if i < 5 {
+            sum += i * 8;
+        } else {
+            sum = accum_step(sum, i);
+            calls += 1;
+        }
+    }
+    return sum + calls;
+}
+
+fn main() => int {
+    // 1. Constant folding & wrapping arithmetic
+    int c1 = (2 + 3) * 4 - 6 / 2;
+    int c2 = (1 << 5) | (0xFF & 0x0F) ^ 3;
+    int c3 = (-7) * (-3);
+    int c4 = ~0;
+    u8 cu = (250 as u8) + (10 as u8);
+    u8 cd = (20 as u8) / (4 as u8);
+    int c_neg_fold = 10 + 0;
+    print_int(c1); print(" ");
+    print_int(c2); print(" ");
+    print_int(c3); print(" ");
+    print_int(c4); print(" ");
+    print_int(cu as int); print(" ");
+    print_int(cd as int); print(" ");
+    print_int(c_neg_fold); println("");
+
+    // 2. Algebraic identities & strength reduction
+    int v = 13;
+    int a1 = (v + 0) + (0 + v) - 0;
+    int a2 = (v * 1) * (1 * 2) - (v * 0) - (0 * v);
+    int a3 = (v << 0) | 0 ^ 0;
+    int a4 = (v & -1) + (v & 0) + (v - v) + (v ^ v);
+    print_int(a1); print(" ");
+    print_int(a2); print(" ");
+    print_int(a3); print(" ");
+    print_int(a4); println("");
+
+    // 3. Boolean short-circuit (must preserve side-effect avoidance)
+    bool b1 = false && bump();
+    bool b2 = true || bump();
+    bool b3 = true && bump();
+    bool b4 = false || bump();
+    print_bool(b1); print(" ");
+    print_bool(b2); print(" ");
+    print_bool(b3); print(" ");
+    print_bool(b4); print(" ");
+    print_int(g_side); println("");
+
+    // 4. Constant if / while
+    int cf = 0;
+    if true {
+        cf = 11;
+    } else {
+        cf = dead_unused_helper();
+    }
+    if false {
+        cf = dead_unused_helper();
+    } else {
+        cf += 1;
+    }
+    while false {
+        cf = dead_unused_helper();
+    }
+    print_int(cf); println("");
+
+    // 5. DCE + defer preservation
+    int d1 = defer_after_return(true);
+    print(":");
+    int d2 = defer_after_return(false);
+    print(":");
+    print_int(d1 + d2); println("");
+
+    // 6. Unused pure local val & pure expr statement
+    val int unused_val = 12345 * 67;
+    (v + 5) * 2;
+    int live_cnt = 0;
+    loop {
+        live_cnt++;
+        if live_cnt == 3 { break; }
+    }
+    print_int(live_cnt); println("");
+
+    // 7. Extended mini-LSRA (for + if + call) & leaf-fn regalloc
+    print_int(loop_with_if_and_call(12)); print(" ");
+    print_int(leaf_mix(3, 5, 10)); println("");
+    return 0;
+}

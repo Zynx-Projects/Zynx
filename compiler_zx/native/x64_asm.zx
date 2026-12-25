@@ -53,6 +53,21 @@ int xin_unbound = 0;
 int xin_first_unbound = 0;
 int xin_first_unbound_patch = 0;
 
+// Peephole state (active only when g_cli_opt > 0; cleared on labels/new).
+int xin_peep_st_off = 0;
+int xin_peep_st_reg = -1;
+int xin_peep_st_end = -1;
+int xin_peep_jmp_start = -1;
+int xin_peep_jmp_end = -1;
+int xin_peep_jmp_lbl = -1;
+int xin_peep_jmp_fidx = -1;
+
+fn xin_peep_reset() => void {
+    xin_peep_st_end = -1;
+    xin_peep_jmp_end = -1;
+    xin_peep_jmp_lbl = -1;
+}
+
 *u8 xa_code = null;
 int xa_code_len = 0;
 int xa_code_cap = 0;
@@ -92,6 +107,7 @@ fn x_align_up(int value, int align) => int {
 
 fn xin_new() => void {
     xin_unbound = 0;
+    xin_peep_reset();
     xa_code = null;
     xa_code_len = 0;
     xa_code_cap = 0;
@@ -129,6 +145,11 @@ fn xin_new_label() => int {
 }
 
 fn xin_bind_label(int label) => void {
+    if g_cli_opt > 0 && xa_code_len == xin_peep_jmp_end && label == xin_peep_jmp_lbl && xa_fixups_len == xin_peep_jmp_fidx + 2 {
+        xa_code_len = xin_peep_jmp_start;
+        xa_fixups_len -= 2;
+    }
+    xin_peep_reset();
     xa_labels[label] = xa_code_len;
 }
 
@@ -383,6 +404,10 @@ fn xin_pop(int reg) => void {
 }
 
 fn xin_mov_rr(int dst, int src) => void {
+    if g_cli_opt > 0 && dst == src {
+        xin_peep_st_end = -1;
+        return;
+    }
     xin_rex(true, src >= 8, false, dst >= 8);
     xin_emit(137);
     xin_modrm(3, src % 8, dst % 8);
@@ -418,6 +443,15 @@ fn xin_mov_ri64(int dst, int imm) => void {
 }
 
 fn xin_mov_rm64(int dst, int base, int disp) => void {
+    if g_cli_opt > 0 && base == XRBP && xa_code_len == xin_peep_st_end && disp == xin_peep_st_off {
+        int sreg = xin_peep_st_reg;
+        xin_peep_st_end = -1;
+        if dst == sreg {
+            return;
+        }
+        xin_mov_rr(dst, sreg);
+        return;
+    }
     xin_rex(true, dst >= 8, false, base >= 8);
     xin_emit(139);
     xin_emit_mem_disp(dst % 8, base, disp);
@@ -427,6 +461,11 @@ fn xin_mov_mr64(int base, int disp, int src) => void {
     xin_rex(true, src >= 8, false, base >= 8);
     xin_emit(137);
     xin_emit_mem_disp(src % 8, base, disp);
+    if g_cli_opt > 0 && base == XRBP {
+        xin_peep_st_off = disp;
+        xin_peep_st_reg = src;
+        xin_peep_st_end = xa_code_len;
+    }
 }
 
 fn xin_movsxd_rm32(int dst, int base, int disp) => void {
@@ -563,6 +602,19 @@ fn xin_sub_rr(int dst, int src) => void {
 }
 
 fn xin_add_ri32(int dst, int imm) => void {
+    if g_cli_opt > 0 {
+        if imm == 0 {
+            xin_peep_reset();
+            return;
+        }
+        if imm >= -128 && imm <= 127 {
+            xin_rex(true, false, false, dst >= 8);
+            xin_emit(131);
+            xin_modrm(3, 0, dst % 8);
+            xin_emit((((imm + 256) % 256)) as u8);
+            return;
+        }
+    }
     xin_rex(true, false, false, dst >= 8);
     xin_emit(129);
     xin_modrm(3, 0, dst % 8);
@@ -665,6 +717,13 @@ fn xin_xor_ri8(int reg, int imm) => void {
 }
 
 fn xin_and_ri32(int reg, int imm) => void {
+    if g_cli_opt > 0 && imm >= -128 && imm <= 127 {
+        xin_rex(true, false, false, reg >= 8);
+        xin_emit(131);
+        xin_modrm(3, 4, reg % 8);
+        xin_emit((((imm + 256) % 256)) as u8);
+        return;
+    }
     xin_rex(true, false, false, reg >= 8);
     xin_emit(129);
     xin_modrm(3, 4, reg % 8);
@@ -678,6 +737,13 @@ fn xin_cmp_rr(int lhs, int rhs) => void {
 }
 
 fn xin_cmp_ri32(int lhs, int imm) => void {
+    if g_cli_opt > 0 && imm >= -128 && imm <= 127 {
+        xin_rex(true, false, false, lhs >= 8);
+        xin_emit(131);
+        xin_modrm(3, 7, lhs % 8);
+        xin_emit((((imm + 256) % 256)) as u8);
+        return;
+    }
     xin_rex(true, false, false, lhs >= 8);
     xin_emit(129);
     xin_modrm(3, 7, lhs % 8);
@@ -702,10 +768,18 @@ fn xin_setcc_rax(int cond) => void {
 }
 
 fn xin_jmp(int label) => void {
+    int start = xa_code_len;
+    int fidx = xa_fixups_len;
     xin_emit(233);
     int patch_offset = xa_code_len;
     xin_emit_i32(0);
     xin_fixup_push(patch_offset, label);
+    if g_cli_opt > 0 {
+        xin_peep_jmp_start = start;
+        xin_peep_jmp_end = xa_code_len;
+        xin_peep_jmp_lbl = label;
+        xin_peep_jmp_fidx = fidx;
+    }
 }
 
 fn xin_jcc(int cond, int label) => void {
@@ -789,6 +863,9 @@ fn xin_mov_sib64_r(int base, int idx, int scale_shift, int src) => void {
 }
 
 fn xin_movsd_rr(int dst, int src) => void {
+    if g_cli_opt > 0 && dst == src {
+        return;
+    }
     xin_emit(242);
     if dst >= 8 || src >= 8 {
         xin_rex(false, dst >= 8, false, src >= 8);
