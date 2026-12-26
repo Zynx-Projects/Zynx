@@ -2,14 +2,102 @@
 //! Measures wall-clock duration in milliseconds using `std/time::clock_monotonic_ns()`.
 
 import "std/console";
-import "std/math";
+import "std/mem";
 import "std/time";
+
+class BenchMat {
+    private int rowCount;
+    private int colCount;
+    private *float data;
+
+    pub BenchMat(int rows, int cols) {
+        this.rowCount = rows;
+        this.colCount = cols;
+        this.data = allocZeroed<float>(rows * cols);
+    }
+
+    ~BenchMat() {
+        if this.data != null {
+            free(this.data as *u8);
+            this.data = null;
+        }
+    }
+
+    pub fn get(int r, int c) => float => this.data[r * this.colCount + c];
+
+    pub fn fill(float v) => void {
+        int n = this.rowCount * this.colCount;
+        int i = 0;
+        while i < n { this.data[i] = v; i += 1; }
+    }
+
+    pub fn setIdentity() => void {
+        this.fill(0.0);
+        int diag = if this.rowCount < this.colCount { this.rowCount } else { this.colCount };
+        int i = 0;
+        while i < diag { this.data[i * this.colCount + i] = 1.0; i += 1; }
+    }
+
+    pub fn mulInto(*BenchMat a, *BenchMat b) => bool {
+        int m = a.rowCount;
+        int kMax = a.colCount;
+        int n = b.colCount;
+        *float cd = this.data;
+        *float ad = a.data;
+        *float bd = b.data;
+        this.fill(0.0);
+        int i = 0;
+        while i + 3 < m {
+            *float c0 = &cd[i * n];
+            *float c1 = &cd[(i + 1) * n];
+            *float c2 = &cd[(i + 2) * n];
+            *float c3 = &cd[(i + 3) * n];
+            *float a0 = &ad[i * kMax];
+            *float a1 = &ad[(i + 1) * kMax];
+            *float a2 = &ad[(i + 2) * kMax];
+            *float a3 = &ad[(i + 3) * kMax];
+            int k = 0;
+            while k < kMax {
+                float x0 = a0[k]; float x1 = a1[k]; float x2 = a2[k]; float x3 = a3[k];
+                *float bRow = &bd[k * n];
+                int j = 0;
+                while j < n {
+                    float bv = bRow[j];
+                    c0[j] = c0[j] + x0 * bv;
+                    c1[j] = c1[j] + x1 * bv;
+                    c2[j] = c2[j] + x2 * bv;
+                    c3[j] = c3[j] + x3 * bv;
+                    j += 1;
+                }
+                k += 1;
+            }
+            i += 4;
+        }
+        while i < m {
+            *float cRow = &cd[i * n];
+            *float aRow = &ad[i * kMax];
+            int k = 0;
+            while k < kMax {
+                float aik = aRow[k];
+                *float bRow = &bd[k * n];
+                int j = 0;
+                while j < n {
+                    cRow[j] = cRow[j] + aik * bRow[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        return true;
+    }
+}
 
 fn main() => int {
     int n = 1024;
-    Matrix a = Matrix(n, n);
-    Matrix b = Matrix(n, n);
-    Matrix c = Matrix(n, n);
+    BenchMat a = BenchMat(n, n);
+    BenchMat b = BenchMat(n, n);
+    BenchMat c = BenchMat(n, n);
     a.setIdentity();
     b.fill(1.5);
     int t0 = clock_monotonic_ns();

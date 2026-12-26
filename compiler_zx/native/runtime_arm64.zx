@@ -94,6 +94,8 @@ int art_dl_sym = -1;
 int art_dl_close = -1;
 int art_dl_error = -1;
 int art_ffi_call6 = -1;
+int art_ffi_call_abi = -1;
+int art_ffi_call_abi_f64 = -1;
 int art_linux_syscall6 = -1;
 int art_closure_retain = -1;
 int art_closure_release = -1;
@@ -164,6 +166,8 @@ fn art_allocate() => void {
     art_dl_close = aa_new_label();
     art_dl_error = aa_new_label();
     art_ffi_call6 = aa_new_label();
+    art_ffi_call_abi = aa_new_label();
+    art_ffi_call_abi_f64 = aa_new_label();
     art_linux_syscall6 = aa_new_label();
     art_closure_retain = aa_new_label();
     art_closure_release = aa_new_label();
@@ -215,6 +219,8 @@ fn art_lookup_extern(str name) => int {
     if name == "dl_close" { return art_dl_close; }
     if name == "dl_error" { return art_dl_error; }
     if name == "ffi_call6" { return art_ffi_call6; }
+    if name == "ffi_call_abi" { return art_ffi_call_abi; }
+    if name == "ffi_call_abi_f64" { return art_ffi_call_abi_f64; }
     if name == "linux_syscall6" { return art_linux_syscall6; }
     return -1;
 }
@@ -2469,6 +2475,123 @@ fn art_emit_process_runtime(int envp_off) => void {
     aa_mov_rr(ASP, AX29);
     aa_ldp_fp_lr_post();
     aa_ret();
+
+    // ffi_call_abi(*u8 fnPtr, *int args, *u8 kinds, int count) => int
+    // ffi_call_abi_f64(*u8 fnPtr, *int args, *u8 kinds, int count) => float
+    // AAPCS64: X0..X7 for int/ptr, D0..D7 for f64 (4 consecutive f64 == NSRect HFA), overflow on stack.
+    int afca_pass = 0;
+    while afca_pass < 2 {
+        bool ret_fp = afca_pass == 1;
+        aa_bind_label(if ret_fp { art_ffi_call_abi_f64 } else { art_ffi_call_abi });
+        aa_stp_fp_lr_pre();
+        aa_mov_rr(AX29, ASP);
+        // Save x19..x25 (56B) + int register buffer (64B) + outgoing stack args (128B) = 256B (16B aligned).
+        // [x29 - 64 .. x29 - 8]   = saved x19..x25
+        // [x29 - 128 .. x29 - 65] = buffered X0..X7 values
+        // [sp + 0 .. sp + 127]    = outgoing stack args
+        aa_add_ri64(ASP, ASP, -256);
+        int sr = 0;
+        while sr < 7 {
+            aa_str_64(AX29, -8 - sr * 8, 19 + sr);
+            sr += 1;
+        }
+
+        int afca_zero = aa_new_label();
+        int afca_ok_ptr = aa_new_label();
+        int afca_loop = aa_new_label();
+        int afca_call = aa_new_label();
+        int afca_epilogue = aa_new_label();
+
+        aa_ldr_64(AX19, AX29, 16); // fnPtr
+        aa_ldr_64(AX20, AX29, 24); // args
+        aa_ldr_64(AX21, AX29, 32); // kinds (nullable)
+        aa_ldr_64(AX22, AX29, 40); // count
+        aa_cbz(AX19, afca_zero);
+        aa_cmp_ri(AX22, 0);
+        aa_b_cond(ACC_LT, afca_zero);
+        aa_cmp_ri(AX22, 16);
+        aa_b_cond(ACC_GT, afca_zero);
+        aa_cbz(AX22, afca_call);
+        aa_cbnz(AX20, afca_ok_ptr);
+        aa_bind_label(afca_zero);
+        aa_mov_ri64(AX0, 0);
+        aa_b(afca_epilogue);
+
+        aa_bind_label(afca_ok_ptr);
+        aa_mov_ri64(AX23, 0); // int_i
+        aa_mov_ri64(AX24, 0); // fp_i
+        aa_mov_ri64(AX25, 0); // stk_i
+        aa_mov_ri64(AX14, 0); // i
+
+        aa_bind_label(afca_loop);
+        aa_cmp_rr(AX14, AX22);
+        aa_b_cond(ACC_GE, afca_call);
+
+        aa_ldr_64_idx(AX9, AX20, AX14); // val = args[i]
+        aa_mov_ri64(AX10, 0);           // is_fp = 0
+        int afca_kind_done = aa_new_label();
+        aa_cbz(AX21, afca_kind_done);
+        aa_add_rr(AX11, AX21, AX14);
+        aa_ldrb(AX10, AX11, 0);
+        aa_bind_label(afca_kind_done);
+
+        int afca_is_fp = aa_new_label();
+        int afca_stk = aa_new_label();
+        int afca_next = aa_new_label();
+        aa_cbnz(AX10, afca_is_fp);
+
+        aa_cmp_ri(AX23, 8);
+        aa_b_cond(ACC_GE, afca_stk);
+        aa_add_ri64(AX11, AX29, -128);
+        aa_str_64_idx(AX11, AX23, AX9);
+        aa_add_ri64(AX23, AX23, 1);
+        aa_b(afca_next);
+
+        aa_bind_label(afca_is_fp);
+        aa_cmp_ri(AX24, 8);
+        aa_b_cond(ACC_GE, afca_stk);
+        int di = 0;
+        while di < 8 {
+            int afca_skip_d = aa_new_label();
+            aa_cmp_ri(AX24, di);
+            aa_b_cond(ACC_NE, afca_skip_d);
+            aa_fmov_gp_to_d(di, AX9);
+            aa_add_ri64(AX24, AX24, 1);
+            aa_b(afca_next);
+            aa_bind_label(afca_skip_d);
+            di += 1;
+        }
+
+        aa_bind_label(afca_stk);
+        aa_str_64_idx(ASP, AX25, AX9);
+        aa_add_ri64(AX25, AX25, 1);
+
+        aa_bind_label(afca_next);
+        aa_add_ri64(AX14, AX14, 1);
+        aa_b(afca_loop);
+
+        aa_bind_label(afca_call);
+        int li = 0;
+        while li < 8 {
+            aa_ldr_64(li, AX29, -128 + li * 8);
+            li += 1;
+        }
+        aa_blr(AX19);
+        if ret_fp {
+            aa_fmov_d_to_gp(AX0, AD0);
+        }
+
+        aa_bind_label(afca_epilogue);
+        int rr = 0;
+        while rr < 7 {
+            aa_ldr_64(19 + rr, AX29, -8 - rr * 8);
+            rr += 1;
+        }
+        aa_mov_rr(ASP, AX29);
+        aa_ldp_fp_lr_post();
+        aa_ret();
+        afca_pass += 1;
+    }
 
     // Stub on macOS ARM64 so `std/net` uses libSystem sockets cleanly.
     aa_bind_label(art_linux_syscall6);

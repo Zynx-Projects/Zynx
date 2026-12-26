@@ -1,4 +1,4 @@
-# Zynx 架构与设计（v0.6.0-beta.1）
+# Zynx 架构与设计（v0.6.0-rc.1）
 
 本文件描述当前主仓库（纯 Zynx 实现，`compiler_zx/` + `lib/` + `std/` + `tools/`）的编译管线、模块划分、原生后端、错误码和验证策略。
 
@@ -14,7 +14,7 @@
 | 注释规范与 `zxdoc` 规划 | [comments.md](./comments.md) |
 | ABI、对象模型、泛型布局 | [adr-abi-v1.md](./adr-abi-v1.md)、[adr-object-model.md](./adr-object-model.md)、[adr-generic-types.md](./adr-generic-types.md) |
 
-原 Rust 种子编译器（`bootstrap_rs/`）与 C99 后端（`codegen_c.rs`、`runtime/zynx_rt.h`）已移至独立归档仓库 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。当前主仓库没有 Rust/C 实现，`scripts/bootstrap.sh` 与 `scripts/bootstrap.ps1` 是已退役的 C99 阶段遗留脚本。
+原 Rust 种子编译器（`bootstrap_rs/`）、C99 后端（`codegen_c.rs`、`runtime/zynx_rt.h`）及早期 C99 阶段脚本（原 `scripts/bootstrap.{sh,ps1}`，已从主仓库移除）均已移至独立归档仓库 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。当前主仓库没有 Rust/C 实现。
 
 ## 1. 编译管线
 
@@ -116,8 +116,10 @@ error[E0001]: unexpected character '$'
 | `E0245` | 同一控制流直线路径内 `delete` 后解引用/访问字段（Phase G） |
 | `E0246` | 调用因 `@dep` 缺失（或 `zynx.lock` 哈希校验未通过）而不可用的函数，或 `main` 不可用 |
 | `E0247` | `@bind("pkg")` 指定包存在同名函数但无匹配签名的重载（绝不回退本地或其它 import） |
-| `E0248` | `--strict` 下按值拷贝或捕获带析构函数的类型（未标注 `@allow("copy")`） |
+| `E0248` | 按值拷贝或捕获带析构函数的类型（未标注 `@allow("copy")`；已由 `W0205` 升级为默认错误） |
 | `E0249` | 泛型 `where` 约束不满足、未知类型参数或未知约束名 |
+| `E0250` | 非法 `async`/`await` 用法（`async fn main`、泛型/void `async fn`、`await` 位于 `async fn` 外或非直接调用位置、`defer` 位于 `async fn` 内等） |
+| `E0251` | 非法 `@asm` 架构声明（缺失或非 `"x64"`/`"arm64"`）或跨架构编译（如 `"x64"` 编译到 `arm64`、`"arm64"` 编译到 `x64`、同单元混写两种架构） |
 
 原生后端与链接（`compiler_zx/native/*`）：
 
@@ -127,6 +129,7 @@ error[E0001]: unexpected character '$'
 | `E0401` | 原生后端不支持的构造或外部符号、未解析符号、找不到库 |
 | `E0402` | 原生后端内部不变量（未绑定标签、ARM64 分支超范围等） |
 | `E0410` | 重复强符号 |
+| `E0411` | 内联汇编检查器错误（未知助记符/伪指令、非法寄存器或未解析符号、操作数/位宽/寻址组合非法、立即数超范围、重复/未定义局部标签、后端架构断言不匹配） |
 
 > 当前编译器**不会**发出 `E0006`、`E0007`、`E0109`、`E0300`、`E0301`、`E0403` 等历史文档中出现过的码；C99 后端的 `E03xx` 属于归档仓库。若需要这些错误应新增实现并分配正式码，而不是把它写进文档。
 
@@ -137,7 +140,7 @@ error[E0001]: unexpected character '$'
 | `E0XXX` | 十进制 | `zynxc` 编译器诊断（词法/语法/语义/原生后端） | `1`（参数/不支持目标为 `2`） | 已实施；`E0001`–`E0410` 冻结不重编号，Phase G 新增 `E0244`/`E0245` |
 | `E1XXX` | 十进制 | 新增环境及系统引发诊断（找不到 `std/`、`std_hash` 不匹配、子进程启动失败、编译期 OOM、文件 I/O 等） | 文件 I/O 为 `3`，其余默认 `1` | 规划中；仅用于新增诊断，不迁移既有 `E0xxx` |
 | `EUXXX` | 十六进制（`EU` + 3 位大写十六进制） | 用户自定义诊断（如 `EU0A3`，可用 `0x000`–`0xFFF`） | 编译期 `1`；运行时由 `panicCode` 决定 | **已实施**：编译期 `@error("EU0A3", "message");` 与运行时 `std/os::panicCode` |
-| `W0XXX` | 十进制 | `zynxc` 编译器警告（与 `E0xxx` 分区一致，如 `W02xx` 语义警告） | 不影响退出码（`0`） | **已实施**：`W0201`（无 `%` 时混用 `{name}` 与 `{}`，推荐 `{name}`） |
+| `W0XXX` | 十进制 | `zynxc` 编译器警告（与 `E0xxx` 分区一致，如 `W02xx` 语义警告） | 不影响退出码（`0`） | **已实施**：`W0201`–`W0205`（见下表） |
 | `W1XXX` | 十进制 | 新增环境及系统引发警告 | 不影响退出码（`0`） | 规划中；仅用于新增警告 |
 | `WUXXX` | 十六进制（`WU` + 3 位大写十六进制） | 用户自定义警告（`WU000`–`WUFFF`） | 不影响退出码（`0`） | 规划中（对齐 `EUXXX` 规则） |
 
@@ -151,7 +154,7 @@ error[E0001]: unexpected character '$'
 | `W0202` | 逃逸闭包捕获 `this` 裸指针；若栈对象销毁后调用闭包将触发未定义行为 |
 | `W0203` | 无 `@bind`（且非 `@bind("local")`）时，本地顶层定义遮蔽了已直接 import 的同名声明 |
 | `W0204` | `--strict` 下使用后缀 `!!`（且所在顶层函数未标注 `@allow("unwrap")`） |
-| `W0205` | 按值拷贝或捕获带析构函数的类型（未标注 `@allow("copy")`；`--strict` 下升级为 `E0248`） |
+| `W0205` | （已于本分支升级为默认错误 `E0248`，不再默认作为警告发出） |
 
 ## 3. 前端
 
@@ -280,5 +283,5 @@ zynxc --help | --version
 ## 9. 历史
 
 - 初始版本先有 Rust 宿主编译器（`bootstrap_rs/`，仅用标准库、禁用 unsafe）与 C99 后端；随后以 Zynx 重写为 `compiler_zx/` 并完成三阶段不动点。
-- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.5.0` 发布线不同。
+- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.6.0-rc.1` 发布线不同。
 - 需要审计旧实现时请访问 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)；历史上跟踪的 C99 错误码/阶段编号不属于当前错误码表。

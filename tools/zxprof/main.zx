@@ -423,7 +423,7 @@ fn zp_emit_summary(*ProfEvent evs, int ev_len, *BinImage img, *DwProgram dw, boo
 }
 
 fn print_usage() => void {
-    print("zxprof 0.6.0-beta.1 - Zynx Standalone Profiler\n\n");
+    print("zxprof 0.6.0-rc.1 - Zynx Standalone Profiler\n\n");
     print("Usage:\n");
     print("  zxprof chrome <trace.zprof> [-o out.json] [--binary <bin>]\n");
     print("  zxprof flamegraph <trace.zprof> [-o out.folded] [--binary <bin>]\n");
@@ -443,7 +443,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxprof 0.6.0-beta.1\n");
+        print("zxprof 0.6.0-rc.1\n");
         return 0;
     }
     if cmd != "chrome" && cmd != "flamegraph" && cmd != "summary" {

@@ -7,6 +7,306 @@ import "./binfmt";
 
 val int ZP_ABI_VERSION = 1;
 
+struct ZpEntry {
+    str rel;
+    str content;
+}
+
+struct ZpBundle {
+    str zp_path;
+    str primary_rel;
+    str primary_src;
+    int entry_start;
+    int entry_len;
+}
+
+*ZpEntry g_zp_entries = null;
+int g_zp_entries_len = 0;
+int g_zp_entries_cap = 0;
+
+*ZpBundle g_zp_bundles = null;
+int g_zp_bundles_len = 0;
+int g_zp_bundles_cap = 0;
+
+fn zp_reset_bundles() => void {
+    g_zp_entries_len = 0;
+    g_zp_bundles_len = 0;
+}
+
+fn zp_entry_push(str rel, str content) => void {
+    if g_zp_entries_len >= g_zp_entries_cap {
+        int ncap = if g_zp_entries_cap == 0 { 64 } else { g_zp_entries_cap * 2 };
+        g_zp_entries = realloc_bytes(g_zp_entries as *u8, ncap * sizeof(ZpEntry)) as *ZpEntry;
+        g_zp_entries_cap = ncap;
+    }
+    g_zp_entries[g_zp_entries_len] = ZpEntry { rel: rel, content: content };
+    g_zp_entries_len += 1;
+}
+
+fn zp_bundle_push(ZpBundle b) => int {
+    if g_zp_bundles_len >= g_zp_bundles_cap {
+        int ncap = if g_zp_bundles_cap == 0 { 8 } else { g_zp_bundles_cap * 2 };
+        g_zp_bundles = realloc_bytes(g_zp_bundles as *u8, ncap * sizeof(ZpBundle)) as *ZpBundle;
+        g_zp_bundles_cap = ncap;
+    }
+    int id = g_zp_bundles_len;
+    g_zp_bundles[id] = b;
+    g_zp_bundles_len += 1;
+    return id;
+}
+
+fn zp_is_safe_rel(str p) => bool {
+    if p.len == 0 { return false; }
+    if p[0] == 47 || p[0] == 92 { return false; }
+    int i = 0;
+    int seg_start = 0;
+    while i <= p.len {
+        if i < p.len {
+            u8 c = p[i];
+            if c == 0 || c == 92 || c == 58 { return false; }
+        }
+        if i == p.len || p[i] == 47 {
+            int seg_len = i - seg_start;
+            if seg_len == 0 { return false; }
+            if seg_len == 1 && p[seg_start] == 46 { return false; }
+            if seg_len == 2 && p[seg_start] == 46 && p[seg_start + 1] == 46 { return false; }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn zp_str_has_suffix(str s, str suf) => bool {
+    if s.len < suf.len { return false; }
+    int off = s.len - suf.len;
+    int i = 0;
+    while i < suf.len {
+        if s[off + i] != suf[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn zp_parse_first_export(str mf) => str {
+    bool in_sec = false;
+    int pos = 0;
+    while pos < mf.len {
+        int l0 = pos;
+        while pos < mf.len && mf[pos] != 10 { pos += 1; }
+        int l1 = pos;
+        if pos < mf.len { pos += 1; }
+        while l0 < l1 && (mf[l0] == 32 || mf[l0] == 9 || mf[l0] == 13) { l0 += 1; }
+        while l1 > l0 && (mf[l1 - 1] == 32 || mf[l1 - 1] == 9 || mf[l1 - 1] == 13) { l1 -= 1; }
+        if l1 <= l0 || mf[l0] == 35 { continue; }
+        if mf[l0] == 91 { in_sec = true; continue; }
+        if in_sec { continue; }
+        if l1 - l0 >= 7 && mf[l0] == 101 && mf[l0 + 1] == 120 && mf[l0 + 2] == 112 && mf[l0 + 3] == 111 && mf[l0 + 4] == 114 && mf[l0 + 5] == 116 && mf[l0 + 6] == 115 {
+            int p = l0 + 7;
+            while p < l1 && (mf[p] == 32 || mf[p] == 9) { p += 1; }
+            if p >= l1 || mf[p] != 61 { continue; }
+            while p < l1 && mf[p] != 34 { p += 1; }
+            if p >= l1 { continue; }
+            p += 1;
+            int q0 = p;
+            while p < l1 && mf[p] != 34 { p += 1; }
+            if p > q0 && p < l1 {
+                return str_from_parts(&mf.ptr[q0], p - q0);
+            }
+        }
+    }
+    return "";
+}
+
+fn zp_find_entry(int bundle_id, str rel) => (bool, str) {
+    if bundle_id < 0 || bundle_id >= g_zp_bundles_len {
+        return (false, "");
+    }
+    ZpBundle bd = g_zp_bundles[bundle_id];
+    int i = 0;
+    while i < bd.entry_len {
+        ZpEntry e = g_zp_entries[bd.entry_start + i];
+        if e.rel == rel {
+            return (true, e.content);
+        }
+        i += 1;
+    }
+    return (false, "");
+}
+
+// Validates ZPX1 header + SHA-256 and registers either a full in-memory ZXA1 bundle
+// or a single-entry legacy `.zp` package. Returns `(ok, bundle_id)`.
+fn zp_register_bundle(str zp_path, str raw, int iline, int icol) => (bool, int) {
+    *u8 b = raw.ptr;
+    int blen = raw.len;
+    if blen < 12 || b[0] != 90 || b[1] != 80 || b[2] != 88 || b[3] != 49 {
+        diag_error("E0108", "invalid .zp package: bad magic header", iline, icol);
+        return (false, -1);
+    }
+    int abi = zp_read_u32(b, 4);
+    if abi != ZP_ABI_VERSION {
+        diag_error("E0108", "unsupported .zp ABI version", iline, icol);
+        return (false, -1);
+    }
+    int pos = 12;
+    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, -1); }
+    int pkg_len = zp_read_u32(b, pos);
+    pos += 4 + pkg_len;
+    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, -1); }
+    int ver_len = zp_read_u32(b, pos);
+    pos += 4 + ver_len + 32;
+    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, -1); }
+    int src_len = zp_read_u32(b, pos);
+    pos += 4;
+    int src_off = pos;
+    if src_len < 0 || src_off + src_len + 4 > blen { diag_error("E0108", "truncated .zp source", iline, icol); return (false, -1); }
+    pos = src_off + src_len;
+    int obj_len = zp_read_u32(b, pos);
+    pos += 4;
+    int obj_off = pos;
+    if obj_len < 0 || obj_off + obj_len + 32 > blen { diag_error("E0108", "truncated .zp payload", iline, icol); return (false, -1); }
+    int hash_off = obj_off + obj_len;
+
+    // Verify SHA-256(source || obj)
+    XByteBuf pay = xb_new();
+    int i = 0;
+    while i < src_len { xb_push(&pay, b[src_off + i]); i += 1; }
+    i = 0;
+    while i < obj_len { xb_push(&pay, b[obj_off + i]); i += 1; }
+    *u8 actual = alloc(32);
+    xsha256_slice(pay.data, 0, pay.len, actual, 0);
+    sb_free_xb(&pay);
+    bool match_ok = true;
+    i = 0;
+    while i < 32 {
+        if actual[i] != b[hash_off + i] { match_ok = false; break; }
+        i += 1;
+    }
+    free(actual);
+    if !match_ok {
+        diag_error("E0108", "corrupted .zp package: SHA-256 integrity check failed", iline, icol);
+        return (false, -1);
+    }
+
+    str primary_src = str_from_parts(&b[src_off], src_len);
+    int estart = g_zp_entries_len;
+    if obj_len >= 12 && b[obj_off] == 90 && b[obj_off + 1] == 88 && b[obj_off + 2] == 65 && b[obj_off + 3] == 49 {
+        int apos = obj_off + 4;
+        int aver = zp_read_u32(b, apos);
+        apos += 4;
+        if aver != 1 {
+            diag_error("E0108", "unsupported ZXA1 archive version in .zp package", iline, icol);
+            return (false, -1);
+        }
+        int count = zp_read_u32(b, apos);
+        apos += 4;
+        if count < 0 || count > 4096 {
+            diag_error("E0108", "invalid ZXA1 entry count in .zp package", iline, icol);
+            return (false, -1);
+        }
+        str mf_text = "";
+        int ei = 0;
+        while ei < count {
+            if apos + 4 > obj_off + obj_len { diag_error("E0108", "truncated ZXA1 entry in .zp", iline, icol); return (false, -1); }
+            int rlen = zp_read_u32(b, apos);
+            apos += 4;
+            if rlen <= 0 || apos + rlen + 12 > obj_off + obj_len { diag_error("E0108", "truncated ZXA1 entry in .zp", iline, icol); return (false, -1); }
+            str rel = str_from_parts(&b[apos], rlen);
+            apos += rlen;
+            int mode = zp_read_u32(b, apos);
+            apos += 4;
+            apos += 4; // mtime
+            int clen = zp_read_u32(b, apos);
+            apos += 4;
+            if clen < 0 || apos + clen > obj_off + obj_len { diag_error("E0108", "truncated ZXA1 entry data in .zp", iline, icol); return (false, -1); }
+            if !zp_is_safe_rel(rel) {
+                diag_error("E0108", "unsafe path in .zp ZXA1 archive", iline, icol);
+                return (false, -1);
+            }
+            if (mode & 0xF000) == 0xA000 {
+                diag_error("E0108", "symlink entry forbidden in .zp ZXA1 archive", iline, icol);
+                return (false, -1);
+            }
+            str content = str_from_parts(&b[apos], clen);
+            apos += clen;
+            if rel == "manifest.zm" { mf_text = content; }
+            zp_entry_push(rel, content);
+            ei += 1;
+        }
+        int elen = g_zp_entries_len - estart;
+        str primary_rel = "";
+        if mf_text.len > 0 {
+            str exp0 = zp_parse_first_export(mf_text);
+            if exp0.len > 0 {
+                int fi = 0;
+                while fi < elen {
+                    if g_zp_entries[estart + fi].rel == exp0 {
+                        primary_rel = exp0;
+                        primary_src = g_zp_entries[estart + fi].content;
+                        break;
+                    }
+                    fi += 1;
+                }
+            }
+        }
+        if primary_rel.len == 0 {
+            int fi = 0;
+            while fi < elen {
+                if g_zp_entries[estart + fi].rel == "src/lib.zx" {
+                    primary_rel = "src/lib.zx";
+                    primary_src = g_zp_entries[estart + fi].content;
+                    break;
+                }
+                fi += 1;
+            }
+        }
+        if primary_rel.len == 0 {
+            int fi = 0;
+            while fi < elen {
+                ZpEntry ze = g_zp_entries[estart + fi];
+                if zp_str_has_suffix(ze.rel, ".zx") && ze.content == primary_src {
+                    primary_rel = ze.rel;
+                    break;
+                }
+                fi += 1;
+            }
+        }
+        if primary_rel.len == 0 {
+            int fi = 0;
+            while fi < elen {
+                ZpEntry ze = g_zp_entries[estart + fi];
+                if zp_str_has_suffix(ze.rel, ".zx") {
+                    primary_rel = ze.rel;
+                    primary_src = ze.content;
+                    break;
+                }
+                fi += 1;
+            }
+        }
+        if primary_rel.len == 0 {
+            primary_rel = "src/lib.zx";
+        }
+        int bid = zp_bundle_push(ZpBundle {
+            zp_path: zp_path,
+            primary_rel: primary_rel,
+            primary_src: primary_src,
+            entry_start: estart,
+            entry_len: elen,
+        });
+        return (true, bid);
+    }
+
+    zp_entry_push("src/lib.zx", primary_src);
+    int bid = zp_bundle_push(ZpBundle {
+        zp_path: zp_path,
+        primary_rel: "src/lib.zx",
+        primary_src: primary_src,
+        entry_start: estart,
+        entry_len: 1,
+    });
+    return (true, bid);
+}
+
 fn zp_read_u32(*u8 b, int off) => int {
     return (b[off] as int)
         + (b[off + 1] as int) * 256
@@ -62,59 +362,4 @@ fn zp_emit(str pkg_name, int target_id, str source, *XByteBuf obj) => XByteBuf {
     free(iface_hash);
     free(pay_hash);
     return out;
-}
-
-fn zp_read_source(str raw, int iline, int icol) => (bool, str) {
-    *u8 b = raw.ptr;
-    int blen = raw.len;
-    if blen < 12 || b[0] != 90 || b[1] != 80 || b[2] != 88 || b[3] != 49 {
-        diag_error("E0108", "invalid .zp package: bad magic header", iline, icol);
-        return (false, "");
-    }
-    int abi = zp_read_u32(b, 4);
-    if abi != ZP_ABI_VERSION {
-        diag_error("E0108", "unsupported .zp ABI version", iline, icol);
-        return (false, "");
-    }
-    int pos = 12;
-    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, ""); }
-    int pkg_len = zp_read_u32(b, pos);
-    pos += 4 + pkg_len;
-    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, ""); }
-    int ver_len = zp_read_u32(b, pos);
-    pos += 4 + ver_len + 32; // skip compiler_ver + interface_sha256
-    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, ""); }
-    int src_len = zp_read_u32(b, pos);
-    pos += 4;
-    int src_off = pos;
-    if src_off + src_len + 4 > blen { diag_error("E0108", "truncated .zp source", iline, icol); return (false, ""); }
-    pos = src_off + src_len;
-    int obj_len = zp_read_u32(b, pos);
-    pos += 4;
-    int obj_off = pos;
-    if obj_off + obj_len + 32 > blen { diag_error("E0108", "truncated .zp payload", iline, icol); return (false, ""); }
-    int hash_off = obj_off + obj_len;
-
-    // Verify SHA-256(source || obj)
-    XByteBuf pay = xb_new();
-    int i = 0;
-    while i < src_len { xb_push(&pay, b[src_off + i]); i += 1; }
-    i = 0;
-    while i < obj_len { xb_push(&pay, b[obj_off + i]); i += 1; }
-    *u8 actual = alloc(32);
-    xsha256_slice(pay.data, 0, pay.len, actual, 0);
-    sb_free_xb(&pay);
-
-    bool match_ok = true;
-    i = 0;
-    while i < 32 {
-        if actual[i] != b[hash_off + i] { match_ok = false; break; }
-        i += 1;
-    }
-    free(actual);
-    if !match_ok {
-        diag_error("E0108", "corrupted .zp package: SHA-256 integrity check failed", iline, icol);
-        return (false, "");
-    }
-    return (true, str_from_parts(&b[src_off], src_len));
 }

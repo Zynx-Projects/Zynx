@@ -56,21 +56,19 @@ fn main() => int {
     join_thread(t3);
     join_thread(t4);
 
-    // Channel test
-    IntChannel ch = chan_new(4);
-    chan_send(&ch, 10);
-    chan_send(&ch, 20);
-    chan_send(&ch, 12);
-    chan_close(&ch);
+    // Channel<T> test
+    Channel<int> ch = Channel<int>(4);
+    ch.send(10);
+    ch.send(20);
+    ch.send(12);
+    ch.close();
     int ch_sum = 0;
     while true {
-        bool ok = false;
-        int v = 0;
-        ok, v = chan_recv(&ch);
-        if !ok { break; }
-        ch_sum += v;
+        match ch.recv() {
+            Some(v) => { ch_sum += v; },
+            None => { break; },
+        }
     }
-    chan_free(&ch);
 
     // Cooperative async executor test
     StepCtx c1 = StepCtx { remaining: 5, acc: 0 }; // 5+4+3+2+1 = 15

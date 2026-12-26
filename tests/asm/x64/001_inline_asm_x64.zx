@@ -1,0 +1,84 @@
+import "std/console";
+
+int g_val = 7;
+
+fn helper_inc(int x) => int {
+    return x + 1;
+}
+
+fn sum_to(int n) => int {
+    int out = 0;
+    @asm("x64") {
+        mov rcx, n        ; direct param read [rbp - off]
+        xor rax, rax
+    loop_head:            // block-local label + loop
+        add rax, rcx
+        dec rcx
+        jnz loop_head
+        mov out, rax      // direct local write [rbp - off]
+        .byte 0x90        // literal nop, never optimized away
+    }
+    return out;
+}
+
+fn test_val_global_lea_and_swap() => int {
+    val ro = 10;
+    int dst = 0;
+    int addr_ok = 0;
+    int x = 12;
+    int y = 34;
+    @asm("x64") {
+        mov rax, ro
+        add rax, g_val
+        mov dst, rax
+        lea rdx, dst
+        mov rcx, [rdx]
+        cmp rcx, 17
+        jne bad
+        mov addr_ok, 1
+        bad:
+        // Exercise push/pop + rbx save/restore + bswap
+        push x
+        push y
+        pop rbx
+        mov x, rbx
+        pop rbx
+        mov y, rbx
+    }
+    if dst != 17 || addr_ok != 1 || x != 34 || y != 12 {
+        return 1;
+    }
+    return 0;
+}
+
+fn test_rdtsc_and_bswap() => int {
+    int lo = 0;
+    int hi = 0;
+    int swapped = 0x11223344;
+    @asm("x64") {
+        pause
+        rdtsc
+        mov dword ptr lo, eax
+        mov dword ptr hi, edx
+        mov eax, dword ptr swapped
+        bswap eax
+        mov dword ptr swapped, eax
+    }
+    int tsc = (hi << 32) | (lo & 0xFFFFFFFF);
+    if tsc <= 0 {
+        return 1;
+    }
+    if swapped != 0x44332211 {
+        return 2;
+    }
+    return 0;
+}
+
+fn main() => int {
+    printf("{}\n", sum_to(10));
+    printf("{}\n", test_val_global_lea_and_swap());
+    printf("{}\n", test_rdtsc_and_bswap());
+    printf("{}\n", helper_inc(41));
+    println("x64-asm: OK");
+    return 0;
+}

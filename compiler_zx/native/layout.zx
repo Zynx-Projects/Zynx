@@ -70,11 +70,6 @@ fn xlt_align(int ty) => int {
     return a;
 }
 
-fn xlt_byte_size(int ty) => int {
-    s, a = xlt_size(ty);
-    return s;
-}
-
 fn xl_struct_align(int item) => int {
     int maxa = 1;
     int n = g_items[item].list_len;

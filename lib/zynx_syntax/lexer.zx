@@ -108,6 +108,7 @@ val int TK_DELETE = 106;
 val int TK_IS = 107;
 val int TK_LINK = 108;
 val int TK_TRY = 109;
+val int TK_ASM_BODY = 110;
 
 // Trivia kinds (for lossless CST / zxfmt)
 val int TRIVIA_SPACE = 1;
@@ -281,6 +282,7 @@ fn syn_tok_kind_name(int k) => str {
     if k == TK_IS { return "is"; }
     if k == TK_LINK { return "link"; }
     if k == TK_TRY { return "try"; }
+    if k == TK_ASM_BODY { return "asm_body"; }
     if k == TK_LPAREN { return "("; }
     if k == TK_RPAREN { return ")"; }
     if k == TK_LBRACE { return "{"; }
@@ -400,6 +402,30 @@ fn syn_split_trailing_trivia() => void {
         }
         i += 1;
     }
+}
+
+fn syn_prev_is_asm_header() => bool {
+    // Current token just pushed at g_syn_tok_len - 1 is TK_LBRACE.
+    int idx = g_syn_tok_len - 2;
+    if idx < 1 {
+        return false;
+    }
+    if g_syn_toks[idx].kind == TK_RPAREN {
+        int depth = 1;
+        idx -= 1;
+        while idx >= 0 && depth > 0 {
+            if g_syn_toks[idx].kind == TK_RPAREN { depth += 1; }
+            else if g_syn_toks[idx].kind == TK_LPAREN { depth -= 1; }
+            idx -= 1;
+        }
+        if depth != 0 {
+            return false;
+        }
+    }
+    if idx < 1 {
+        return false;
+    }
+    return g_syn_toks[idx].kind == TK_IDENT && g_syn_toks[idx].text == "asm" && g_syn_toks[idx - 1].kind == TK_AT;
 }
 
 fn syn_lex(str src, bool keep_trivia) => bool {
@@ -938,6 +964,97 @@ fn syn_lex(str src, bool keep_trivia) => bool {
             pos += 1;
             col += 1;
             lead_start = g_syn_trivia_len;
+            if tk1 == TK_LBRACE && syn_prev_is_asm_header() {
+                int body_start = pos;
+                int body_line = line;
+                int body_col = col;
+                int depth = 1;
+                while pos < n && depth > 0 {
+                    u8 bc = src[pos];
+                    if bc == 47 && pos + 1 < n && src[pos + 1] == 47 {
+                        pos += 2;
+                        col += 2;
+                        while pos < n && src[pos] != 10 && src[pos] != 13 {
+                            pos += 1;
+                            col += 1;
+                        }
+                    } else if bc == 59 {
+                        pos += 1;
+                        col += 1;
+                        while pos < n && src[pos] != 10 && src[pos] != 13 {
+                            pos += 1;
+                            col += 1;
+                        }
+                    } else if bc == 47 && pos + 1 < n && src[pos + 1] == 42 {
+                        pos += 2;
+                        col += 2;
+                        int cdepth = 1;
+                        while pos < n && cdepth > 0 {
+                            if src[pos] == 47 && pos + 1 < n && src[pos + 1] == 42 {
+                                cdepth += 1;
+                                pos += 2;
+                                col += 2;
+                            } else if src[pos] == 42 && pos + 1 < n && src[pos + 1] == 47 {
+                                cdepth -= 1;
+                                pos += 2;
+                                col += 2;
+                            } else if src[pos] == 10 {
+                                pos += 1;
+                                line += 1;
+                                col = 1;
+                            } else {
+                                pos += 1;
+                                col += 1;
+                            }
+                        }
+                    } else if bc == 34 || bc == 39 {
+                        u8 q = bc;
+                        pos += 1;
+                        col += 1;
+                        while pos < n && src[pos] != q {
+                            if src[pos] == 92 && pos + 1 < n {
+                                pos += 2;
+                                col += 2;
+                            } else if src[pos] == 10 {
+                                pos += 1;
+                                line += 1;
+                                col = 1;
+                            } else {
+                                pos += 1;
+                                col += 1;
+                            }
+                        }
+                        if pos < n {
+                            pos += 1;
+                            col += 1;
+                        }
+                    } else if bc == 123 {
+                        depth += 1;
+                        pos += 1;
+                        col += 1;
+                    } else if bc == 125 {
+                        depth -= 1;
+                        if depth > 0 {
+                            pos += 1;
+                            col += 1;
+                        }
+                    } else if bc == 10 {
+                        pos += 1;
+                        line += 1;
+                        col = 1;
+                    } else {
+                        pos += 1;
+                        col += 1;
+                    }
+                }
+                if depth > 0 {
+                    syn_set_err("E0002", "unterminated @asm block", sline, scol);
+                    return false;
+                }
+                str body_raw = syn_slice(src, body_start, pos);
+                syn_tok_push(TK_ASM_BODY, body_raw, body_raw, 0, body_line, body_col, body_start, pos, g_syn_trivia_len, 0);
+                lead_start = g_syn_trivia_len;
+            }
             continue;
         }
 

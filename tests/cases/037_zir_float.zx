@@ -1,0 +1,33 @@
+import "std/console";
+
+fn fmath(float a, float b) => float {
+    float s = a + b;
+    float d = a - b;
+    float p = s * d;
+    float q = p / 2.0;
+    float n = -q;
+    return -n;
+}
+
+fn fcmp_all(float a, float b) => int {
+    int m = 0;
+    if a == b { m += 1; }
+    if a != b { m += 2; }
+    if a < b { m += 4; }
+    if a <= b { m += 8; }
+    if a > b { m += 16; }
+    if a >= b { m += 32; }
+    return m;
+}
+
+fn main() => int {
+    float r = fmath(5.0, 3.0);
+    float nan = 0.0 / 0.0;
+    int c1 = fcmp_all(1.5, 2.5);
+    int c2 = fcmp_all(2.5, 2.5);
+    int c3 = fcmp_all(3.5, 2.5);
+    int cn = fcmp_all(nan, 1.0);
+    int ok = if r == 8.0 { 1 } else { 0 };
+    printf("ok=%d c1=%d c2=%d c3=%d cn=%d\n", ok, c1, c2, c3, cn);
+    return 0;
+}

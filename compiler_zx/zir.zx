@@ -1,0 +1,2022 @@
+import "./sema";
+
+// =========================================================================
+// Section 6c: ZIR (Zynx Intermediate Representation)
+// Flat-array, block-parameter SSA IR + verifier + optimizer + LSRA.
+// Strictly opt-in (`--zir` / `--emit=zir`) until full corpus parity is proven.
+// =========================================================================
+
+// Value types
+val int ZTY_VOID = 0;
+val int ZTY_I8 = 1;
+val int ZTY_I16 = 2;
+val int ZTY_I32 = 3;
+val int ZTY_I64 = 4;
+val int ZTY_F32 = 5;
+val int ZTY_F64 = 6;
+val int ZTY_PTR = 7;
+val int ZTY_BOOL = 8;
+val int ZTY_AGG = 9;
+
+// Opcodes
+val int ZOP_NOP = 0;
+val int ZOP_CONST_INT = 1;
+val int ZOP_CONST_BOOL = 2;
+val int ZOP_COPY = 3;
+val int ZOP_ADD = 4;
+val int ZOP_SUB = 5;
+val int ZOP_MUL = 6;
+val int ZOP_SDIV = 7;
+val int ZOP_SMOD = 8;
+val int ZOP_AND = 9;
+val int ZOP_OR = 10;
+val int ZOP_XOR = 11;
+val int ZOP_SHL = 12;
+val int ZOP_SHR = 13;
+val int ZOP_NEG = 14;
+val int ZOP_NOT = 15;
+val int ZOP_BNOT = 16;
+val int ZOP_CMP_EQ = 17;
+val int ZOP_CMP_NE = 18;
+val int ZOP_CMP_LT = 19;
+val int ZOP_CMP_LE = 20;
+val int ZOP_CMP_GT = 21;
+val int ZOP_CMP_GE = 22;
+val int ZOP_LOAD_SLOT = 23;
+val int ZOP_STORE_SLOT = 24;
+val int ZOP_CALL = 25;
+val int ZOP_DROP_IN_PLACE = 26;
+val int ZOP_CONST_F64 = 27;
+val int ZOP_FADD = 28;
+val int ZOP_FSUB = 29;
+val int ZOP_FMUL = 30;
+val int ZOP_FDIV = 31;
+val int ZOP_FNEG = 32;
+val int ZOP_FCMP_EQ = 33;
+val int ZOP_FCMP_NE = 34;
+val int ZOP_FCMP_LT = 35;
+val int ZOP_FCMP_LE = 36;
+val int ZOP_FCMP_GT = 37;
+val int ZOP_FCMP_GE = 38;
+
+// Terminators
+val int ZTERM_NONE = 0;
+val int ZTERM_RET = 1;
+val int ZTERM_BR = 2;
+val int ZTERM_CBR = 3;
+val int ZTERM_UNREACH = 4;
+
+struct ZirVreg {
+    int ty;
+    int preg;       // -1 if spilled or unassigned
+    int spill_slot; // 0-based spill slot if spilled, else -1
+    int is_const;   // 1 if constant-folded (imm in const_val)
+    int const_val;
+    int def_bb;
+    int def_pos;
+}
+
+struct ZirInst {
+    int op;
+    int ty;
+    int dst;   // vreg index or -1
+    int a;
+    int b;
+    int aux;   // arg_len for CALL
+    int line;
+}
+
+struct ZirBb {
+    int id;
+    int param_start;
+    int param_len;
+    int inst_start;
+    int inst_len;
+    int term_kind;
+    int term_val;    // ret vreg (or -1) or cbr cond vreg
+    int succ0;
+    int succ1;
+    int arg_start;   // g_zir_args slice for BR args
+    int arg_len;
+    int loop_depth;
+    int dead;
+    int line;
+}
+
+struct ZirFn {
+    int fn_id;
+    int entry_bb;
+    int bb_start;
+    int bb_len;
+    int vreg_start;
+    int vreg_len;
+    int slot_count;
+    int param_count;
+    int ret_ty;
+    int num_spills;
+    int num_pregs_used;
+    int lowered;
+}
+
+struct ZirInterval {
+    int vreg;
+    int start_pos;
+    int end_pos;
+    int uses;
+    int weight;
+    int preg;
+    int spill_slot;
+}
+
+// Flat global ZIR pools (dense sequential IDs for determinism).
+*ZirFn g_zir_fns = null;
+int g_zir_fns_len = 0;
+int g_zir_fns_cap = 0;
+
+*ZirBb g_zir_bbs = null;
+int g_zir_bbs_len = 0;
+int g_zir_bbs_cap = 0;
+
+*ZirInst g_zir_insts = null;
+int g_zir_insts_len = 0;
+int g_zir_insts_cap = 0;
+
+*ZirVreg g_zir_vregs = null;
+int g_zir_vregs_len = 0;
+int g_zir_vregs_cap = 0;
+
+*int g_zir_args = null;
+int g_zir_args_len = 0;
+int g_zir_args_cap = 0;
+
+*int g_zir_bb_params = null;
+int g_zir_bb_params_len = 0;
+int g_zir_bb_params_cap = 0;
+
+*int g_zir_fn_map = null;
+int g_zir_fn_map_cap = 0;
+
+int g_zir_lowered_count = 0;
+int g_zir_fallback_count = 0;
+
+// Active lowering state (per function).
+int g_zl_cur_bb = -1;
+int g_zl_failed = 0;
+int g_zl_loop_depth = 0;
+*int g_zl_sym_slot = null;
+int g_zl_sym_slot_cap = 0;
+*int g_zl_slot_ty = null;
+int g_zl_slot_cap = 0;
+int g_zl_slots_len = 0;
+*int g_zl_break_bb = null;
+*int g_zl_cont_bb = null;
+int g_zl_loop_len = 0;
+int g_zl_loop_cap = 0;
+
+struct ZirTmpInst {
+    int bb_local;
+    int op;
+    int ty;
+    int dst;
+    int a;
+    int b;
+    int aux;
+    int line;
+}
+
+*ZirTmpInst g_zl_tinsts = null;
+int g_zl_tinsts_len = 0;
+int g_zl_tinsts_cap = 0;
+
+*ZirBb g_zl_tbbs = null;
+int g_zl_tbbs_len = 0;
+int g_zl_tbbs_cap = 0;
+
+fn zir_int_min() => int {
+    return (-9223372036854775807) - 1;
+}
+
+fn zir_float_bits(str s) => int {
+    int i = 0;
+    int neg = 0;
+    if i < s.len && s[i] == 45 {
+        neg = 1;
+        i += 1;
+    }
+    int ipart = 0;
+    while i < s.len {
+        int c = s[i] as int;
+        if c < 48 || c > 57 { break; }
+        ipart = ipart * 10 + (c - 48);
+        i += 1;
+    }
+    int fpart = 0;
+    int fdigits = 0;
+    if i < s.len && s[i] == 46 {
+        i += 1;
+        while i < s.len {
+            int c = s[i] as int;
+            if c < 48 || c > 57 { break; }
+            if fdigits < 18 {
+                fpart = fpart * 10 + (c - 48);
+                fdigits += 1;
+            }
+            i += 1;
+        }
+    }
+    int exp10 = 0;
+    if i < s.len && (s[i] == 101 || s[i] == 69) {
+        i += 1;
+        int eneg = 0;
+        if i < s.len && s[i] == 45 {
+            eneg = 1;
+            i += 1;
+        } else if i < s.len && s[i] == 43 {
+            i += 1;
+        }
+        while i < s.len {
+            int c = s[i] as int;
+            if c < 48 || c > 57 { break; }
+            exp10 = exp10 * 10 + (c - 48);
+            i += 1;
+        }
+        if eneg == 1 { exp10 = 0 - exp10; }
+    }
+    float fval = ipart as float;
+    if fdigits > 0 {
+        float denom = 1.0;
+        int k = 0;
+        while k < fdigits {
+            denom = denom * 10.0;
+            k += 1;
+        }
+        fval = fval + (fpart as float) / denom;
+    }
+    int e = 0;
+    if exp10 > 0 {
+        while e < exp10 { fval = fval * 10.0; e += 1; }
+    } else {
+        while e > exp10 { fval = fval / 10.0; e -= 1; }
+    }
+    *float fp = alloc(8) as *float;
+    fp[0] = fval;
+    *int ip = fp as *int;
+    int bits = ip[0];
+    if neg == 1 { bits = bits ^ zir_int_min(); }
+    free(fp as *u8);
+    return bits;
+}
+
+fn zl_is_scalar_ty(int zty) => bool {
+    return zty == ZTY_I64 || zty == ZTY_BOOL || zty == ZTY_F64;
+}
+
+fn zl_is_reg_op(int op) => bool {
+    return (op >= ZOP_COPY && op <= ZOP_CMP_GE) || (op >= ZOP_FADD && op <= ZOP_FCMP_GE);
+}
+
+fn zl_is_unary_op(int op) => bool {
+    return op == ZOP_COPY || op == ZOP_NEG || op == ZOP_NOT || op == ZOP_BNOT || op == ZOP_FNEG;
+}
+
+fn zir_reset() => void {
+    g_zir_fns_len = 0;
+    g_zir_bbs_len = 0;
+    g_zir_insts_len = 0;
+    g_zir_vregs_len = 0;
+    g_zir_args_len = 0;
+    g_zir_bb_params_len = 0;
+    g_zir_lowered_count = 0;
+    g_zir_fallback_count = 0;
+    if g_fns_len > g_zir_fn_map_cap {
+        int ncap = if g_zir_fn_map_cap == 0 { 64 } else { g_zir_fn_map_cap };
+        while ncap < g_fns_len { ncap = ncap * 2; }
+        g_zir_fn_map = realloc_bytes(g_zir_fn_map as *u8, ncap * 8) as *int;
+        g_zir_fn_map_cap = ncap;
+    }
+    int i = 0;
+    while i < g_fns_len {
+        g_zir_fn_map[i] = -1;
+        i += 1;
+    }
+}
+
+fn zir_push_arg(int v) => int {
+    if g_zir_args_len >= g_zir_args_cap {
+        int ncap = if g_zir_args_cap == 0 { 128 } else { g_zir_args_cap * 2 };
+        g_zir_args = realloc_bytes(g_zir_args as *u8, ncap * 8) as *int;
+        g_zir_args_cap = ncap;
+    }
+    int idx = g_zir_args_len;
+    g_zir_args[idx] = v;
+    g_zir_args_len += 1;
+    return idx;
+}
+
+fn zir_push_vreg(int ty, int def_bb, int def_pos) => int {
+    if g_zir_vregs_len >= g_zir_vregs_cap {
+        int ncap = if g_zir_vregs_cap == 0 { 256 } else { g_zir_vregs_cap * 2 };
+        g_zir_vregs = realloc_bytes(g_zir_vregs as *u8, ncap * sizeof(ZirVreg)) as *ZirVreg;
+        g_zir_vregs_cap = ncap;
+    }
+    int idx = g_zir_vregs_len;
+    g_zir_vregs[idx] = ZirVreg {
+        ty: ty,
+        preg: -1,
+        spill_slot: -1,
+        is_const: 0,
+        const_val: 0,
+        def_bb: def_bb,
+        def_pos: def_pos,
+    };
+    g_zir_vregs_len += 1;
+    return idx;
+}
+
+fn zir_push_inst_global(ZirInst ins) => int {
+    if g_zir_insts_len >= g_zir_insts_cap {
+        int ncap = if g_zir_insts_cap == 0 { 256 } else { g_zir_insts_cap * 2 };
+        g_zir_insts = realloc_bytes(g_zir_insts as *u8, ncap * sizeof(ZirInst)) as *ZirInst;
+        g_zir_insts_cap = ncap;
+    }
+    int idx = g_zir_insts_len;
+    g_zir_insts[idx] = ins;
+    g_zir_insts_len += 1;
+    return idx;
+}
+
+fn zir_push_bb_global(ZirBb bb) => int {
+    if g_zir_bbs_len >= g_zir_bbs_cap {
+        int ncap = if g_zir_bbs_cap == 0 { 128 } else { g_zir_bbs_cap * 2 };
+        g_zir_bbs = realloc_bytes(g_zir_bbs as *u8, ncap * sizeof(ZirBb)) as *ZirBb;
+        g_zir_bbs_cap = ncap;
+    }
+    int idx = g_zir_bbs_len;
+    g_zir_bbs[idx] = bb;
+    g_zir_bbs_len += 1;
+    return idx;
+}
+
+fn zir_push_fn_global(ZirFn zf) => int {
+    if g_zir_fns_len >= g_zir_fns_cap {
+        int ncap = if g_zir_fns_cap == 0 { 64 } else { g_zir_fns_cap * 2 };
+        g_zir_fns = realloc_bytes(g_zir_fns as *u8, ncap * sizeof(ZirFn)) as *ZirFn;
+        g_zir_fns_cap = ncap;
+    }
+    int idx = g_zir_fns_len;
+    g_zir_fns[idx] = zf;
+    g_zir_fns_len += 1;
+    return idx;
+}
+
+fn zir_ty_from_ast(int ty) => int {
+    if ty < 0 || ty >= g_types_len { return -1; }
+    int k = g_types[ty].kind;
+    if k == TY_VOID { return ZTY_VOID; }
+    if k == TY_INT { return ZTY_I64; }
+    if k == TY_BOOL { return ZTY_BOOL; }
+    if k == TY_FLOAT { return ZTY_F64; }
+    return -1;
+}
+
+fn zir_ty_name(int zty) => str {
+    if zty == ZTY_VOID { return "void"; }
+    if zty == ZTY_I8 { return "i8"; }
+    if zty == ZTY_I16 { return "i16"; }
+    if zty == ZTY_I32 { return "i32"; }
+    if zty == ZTY_I64 { return "i64"; }
+    if zty == ZTY_F32 { return "f32"; }
+    if zty == ZTY_F64 { return "f64"; }
+    if zty == ZTY_PTR { return "ptr"; }
+    if zty == ZTY_BOOL { return "bool"; }
+    return "agg";
+}
+
+fn zir_op_name(int op) => str {
+    if op == ZOP_NOP { return "nop"; }
+    if op == ZOP_CONST_INT { return "const_int"; }
+    if op == ZOP_CONST_BOOL { return "const_bool"; }
+    if op == ZOP_COPY { return "copy"; }
+    if op == ZOP_ADD { return "add"; }
+    if op == ZOP_SUB { return "sub"; }
+    if op == ZOP_MUL { return "mul"; }
+    if op == ZOP_SDIV { return "sdiv"; }
+    if op == ZOP_SMOD { return "smod"; }
+    if op == ZOP_AND { return "and"; }
+    if op == ZOP_OR { return "or"; }
+    if op == ZOP_XOR { return "xor"; }
+    if op == ZOP_SHL { return "shl"; }
+    if op == ZOP_SHR { return "shr"; }
+    if op == ZOP_NEG { return "neg"; }
+    if op == ZOP_NOT { return "not"; }
+    if op == ZOP_BNOT { return "bnot"; }
+    if op == ZOP_CMP_EQ { return "cmp_eq"; }
+    if op == ZOP_CMP_NE { return "cmp_ne"; }
+    if op == ZOP_CMP_LT { return "cmp_lt"; }
+    if op == ZOP_CMP_LE { return "cmp_le"; }
+    if op == ZOP_CMP_GT { return "cmp_gt"; }
+    if op == ZOP_CMP_GE { return "cmp_ge"; }
+    if op == ZOP_LOAD_SLOT { return "load_slot"; }
+    if op == ZOP_STORE_SLOT { return "store_slot"; }
+    if op == ZOP_CALL { return "call"; }
+    if op == ZOP_DROP_IN_PLACE { return "drop_in_place"; }
+    if op == ZOP_CONST_F64 { return "const_f64"; }
+    if op == ZOP_FADD { return "fadd"; }
+    if op == ZOP_FSUB { return "fsub"; }
+    if op == ZOP_FMUL { return "fmul"; }
+    if op == ZOP_FDIV { return "fdiv"; }
+    if op == ZOP_FNEG { return "fneg"; }
+    if op == ZOP_FCMP_EQ { return "fcmp_eq"; }
+    if op == ZOP_FCMP_NE { return "fcmp_ne"; }
+    if op == ZOP_FCMP_LT { return "fcmp_lt"; }
+    if op == ZOP_FCMP_LE { return "fcmp_le"; }
+    if op == ZOP_FCMP_GT { return "fcmp_gt"; }
+    if op == ZOP_FCMP_GE { return "fcmp_ge"; }
+    return "unknown";
+}
+
+fn zl_new_tbb() => int {
+    if g_zl_tbbs_len >= g_zl_tbbs_cap {
+        int ncap = if g_zl_tbbs_cap == 0 { 32 } else { g_zl_tbbs_cap * 2 };
+        g_zl_tbbs = realloc_bytes(g_zl_tbbs as *u8, ncap * sizeof(ZirBb)) as *ZirBb;
+        g_zl_tbbs_cap = ncap;
+    }
+    int idx = g_zl_tbbs_len;
+    g_zl_tbbs[idx] = ZirBb {
+        id: idx,
+        param_start: 0,
+        param_len: 0,
+        inst_start: 0,
+        inst_len: 0,
+        term_kind: ZTERM_NONE,
+        term_val: -1,
+        succ0: -1,
+        succ1: -1,
+        arg_start: 0,
+        arg_len: 0,
+        loop_depth: g_zl_loop_depth,
+        dead: 0,
+        line: 0,
+    };
+    g_zl_tbbs_len += 1;
+    return idx;
+}
+
+fn zl_emit(int op, int ty, int a, int b, int aux, int line) => int {
+    if g_zl_failed != 0 || g_zl_cur_bb < 0 { return -1; }
+    if g_zl_tbbs[g_zl_cur_bb].term_kind != ZTERM_NONE {
+        return -1;
+    }
+    int dst = -1;
+    if op != ZOP_STORE_SLOT && op != ZOP_DROP_IN_PLACE && ty != ZTY_VOID {
+        dst = zir_push_vreg(ty, g_zl_cur_bb, g_zl_tinsts_len);
+    }
+    if g_zl_tinsts_len >= g_zl_tinsts_cap {
+        int ncap = if g_zl_tinsts_cap == 0 { 128 } else { g_zl_tinsts_cap * 2 };
+        g_zl_tinsts = realloc_bytes(g_zl_tinsts as *u8, ncap * sizeof(ZirTmpInst)) as *ZirTmpInst;
+        g_zl_tinsts_cap = ncap;
+    }
+    g_zl_tinsts[g_zl_tinsts_len] = ZirTmpInst {
+        bb_local: g_zl_cur_bb,
+        op: op,
+        ty: ty,
+        dst: dst,
+        a: a,
+        b: b,
+        aux: aux,
+        line: line,
+    };
+    g_zl_tinsts_len += 1;
+    return dst;
+}
+
+fn zl_term_ret(int val_vreg, int line) => void {
+    if g_zl_failed != 0 || g_zl_cur_bb < 0 { return; }
+    if g_zl_tbbs[g_zl_cur_bb].term_kind != ZTERM_NONE { return; }
+    g_zl_tbbs[g_zl_cur_bb].term_kind = ZTERM_RET;
+    g_zl_tbbs[g_zl_cur_bb].term_val = val_vreg;
+    g_zl_tbbs[g_zl_cur_bb].line = line;
+}
+
+fn zl_term_br(int target_bb, int line) => void {
+    if g_zl_failed != 0 || g_zl_cur_bb < 0 { return; }
+    if g_zl_tbbs[g_zl_cur_bb].term_kind != ZTERM_NONE { return; }
+    g_zl_tbbs[g_zl_cur_bb].term_kind = ZTERM_BR;
+    g_zl_tbbs[g_zl_cur_bb].succ0 = target_bb;
+    g_zl_tbbs[g_zl_cur_bb].line = line;
+}
+
+fn zl_term_cbr(int cond_vreg, int then_bb, int else_bb, int line) => void {
+    if g_zl_failed != 0 || g_zl_cur_bb < 0 { return; }
+    if g_zl_tbbs[g_zl_cur_bb].term_kind != ZTERM_NONE { return; }
+    g_zl_tbbs[g_zl_cur_bb].term_kind = ZTERM_CBR;
+    g_zl_tbbs[g_zl_cur_bb].term_val = cond_vreg;
+    g_zl_tbbs[g_zl_cur_bb].succ0 = then_bb;
+    g_zl_tbbs[g_zl_cur_bb].succ1 = else_bb;
+    g_zl_tbbs[g_zl_cur_bb].line = line;
+}
+
+fn zl_get_slot(int sym_id, int ty) => int {
+    if sym_id < 0 || sym_id >= g_syms_len {
+        g_zl_failed = 1;
+        return -1;
+    }
+    if g_syms[sym_id].kind == SYM_GLOBAL || g_syms[sym_id].is_boxed != 0 {
+        g_zl_failed = 1;
+        return -1;
+    }
+    int zty = zir_ty_from_ast(ty);
+    if !zl_is_scalar_ty(zty) {
+        g_zl_failed = 1;
+        return -1;
+    }
+    if g_zl_sym_slot[sym_id] >= 0 {
+        return g_zl_sym_slot[sym_id];
+    }
+    if g_zl_slots_len >= g_zl_slot_cap {
+        int ncap = if g_zl_slot_cap == 0 { 32 } else { g_zl_slot_cap * 2 };
+        g_zl_slot_ty = realloc_bytes(g_zl_slot_ty as *u8, ncap * 8) as *int;
+        g_zl_slot_cap = ncap;
+    }
+    int s = g_zl_slots_len;
+    g_zl_slot_ty[s] = zty;
+    g_zl_sym_slot[sym_id] = s;
+    g_zl_slots_len += 1;
+    return s;
+}
+
+fn zl_push_loop(int brk_bb, int cont_bb) => void {
+    if g_zl_loop_len >= g_zl_loop_cap {
+        int ncap = if g_zl_loop_cap == 0 { 16 } else { g_zl_loop_cap * 2 };
+        g_zl_break_bb = realloc_bytes(g_zl_break_bb as *u8, ncap * 8) as *int;
+        g_zl_cont_bb = realloc_bytes(g_zl_cont_bb as *u8, ncap * 8) as *int;
+        g_zl_loop_cap = ncap;
+    }
+    g_zl_break_bb[g_zl_loop_len] = brk_bb;
+    g_zl_cont_bb[g_zl_loop_len] = cont_bb;
+    g_zl_loop_len += 1;
+    g_zl_loop_depth += 1;
+}
+
+fn zl_pop_loop() => void {
+    g_zl_loop_len -= 1;
+    g_zl_loop_depth -= 1;
+}
+
+fn zl_bin_op_to_zop(int op) => int {
+    if op == TK_PLUS { return ZOP_ADD; }
+    if op == TK_MINUS { return ZOP_SUB; }
+    if op == TK_STAR { return ZOP_MUL; }
+    if op == TK_SLASH { return ZOP_SDIV; }
+    if op == TK_PERCENT { return ZOP_SMOD; }
+    if op == TK_AMP { return ZOP_AND; }
+    if op == TK_PIPE { return ZOP_OR; }
+    if op == TK_CARET { return ZOP_XOR; }
+    if op == TK_LTLT { return ZOP_SHL; }
+    if op == TK_GTGT { return ZOP_SHR; }
+    if op == TK_EQEQ { return ZOP_CMP_EQ; }
+    if op == TK_NOTEQ { return ZOP_CMP_NE; }
+    if op == TK_LT { return ZOP_CMP_LT; }
+    if op == TK_LTEQ { return ZOP_CMP_LE; }
+    if op == TK_GT { return ZOP_CMP_GT; }
+    if op == TK_GTEQ { return ZOP_CMP_GE; }
+    return -1;
+}
+
+fn zl_compound_to_zop(int op) => int {
+    if op == TK_PLUSEQ { return ZOP_ADD; }
+    if op == TK_MINUSEQ { return ZOP_SUB; }
+    if op == TK_STAREQ { return ZOP_MUL; }
+    if op == TK_SLASHEQ { return ZOP_SDIV; }
+    if op == TK_PERCENTEQ { return ZOP_SMOD; }
+    if op == TK_AMPEQ { return ZOP_AND; }
+    if op == TK_PIPEEQ { return ZOP_OR; }
+    if op == TK_CARETEQ { return ZOP_XOR; }
+    if op == TK_LTLTEQ { return ZOP_SHL; }
+    if op == TK_GTGTEQ { return ZOP_SHR; }
+    return -1;
+}
+
+fn zl_is_cmp_zop(int op) => bool {
+    return (op >= ZOP_CMP_EQ && op <= ZOP_CMP_GE) || (op >= ZOP_FCMP_EQ && op <= ZOP_FCMP_GE);
+}
+
+fn zl_fbin_op_to_zop(int op) => int {
+    if op == TK_PLUS { return ZOP_FADD; }
+    if op == TK_MINUS { return ZOP_FSUB; }
+    if op == TK_STAR { return ZOP_FMUL; }
+    if op == TK_SLASH { return ZOP_FDIV; }
+    if op == TK_EQEQ { return ZOP_FCMP_EQ; }
+    if op == TK_NOTEQ { return ZOP_FCMP_NE; }
+    if op == TK_LT { return ZOP_FCMP_LT; }
+    if op == TK_LTEQ { return ZOP_FCMP_LE; }
+    if op == TK_GT { return ZOP_FCMP_GT; }
+    if op == TK_GTEQ { return ZOP_FCMP_GE; }
+    return -1;
+}
+
+fn zl_fcompound_to_zop(int op) => int {
+    if op == TK_PLUSEQ { return ZOP_FADD; }
+    if op == TK_MINUSEQ { return ZOP_FSUB; }
+    if op == TK_STAREQ { return ZOP_FMUL; }
+    if op == TK_SLASHEQ { return ZOP_FDIV; }
+    return -1;
+}
+
+fn zl_lower_expr(int e_id) => int {
+    if g_zl_failed != 0 || e_id < 0 || e_id >= g_exprs_len {
+        g_zl_failed = 1;
+        return -1;
+    }
+    ExprNode e = g_exprs[e_id];
+    int zty = zir_ty_from_ast(e.ty);
+    int k = e.kind;
+    if k == EX_INT {
+        if zty != ZTY_I64 { g_zl_failed = 1; return -1; }
+        return zl_emit(ZOP_CONST_INT, ZTY_I64, e.ival, 0, 0, e.line);
+    }
+    if k == EX_FLOAT {
+        if zty != ZTY_F64 { g_zl_failed = 1; return -1; }
+        return zl_emit(ZOP_CONST_F64, ZTY_F64, zir_float_bits(e.sval), 0, 0, e.line);
+    }
+    if k == EX_BOOL {
+        return zl_emit(ZOP_CONST_BOOL, ZTY_BOOL, if e.ival != 0 { 1 } else { 0 }, 0, 0, e.line);
+    }
+    if k == EX_IDENT {
+        int slot = zl_get_slot(e.sym_id, e.ty);
+        if slot < 0 { return -1; }
+        return zl_emit(ZOP_LOAD_SLOT, zty, slot, 0, 0, e.line);
+    }
+    if k == EX_UNARY {
+        if e.a == TK_MINUS {
+            if zty == ZTY_F64 {
+                int vf = zl_lower_expr(e.b);
+                return zl_emit(ZOP_FNEG, ZTY_F64, vf, 0, 0, e.line);
+            }
+            if zty != ZTY_I64 { g_zl_failed = 1; return -1; }
+            int v = zl_lower_expr(e.b);
+            return zl_emit(ZOP_NEG, ZTY_I64, v, 0, 0, e.line);
+        }
+        if e.a == TK_BANG {
+            int v = zl_lower_expr(e.b);
+            return zl_emit(ZOP_NOT, ZTY_BOOL, v, 0, 0, e.line);
+        }
+        if e.a == TK_TILDE {
+            if zty != ZTY_I64 { g_zl_failed = 1; return -1; }
+            int v = zl_lower_expr(e.b);
+            return zl_emit(ZOP_BNOT, ZTY_I64, v, 0, 0, e.line);
+        }
+        if (e.a == UN_POST_INC || e.a == UN_POST_DEC) && g_exprs[e.b].kind == EX_IDENT {
+            ExprNode tgt = g_exprs[e.b];
+            int tz = zir_ty_from_ast(tgt.ty);
+            if tz != ZTY_I64 { g_zl_failed = 1; return -1; }
+            int slot = zl_get_slot(tgt.sym_id, tgt.ty);
+            if slot < 0 { return -1; }
+            int oldv = zl_emit(ZOP_LOAD_SLOT, ZTY_I64, slot, 0, 0, e.line);
+            int one = zl_emit(ZOP_CONST_INT, ZTY_I64, 1, 0, 0, e.line);
+            int op = if e.a == UN_POST_INC { ZOP_ADD } else { ZOP_SUB };
+            int nextv = zl_emit(op, ZTY_I64, oldv, one, 0, e.line);
+            zl_emit(ZOP_STORE_SLOT, ZTY_VOID, slot, nextv, 0, e.line);
+            return oldv;
+        }
+        g_zl_failed = 1;
+        return -1;
+    }
+    if k == EX_BINARY {
+        if e.a == TK_AMPAMP {
+            int tmp_slot = g_zl_slots_len;
+            if g_zl_slots_len >= g_zl_slot_cap {
+                int ncap = if g_zl_slot_cap == 0 { 32 } else { g_zl_slot_cap * 2 };
+                g_zl_slot_ty = realloc_bytes(g_zl_slot_ty as *u8, ncap * 8) as *int;
+                g_zl_slot_cap = ncap;
+            }
+            g_zl_slot_ty[tmp_slot] = ZTY_BOOL;
+            g_zl_slots_len += 1;
+            int lhs = zl_lower_expr(e.b);
+            int rhs_bb = zl_new_tbb();
+            int false_bb = zl_new_tbb();
+            int join_bb = zl_new_tbb();
+            zl_term_cbr(lhs, rhs_bb, false_bb, e.line);
+            g_zl_cur_bb = rhs_bb;
+            int rhs = zl_lower_expr(e.c);
+            zl_emit(ZOP_STORE_SLOT, ZTY_VOID, tmp_slot, rhs, 0, e.line);
+            zl_term_br(join_bb, e.line);
+            g_zl_cur_bb = false_bb;
+            int fval = zl_emit(ZOP_CONST_BOOL, ZTY_BOOL, 0, 0, 0, e.line);
+            zl_emit(ZOP_STORE_SLOT, ZTY_VOID, tmp_slot, fval, 0, e.line);
+            zl_term_br(join_bb, e.line);
+            g_zl_cur_bb = join_bb;
+            return zl_emit(ZOP_LOAD_SLOT, ZTY_BOOL, tmp_slot, 0, 0, e.line);
+        }
+        if e.a == TK_PIPEPIPE {
+            int tmp_slot = g_zl_slots_len;
+            if g_zl_slots_len >= g_zl_slot_cap {
+                int ncap = if g_zl_slot_cap == 0 { 32 } else { g_zl_slot_cap * 2 };
+                g_zl_slot_ty = realloc_bytes(g_zl_slot_ty as *u8, ncap * 8) as *int;
+                g_zl_slot_cap = ncap;
+            }
+            g_zl_slot_ty[tmp_slot] = ZTY_BOOL;
+            g_zl_slots_len += 1;
+            int lhs = zl_lower_expr(e.b);
+            int true_bb = zl_new_tbb();
+            int rhs_bb = zl_new_tbb();
+            int join_bb = zl_new_tbb();
+            zl_term_cbr(lhs, true_bb, rhs_bb, e.line);
+            g_zl_cur_bb = true_bb;
+            int tval = zl_emit(ZOP_CONST_BOOL, ZTY_BOOL, 1, 0, 0, e.line);
+            zl_emit(ZOP_STORE_SLOT, ZTY_VOID, tmp_slot, tval, 0, e.line);
+            zl_term_br(join_bb, e.line);
+            g_zl_cur_bb = rhs_bb;
+            int rhs = zl_lower_expr(e.c);
+            zl_emit(ZOP_STORE_SLOT, ZTY_VOID, tmp_slot, rhs, 0, e.line);
+            zl_term_br(join_bb, e.line);
+            g_zl_cur_bb = join_bb;
+            return zl_emit(ZOP_LOAD_SLOT, ZTY_BOOL, tmp_slot, 0, 0, e.line);
+        }
+        int lzty = zir_ty_from_ast(g_exprs[e.b].ty);
+        int rzty = zir_ty_from_ast(g_exprs[e.c].ty);
+        if lzty != rzty { g_zl_failed = 1; return -1; }
+        if lzty == ZTY_F64 {
+            int fzop = zl_fbin_op_to_zop(e.a);
+            if fzop < 0 { g_zl_failed = 1; return -1; }
+            int lvf = zl_lower_expr(e.b);
+            int rvf = zl_lower_expr(e.c);
+            int fres_ty = if zl_is_cmp_zop(fzop) { ZTY_BOOL } else { ZTY_F64 };
+            return zl_emit(fzop, fres_ty, lvf, rvf, 0, e.line);
+        }
+        int zop = zl_bin_op_to_zop(e.a);
+        if zop < 0 { g_zl_failed = 1; return -1; }
+        if lzty != ZTY_I64 && lzty != ZTY_BOOL { g_zl_failed = 1; return -1; }
+        int lv = zl_lower_expr(e.b);
+        int rv = zl_lower_expr(e.c);
+        int res_ty = if zl_is_cmp_zop(zop) { ZTY_BOOL } else { lzty };
+        return zl_emit(zop, res_ty, lv, rv, 0, e.line);
+    }
+    if k == EX_BLOCK {
+        return zl_lower_block(e.a, zl_is_scalar_ty(zty));
+    }
+    if k == EX_IF {
+        bool want_val = zl_is_scalar_ty(zty);
+        int res_slot = -1;
+        if want_val {
+            res_slot = g_zl_slots_len;
+            if g_zl_slots_len >= g_zl_slot_cap {
+                int ncap = if g_zl_slot_cap == 0 { 32 } else { g_zl_slot_cap * 2 };
+                g_zl_slot_ty = realloc_bytes(g_zl_slot_ty as *u8, ncap * 8) as *int;
+                g_zl_slot_cap = ncap;
+            }
+            g_zl_slot_ty[res_slot] = zty;
+            g_zl_slots_len += 1;
+        }
+        int cond = zl_lower_expr(e.a);
+        int then_bb = zl_new_tbb();
+        int else_bb = zl_new_tbb();
+        int join_bb = zl_new_tbb();
+        zl_term_cbr(cond, then_bb, else_bb, e.line);
+        g_zl_cur_bb = then_bb;
+        int tv = zl_lower_block(e.b, want_val);
+        if want_val && g_zl_tbbs[g_zl_cur_bb].term_kind == ZTERM_NONE && tv >= 0 {
+            zl_emit(ZOP_STORE_SLOT, ZTY_VOID, res_slot, tv, 0, e.line);
+        }
+        zl_term_br(join_bb, e.line);
+        g_zl_cur_bb = else_bb;
+        if e.d == 1 {
+            int ev = zl_lower_expr(e.c);
+            if want_val && g_zl_tbbs[g_zl_cur_bb].term_kind == ZTERM_NONE && ev >= 0 {
+                zl_emit(ZOP_STORE_SLOT, ZTY_VOID, res_slot, ev, 0, e.line);
+            }
+        } else if e.d == 0 {
+            int ev = zl_lower_block(e.c, want_val);
+            if want_val && g_zl_tbbs[g_zl_cur_bb].term_kind == ZTERM_NONE && ev >= 0 {
+                zl_emit(ZOP_STORE_SLOT, ZTY_VOID, res_slot, ev, 0, e.line);
+            }
+        }
+        zl_term_br(join_bb, e.line);
+        g_zl_cur_bb = join_bb;
+        if want_val {
+            return zl_emit(ZOP_LOAD_SLOT, zty, res_slot, 0, 0, e.line);
+        }
+        return -1;
+    }
+    if k == EX_CALL {
+        if e.call_kind != 0 || e.variadic_fixed >= 0 || e.printf_interp_idx >= 0 {
+            g_zl_failed = 1;
+            return -1;
+        }
+        int callee = e.call_fn_id;
+        if callee < 0 || callee >= g_fns_len {
+            g_zl_failed = 1;
+            return -1;
+        }
+        FnInfo cf = g_fns[callee];
+        if cf.kind != FN_NORMAL && cf.kind != FN_MONO {
+            g_zl_failed = 1;
+            return -1;
+        }
+        int crty = zir_ty_from_ast(cf.ret_ty);
+        if crty < 0 { g_zl_failed = 1; return -1; }
+        int astart = g_zir_args_len;
+        int ai = 0;
+        while ai < e.list_len {
+            int ae = g_ints[e.list_start + ai];
+            int az = zir_ty_from_ast(g_exprs[ae].ty);
+            if !zl_is_scalar_ty(az) { g_zl_failed = 1; return -1; }
+            int av = zl_lower_expr(ae);
+            if g_zl_failed != 0 { return -1; }
+            zir_push_arg(av);
+            ai += 1;
+        }
+        return zl_emit(ZOP_CALL, crty, callee, astart, e.list_len, e.line);
+    }
+    g_zl_failed = 1;
+    return -1;
+}
+
+fn zl_lower_stmt(int s_id) => void {
+    if g_zl_failed != 0 || s_id < 0 || s_id >= g_stmts_len {
+        g_zl_failed = 1;
+        return;
+    }
+    if g_zl_tbbs[g_zl_cur_bb].term_kind != ZTERM_NONE {
+        return;
+    }
+    StmtNode s = g_stmts[s_id];
+    int k = s.kind;
+    if k == ST_BLOCK {
+        zl_lower_block(s.a, false);
+        return;
+    }
+    if k == ST_LET {
+        int ty = g_syms[s.sym_id].ty;
+        int slot = zl_get_slot(s.sym_id, ty);
+        if slot < 0 { return; }
+        int v = zl_lower_expr(s.b);
+        if g_zl_failed != 0 { return; }
+        zl_emit(ZOP_STORE_SLOT, ZTY_VOID, slot, v, 0, s.line);
+        return;
+    }
+    if k == ST_ASSIGN {
+        if g_exprs[s.a].kind != EX_IDENT {
+            g_zl_failed = 1;
+            return;
+        }
+        int sym = g_exprs[s.a].sym_id;
+        int ty = g_syms[sym].ty;
+        int slot = zl_get_slot(sym, ty);
+        if slot < 0 { return; }
+        int zty = zir_ty_from_ast(ty);
+        if s.b == TK_EQ {
+            int v = zl_lower_expr(s.c);
+            if g_zl_failed != 0 { return; }
+            zl_emit(ZOP_STORE_SLOT, ZTY_VOID, slot, v, 0, s.line);
+            return;
+        }
+        if zty == ZTY_F64 {
+            int fzop = zl_fcompound_to_zop(s.b);
+            if fzop < 0 {
+                g_zl_failed = 1;
+                return;
+            }
+            int curf = zl_emit(ZOP_LOAD_SLOT, ZTY_F64, slot, 0, 0, s.line);
+            int rhsf = zl_lower_expr(s.c);
+            if g_zl_failed != 0 { return; }
+            int nxtf = zl_emit(fzop, ZTY_F64, curf, rhsf, 0, s.line);
+            zl_emit(ZOP_STORE_SLOT, ZTY_VOID, slot, nxtf, 0, s.line);
+            return;
+        }
+        int zop = zl_compound_to_zop(s.b);
+        if zop < 0 || zty != ZTY_I64 {
+            g_zl_failed = 1;
+            return;
+        }
+        int cur = zl_emit(ZOP_LOAD_SLOT, ZTY_I64, slot, 0, 0, s.line);
+        int rhs = zl_lower_expr(s.c);
+        if g_zl_failed != 0 { return; }
+        int nxt = zl_emit(zop, ZTY_I64, cur, rhs, 0, s.line);
+        zl_emit(ZOP_STORE_SLOT, ZTY_VOID, slot, nxt, 0, s.line);
+        return;
+    }
+    if k == ST_RETURN {
+        if s.a >= 0 {
+            int rv = zl_lower_expr(s.a);
+            if g_zl_failed != 0 { return; }
+            zl_term_ret(rv, s.line);
+        } else {
+            zl_term_ret(-1, s.line);
+        }
+        return;
+    }
+    if k == ST_ASM {
+        g_zl_failed = 1;
+        return;
+    }
+    if k == ST_EXPR {
+        zl_lower_expr(s.a);
+        return;
+    }
+    if k == ST_WHILE {
+        int hdr = zl_new_tbb();
+        int body = zl_new_tbb();
+        int exit_bb = zl_new_tbb();
+        zl_term_br(hdr, s.line);
+        g_zl_cur_bb = hdr;
+        g_zl_tbbs[hdr].loop_depth = g_zl_loop_depth + 1;
+        g_zl_tbbs[body].loop_depth = g_zl_loop_depth + 1;
+        int cond = zl_lower_expr(s.a);
+        zl_term_cbr(cond, body, exit_bb, s.line);
+        zl_push_loop(exit_bb, hdr);
+        g_zl_cur_bb = body;
+        zl_lower_block(s.b, false);
+        zl_term_br(hdr, s.line);
+        zl_pop_loop();
+        g_zl_cur_bb = exit_bb;
+        return;
+    }
+    if k == ST_LOOP {
+        int body = zl_new_tbb();
+        int exit_bb = zl_new_tbb();
+        g_zl_tbbs[body].loop_depth = g_zl_loop_depth + 1;
+        zl_term_br(body, s.line);
+        zl_push_loop(exit_bb, body);
+        g_zl_cur_bb = body;
+        zl_lower_block(s.a, false);
+        zl_term_br(body, s.line);
+        zl_pop_loop();
+        g_zl_cur_bb = exit_bb;
+        return;
+    }
+    if k == ST_FOR_C {
+        if s.a >= 0 {
+            zl_lower_stmt(s.a);
+        }
+        int hdr = zl_new_tbb();
+        int body = zl_new_tbb();
+        int step = zl_new_tbb();
+        int exit_bb = zl_new_tbb();
+        g_zl_tbbs[hdr].loop_depth = g_zl_loop_depth + 1;
+        g_zl_tbbs[body].loop_depth = g_zl_loop_depth + 1;
+        g_zl_tbbs[step].loop_depth = g_zl_loop_depth + 1;
+        zl_term_br(hdr, s.line);
+        g_zl_cur_bb = hdr;
+        if s.b >= 0 {
+            int cond = zl_lower_expr(s.b);
+            zl_term_cbr(cond, body, exit_bb, s.line);
+        } else {
+            zl_term_br(body, s.line);
+        }
+        zl_push_loop(exit_bb, step);
+        g_zl_cur_bb = body;
+        zl_lower_block(s.d, false);
+        zl_term_br(step, s.line);
+        g_zl_cur_bb = step;
+        if s.c >= 0 {
+            zl_lower_stmt(s.c);
+        }
+        zl_term_br(hdr, s.line);
+        zl_pop_loop();
+        g_zl_cur_bb = exit_bb;
+        return;
+    }
+    if k == ST_BREAK {
+        if g_zl_loop_len <= 0 { g_zl_failed = 1; return; }
+        zl_term_br(g_zl_break_bb[g_zl_loop_len - 1], s.line);
+        return;
+    }
+    if k == ST_CONTINUE {
+        if g_zl_loop_len <= 0 { g_zl_failed = 1; return; }
+        zl_term_br(g_zl_cont_bb[g_zl_loop_len - 1], s.line);
+        return;
+    }
+    g_zl_failed = 1;
+}
+
+fn zl_lower_block(int blk_id, bool want_tail) => int {
+    if g_zl_failed != 0 || blk_id < 0 || blk_id >= g_blocks_len {
+        g_zl_failed = 1;
+        return -1;
+    }
+    BlockNode b = g_blocks[blk_id];
+    int i = 0;
+    while i < b.stmts_len {
+        zl_lower_stmt(g_ints[b.stmts_start + i]);
+        if g_zl_failed != 0 { return -1; }
+        i += 1;
+    }
+    if b.tail_expr >= 0 {
+        int tv = zl_lower_expr(b.tail_expr);
+        if want_tail {
+            return tv;
+        }
+    }
+    return -1;
+}
+
+fn zir_lower_fn(int fn_id) => int {
+    FnInfo f = g_fns[fn_id];
+    if f.kind != FN_NORMAL && f.kind != FN_MONO { return -1; }
+    if f.kind == FN_NORMAL && f.tp_len != 0 { return -1; }
+    int zrty = zir_ty_from_ast(f.ret_ty);
+    if zrty < 0 { return -1; }
+    int pi = 0;
+    while pi < f.params_len {
+        int pid = g_ints[f.params_start + pi];
+        if g_params[pid].is_variadic != 0 { return -1; }
+        int pz = zir_ty_from_ast(g_params[pid].ty);
+        if !zl_is_scalar_ty(pz) { return -1; }
+        if g_syms[g_params[pid].sym_id].is_boxed != 0 { return -1; }
+        pi += 1;
+    }
+
+    int body_is_expr = 0;
+    int body_id = -1;
+    if f.kind == FN_MONO {
+        MonoRecord mr = g_monos[f.item_or_expr];
+        body_is_expr = mr.body_is_expr;
+        body_id = mr.body_id;
+    } else {
+        body_is_expr = g_items[f.item_or_expr].body_is_expr;
+        body_id = g_items[f.item_or_expr].body_id;
+    }
+    if body_id < 0 { return -1; }
+
+    // Prepare per-function lowering buffers.
+    if g_syms_len > g_zl_sym_slot_cap {
+        int ncap = if g_zl_sym_slot_cap == 0 { 128 } else { g_zl_sym_slot_cap };
+        while ncap < g_syms_len { ncap = ncap * 2; }
+        g_zl_sym_slot = realloc_bytes(g_zl_sym_slot as *u8, ncap * 8) as *int;
+        g_zl_sym_slot_cap = ncap;
+    }
+    int si = 0;
+    while si < g_syms_len {
+        g_zl_sym_slot[si] = -1;
+        si += 1;
+    }
+    g_zl_slots_len = 0;
+    g_zl_tbbs_len = 0;
+    g_zl_tinsts_len = 0;
+    g_zl_loop_len = 0;
+    g_zl_loop_depth = 0;
+    g_zl_failed = 0;
+
+    int save_vregs = g_zir_vregs_len;
+    int save_args = g_zir_args_len;
+    int save_params = g_zir_bb_params_len;
+    int save_bbs = g_zir_bbs_len;
+    int save_insts = g_zir_insts_len;
+
+    int entry_local = zl_new_tbb();
+    g_zl_cur_bb = entry_local;
+
+    // Emit entry block parameters for SSA form and bind to initial parameter slots.
+    int ep_start = g_zir_bb_params_len;
+    pi = 0;
+    while pi < f.params_len {
+        int pid = g_ints[f.params_start + pi];
+        int pz = zir_ty_from_ast(g_params[pid].ty);
+        int pv = zir_push_vreg(pz, entry_local, -1);
+        if g_zir_bb_params_len >= g_zir_bb_params_cap {
+            int ncap = if g_zir_bb_params_cap == 0 { 128 } else { g_zir_bb_params_cap * 2 };
+            g_zir_bb_params = realloc_bytes(g_zir_bb_params as *u8, ncap * 8) as *int;
+            g_zir_bb_params_cap = ncap;
+        }
+        g_zir_bb_params[g_zir_bb_params_len] = pv;
+        g_zir_bb_params_len += 1;
+        int slot = zl_get_slot(g_params[pid].sym_id, g_params[pid].ty);
+        zl_emit(ZOP_STORE_SLOT, ZTY_VOID, slot, pv, 0, f.line);
+        pi += 1;
+    }
+    g_zl_tbbs[entry_local].param_start = ep_start;
+    g_zl_tbbs[entry_local].param_len = f.params_len;
+
+    if body_is_expr == 1 {
+        int rv = zl_lower_expr(body_id);
+        if g_zl_failed == 0 {
+            if zrty != ZTY_VOID {
+                zl_term_ret(rv, f.line);
+            } else {
+                zl_term_ret(-1, f.line);
+            }
+        }
+    } else {
+        int tv = zl_lower_block(body_id, zrty != ZTY_VOID);
+        if g_zl_failed == 0 && g_zl_tbbs[g_zl_cur_bb].term_kind == ZTERM_NONE {
+            if zrty != ZTY_VOID {
+                if tv >= 0 {
+                    zl_term_ret(tv, f.line);
+                } else {
+                    g_zl_failed = 1;
+                }
+            } else {
+                zl_term_ret(-1, f.line);
+            }
+        }
+    }
+
+    if g_zl_failed != 0 {
+        g_zir_vregs_len = save_vregs;
+        g_zir_args_len = save_args;
+        g_zir_bb_params_len = save_params;
+        g_zir_bbs_len = save_bbs;
+        g_zir_insts_len = save_insts;
+        return -1;
+    }
+
+    // Flush per-block instructions sequentially into global pool.
+    int bb_start = g_zir_bbs_len;
+    int bi = 0;
+    while bi < g_zl_tbbs_len {
+        ZirBb tbb = g_zl_tbbs[bi];
+        if tbb.term_kind == ZTERM_NONE {
+            tbb.term_kind = if zrty == ZTY_VOID { ZTERM_RET } else { ZTERM_UNREACH };
+            tbb.term_val = -1;
+        }
+        int istart = g_zir_insts_len;
+        int ti = 0;
+        while ti < g_zl_tinsts_len {
+            ZirTmpInst ins = g_zl_tinsts[ti];
+            if ins.bb_local == bi {
+                if ins.dst >= 0 {
+                    g_zir_vregs[ins.dst].def_bb = bb_start + bi;
+                    g_zir_vregs[ins.dst].def_pos = g_zir_insts_len;
+                }
+                zir_push_inst_global(ZirInst {
+                    op: ins.op,
+                    ty: ins.ty,
+                    dst: ins.dst,
+                    a: ins.a,
+                    b: ins.b,
+                    aux: ins.aux,
+                    line: ins.line,
+                });
+            }
+            ti += 1;
+        }
+        tbb.id = bb_start + bi;
+        tbb.inst_start = istart;
+        tbb.inst_len = g_zir_insts_len - istart;
+        if tbb.succ0 >= 0 { tbb.succ0 = bb_start + tbb.succ0; }
+        if tbb.succ1 >= 0 { tbb.succ1 = bb_start + tbb.succ1; }
+        zir_push_bb_global(tbb);
+        bi += 1;
+    }
+    // Fix entry param def_bb to global id.
+    int ei = 0;
+    while ei < f.params_len {
+        int pv = g_zir_bb_params[ep_start + ei];
+        g_zir_vregs[pv].def_bb = bb_start + entry_local;
+        g_zir_vregs[pv].def_pos = -1;
+        ei += 1;
+    }
+
+    int zfn_id = zir_push_fn_global(ZirFn {
+        fn_id: fn_id,
+        entry_bb: bb_start + entry_local,
+        bb_start: bb_start,
+        bb_len: g_zl_tbbs_len,
+        vreg_start: save_vregs,
+        vreg_len: g_zir_vregs_len - save_vregs,
+        slot_count: g_zl_slots_len,
+        param_count: f.params_len,
+        ret_ty: zrty,
+        num_spills: 0,
+        num_pregs_used: 0,
+        lowered: 1,
+    });
+    g_zir_fn_map[fn_id] = zfn_id;
+    return zfn_id;
+}
+
+// =========================================================================
+// Verifier
+// =========================================================================
+
+fn zir_vreg_in_fn(ZirFn zf, int v) => bool {
+    return v >= zf.vreg_start && v < zf.vreg_start + zf.vreg_len;
+}
+
+fn zir_verify_fn(int zfn_id) => bool {
+    ZirFn zf = g_zir_fns[zfn_id];
+    int bb_end = zf.bb_start + zf.bb_len;
+    if zf.bb_len <= 0 || zf.entry_bb < zf.bb_start || zf.entry_bb >= bb_end {
+        diag_error("E0402", "ZIR verifier: invalid entry basic block", 0, 0);
+        return false;
+    }
+    if g_zir_bbs[zf.entry_bb].dead != 0 {
+        diag_error("E0402", "ZIR verifier: entry basic block marked dead", 0, 0);
+        return false;
+    }
+    int bi = zf.bb_start;
+    while bi < bb_end {
+        ZirBb bb = g_zir_bbs[bi];
+        if bb.dead != 0 {
+            bi += 1;
+            continue;
+        }
+        if bb.term_kind == ZTERM_NONE {
+            diag_error("E0402", "ZIR verifier: basic block missing terminator", bb.line, 0);
+            return false;
+        }
+        if bb.term_kind == ZTERM_BR {
+            if bb.succ0 < zf.bb_start || bb.succ0 >= bb_end || g_zir_bbs[bb.succ0].dead != 0 {
+                diag_error("E0402", "ZIR verifier: invalid BR successor", bb.line, 0);
+                return false;
+            }
+            if bb.arg_len != g_zir_bbs[bb.succ0].param_len {
+                diag_error("E0402", "ZIR verifier: block-parameter arity mismatch", bb.line, 0);
+                return false;
+            }
+        } else if bb.term_kind == ZTERM_CBR {
+            if !zir_vreg_in_fn(zf, bb.term_val) {
+                diag_error("E0402", "ZIR verifier: invalid CBR condition vreg", bb.line, 0);
+                return false;
+            }
+            if bb.succ0 < zf.bb_start || bb.succ0 >= bb_end || bb.succ1 < zf.bb_start || bb.succ1 >= bb_end {
+                diag_error("E0402", "ZIR verifier: invalid CBR successor", bb.line, 0);
+                return false;
+            }
+        } else if bb.term_kind == ZTERM_RET && bb.term_val >= 0 {
+            if !zir_vreg_in_fn(zf, bb.term_val) {
+                diag_error("E0402", "ZIR verifier: invalid RET vreg", bb.line, 0);
+                return false;
+            }
+        }
+        int ii = bb.inst_start;
+        int iend = bb.inst_start + bb.inst_len;
+        while ii < iend {
+            ZirInst ins = g_zir_insts[ii];
+            if ins.op != ZOP_NOP {
+                if ins.dst >= 0 && !zir_vreg_in_fn(zf, ins.dst) {
+                    diag_error("E0402", "ZIR verifier: invalid dst vreg", ins.line, 0);
+                    return false;
+                }
+                if zl_is_reg_op(ins.op) {
+                    if !zir_vreg_in_fn(zf, ins.a) {
+                        diag_error("E0402", "ZIR verifier: invalid operand a vreg", ins.line, 0);
+                        return false;
+                    }
+                    if !zl_is_unary_op(ins.op) {
+                        if !zir_vreg_in_fn(zf, ins.b) {
+                            diag_error("E0402", "ZIR verifier: invalid operand b vreg", ins.line, 0);
+                            return false;
+                        }
+                    }
+                } else if ins.op == ZOP_STORE_SLOT {
+                    if ins.a < 0 || ins.a >= zf.slot_count || !zir_vreg_in_fn(zf, ins.b) {
+                        diag_error("E0402", "ZIR verifier: invalid STORE_SLOT", ins.line, 0);
+                        return false;
+                    }
+                } else if ins.op == ZOP_LOAD_SLOT {
+                    if ins.a < 0 || ins.a >= zf.slot_count {
+                        diag_error("E0402", "ZIR verifier: invalid LOAD_SLOT", ins.line, 0);
+                        return false;
+                    }
+                } else if ins.op == ZOP_CALL {
+                    int ai = 0;
+                    while ai < ins.aux {
+                        if !zir_vreg_in_fn(zf, g_zir_args[ins.b + ai]) {
+                            diag_error("E0402", "ZIR verifier: invalid CALL argument vreg", ins.line, 0);
+                            return false;
+                        }
+                        ai += 1;
+                    }
+                }
+            }
+            ii += 1;
+        }
+        bi += 1;
+    }
+    return true;
+}
+
+// =========================================================================
+// Optimizer Passes (mem2reg-local, const fold, algebraic, copy prop, DCE, CFG prune)
+// =========================================================================
+
+fn zir_prune_unreachable(int zfn_id) => bool {
+    ZirFn zf = g_zir_fns[zfn_id];
+    int n = zf.bb_len;
+    if n <= 0 { return false; }
+    *int vis = alloc(n * 8) as *int;
+    *int queue = alloc(n * 8) as *int;
+    int i = 0;
+    while i < n { vis[i] = 0; i += 1; }
+    int qh = 0;
+    int qt = 0;
+    int entry_rel = zf.entry_bb - zf.bb_start;
+    vis[entry_rel] = 1;
+    queue[qt] = entry_rel;
+    qt += 1;
+    while qh < qt {
+        int r = queue[qh];
+        qh += 1;
+        ZirBb bb = g_zir_bbs[zf.bb_start + r];
+        if bb.term_kind == ZTERM_BR {
+            int s0 = bb.succ0 - zf.bb_start;
+            if s0 >= 0 && s0 < n && vis[s0] == 0 {
+                vis[s0] = 1;
+                queue[qt] = s0;
+                qt += 1;
+            }
+        } else if bb.term_kind == ZTERM_CBR {
+            int s0 = bb.succ0 - zf.bb_start;
+            int s1 = bb.succ1 - zf.bb_start;
+            if s0 >= 0 && s0 < n && vis[s0] == 0 {
+                vis[s0] = 1;
+                queue[qt] = s0;
+                qt += 1;
+            }
+            if s1 >= 0 && s1 < n && vis[s1] == 0 {
+                vis[s1] = 1;
+                queue[qt] = s1;
+                qt += 1;
+            }
+        }
+    }
+    bool changed = false;
+    i = 0;
+    while i < n {
+        if vis[i] == 0 && g_zir_bbs[zf.bb_start + i].dead == 0 {
+            g_zir_bbs[zf.bb_start + i].dead = 1;
+            changed = true;
+        }
+        i += 1;
+    }
+    free(vis as *u8);
+    free(queue as *u8);
+    return changed;
+}
+
+fn zir_opt_pass(int zfn_id) => bool {
+    ZirFn zf = g_zir_fns[zfn_id];
+    int vn = zf.vreg_len;
+    int v0 = zf.vreg_start;
+    int sn = zf.slot_count;
+    bool changed = false;
+
+    *int copy_of = alloc((if vn > 0 { vn } else { 1 }) * 8) as *int;
+    *int slot_val = alloc((if sn > 0 { sn } else { 1 }) * 8) as *int;
+    *int slot_read_other = alloc((if sn > 0 { sn } else { 1 }) * 8) as *int;
+    *int slot_writer_bb = alloc((if sn > 0 { sn } else { 1 }) * 8) as *int;
+    *int uses = alloc((if vn > 0 { vn } else { 1 }) * 8) as *int;
+
+    int i = 0;
+    while i < vn { copy_of[i] = -1; uses[i] = 0; i += 1; }
+    i = 0;
+    while i < sn { slot_read_other[i] = 0; slot_writer_bb[i] = -1; i += 1; }
+
+    // Pass A: block-local mem2reg forwarding + constant folding + copy prop.
+    int bi = zf.bb_start;
+    int bend = zf.bb_start + zf.bb_len;
+    while bi < bend {
+        if g_zir_bbs[bi].dead != 0 { bi += 1; continue; }
+        i = 0;
+        while i < sn { slot_val[i] = -1; i += 1; }
+        int ii = g_zir_bbs[bi].inst_start;
+        int iend = ii + g_zir_bbs[bi].inst_len;
+        while ii < iend {
+            ZirInst ins = g_zir_insts[ii];
+            if ins.op == ZOP_NOP { ii += 1; continue; }
+
+            // Forward copies in operands.
+            if zl_is_reg_op(ins.op) {
+                int na = ins.a;
+                while na >= v0 && na < v0 + vn && copy_of[na - v0] >= 0 {
+                    na = copy_of[na - v0];
+                }
+                if na != ins.a { ins.a = na; changed = true; }
+                if !zl_is_unary_op(ins.op) {
+                    int nb = ins.b;
+                    while nb >= v0 && nb < v0 + vn && copy_of[nb - v0] >= 0 {
+                        nb = copy_of[nb - v0];
+                    }
+                    if nb != ins.b { ins.b = nb; changed = true; }
+                }
+            } else if ins.op == ZOP_STORE_SLOT {
+                int nb = ins.b;
+                while nb >= v0 && nb < v0 + vn && copy_of[nb - v0] >= 0 {
+                    nb = copy_of[nb - v0];
+                }
+                if nb != ins.b { ins.b = nb; changed = true; }
+            } else if ins.op == ZOP_CALL {
+                int ai = 0;
+                while ai < ins.aux {
+                    int av = g_zir_args[ins.b + ai];
+                    int nv = av;
+                    while nv >= v0 && nv < v0 + vn && copy_of[nv - v0] >= 0 {
+                        nv = copy_of[nv - v0];
+                    }
+                    if nv != av { g_zir_args[ins.b + ai] = nv; changed = true; }
+                    ai += 1;
+                }
+            }
+
+            if ins.op == ZOP_CONST_INT || ins.op == ZOP_CONST_BOOL {
+                if ins.dst >= 0 {
+                    g_zir_vregs[ins.dst].is_const = 1;
+                    g_zir_vregs[ins.dst].const_val = ins.a;
+                }
+            } else if ins.op == ZOP_COPY {
+                if ins.dst >= 0 && ins.a != ins.dst {
+                    copy_of[ins.dst - v0] = ins.a;
+                    if g_zir_vregs[ins.a].is_const != 0 {
+                        g_zir_vregs[ins.dst].is_const = 1;
+                        g_zir_vregs[ins.dst].const_val = g_zir_vregs[ins.a].const_val;
+                    }
+                }
+            } else if ins.op == ZOP_STORE_SLOT {
+                slot_val[ins.a] = ins.b;
+                if slot_writer_bb[ins.a] == -1 {
+                    slot_writer_bb[ins.a] = bi;
+                } else if slot_writer_bb[ins.a] != bi {
+                    slot_writer_bb[ins.a] = -2;
+                }
+            } else if ins.op == ZOP_LOAD_SLOT {
+                if slot_val[ins.a] >= 0 {
+                    int src = slot_val[ins.a];
+                    ins.op = ZOP_COPY;
+                    ins.a = src;
+                    ins.b = 0;
+                    if ins.dst >= 0 {
+                        copy_of[ins.dst - v0] = src;
+                        if g_zir_vregs[src].is_const != 0 {
+                            g_zir_vregs[ins.dst].is_const = 1;
+                            g_zir_vregs[ins.dst].const_val = g_zir_vregs[src].const_val;
+                        }
+                    }
+                    changed = true;
+                } else {
+                    slot_read_other[ins.a] = 1;
+                }
+            } else if ins.op == ZOP_NEG || ins.op == ZOP_NOT || ins.op == ZOP_BNOT {
+                if g_zir_vregs[ins.a].is_const != 0 {
+                    int cv = g_zir_vregs[ins.a].const_val;
+                    int res = if ins.op == ZOP_NEG { 0 - cv } else if ins.op == ZOP_NOT { (if cv == 0 { 1 } else { 0 }) } else { ~cv };
+                    ins.op = if ins.op == ZOP_NOT { ZOP_CONST_BOOL } else { ZOP_CONST_INT };
+                    ins.a = res;
+                    ins.b = 0;
+                    if ins.dst >= 0 {
+                        g_zir_vregs[ins.dst].is_const = 1;
+                        g_zir_vregs[ins.dst].const_val = res;
+                    }
+                    changed = true;
+                }
+            } else if ins.op >= ZOP_ADD && ins.op <= ZOP_CMP_GE {
+                bool lc = g_zir_vregs[ins.a].is_const != 0;
+                bool rc = g_zir_vregs[ins.b].is_const != 0;
+                int lv = g_zir_vregs[ins.a].const_val;
+                int rv = g_zir_vregs[ins.b].const_val;
+                bool folded = false;
+                int res = 0;
+                if lc && rc {
+                    if ins.op == ZOP_ADD { res = lv + rv; folded = true; }
+                    else if ins.op == ZOP_SUB { res = lv - rv; folded = true; }
+                    else if ins.op == ZOP_MUL { res = lv * rv; folded = true; }
+                    else if ins.op == ZOP_SDIV && rv != 0 && !(lv == zir_int_min() && rv == -1) { res = lv / rv; folded = true; }
+                    else if ins.op == ZOP_SMOD && rv != 0 && !(lv == zir_int_min() && rv == -1) { res = lv % rv; folded = true; }
+                    else if ins.op == ZOP_AND { res = lv & rv; folded = true; }
+                    else if ins.op == ZOP_OR { res = lv | rv; folded = true; }
+                    else if ins.op == ZOP_XOR { res = lv ^ rv; folded = true; }
+                    else if ins.op == ZOP_SHL && rv >= 0 && rv < 64 { res = lv << rv; folded = true; }
+                    else if ins.op == ZOP_SHR && rv >= 0 && rv < 64 { res = lv >> rv; folded = true; }
+                    else if ins.op == ZOP_CMP_EQ { res = if lv == rv { 1 } else { 0 }; folded = true; }
+                    else if ins.op == ZOP_CMP_NE { res = if lv != rv { 1 } else { 0 }; folded = true; }
+                    else if ins.op == ZOP_CMP_LT { res = if lv < rv { 1 } else { 0 }; folded = true; }
+                    else if ins.op == ZOP_CMP_LE { res = if lv <= rv { 1 } else { 0 }; folded = true; }
+                    else if ins.op == ZOP_CMP_GT { res = if lv > rv { 1 } else { 0 }; folded = true; }
+                    else if ins.op == ZOP_CMP_GE { res = if lv >= rv { 1 } else { 0 }; folded = true; }
+                }
+                if folded {
+                    ins.op = if ins.op >= ZOP_CMP_EQ { ZOP_CONST_BOOL } else { ZOP_CONST_INT };
+                    ins.a = res;
+                    ins.b = 0;
+                    if ins.dst >= 0 {
+                        g_zir_vregs[ins.dst].is_const = 1;
+                        g_zir_vregs[ins.dst].const_val = res;
+                    }
+                    changed = true;
+                } else if (ins.op == ZOP_ADD && rc && rv == 0) || (ins.op == ZOP_SUB && rc && rv == 0)
+                    || (ins.op == ZOP_MUL && rc && rv == 1) || (ins.op == ZOP_OR && rc && rv == 0)
+                    || (ins.op == ZOP_XOR && rc && rv == 0) || (ins.op == ZOP_SHL && rc && rv == 0)
+                    || (ins.op == ZOP_SHR && rc && rv == 0) {
+                    int src = ins.a;
+                    ins.op = ZOP_COPY; ins.a = src; ins.b = 0;
+                    if ins.dst >= 0 { copy_of[ins.dst - v0] = src; }
+                    changed = true;
+                } else if (ins.op == ZOP_ADD && lc && lv == 0) || (ins.op == ZOP_MUL && lc && lv == 1)
+                    || (ins.op == ZOP_OR && lc && lv == 0) || (ins.op == ZOP_XOR && lc && lv == 0) {
+                    int src = ins.b;
+                    ins.op = ZOP_COPY; ins.a = src; ins.b = 0;
+                    if ins.dst >= 0 { copy_of[ins.dst - v0] = src; }
+                    changed = true;
+                } else if (ins.op == ZOP_MUL && ((lc && lv == 0) || (rc && rv == 0)))
+                    || (ins.op == ZOP_AND && ((lc && lv == 0) || (rc && rv == 0))) {
+                    ins.op = ZOP_CONST_INT; ins.a = 0; ins.b = 0;
+                    if ins.dst >= 0 { g_zir_vregs[ins.dst].is_const = 1; g_zir_vregs[ins.dst].const_val = 0; }
+                    changed = true;
+                }
+            }
+            g_zir_insts[ii] = ins;
+            ii += 1;
+        }
+
+        // Forward copies in terminator & fold constant CBR -> BR.
+        ZirBb bb = g_zir_bbs[bi];
+        if (bb.term_kind == ZTERM_RET || bb.term_kind == ZTERM_CBR) && bb.term_val >= v0 && bb.term_val < v0 + vn {
+            int nv = bb.term_val;
+            while nv >= v0 && nv < v0 + vn && copy_of[nv - v0] >= 0 {
+                nv = copy_of[nv - v0];
+            }
+            if nv != bb.term_val { bb.term_val = nv; changed = true; }
+        }
+        if bb.term_kind == ZTERM_CBR && g_zir_vregs[bb.term_val].is_const != 0 {
+            int target_bb = if g_zir_vregs[bb.term_val].const_val != 0 { bb.succ0 } else { bb.succ1 };
+            bb.term_kind = ZTERM_BR;
+            bb.term_val = -1;
+            bb.succ0 = target_bb;
+            bb.succ1 = -1;
+            changed = true;
+        }
+        g_zir_bbs[bi] = bb;
+        bi += 1;
+    }
+
+    if zir_prune_unreachable(zfn_id) {
+        changed = true;
+    }
+
+    // Pass B: eliminate stores to slots never read outside their single writer block.
+    bi = zf.bb_start;
+    while bi < bend {
+        if g_zir_bbs[bi].dead != 0 { bi += 1; continue; }
+        int ii = g_zir_bbs[bi].inst_start;
+        int iend = ii + g_zir_bbs[bi].inst_len;
+        while ii < iend {
+            ZirInst ins = g_zir_insts[ii];
+            if ins.op == ZOP_STORE_SLOT && slot_read_other[ins.a] == 0 && slot_writer_bb[ins.a] == bi {
+                ins.op = ZOP_NOP;
+                g_zir_insts[ii] = ins;
+                changed = true;
+            }
+            ii += 1;
+        }
+        bi += 1;
+    }
+
+    // Pass C: DCE for unused pure instructions.
+    bi = zf.bb_start;
+    while bi < bend {
+        if g_zir_bbs[bi].dead != 0 { bi += 1; continue; }
+        ZirBb bb = g_zir_bbs[bi];
+        if (bb.term_kind == ZTERM_RET || bb.term_kind == ZTERM_CBR) && bb.term_val >= v0 && bb.term_val < v0 + vn {
+            uses[bb.term_val - v0] += 1;
+        }
+        int ii = bb.inst_start;
+        int iend = ii + bb.inst_len;
+        while ii < iend {
+            ZirInst ins = g_zir_insts[ii];
+            if zl_is_reg_op(ins.op) {
+                uses[ins.a - v0] += 1;
+                if !zl_is_unary_op(ins.op) {
+                    uses[ins.b - v0] += 1;
+                }
+            } else if ins.op == ZOP_STORE_SLOT {
+                uses[ins.b - v0] += 1;
+            } else if ins.op == ZOP_CALL {
+                int ai = 0;
+                while ai < ins.aux {
+                    uses[g_zir_args[ins.b + ai] - v0] += 1;
+                    ai += 1;
+                }
+            }
+            ii += 1;
+        }
+        bi += 1;
+    }
+    bi = zf.bb_start;
+    while bi < bend {
+        if g_zir_bbs[bi].dead != 0 { bi += 1; continue; }
+        int ii = g_zir_bbs[bi].inst_start;
+        int iend = ii + g_zir_bbs[bi].inst_len;
+        while ii < iend {
+            ZirInst ins = g_zir_insts[ii];
+            if ins.op != ZOP_NOP && ins.op != ZOP_STORE_SLOT && ins.op != ZOP_CALL
+                && ins.op != ZOP_SDIV && ins.op != ZOP_SMOD && ins.op != ZOP_DROP_IN_PLACE
+                && ins.dst >= v0 && ins.dst < v0 + vn && uses[ins.dst - v0] == 0 {
+                ins.op = ZOP_NOP;
+                g_zir_insts[ii] = ins;
+                changed = true;
+            }
+            ii += 1;
+        }
+        bi += 1;
+    }
+
+    free(copy_of as *u8);
+    free(slot_val as *u8);
+    free(slot_read_other as *u8);
+    free(slot_writer_bb as *u8);
+    free(uses as *u8);
+    return changed;
+}
+
+fn zir_opt_fn(int zfn_id, int level) => void {
+    if level <= 0 { return; }
+    int rounds = if level >= 2 { 4 } else { 1 };
+    int r = 0;
+    while r < rounds {
+        if !zir_opt_pass(zfn_id) {
+            break;
+        }
+        r += 1;
+    }
+}
+
+// =========================================================================
+// Whole-Function Linear Scan Register Allocation (LSRA)
+// =========================================================================
+
+fn zir_reg_pool_size(int target) => int {
+    if target == 2 { return 4; } // XTARGET_LINUX: RBX, R12, R13, R14
+    if target == 3 { return 9; } // XTARGET_MACOS_ARM64: X19..X27
+    return 6;                    // XTARGET_WINDOWS: RBX, RDI, RSI, R12, R13, R14
+}
+
+fn zir_lsra_fn(int zfn_id, int target) => void {
+    ZirFn zf = g_zir_fns[zfn_id];
+    int vn = zf.vreg_len;
+    int v0 = zf.vreg_start;
+    if vn <= 0 { return; }
+    int pool = zir_reg_pool_size(target);
+
+    *ZirInterval ivs = alloc(vn * sizeof(ZirInterval)) as *ZirInterval;
+    int i = 0;
+    while i < vn {
+        ivs[i] = ZirInterval {
+            vreg: v0 + i,
+            start_pos: 1000000000,
+            end_pos: -1,
+            uses: 0,
+            weight: 0,
+            preg: -1,
+            spill_slot: -1,
+        };
+        g_zir_vregs[v0 + i].preg = -1;
+        g_zir_vregs[v0 + i].spill_slot = -1;
+        i += 1;
+    }
+
+    // Assign linearized instruction positions & compute live intervals.
+    int pos = 0;
+    int bi = zf.bb_start;
+    int bend = zf.bb_start + zf.bb_len;
+    while bi < bend {
+        ZirBb bb = g_zir_bbs[bi];
+        if bb.dead != 0 { bi += 1; continue; }
+        int mult = 1 + bb.loop_depth * 8;
+        int pi = 0;
+        while pi < bb.param_len {
+            int pv = g_zir_bb_params[bb.param_start + pi];
+            int rel = pv - v0;
+            if pos < ivs[rel].start_pos { ivs[rel].start_pos = pos; }
+            if pos > ivs[rel].end_pos { ivs[rel].end_pos = pos; }
+            ivs[rel].uses += 1;
+            ivs[rel].weight += mult;
+            pi += 1;
+        }
+        int ii = bb.inst_start;
+        int iend = ii + bb.inst_len;
+        while ii < iend {
+            ZirInst ins = g_zir_insts[ii];
+            if ins.op != ZOP_NOP {
+                if ins.dst >= v0 && ins.dst < v0 + vn {
+                    int rel = ins.dst - v0;
+                    if pos < ivs[rel].start_pos { ivs[rel].start_pos = pos; }
+                    if pos > ivs[rel].end_pos { ivs[rel].end_pos = pos; }
+                    ivs[rel].uses += 1;
+                    ivs[rel].weight += mult;
+                }
+                if zl_is_reg_op(ins.op) {
+                    int r1 = ins.a - v0;
+                    if pos > ivs[r1].end_pos { ivs[r1].end_pos = pos; }
+                    ivs[r1].uses += 1;
+                    ivs[r1].weight += mult;
+                    if !zl_is_unary_op(ins.op) {
+                        int r2 = ins.b - v0;
+                        if pos > ivs[r2].end_pos { ivs[r2].end_pos = pos; }
+                        ivs[r2].uses += 1;
+                        ivs[r2].weight += mult;
+                    }
+                } else if ins.op == ZOP_STORE_SLOT {
+                    int r2 = ins.b - v0;
+                    if pos > ivs[r2].end_pos { ivs[r2].end_pos = pos; }
+                    ivs[r2].uses += 1;
+                    ivs[r2].weight += mult;
+                } else if ins.op == ZOP_CALL {
+                    int ai = 0;
+                    while ai < ins.aux {
+                        int rv = g_zir_args[ins.b + ai] - v0;
+                        if pos > ivs[rv].end_pos { ivs[rv].end_pos = pos; }
+                        ivs[rv].uses += 1;
+                        ivs[rv].weight += mult;
+                        ai += 1;
+                    }
+                }
+            }
+            pos += 1;
+            ii += 1;
+        }
+        if (bb.term_kind == ZTERM_RET || bb.term_kind == ZTERM_CBR) && bb.term_val >= v0 && bb.term_val < v0 + vn {
+            int rt = bb.term_val - v0;
+            if pos > ivs[rt].end_pos { ivs[rt].end_pos = pos; }
+            ivs[rt].uses += 1;
+            ivs[rt].weight += mult;
+        }
+        pos += 1;
+        bi += 1;
+    }
+
+    // Collect live intervals and sort deterministically by (start_pos, vreg).
+    *int order = alloc(vn * 8) as *int;
+    int cnt = 0;
+    i = 0;
+    while i < vn {
+        if ivs[i].end_pos >= 0 && ivs[i].start_pos <= ivs[i].end_pos {
+            order[cnt] = i;
+            cnt += 1;
+        }
+        i += 1;
+    }
+    i = 1;
+    while i < cnt {
+        int key = order[i];
+        int j = i - 1;
+        while j >= 0 && (ivs[order[j]].start_pos > ivs[key].start_pos
+            || (ivs[order[j]].start_pos == ivs[key].start_pos && ivs[order[j]].vreg > ivs[key].vreg)) {
+            order[j + 1] = order[j];
+            j -= 1;
+        }
+        order[j + 1] = key;
+        i += 1;
+    }
+
+    // Note: cross-block values currently flow through frame slots, so each SSA vreg's
+    // exact live range ends at its last use `end_pos` (no bogus back-edge extension needed).
+
+    // Linear scan allocation.
+    *int active_iv = alloc((pool + 1) * 8) as *int;
+    *int reg_busy = alloc(pool * 8) as *int;
+    int active_len = 0;
+    int spills = 0;
+    int max_reg_used = -1;
+    i = 0;
+    while i < pool { reg_busy[i] = 0; i += 1; }
+
+    int oi = 0;
+    while oi < cnt {
+        int idx = order[oi];
+        int cur_start = ivs[idx].start_pos;
+        // Expire finished intervals.
+        int ai = 0;
+        while ai < active_len {
+            int aidx = active_iv[ai];
+            if ivs[aidx].end_pos < cur_start {
+                reg_busy[ivs[aidx].preg] = 0;
+                active_iv[ai] = active_iv[active_len - 1];
+                active_len -= 1;
+            } else {
+                ai += 1;
+            }
+        }
+        // Try to assign lowest free physical register.
+        int free_r = -1;
+        int r = 0;
+        while r < pool {
+            if reg_busy[r] == 0 {
+                free_r = r;
+                break;
+            }
+            r += 1;
+        }
+        if free_r >= 0 {
+            ivs[idx].preg = free_r;
+            reg_busy[free_r] = 1;
+            active_iv[active_len] = idx;
+            active_len += 1;
+            if free_r > max_reg_used { max_reg_used = free_r; }
+        } else {
+            // Spill lowest-weight active interval (or current interval).
+            int victim_pos = -1;
+            int min_w = ivs[idx].weight;
+            ai = 0;
+            while ai < active_len {
+                int aidx = active_iv[ai];
+                if ivs[aidx].weight < min_w {
+                    min_w = ivs[aidx].weight;
+                    victim_pos = ai;
+                }
+                ai += 1;
+            }
+            if victim_pos >= 0 {
+                int vidx = active_iv[victim_pos];
+                int pr = ivs[vidx].preg;
+                ivs[vidx].preg = -1;
+                ivs[vidx].spill_slot = spills;
+                spills += 1;
+                ivs[idx].preg = pr;
+                active_iv[victim_pos] = idx;
+            } else {
+                ivs[idx].spill_slot = spills;
+                spills += 1;
+            }
+        }
+        oi += 1;
+    }
+
+    i = 0;
+    while i < vn {
+        g_zir_vregs[v0 + i].preg = ivs[i].preg;
+        g_zir_vregs[v0 + i].spill_slot = ivs[i].spill_slot;
+        i += 1;
+    }
+    zf.num_spills = spills;
+    zf.num_pregs_used = if max_reg_used >= 0 { max_reg_used + 1 } else { 0 };
+    g_zir_fns[zfn_id] = zf;
+
+    free(ivs as *u8);
+    free(order as *u8);
+    free(active_iv as *u8);
+    free(reg_busy as *u8);
+}
+
+fn zir_build_program(int opt_level, int target) => bool {
+    zir_reset();
+    int i = 0;
+    while i < g_fns_len {
+        if g_fn_live_len > 0 && i < g_fn_live_len && g_fn_live[i] == 0 {
+            i += 1;
+            continue;
+        }
+        if sema_fn_unavail_pkg(i).len > 0 {
+            i += 1;
+            continue;
+        }
+        FnInfo f = g_fns[i];
+        if (f.kind == FN_NORMAL && f.tp_len == 0) || f.kind == FN_MONO {
+            int zfn = zir_lower_fn(i);
+            if zfn >= 0 {
+                if !zir_verify_fn(zfn) {
+                    return false;
+                }
+                zir_opt_fn(zfn, opt_level);
+                if !zir_verify_fn(zfn) {
+                    return false;
+                }
+                zir_lsra_fn(zfn, target);
+                g_zir_lowered_count += 1;
+            } else {
+                g_zir_fallback_count += 1;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn zir_dump_text() => str {
+    StrBuf sb = sb_new();
+    sb_push(&sb, "; ZIR dump (block-parameter SSA + LSRA)\n");
+    int fi = 0;
+    while fi < g_zir_fns_len {
+        ZirFn zf = g_zir_fns[fi];
+        FnInfo f = g_fns[zf.fn_id];
+        sb_push(&sb, "fn ");
+        sb_push(&sb, f.name);
+        sb_push(&sb, "() -> ");
+        sb_push(&sb, zir_ty_name(zf.ret_ty));
+        sb_push(&sb, " [pregs=");
+        sb_push_int(&sb, zf.num_pregs_used);
+        sb_push(&sb, ", spills=");
+        sb_push_int(&sb, zf.num_spills);
+        sb_push(&sb, ", slots=");
+        sb_push_int(&sb, zf.slot_count);
+        sb_push(&sb, "] {\n");
+        int bi = zf.bb_start;
+        int bend = zf.bb_start + zf.bb_len;
+        while bi < bend {
+            ZirBb bb = g_zir_bbs[bi];
+            if bb.dead != 0 { bi += 1; continue; }
+            sb_push(&sb, "  bb");
+            sb_push_int(&sb, bi - zf.bb_start);
+            if bb.param_len > 0 {
+                sb_push(&sb, "(");
+                int pi = 0;
+                while pi < bb.param_len {
+                    if pi > 0 { sb_push(&sb, ", "); }
+                    int pv = g_zir_bb_params[bb.param_start + pi];
+                    sb_push(&sb, "v");
+                    sb_push_int(&sb, pv - zf.vreg_start);
+                    sb_push(&sb, ":");
+                    sb_push(&sb, zir_ty_name(g_zir_vregs[pv].ty));
+                    if g_zir_vregs[pv].preg >= 0 {
+                        sb_push(&sb, "@r");
+                        sb_push_int(&sb, g_zir_vregs[pv].preg);
+                    } else if g_zir_vregs[pv].spill_slot >= 0 {
+                        sb_push(&sb, "@s");
+                        sb_push_int(&sb, g_zir_vregs[pv].spill_slot);
+                    }
+                    pi += 1;
+                }
+                sb_push(&sb, ")");
+            }
+            sb_push(&sb, " [depth=");
+            sb_push_int(&sb, bb.loop_depth);
+            sb_push(&sb, "]:\n");
+            int ii = bb.inst_start;
+            int iend = ii + bb.inst_len;
+            while ii < iend {
+                ZirInst ins = g_zir_insts[ii];
+                if ins.op == ZOP_NOP { ii += 1; continue; }
+                sb_push(&sb, "    ");
+                if ins.dst >= 0 {
+                    sb_push(&sb, "v");
+                    sb_push_int(&sb, ins.dst - zf.vreg_start);
+                    if g_zir_vregs[ins.dst].preg >= 0 {
+                        sb_push(&sb, "@r");
+                        sb_push_int(&sb, g_zir_vregs[ins.dst].preg);
+                    } else if g_zir_vregs[ins.dst].spill_slot >= 0 {
+                        sb_push(&sb, "@s");
+                        sb_push_int(&sb, g_zir_vregs[ins.dst].spill_slot);
+                    }
+                    sb_push(&sb, " = ");
+                }
+                sb_push(&sb, zir_op_name(ins.op));
+                sb_push(&sb, " ");
+                if ins.op == ZOP_CONST_INT || ins.op == ZOP_CONST_BOOL {
+                    sb_push_int(&sb, ins.a);
+                } else if ins.op == ZOP_CONST_F64 {
+                    sb_push(&sb, "bits=");
+                    sb_push_int(&sb, ins.a);
+                } else if ins.op == ZOP_LOAD_SLOT {
+                    sb_push(&sb, "slot#");
+                    sb_push_int(&sb, ins.a);
+                } else if ins.op == ZOP_STORE_SLOT {
+                    sb_push(&sb, "slot#");
+                    sb_push_int(&sb, ins.a);
+                    sb_push(&sb, ", v");
+                    sb_push_int(&sb, ins.b - zf.vreg_start);
+                } else if ins.op == ZOP_CALL {
+                    sb_push(&sb, g_fns[ins.a].name);
+                    sb_push(&sb, "(");
+                    int ai = 0;
+                    while ai < ins.aux {
+                        if ai > 0 { sb_push(&sb, ", "); }
+                        sb_push(&sb, "v");
+                        sb_push_int(&sb, g_zir_args[ins.b + ai] - zf.vreg_start);
+                        ai += 1;
+                    }
+                    sb_push(&sb, ")");
+                } else if zl_is_unary_op(ins.op) {
+                    sb_push(&sb, "v");
+                    sb_push_int(&sb, ins.a - zf.vreg_start);
+                } else {
+                    sb_push(&sb, "v");
+                    sb_push_int(&sb, ins.a - zf.vreg_start);
+                    sb_push(&sb, ", v");
+                    sb_push_int(&sb, ins.b - zf.vreg_start);
+                }
+                sb_push(&sb, "\n");
+                ii += 1;
+            }
+            sb_push(&sb, "    ");
+            if bb.term_kind == ZTERM_RET {
+                sb_push(&sb, "ret");
+                if bb.term_val >= 0 {
+                    sb_push(&sb, " v");
+                    sb_push_int(&sb, bb.term_val - zf.vreg_start);
+                }
+            } else if bb.term_kind == ZTERM_BR {
+                sb_push(&sb, "br bb");
+                sb_push_int(&sb, bb.succ0 - zf.bb_start);
+            } else if bb.term_kind == ZTERM_CBR {
+                sb_push(&sb, "cbr v");
+                sb_push_int(&sb, bb.term_val - zf.vreg_start);
+                sb_push(&sb, ", bb");
+                sb_push_int(&sb, bb.succ0 - zf.bb_start);
+                sb_push(&sb, ", bb");
+                sb_push_int(&sb, bb.succ1 - zf.bb_start);
+            } else {
+                sb_push(&sb, "unreach");
+            }
+            sb_push(&sb, "\n");
+            bi += 1;
+        }
+        sb_push(&sb, "}\n\n");
+        fi += 1;
+    }
+    sb_push(&sb, "; summary: lowered=");
+    sb_push_int(&sb, g_zir_lowered_count);
+    sb_push(&sb, " fallback=");
+    sb_push_int(&sb, g_zir_fallback_count);
+    sb_push(&sb, "\n");
+    return sb_as_str(&sb);
+}

@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Opt-in `ZIR` block-parameter SSA IR, verifier, optimizer, LSRA, and x86-64 + ARM64 backends** (`compiler_zx/zir.zx`, `compiler_zx/native/codegen_x64.zx`, `compiler_zx/native/codegen_arm64.zx`, `--zir`, `--emit=zir`): flat-pool CFG/SSA representation for scalar functions (`TY_INT`/`TY_BOOL`/`TY_FLOAT`/`TY_VOID`), intra-block `mem2reg` forwarding, constant folding (preserving exit-101 div-by-zero/overflow traps; float literals/ops never folded to preserve NaN/`-0.0`/rounding), algebraic simplification, copy propagation, dead-store/DCE, unreachable-block pruning, target-aware linear-scan register allocation (Win64 6 regs, SysV 4 regs, ARM64 9 regs `X19..X27`), and ABI v1 x86-64 + ARM64 emission (`sumLoop` compiles to `spills=0`; all 35 `tests/cases/*.zx` `.out` tests pass under `--zir -O2`; added `tests/cases/037_zir_float.{zx,out}`).
+- **Contextual stackless `async`/`await` & `std/async::Reactor`** (`compiler_zx/async_lower.zx`, `compiler_zx/ast.zx`, `compiler_zx/parser.zx`, `std/async.zx`): contextual `async fn` and postfix `.await` (keeping the 43-keyword budget), lowering into `<name>__Future` state structs, `<name>__zero()`, constructor wrappers, and `<name>__poll(*<name>__Future, *Waker) => Poll<R>`; supports `void` `async fn`, top-level LIFO `defer` across `.await` points and early returns, and `.await` inside `if`/`else if`/`else`/`while`/`loop` (with `break`/`continue`); added `Poll<T>`, `Waker`, `YieldOnce`/`yieldOnce`, and `std/poll`-backed RAII `Reactor`; emits `E0250` for unsupported positions (`async fn main`, generic `async fn`, binding/returning void async calls, nested `defer`, `.await` outside `async fn`); added `tests/cases/035_async_await_and_reactor.{zx,out}`, `tests/cases/036_async_advanced.{zx,out}`, and `tests/invalid/{async_main,await_outside_async}.{zx,err}`.
+
+### Changed
+- **Standard library extraction (synchronized with sibling `Zynx-Packages`)**: removed `std/crypto.zx` (now `zx-crypto`), `Complex`/`complex*`/`Matrix` from `std/math.zx` (now `zx-matrix`), and `HttpRequestLine`/`parseHttpRequestLine` from `std/net.zx` (now `zx-http`); removed `tests/cases/019_crypto.{zx,out}` and updated internal tests, benchmarks, `std/ffi.zx` comments, and `.github/workflows/verify-and-package.yml` (`std/` now 29 modules / 7,452 lines).
+- **Upgraded `W0205` to default error `E0248`** (`compiler_zx/sema.zx`): copying or capturing a type with a `~Class()` destructor without `@allow("copy")` now fails by default (matching `--strict`). Updated `tools/zxtest/main.zx` to verify default `E0248`, `--strict E0248`, and `@allow("copy")`.
+- Synced stale documentation and CI comments (`Agent.md`, `README.md`, `README.en.md`, `bootstrap/README.md`, `docs/design.md`, `docs/stdlib.md`, `docs/adr-generic-types.md`, `docs/adr-zir-optimizer.md`, `docs/adr-async-await.md`, `docs/roadmap-v07-migration.md`, `.agents/docs/ecosystem-roadmap.md`, `std/os.zx`, and `.github/workflows/verify-and-package.yml`) and refreshed `bootstrap/bootstrap.lock` `std_hash`.
+
+### Fixed
+- Skipped `.git`, `target`, `tests/invalid`, and `differential/invalid` subdirectories when `zxdoc --check-markers` recurses through a directory tree (matching `zxtest` `[1/5]`), fixing `zxdoc --check-markers .` exit code `1` on intentional negative lex fixtures.
+- Preserved `g_item_is_async` in `compiler_zx/module.zx` when re-adding module items in dependency postorder (preventing `async fn` flags from being dropped across module loading).
+
 ## [0.6.0-beta.1] - 2026-12-25
 
 ### Added

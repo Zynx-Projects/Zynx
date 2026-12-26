@@ -104,6 +104,8 @@ int xrt_dl_sym = -1;
 int xrt_dl_close = -1;
 int xrt_dl_error = -1;
 int xrt_ffi_call6 = -1;
+int xrt_ffi_call_abi = -1;
+int xrt_ffi_call_abi_f64 = -1;
 int xrt_linux_syscall6 = -1;
 int xrt_closure_retain = -1;
 int xrt_closure_release = -1;
@@ -196,6 +198,8 @@ fn xrt_allocate() => void {
     xrt_dl_close = xin_new_label();
     xrt_dl_error = xin_new_label();
     xrt_ffi_call6 = xin_new_label();
+    xrt_ffi_call_abi = xin_new_label();
+    xrt_ffi_call_abi_f64 = xin_new_label();
     xrt_linux_syscall6 = xin_new_label();
     xrt_closure_retain = xin_new_label();
     xrt_closure_release = xin_new_label();
@@ -256,6 +260,8 @@ fn xrt_lookup_extern(str name) => int {
     if name == "dl_close" { return xrt_dl_close; }
     if name == "dl_error" { return xrt_dl_error; }
     if name == "ffi_call6" { return xrt_ffi_call6; }
+    if name == "ffi_call_abi" { return xrt_ffi_call_abi; }
+    if name == "ffi_call_abi_f64" { return xrt_ffi_call_abi_f64; }
     if name == "linux_syscall6" { return xrt_linux_syscall6; }
     return -1;
 }
@@ -4742,6 +4748,203 @@ fn xrt_emit_process_runtime(int target) => void {
     xin_mov_rr(XRSP, XRBP);
     xin_pop(XRBP);
     xin_ret();
+
+    // ffi_call_abi(*u8 fnPtr, *int args, *u8 kinds, int count) => int
+    // ffi_call_abi_f64(*u8 fnPtr, *int args, *u8 kinds, int count) => float
+    int fca_pass = 0;
+    while fca_pass < 2 {
+        bool ret_fp = fca_pass == 1;
+        xin_bind_label(if ret_fp { xrt_ffi_call_abi_f64 } else { xrt_ffi_call_abi });
+        xin_push(XRBP);
+        xin_mov_rr(XRBP, XRSP);
+        xin_push(XRBX);
+        xin_push(XR12);
+        xin_push(XR13);
+        xin_push(XR14);
+        xin_push(XR15);
+        xin_push(XRSI);
+        xin_push(XRDI);
+        // 7 pushes = 56B. Allocate 216B -> total 272B (17 * 16, 16B aligned).
+        // [rsp + 0..127]  = outgoing stack area (Win64: 32B shadow + up to 12 stack args).
+        // [rbp - 136..-89] = saved int register slots (SysV: 6 slots).
+        // [rbp - 88..-65]  = local counters (int_i, fp_i, stk_i).
+        xin_add_ri32(XRSP, -216);
+
+        int fca_zero = xin_new_label();
+        int fca_ok_ptr = xin_new_label();
+        int fca_loop = xin_new_label();
+        int fca_call = xin_new_label();
+
+        xin_mov_rm64(XR12, XRBP, 16); // fnPtr
+        xin_mov_rm64(XR13, XRBP, 24); // args
+        xin_mov_rm64(XR14, XRBP, 32); // kinds (nullable)
+        xin_mov_rm64(XR15, XRBP, 40); // count
+        xin_test_rr(XR12, XR12);
+        xin_jcc(XCC_E, fca_zero);
+        xin_cmp_ri32(XR15, 0);
+        xin_jcc(XCC_L, fca_zero);
+        xin_cmp_ri32(XR15, 16);
+        xin_jcc(XCC_G, fca_zero);
+        xin_cmp_ri32(XR15, 0);
+        xin_jcc(XCC_E, fca_call);
+        xin_test_rr(XR13, XR13);
+        xin_jcc(XCC_NE, fca_ok_ptr);
+        xin_bind_label(fca_zero);
+        xin_xor_rr(XRAX, XRAX);
+        int fca_epilogue = xin_new_label();
+        xin_jmp(fca_epilogue);
+
+        xin_bind_label(fca_ok_ptr);
+        xin_xor_rr(XRBX, XRBX); // i = 0
+        if target != XTARGET_WINDOWS {
+            xin_xor_rr(XRAX, XRAX);
+            xin_mov_mr64(XRBP, -64, XRAX); // int_i
+            xin_mov_mr64(XRBP, -72, XRAX); // fp_i
+            xin_mov_mr64(XRBP, -80, XRAX); // stk_i
+        }
+
+        xin_bind_label(fca_loop);
+        xin_cmp_rr(XRBX, XR15);
+        xin_jcc(XCC_GE, fca_call);
+
+        xin_mov_r_sib64(XRAX, XR13, XRBX, 3); // val = args[i]
+        xin_xor_rr(XR10, XR10);               // is_fp = 0
+        int fca_kind_done = xin_new_label();
+        xin_test_rr(XR14, XR14);
+        xin_jcc(XCC_E, fca_kind_done);
+        xin_mov_rr(XR11, XR14);
+        xin_add_rr(XR11, XRBX);
+        xin_movzx_rm8(XR10, XR11, 0);
+        xin_bind_label(fca_kind_done);
+
+        int fca_next = xin_new_label();
+        if target == XTARGET_WINDOWS {
+            int fca_stk = xin_new_label();
+            xin_cmp_ri32(XRBX, 4);
+            xin_jcc(XCC_GE, fca_stk);
+            int fca_c1 = xin_new_label();
+            int fca_c2 = xin_new_label();
+            int fca_c3 = xin_new_label();
+            xin_cmp_ri32(XRBX, 0);
+            xin_jcc(XCC_NE, fca_c1);
+            int fca_f0 = xin_new_label();
+            xin_test_rr(XR10, XR10);
+            xin_jcc(XCC_NE, fca_f0);
+            xin_mov_rr(XRCX, XRAX);
+            xin_jmp(fca_next);
+            xin_bind_label(fca_f0);
+            xin_movq_xmm_r(0, XRAX);
+            xin_jmp(fca_next);
+
+            xin_bind_label(fca_c1);
+            xin_cmp_ri32(XRBX, 1);
+            xin_jcc(XCC_NE, fca_c2);
+            int fca_f1 = xin_new_label();
+            xin_test_rr(XR10, XR10);
+            xin_jcc(XCC_NE, fca_f1);
+            xin_mov_rr(XRDX, XRAX);
+            xin_jmp(fca_next);
+            xin_bind_label(fca_f1);
+            xin_movq_xmm_r(1, XRAX);
+            xin_jmp(fca_next);
+
+            xin_bind_label(fca_c2);
+            xin_cmp_ri32(XRBX, 2);
+            xin_jcc(XCC_NE, fca_c3);
+            int fca_f2 = xin_new_label();
+            xin_test_rr(XR10, XR10);
+            xin_jcc(XCC_NE, fca_f2);
+            xin_mov_rr(XR8, XRAX);
+            xin_jmp(fca_next);
+            xin_bind_label(fca_f2);
+            xin_movq_xmm_r(2, XRAX);
+            xin_jmp(fca_next);
+
+            xin_bind_label(fca_c3);
+            int fca_f3 = xin_new_label();
+            xin_test_rr(XR10, XR10);
+            xin_jcc(XCC_NE, fca_f3);
+            xin_mov_rr(XR9, XRAX);
+            xin_jmp(fca_next);
+            xin_bind_label(fca_f3);
+            xin_movq_xmm_r(3, XRAX);
+            xin_jmp(fca_next);
+
+            xin_bind_label(fca_stk);
+            xin_mov_sib64_r(XRSP, XRBX, 3, XRAX); // Win64: [rsp + 32 + (i - 4)*8] == [rsp + i*8]
+        } else {
+            int fca_is_fp = xin_new_label();
+            int fca_push_stk = xin_new_label();
+            xin_test_rr(XR10, XR10);
+            xin_jcc(XCC_NE, fca_is_fp);
+
+            // Integer argument pool (RDI, RSI, RDX, RCX, R8, R9 buffered at [rbp-136..rbp-96])
+            xin_mov_rm64(XR11, XRBP, -64); // int_i
+            xin_cmp_ri32(XR11, 6);
+            xin_jcc(XCC_GE, fca_push_stk);
+            xin_lea(XRSI, XRBP, -136);
+            xin_mov_sib64_r(XRSI, XR11, 3, XRAX);
+            xin_add_ri32(XR11, 1);
+            xin_mov_mr64(XRBP, -64, XR11);
+            xin_jmp(fca_next);
+
+            // Floating-point argument pool (XMM0..XMM7)
+            xin_bind_label(fca_is_fp);
+            xin_mov_rm64(XR11, XRBP, -72); // fp_i
+            xin_cmp_ri32(XR11, 8);
+            xin_jcc(XCC_GE, fca_push_stk);
+            int xi = 0;
+            while xi < 8 {
+                int fca_skip_x = xin_new_label();
+                xin_cmp_ri32(XR11, xi);
+                xin_jcc(XCC_NE, fca_skip_x);
+                xin_movq_xmm_r(xi, XRAX);
+                xin_add_ri32(XR11, 1);
+                xin_mov_mr64(XRBP, -72, XR11);
+                xin_jmp(fca_next);
+                xin_bind_label(fca_skip_x);
+                xi += 1;
+            }
+
+            xin_bind_label(fca_push_stk);
+            xin_mov_rm64(XR11, XRBP, -80); // stk_i
+            xin_mov_sib64_r(XRSP, XR11, 3, XRAX);
+            xin_add_ri32(XR11, 1);
+            xin_mov_mr64(XRBP, -80, XR11);
+        }
+
+        xin_bind_label(fca_next);
+        xin_add_ri32(XRBX, 1);
+        xin_jmp(fca_loop);
+
+        xin_bind_label(fca_call);
+        if target != XTARGET_WINDOWS {
+            xin_mov_rm64(XRDI, XRBP, -136);
+            xin_mov_rm64(XRSI, XRBP, -128);
+            xin_mov_rm64(XRDX, XRBP, -120);
+            xin_mov_rm64(XRCX, XRBP, -112);
+            xin_mov_rm64(XR8, XRBP, -104);
+            xin_mov_rm64(XR9, XRBP, -96);
+            xin_mov_rm64(XRAX, XRBP, -72); // SysV AL = number of XMM args used (0..8)
+        }
+        xin_call_reg(XR12);
+        if ret_fp {
+            xin_movq_r_xmm(XRAX, XXMM0);
+        }
+
+        xin_bind_label(fca_epilogue);
+        xin_lea(XRSP, XRBP, -56);
+        xin_pop(XRDI);
+        xin_pop(XRSI);
+        xin_pop(XR15);
+        xin_pop(XR14);
+        xin_pop(XR13);
+        xin_pop(XR12);
+        xin_pop(XRBX);
+        xin_pop(XRBP);
+        xin_ret();
+        fca_pass += 1;
+    }
 
     // linux_syscall6(int num, int a0..a5) => int
     // Direct Linux x86-64 syscall trampoline for static ELF64 (returns -1 on Windows).

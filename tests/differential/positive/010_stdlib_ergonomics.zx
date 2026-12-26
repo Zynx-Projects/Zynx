@@ -1,14 +1,16 @@
 import "std/console";
+import "std/option";
 import "std/result";
 import "std/string";
+import "std/vec";
 import "std/collections";
 import "std/path";
 
-fn safe_div(int a, int b) => ResultInt {
+fn safe_div(int a, int b) => Result<int, str> {
     if b == 0 {
-        return err_int("division by zero");
+        return Result::Err("division by zero");
     }
-    return ok_int(a / b);
+    return Result::Ok(a / b);
 }
 
 fn main() => int {
@@ -18,27 +20,33 @@ fn main() => int {
     sb.append_int(1);
     sb.append(".0");
 
-    // 2. RAII IntList
-    IntList list = IntList();
+    // 2. RAII Vec<int>
+    Vec<int> list = Vec<int>();
     list.push(10);
     list.push(20);
     list.push(12);
+    int list_sum = 0;
+    int li = 0;
+    while li < list.len() {
+        list_sum += unwrapOr(list.get(li), 0);
+        li += 1;
+    }
 
-    // 3. RAII StrIntMap
-    StrIntMap mp = StrIntMap();
+    // 3. RAII HashMap<str, int>
+    HashMap<str, int> mp = HashMap<str, int>(hashStr, eqStr);
     mp.put("alpha", 7);
     mp.put("beta", 35);
-    int msum = unwrap_or_int(mp.get("alpha"), 0) + unwrap_or_int(mp.get("beta"), 0);
-    int miss = unwrap_or_int(mp.get("gamma"), -1);
+    int msum = unwrapOr(mp.get("alpha"), 0) + unwrapOr(mp.get("beta"), 0);
+    int miss = unwrapOr(mp.get("gamma"), -1);
 
-    // 4. ResultInt & path utilities
+    // 4. Result<int, str> & path utilities
     int d1 = result_unwrap_or(safe_div(84, 2), -1);
     int d2 = result_unwrap_or(safe_div(84, 0), -9);
     str jp = path_join("src/app", "main.zx");
     str joined = "Zynx" + " " + "v0.1.0";
 
     printf("sb={} sum={} map={} miss={} div={}/{} base={} ext={} trim={} cat={}\n",
-        sb.view(), list.sum(), msum, miss, d1, d2, path_basename(jp), path_ext(jp), str_trim("  ok  "), joined);
+        sb.view(), list_sum, msum, miss, d1, d2, path_basename(jp), path_ext(jp), str_trim("  ok  "), joined);
     str_free(jp);
     str_free(joined);
     return 0;

@@ -27,14 +27,6 @@ fn xm_put_u64_be(*XByteBuf b, int off, int v) => void {
     xm_put_u32_be(b, off + 4, lo32);
 }
 
-fn xm_read_u32(int off) => int {
-    int b0 = aa_code[off] as int;
-    int b1 = aa_code[off + 1] as int;
-    int b2 = aa_code[off + 2] as int;
-    int b3 = aa_code[off + 3] as int;
-    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
-}
-
 fn xm_write_u32(*XByteBuf b, int off, int v) => void {
     xb_put_u32(b, off, xu32(v));
 }

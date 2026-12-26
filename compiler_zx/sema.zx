@@ -1,4 +1,5 @@
 import "./parser";
+import "./inline_asm_scan";
 
 // =========================================================================
 // Section 6: Semantic Analyzer (Sema)
@@ -622,11 +623,7 @@ fn warn_if_copy_dtor(int e_id, int ty_id, int line, int col) => void {
     if e_id < 0 || ty_id < 0 { return; }
     if !expr_is_copy_source(e_id) { return; }
     if !ty_has_dtor(ty_id) { return; }
-    if g_cli_strict {
-        diag_error("E0248", "copying value of type with destructor may cause double-free; share via pointer or Rc<T>/Arc<T>, or mark with @allow(\"copy\")", line, col);
-    } else {
-        diag_warning("W0205", "copying value of type with destructor may cause double-free; share via pointer or Rc<T>/Arc<T>, or mark with @allow(\"copy\")", line, col);
-    }
+    diag_error("E0248", "copying value of type with destructor may cause double-free; share via pointer or Rc<T>/Arc<T>, or mark with @allow(\"copy\")", line, col);
 }
 
 int g_active_tp_start = 0;
@@ -763,11 +760,7 @@ fn record_capture(int sym_id, int sym_depth) => bool {
         g_syms[sym_id].is_boxed = 1;
     }
     if g_cur_allow_copy == 0 && g_syms[sym_id].kind != SYM_GLOBAL && ty_has_dtor(g_syms[sym_id].ty) {
-        if g_cli_strict {
-            diag_error("E0248", "capturing value of type with destructor by value may cause double-free; share via pointer or Rc<T>/Arc<T>, or mark with @allow(\"copy\")", g_syms[sym_id].line, g_syms[sym_id].col);
-        } else {
-            diag_warning("W0205", "capturing value of type with destructor by value may cause double-free; share via pointer or Rc<T>/Arc<T>, or mark with @allow(\"copy\")", g_syms[sym_id].line, g_syms[sym_id].col);
-        }
+        diag_error("E0248", "capturing value of type with destructor by value may cause double-free; share via pointer or Rc<T>/Arc<T>, or mark with @allow(\"copy\")", g_syms[sym_id].line, g_syms[sym_id].col);
     }
     return true;
 }
@@ -2032,18 +2025,6 @@ fn add_mono_record(MonoRecord r) => int {
     return id;
 }
 
-fn add_printf_plan(PrintfPlan p) => int {
-    if g_pplans_len >= g_pplans_cap {
-        int ncap = if g_pplans_cap == 0 { 32 } else { g_pplans_cap * 2 };
-        g_pplans = realloc_bytes(g_pplans as *u8, ncap * sizeof(PrintfPlan)) as *PrintfPlan;
-        g_pplans_cap = ncap;
-    }
-    int id = g_pplans_len;
-    g_pplans[id] = p;
-    g_pplans_len += 1;
-    return id;
-}
-
 fn ty_eq(int a, int b) => bool {
     if a == b { return true; }
     if a < 0 || b < 0 { return false; }
@@ -3060,6 +3041,8 @@ fn clone_stmt_subst(int stmt_id, *int subst, int tp_len) => int {
         n.list_len = s.list_len;
     } else if s.kind == ST_DEFER || s.kind == ST_DELETE || s.kind == ST_EXPR || s.kind == ST_RETURN {
         n.a = clone_expr_subst(s.a, subst, tp_len);
+    } else if s.kind == ST_ASM {
+        n.a = s.a;
     }
     return add_stmt(n);
 }
@@ -4925,6 +4908,167 @@ fn sema_stmt(int stmt_id) => void {
         d_start, d_n = ib_commit(&decls);
         g_stmts[stmt_id].multi_syms_start = s_start;
         g_stmts[stmt_id].multi_decl_start = d_start;
+        return;
+    }
+    if s.kind == ST_ASM {
+        int asm_id = s.a;
+        if asm_id < 0 || asm_id >= g_asm_stmts_len { return; }
+        AsmStmt a = g_asm_stmts[asm_id];
+        if a.target != "x64" && a.target != "arm64" {
+            diag_error("E0251", str_concat("invalid @asm target architecture (expected \"x64\" or \"arm64\"): ", a.target), s.line, s.col);
+            return;
+        }
+        if a.target == "x64" && g_compile_target == 3 {
+            diag_error("E0251", "cannot compile @asm(\"x64\") for target architecture arm64", s.line, s.col);
+            return;
+        }
+        if a.target == "arm64" && (g_compile_target == 1 || g_compile_target == 2) {
+            diag_error("E0251", "cannot compile @asm(\"arm64\") for target architecture x64", s.line, s.col);
+            return;
+        }
+        ok_t, terr, tl, tc = asm_tokenize(a.body, a.line, a.col);
+        if !ok_t {
+            diag_error("E0411", terr, tl, tc);
+            return;
+        }
+        // Pass 1: collect local label definitions (`ident:`) in this block.
+        int lbl_cap = 16;
+        *str lbls = alloc(lbl_cap * sizeof(str)) as *str;
+        int lbl_len = 0;
+        int ti = 0;
+        bool at_bol = true;
+        while ti < g_atok_len {
+            AsmTok tk = g_atoks[ti];
+            if tk.kind == ATOK_EOL {
+                at_bol = true;
+                ti += 1;
+                continue;
+            }
+            if tk.kind == ATOK_EOF { break; }
+            if at_bol && tk.kind == ATOK_IDENT && ti + 1 < g_atok_len && g_atoks[ti + 1].kind == ATOK_COLON {
+                if lbl_len >= lbl_cap {
+                    lbl_cap = lbl_cap * 2;
+                    lbls = realloc_bytes(lbls as *u8, lbl_cap * sizeof(str)) as *str;
+                }
+                lbls[lbl_len] = tk.lower;
+                lbl_len += 1;
+                ti += 2;
+                continue;
+            }
+            at_bol = false;
+            ti += 1;
+        }
+
+        // Pass 2: resolve non-register, non-label identifiers as Zynx symbols.
+        int r_start = g_asm_refs_len;
+        int r_len = 0;
+        bool is_x64 = a.target == "x64";
+        ti = 0;
+        while ti < g_atok_len {
+            while ti < g_atok_len && g_atoks[ti].kind == ATOK_EOL { ti += 1; }
+            if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOF { break; }
+            // Skip any leading local labels on this line
+            while ti + 1 < g_atok_len && g_atoks[ti].kind == ATOK_IDENT && g_atoks[ti + 1].kind == ATOK_COLON {
+                ti += 2;
+            }
+            if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOL || g_atoks[ti].kind == ATOK_EOF {
+                continue;
+            }
+            // Skip raw data directives (.byte, .word, .dword, .qword, .inst, .align)
+            if g_atoks[ti].kind == ATOK_DOT_IDENT {
+                while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF { ti += 1; }
+                continue;
+            }
+            str mnem = "";
+            if g_atoks[ti].kind == ATOK_IDENT {
+                mnem = g_atoks[ti].lower;
+                ti += 1;
+                if is_x64 && xasm_is_prefix_kw(mnem) && ti < g_atok_len && g_atoks[ti].kind == ATOK_IDENT {
+                    mnem = g_atoks[ti].lower;
+                    ti += 1;
+                }
+            } else {
+                // Skip invalid leading token; assembler checker will diagnose E0411
+                while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF { ti += 1; }
+                continue;
+            }
+            while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                AsmTok ot = g_atoks[ti];
+                if ot.kind == ATOK_IDENT {
+                    bool skip = false;
+                    if is_x64 {
+                        rn, rb, rh = xasm_reg_info(ot.lower);
+                        if rb > 0 || xasm_is_size_kw(ot.lower) != 0 { skip = true; }
+                    } else {
+                        rn, rb, rsp_f, rzr_f = aasm_reg_info(ot.lower);
+                        if rb > 0 { skip = true; }
+                        else if (mnem == "mrs" || mnem == "msr") && aasm_sysreg_enc(ot.lower) >= 0 { skip = true; }
+                        else if (mnem == "dmb" || mnem == "dsb") && aasm_barrier_opt(ot.lower) >= 0 { skip = true; }
+                        else if ot.lower == "lsl" || ot.lower == "lsr" || ot.lower == "asr" || ot.lower == "ror" { skip = true; }
+                    }
+                    if !skip {
+                        int li = 0;
+                        while li < lbl_len {
+                            if lbls[li] == ot.lower {
+                                skip = true;
+                                break;
+                            }
+                            li += 1;
+                        }
+                    }
+                    if !skip {
+                        bool dup = false;
+                        int ri = 0;
+                        while ri < r_len {
+                            if g_asm_refs[r_start + ri].name == ot.text {
+                                dup = true;
+                                break;
+                            }
+                            ri += 1;
+                        }
+                        if !dup {
+                            depth, lsym = scope_find(ot.text);
+                            if lsym >= 0 {
+                                int rk = ASM_REF_VAR;
+                                int rid = lsym;
+                                if g_syms[lsym].kind == SYM_GLOBAL {
+                                    rk = ASM_REF_GLOBAL;
+                                    rid = g_syms[lsym].ref_id;
+                                }
+                                int bsz = 8;
+                                int tk_ty = if g_syms[lsym].ty >= 0 { g_types[g_syms[lsym].ty].kind } else { TY_INT };
+                                if tk_ty == TY_U8 || tk_ty == TY_BOOL || tk_ty == TY_I8 { bsz = 1; }
+                                else if tk_ty == TY_I16 || tk_ty == TY_U16 { bsz = 2; }
+                                else if tk_ty == TY_I32 || tk_ty == TY_U32 || tk_ty == TY_F32 { bsz = 4; }
+                                add_asm_ref(AsmSymRef { name: ot.text, kind: rk, sym_id: rid, byte_size: bsz, line: ot.line, col: ot.col });
+                                r_len += 1;
+                            } else {
+                                int top_it = find_item_by_name(ot.text);
+                                if top_it >= 0 && g_items[top_it].kind == IT_GLOBAL {
+                                    int gsym = g_items[top_it].sem_id;
+                                    int bsz = 8;
+                                    int tk_ty = if gsym >= 0 && g_syms[gsym].ty >= 0 { g_types[g_syms[gsym].ty].kind } else { TY_INT };
+                                    if tk_ty == TY_U8 || tk_ty == TY_BOOL || tk_ty == TY_I8 { bsz = 1; }
+                                    else if tk_ty == TY_I16 || tk_ty == TY_U16 { bsz = 2; }
+                                    else if tk_ty == TY_I32 || tk_ty == TY_U32 || tk_ty == TY_F32 { bsz = 4; }
+                                    add_asm_ref(AsmSymRef { name: ot.text, kind: ASM_REF_GLOBAL, sym_id: g_syms[gsym].ref_id, byte_size: bsz, line: ot.line, col: ot.col });
+                                    r_len += 1;
+                                } else if top_it >= 0 && g_items[top_it].kind == IT_FN {
+                                    add_asm_ref(AsmSymRef { name: ot.text, kind: ASM_REF_FN, sym_id: g_items[top_it].sem_id, byte_size: 8, line: ot.line, col: ot.col });
+                                    r_len += 1;
+                                } else {
+                                    diag_error("E0411", str_concat("unknown register, label, or symbol in @asm: ", ot.text), ot.line, ot.col);
+                                }
+                            }
+                        }
+                    }
+                }
+                ti += 1;
+            }
+        }
+        g_asm_stmts[asm_id].ref_start = r_start;
+        g_asm_stmts[asm_id].ref_len = r_len;
+        free(lbls as *u8);
         return;
     }
     if s.kind == ST_DELETE {

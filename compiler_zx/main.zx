@@ -1,4 +1,5 @@
 @extern("native") fn clock_monotonic_ns() => int;
+import "./async_lower";
 import "./sema";
 import "./module";
 import "./opt";
@@ -14,12 +15,12 @@ str g_cli_emit_header = "";
 // =========================================================================
 
 fn print_usage() => void {
-    print("zynxc 0.6.0-beta.1 - Zynx native compiler\n\n");
+    print("zynxc 0.6.0-rc.1 - Zynx native compiler\n\n");
     print("Usage:\n");
     print("  zynxc lex <file.zx>\n");
     print("  zynxc parse <file.zx>\n");
-    print("  zynxc build <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [--strict] [--no-dep-lock] [-g|--debug] [--timings] [-o <exe>]\n");
-    print("  zynxc run <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [--no-dep-lock] [-g|--debug] [--timings]\n");
+    print("  zynxc build <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [--zir] [--emit=zir] [--strict] [--no-dep-lock] [-g|--debug] [--timings] [-o <exe>]\n");
+    print("  zynxc run <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [--zir] [--no-dep-lock] [-g|--debug] [--timings]\n");
     print("  zynxc --help\n");
     print("  zynxc --version\n");
 }
@@ -94,8 +95,12 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
         return (1, xb_new());
     }
     mod_populate_rel_paths();
+    if !async_lower_program() {
+        return (1, xb_new());
+    }
     int t1 = if want_clock { clock_monotonic_ns() } else { 0 };
     g_require_main = g_cli_emit_kind == 0;
+    g_compile_target = target;
     if !sema_analyze() {
         return (1, xb_new());
     }
@@ -115,6 +120,22 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
         opt_run(g_cli_opt, g_cli_emit_kind == 0);
     }
     int t_opt = if want_clock { clock_monotonic_ns() } else { 0 };
+    if (g_cli_zir || g_cli_emit_zir) && g_cli_emit_kind != 3 {
+        int zir_lvl = if g_dwarf_enabled { 0 } else if g_cli_opt >= 2 { 2 } else { 1 };
+        if !zir_build_program(zir_lvl, target) {
+            return (1, xb_new());
+        }
+        if g_cli_emit_zir {
+            str dump = zir_dump_text();
+            XByteBuf db = xb_new();
+            int di = 0;
+            while di < dump.len {
+                xb_push(&db, dump[di]);
+                di += 1;
+            }
+            return (0, db);
+        }
+    }
     g_lib_mode = g_cli_emit_kind != 0;
     g_allow_ext_c = g_lib_mode || g_link_libs_len > 0 || g_cli_link_libs_len > 0;
     XByteBuf out = xb_new();
@@ -301,7 +322,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zynxc 0.6.0-beta.1\n");
+        print("zynxc 0.6.0-rc.1\n");
         return 0;
     }
 
@@ -386,6 +407,8 @@ fn main() => int {
         g_cli_timings = false;
         g_cli_profile_out = "";
         g_cli_unchecked = false;
+        g_cli_zir = false;
+        g_cli_emit_zir = false;
         g_cli_strict = false;
         g_cli_opt = 0;
         g_dwarf_enabled = false;
@@ -422,6 +445,11 @@ fn main() => int {
                 g_cli_opt = 2;
             } else if a == "-O3" {
                 g_cli_opt = 3;
+            } else if a == "--zir" {
+                g_cli_zir = true;
+            } else if a == "--emit=zir" {
+                g_cli_emit_zir = true;
+                g_cli_emit_kind = 5;
             } else if a == "--strict" {
                 g_cli_strict = true;
             } else if a == "--no-dep-lock" {
@@ -504,6 +532,8 @@ fn main() => int {
                 output = str_concat(path_stem(input), if ntarget == XTARGET_WINDOWS { ".lib" } else { ".a" });
             } else if g_cli_emit_kind == 3 {
                 output = str_concat(path_stem(input), ".zp");
+            } else if g_cli_emit_kind == 5 {
+                output = str_concat(path_stem(input), ".zir");
             } else if g_cli_emit_kind == 4 {
                 if ntarget == XTARGET_WINDOWS {
                     output = str_concat(path_stem(input), ".dll");
@@ -530,6 +560,7 @@ fn main() => int {
             else if g_cli_emit_kind == 2 { out_kind = "static library"; }
             else if g_cli_emit_kind == 3 { out_kind = "package"; }
             else if g_cli_emit_kind == 4 { out_kind = "shared library"; }
+            else if g_cli_emit_kind == 5 { out_kind = "ZIR dump"; }
             eprint("error: failed to write ");
             eprint(out_kind);
             eprint(" '");
@@ -548,6 +579,8 @@ fn main() => int {
         g_cli_timings = false;
         g_cli_profile_out = "";
         g_cli_unchecked = false;
+        g_cli_zir = false;
+        g_cli_emit_zir = false;
         g_cli_strict = false;
         g_cli_no_dep_lock = false;
         g_cli_opt = 0;
@@ -583,6 +616,8 @@ fn main() => int {
                 eprint("warning: --no-dep-lock disables @dep identity hash verification; never use in CI or release builds\n");
             } else if a == "-g" || a == "--debug" {
                 g_dwarf_enabled = true;
+            } else if a == "--zir" {
+                g_cli_zir = true;
             } else if a == "-L" {
                 i += 1;
                 if i >= argc { eprint("error: '-L' requires a directory\n"); return 2; }

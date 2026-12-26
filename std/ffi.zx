@@ -8,9 +8,8 @@
 //! - Linux x64 (static ELF64): `ffi_call6` works on in-process pointers; `dl_open`/`dl_sym` return `null` and populate `dl_error()` with the static-ELF64 reason.
 //!
 //! Thread safety:
-//! - `dl_error()` / `lastDlError()` read a **process-global static slot** and are **NOT thread-safe**.
-//!   Read immediately on the same thread after `dl_open`/`dl_sym` returns `null`, or serialize concurrent
-//!   calls with an external `Mutex`.
+//! - `dl_error()` reads a **process-global static slot** and is **NOT thread-safe**.
+//!   Prefer `openLibResult` / `loadSymResult`, which serialize via an internal mutex.
 
 import "std/mem";
 import "std/result";
@@ -44,7 +43,7 @@ pub val int C_CHAR_SIZE = 1;
 /// Prefer `openLibResult` for new code.
 ///
 /// # Why Raw Pointer Primitive Is Retained
-/// - Zero-overhead low-level ABI primitive used by `std/net`, `std/entropy`, and frozen `std/crypto`.
+/// - Zero-overhead low-level ABI primitive used by `std/net` and `std/entropy`.
 ///
 /// # ABI
 /// - Platform runtime binding (`LoadLibraryW` on Windows x64, `dlopen` on macOS ARM64).
@@ -58,7 +57,7 @@ pub val int C_CHAR_SIZE = 1;
 /// Prefer `loadSymResult` for new code.
 ///
 /// # Why Raw Pointer Primitive Is Retained
-/// - Zero-overhead low-level ABI primitive used by `std/net`, `std/entropy`, and frozen `std/crypto`.
+/// - Zero-overhead low-level ABI primitive used by `std/net` and `std/entropy`.
 ///
 /// # ABI
 /// - Platform runtime binding (`GetProcAddress` on Windows x64, `dlsym` on macOS ARM64).
@@ -95,6 +94,26 @@ pub val int C_CHAR_SIZE = 1;
 /// - `fnPtr` must be non-null and match the exact C function signature and argument widths.
 @extern("native") fn ffi_call6(*u8 fnPtr, int a0, int a1, int a2, int a3, int a4, int a5) => int;
 
+/// Invokes a C ABI function pointer with up to 16 mixed integer/pointer and IEEE-754 `f64` arguments.
+/// `args` holds raw 64-bit slots (integers, pointers, or IEEE-754 `f64` bit patterns).
+/// `kinds` is an optional byte array (`null` = all int/ptr; `0` = int/ptr, non-zero = `f64`).
+/// Returns `0` safely if `fnPtr == null`, `count < 0`, `count > 16`, or `count > 0 && args == null`.
+///
+/// # ABI
+/// - Windows x64: positional slots `0..3` -> `(RCX/XMM0, RDX/XMM1, R8/XMM2, R9/XMM3)`, `4..15` -> `[rsp+32..]`.
+/// - Linux SysV AMD64: separate `RDI..R9` and `XMM0..XMM7` pools with stack overflow and `AL = fpCount`.
+/// - macOS ARM64 AAPCS64: separate `X0..X7` and `D0..D7` pools (4 consecutive `f64` match `CGRect`/`NSRect` HFA).
+///
+/// # Safety
+/// - `fnPtr` must be non-null and match the exact C function signature and argument layout.
+@extern("native") fn ffi_call_abi(*u8 fnPtr, *int args, *u8 kinds, int count) => int;
+
+/// Same calling convention as `ffi_call_abi`, returning the IEEE-754 `f64` result from `XMM0`/`D0`.
+///
+/// # Safety
+/// - `fnPtr` must be non-null and match the exact C function signature returning `double`.
+@extern("native") fn ffi_call_abi_f64(*u8 fnPtr, *int args, *u8 kinds, int count) => float;
+
 /// Convenience wrapper for loading a dynamic library (`camelCase` L2 alias).
 ///
 /// # Safety
@@ -112,12 +131,6 @@ pub fn loadSym(*u8 handle, str name) => *u8 => dl_sym(handle, name);
 /// # Safety
 /// - Do not invoke resolved symbols after closing `handle`.
 pub fn closeLib(*u8 handle) => bool => dl_close(handle);
-
-/// Returns the error message from the most recent failed `dl_open`/`dl_sym` call.
-/// Deprecated (v0.6): reads a **process-global static slot and is NOT thread-safe**.
-/// Prefer `openLibResult` / `loadSymResult`, which serialize via an internal mutex
-/// and return an owned error string.
-pub fn lastDlError() => str => dl_error();
 
 /// Loads a shared library and returns `Err(reason)` instead of bare `null` on failure.
 /// Thread-safe: serializes `dl_open` + `dl_error()` under an internal mutex and returns
@@ -192,3 +205,21 @@ pub fn ffiCall4(*u8 fnPtr, int a0, int a1, int a2, int a3) => int => ffi_call6(f
 /// # Safety
 /// - `fnPtr` must match the C callee signature.
 pub fn ffiCall5(*u8 fnPtr, int a0, int a1, int a2, int a3, int a4) => int => ffi_call6(fnPtr, a0, a1, a2, a3, a4, 0);
+
+/// Convenience wrapper for `ffi_call_abi` (`camelCase` L2 alias).
+///
+/// # Safety
+/// - `fnPtr` must match the target C ABI signature.
+pub fn ffiCallAbi(*u8 fnPtr, *int args, *u8 kinds, int count) => int => ffi_call_abi(fnPtr, args, kinds, count);
+
+/// Convenience wrapper for `ffi_call_abi_f64` (`camelCase` L2 alias).
+///
+/// # Safety
+/// - `fnPtr` must match the target C ABI signature returning `double`.
+pub fn ffiCallAbiF64(*u8 fnPtr, *int args, *u8 kinds, int count) => float => ffi_call_abi_f64(fnPtr, args, kinds, count);
+
+/// Convenience wrapper invoking a C ABI function with up to 16 integer/pointer arguments.
+///
+/// # Safety
+/// - `fnPtr` must match the target C ABI signature.
+pub fn ffiCallInts(*u8 fnPtr, []int args) => int => ffi_call_abi(fnPtr, args.ptr, null, args.len);

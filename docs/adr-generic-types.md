@@ -23,7 +23,7 @@ Accepted and implemented in Zynx v0.1.0. This ADR records the design rationale; 
      - Generic class constructor: `Vec<int>()` and `new Vec<int>()`.
 
 3. **Diagnostics & Constraints**:
-   - 泛型类型在实例化点进行类型检查，没有 trait bounds 语法。
+   - 泛型类型在实例化点进行类型检查；v0.1.0 当时没有 trait bounds 语法，v0.6 起已由 [adr-generic-constraints.md](./adr-generic-constraints.md)（上下文 `where T: Bound` 约束、`E0249`）补充。
    - 实例化递归超过上限时报 `E0212`（`generic type recursion limit exceeded`）；不存在单独的 “in instantiation of” 诊断包装。
 
 4. **ABI & `.zp` Impact**:

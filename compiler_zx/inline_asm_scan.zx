@@ -1,0 +1,436 @@
+import "./core";
+
+// =========================================================================
+// Shared line/token scanner & register tables for inline `@asm` blocks.
+// Used by `sema.zx`, `native/inline_asm_x64.zx`, and `native/inline_asm_arm64.zx`.
+// =========================================================================
+
+val int ATOK_IDENT = 1;
+val int ATOK_INT = 2;
+val int ATOK_DOT_IDENT = 3;
+val int ATOK_COMMA = 4;
+val int ATOK_COLON = 5;
+val int ATOK_HASH = 6;
+val int ATOK_LBRACKET = 7;
+val int ATOK_RBRACKET = 8;
+val int ATOK_PLUS = 9;
+val int ATOK_MINUS = 10;
+val int ATOK_STAR = 11;
+val int ATOK_BANG = 12;
+val int ATOK_EOL = 13;
+val int ATOK_EOF = 14;
+
+struct AsmTok {
+    int kind;
+    str text;
+    str lower;
+    int ival;
+    int line;
+    int col;
+}
+
+struct AsmResolvedSym {
+    str name;
+    int kind;      // 1=var (stack off), 2=global (data off), 3=fn (label id)
+    int offset;    // positive rbp/x29 off for var; data off for global
+    int label_id;  // xin/aa label id for fn
+    int byte_size; // 1, 2, 4, 8
+}
+
+*AsmTok g_atoks = null;
+int g_atok_len = 0;
+int g_atok_cap = 0;
+
+fn asm_is_alpha(u8 c) => bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn asm_is_digit(u8 c) => bool {
+    return c >= 48 && c <= 57;
+}
+
+fn asm_is_hex(u8 c) => bool {
+    return asm_is_digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+fn asm_hex_val(u8 c) => int {
+    if c >= 48 && c <= 57 { return (c - 48) as int; }
+    if c >= 65 && c <= 70 { return (c - 55) as int; }
+    return (c - 87) as int;
+}
+
+fn asm_slice(str src, int start, int end) => str {
+    if end <= start { return ""; }
+    return str_from_parts(&src.ptr[start], end - start);
+}
+
+fn asm_lower_str(str s) => str {
+    if s.len == 0 { return ""; }
+    *u8 buf = alloc(s.len + 1);
+    int i = 0;
+    while i < s.len {
+        u8 c = s[i];
+        if c >= 65 && c <= 90 {
+            buf[i] = c + 32;
+        } else {
+            buf[i] = c;
+        }
+        i += 1;
+    }
+    buf[s.len] = 0;
+    return str_from_parts(buf, s.len);
+}
+
+fn asm_tok_push(int kind, str text, str lower, int ival, int line, int col) => void {
+    if g_atok_len >= g_atok_cap {
+        int ncap = if g_atok_cap == 0 { 128 } else { g_atok_cap * 2 };
+        g_atoks = realloc_bytes(g_atoks as *u8, ncap * sizeof(AsmTok)) as *AsmTok;
+        g_atok_cap = ncap;
+    }
+    g_atoks[g_atok_len] = AsmTok {
+        kind: kind,
+        text: text,
+        lower: lower,
+        ival: ival,
+        line: line,
+        col: col,
+    };
+    g_atok_len += 1;
+}
+
+fn asm_tokenize(str body, int start_line, int start_col) => (bool, str, int, int) {
+    g_atok_len = 0;
+    int pos = 0;
+    int n = body.len;
+    int line = start_line;
+    int col = start_col;
+
+    while pos < n {
+        u8 c = body[pos];
+        if c == 32 || c == 9 {
+            pos += 1;
+            col += 1;
+            continue;
+        }
+        if c == 13 {
+            pos += 1;
+            if pos < n && body[pos] == 10 { pos += 1; }
+            asm_tok_push(ATOK_EOL, "", "", 0, line, col);
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if c == 10 {
+            pos += 1;
+            asm_tok_push(ATOK_EOL, "", "", 0, line, col);
+            line += 1;
+            col = 1;
+            continue;
+        }
+        // `;` or `//` line comment
+        if c == 59 || (c == 47 && pos + 1 < n && body[pos + 1] == 47) {
+            while pos < n && body[pos] != 10 && body[pos] != 13 {
+                pos += 1;
+                col += 1;
+            }
+            continue;
+        }
+        // `/* ... */` nested block comment
+        if c == 47 && pos + 1 < n && body[pos + 1] == 42 {
+            int cl = line;
+            int cc = col;
+            pos += 2;
+            col += 2;
+            int depth = 1;
+            while pos < n && depth > 0 {
+                if body[pos] == 47 && pos + 1 < n && body[pos + 1] == 42 {
+                    depth += 1;
+                    pos += 2;
+                    col += 2;
+                } else if body[pos] == 42 && pos + 1 < n && body[pos + 1] == 47 {
+                    depth -= 1;
+                    pos += 2;
+                    col += 2;
+                } else if body[pos] == 10 {
+                    pos += 1;
+                    line += 1;
+                    col = 1;
+                } else {
+                    pos += 1;
+                    col += 1;
+                }
+            }
+            if depth > 0 {
+                return (false, "unterminated block comment in @asm", cl, cc);
+            }
+            continue;
+        }
+
+        int sline = line;
+        int scol = col;
+        int start = pos;
+
+        // Directive: `.byte`, `.word`, `.dword`, `.qword`, `.inst`, `.align`
+        if c == 46 {
+            pos += 1;
+            col += 1;
+            while pos < n && (asm_is_alpha(body[pos]) || asm_is_digit(body[pos])) {
+                pos += 1;
+                col += 1;
+            }
+            str raw = asm_slice(body, start, pos);
+            asm_tok_push(ATOK_DOT_IDENT, raw, asm_lower_str(raw), 0, sline, scol);
+            continue;
+        }
+
+        // Identifier (including ARM64 dotted branch mnemonics like `b.ne`, `b.eq`)
+        if asm_is_alpha(c) {
+            while pos < n && (asm_is_alpha(body[pos]) || asm_is_digit(body[pos])) {
+                pos += 1;
+                col += 1;
+            }
+            if pos + 1 < n && body[pos] == 46 && asm_is_alpha(body[pos + 1]) {
+                int seg_len = pos - start;
+                if seg_len == 1 && (body[start] == 98 || body[start] == 66) {
+                    pos += 1;
+                    col += 1;
+                    while pos < n && (asm_is_alpha(body[pos]) || asm_is_digit(body[pos])) {
+                        pos += 1;
+                        col += 1;
+                    }
+                }
+            }
+            str raw = asm_slice(body, start, pos);
+            asm_tok_push(ATOK_IDENT, raw, asm_lower_str(raw), 0, sline, scol);
+            continue;
+        }
+
+        // Integer literal (0x, 0b, 0o, decimal)
+        if asm_is_digit(c) {
+            int val_acc = 0;
+            if c == 48 && pos + 1 < n && (body[pos + 1] == 120 || body[pos + 1] == 88) {
+                pos += 2;
+                col += 2;
+                int digits = 0;
+                while pos < n && (asm_is_hex(body[pos]) || body[pos] == 95) {
+                    if body[pos] != 95 {
+                        val_acc = (val_acc << 4) | asm_hex_val(body[pos]);
+                        digits += 1;
+                    }
+                    pos += 1;
+                    col += 1;
+                }
+                if digits == 0 {
+                    return (false, "invalid hex literal in @asm", sline, scol);
+                }
+            } else if c == 48 && pos + 1 < n && (body[pos + 1] == 98 || body[pos + 1] == 66) {
+                pos += 2;
+                col += 2;
+                int digits = 0;
+                while pos < n && (body[pos] == 48 || body[pos] == 49 || body[pos] == 95) {
+                    if body[pos] != 95 {
+                        val_acc = (val_acc << 1) | ((body[pos] - 48) as int);
+                        digits += 1;
+                    }
+                    pos += 1;
+                    col += 1;
+                }
+                if digits == 0 {
+                    return (false, "invalid binary literal in @asm", sline, scol);
+                }
+            } else if c == 48 && pos + 1 < n && (body[pos + 1] == 111 || body[pos + 1] == 79) {
+                pos += 2;
+                col += 2;
+                int digits = 0;
+                while pos < n && ((body[pos] >= 48 && body[pos] <= 55) || body[pos] == 95) {
+                    if body[pos] != 95 {
+                        val_acc = (val_acc << 3) | ((body[pos] - 48) as int);
+                        digits += 1;
+                    }
+                    pos += 1;
+                    col += 1;
+                }
+                if digits == 0 {
+                    return (false, "invalid octal literal in @asm", sline, scol);
+                }
+            } else {
+                while pos < n && (asm_is_digit(body[pos]) || body[pos] == 95) {
+                    if body[pos] != 95 {
+                        val_acc = val_acc * 10 + ((body[pos] - 48) as int);
+                    }
+                    pos += 1;
+                    col += 1;
+                }
+            }
+            str raw = asm_slice(body, start, pos);
+            asm_tok_push(ATOK_INT, raw, raw, val_acc, sline, scol);
+            continue;
+        }
+
+        if c == 44 { asm_tok_push(ATOK_COMMA, ",", ",", 0, sline, scol); pos += 1; col += 1; continue; }
+        if c == 58 { asm_tok_push(ATOK_COLON, ":", ":", 0, sline, scol); pos += 1; col += 1; continue; }
+        if c == 35 { asm_tok_push(ATOK_HASH, "#", "#", 0, sline, scol); pos += 1; col += 1; continue; }
+        if c == 91 { asm_tok_push(ATOK_LBRACKET, "[", "[", 0, sline, scol); pos += 1; col += 1; continue; }
+        if c == 93 { asm_tok_push(ATOK_RBRACKET, "]", "]", 0, sline, scol); pos += 1; col += 1; continue; }
+        if c == 43 { asm_tok_push(ATOK_PLUS, "+", "+", 0, sline, scol); pos += 1; col += 1; continue; }
+        if c == 45 { asm_tok_push(ATOK_MINUS, "-", "-", 0, sline, scol); pos += 1; col += 1; continue; }
+        if c == 42 { asm_tok_push(ATOK_STAR, "*", "*", 0, sline, scol); pos += 1; col += 1; continue; }
+        if c == 33 { asm_tok_push(ATOK_BANG, "!", "!", 0, sline, scol); pos += 1; col += 1; continue; }
+
+        return (false, "unexpected character in @asm block", sline, scol);
+    }
+
+    asm_tok_push(ATOK_EOF, "", "", 0, line, col);
+    return (true, "", line, col);
+}
+
+// Returns (reg_num 0..15, bit_width 0|8|16|32|64, is_high8).
+fn xasm_reg_info(str s) => (int, int, int) {
+    // 64-bit
+    if s == "rax" { return (0, 64, 0); }
+    if s == "rcx" { return (1, 64, 0); }
+    if s == "rdx" { return (2, 64, 0); }
+    if s == "rbx" { return (3, 64, 0); }
+    if s == "rsp" { return (4, 64, 0); }
+    if s == "rbp" { return (5, 64, 0); }
+    if s == "rsi" { return (6, 64, 0); }
+    if s == "rdi" { return (7, 64, 0); }
+    if s == "r8" { return (8, 64, 0); }
+    if s == "r9" { return (9, 64, 0); }
+    if s == "r10" { return (10, 64, 0); }
+    if s == "r11" { return (11, 64, 0); }
+    if s == "r12" { return (12, 64, 0); }
+    if s == "r13" { return (13, 64, 0); }
+    if s == "r14" { return (14, 64, 0); }
+    if s == "r15" { return (15, 64, 0); }
+    // 32-bit
+    if s == "eax" { return (0, 32, 0); }
+    if s == "ecx" { return (1, 32, 0); }
+    if s == "edx" { return (2, 32, 0); }
+    if s == "ebx" { return (3, 32, 0); }
+    if s == "esp" { return (4, 32, 0); }
+    if s == "ebp" { return (5, 32, 0); }
+    if s == "esi" { return (6, 32, 0); }
+    if s == "edi" { return (7, 32, 0); }
+    if s == "r8d" { return (8, 32, 0); }
+    if s == "r9d" { return (9, 32, 0); }
+    if s == "r10d" { return (10, 32, 0); }
+    if s == "r11d" { return (11, 32, 0); }
+    if s == "r12d" { return (12, 32, 0); }
+    if s == "r13d" { return (13, 32, 0); }
+    if s == "r14d" { return (14, 32, 0); }
+    if s == "r15d" { return (15, 32, 0); }
+    // 16-bit
+    if s == "ax" { return (0, 16, 0); }
+    if s == "cx" { return (1, 16, 0); }
+    if s == "dx" { return (2, 16, 0); }
+    if s == "bx" { return (3, 16, 0); }
+    if s == "sp" { return (4, 16, 0); }
+    if s == "bp" { return (5, 16, 0); }
+    if s == "si" { return (6, 16, 0); }
+    if s == "di" { return (7, 16, 0); }
+    if s == "r8w" { return (8, 16, 0); }
+    if s == "r9w" { return (9, 16, 0); }
+    if s == "r10w" { return (10, 16, 0); }
+    if s == "r11w" { return (11, 16, 0); }
+    if s == "r12w" { return (12, 16, 0); }
+    if s == "r13w" { return (13, 16, 0); }
+    if s == "r14w" { return (14, 16, 0); }
+    if s == "r15w" { return (15, 16, 0); }
+    // 8-bit low
+    if s == "al" { return (0, 8, 0); }
+    if s == "cl" { return (1, 8, 0); }
+    if s == "dl" { return (2, 8, 0); }
+    if s == "bl" { return (3, 8, 0); }
+    if s == "spl" { return (4, 8, 0); }
+    if s == "bpl" { return (5, 8, 0); }
+    if s == "sil" { return (6, 8, 0); }
+    if s == "dil" { return (7, 8, 0); }
+    if s == "r8b" { return (8, 8, 0); }
+    if s == "r9b" { return (9, 8, 0); }
+    if s == "r10b" { return (10, 8, 0); }
+    if s == "r11b" { return (11, 8, 0); }
+    if s == "r12b" { return (12, 8, 0); }
+    if s == "r13b" { return (13, 8, 0); }
+    if s == "r14b" { return (14, 8, 0); }
+    if s == "r15b" { return (15, 8, 0); }
+    // 8-bit high
+    if s == "ah" { return (4, 8, 1); }
+    if s == "ch" { return (5, 8, 1); }
+    if s == "dh" { return (6, 8, 1); }
+    if s == "bh" { return (7, 8, 1); }
+    return (-1, 0, 0);
+}
+
+fn xasm_is_size_kw(str s) => int {
+    if s == "byte" { return 1; }
+    if s == "word" { return 2; }
+    if s == "dword" { return 4; }
+    if s == "qword" { return 8; }
+    if s == "ptr" { return -1; }
+    return 0;
+}
+
+fn xasm_is_prefix_kw(str s) => bool {
+    return s == "lock" || s == "rep" || s == "repe" || s == "repz" || s == "repne" || s == "repnz";
+}
+
+// Returns (reg_num 0..31, bit_width 0|32|64, is_sp, is_zr).
+fn aasm_reg_info(str s) => (int, int, int, int) {
+    if s == "sp" { return (31, 64, 1, 0); }
+    if s == "wsp" { return (31, 32, 1, 0); }
+    if s == "xzr" { return (31, 64, 0, 1); }
+    if s == "wzr" { return (31, 32, 0, 1); }
+    if s.len < 2 || s.len > 3 { return (-1, 0, 0, 0); }
+    u8 p = s[0];
+    int bits = 0;
+    if p == 120 { bits = 64; }
+    else if p == 119 { bits = 32; }
+    else { return (-1, 0, 0, 0); }
+    int num = 0;
+    int i = 1;
+    while i < s.len {
+        if !asm_is_digit(s[i]) { return (-1, 0, 0, 0); }
+        if i == 1 && s.len == 3 && s[i] == 48 { return (-1, 0, 0, 0); }
+        num = num * 10 + ((s[i] - 48) as int);
+        i += 1;
+    }
+    if num < 0 || num > 30 { return (-1, 0, 0, 0); }
+    return (num, bits, 0, 0);
+}
+
+// Returns 16-bit system register encoding (op0:2 | op1:3 | CRn:4 | CRm:4 | op2:3) or -1.
+fn aasm_sysreg_enc(str s) => int {
+    // (op0<<14)|(op1<<11)|(crn<<7)|(crm<<3)|op2
+    if s == "cntfrq_el0" { return (3 << 14) | (3 << 11) | (14 << 7) | (0 << 3) | 0; }
+    if s == "cntvct_el0" { return (3 << 14) | (3 << 11) | (14 << 7) | (0 << 3) | 2; }
+    if s == "cntpct_el0" { return (3 << 14) | (3 << 11) | (14 << 7) | (0 << 3) | 1; }
+    if s == "tpidr_el0" { return (3 << 14) | (3 << 11) | (13 << 7) | (0 << 3) | 2; }
+    if s == "tpidrro_el0" { return (3 << 14) | (3 << 11) | (13 << 7) | (0 << 3) | 3; }
+    if s == "nzcv" { return (3 << 14) | (3 << 11) | (4 << 7) | (2 << 3) | 0; }
+    if s == "daif" { return (3 << 14) | (3 << 11) | (4 << 7) | (2 << 3) | 1; }
+    if s == "fpcr" { return (3 << 14) | (3 << 11) | (4 << 7) | (4 << 3) | 0; }
+    if s == "fpsr" { return (3 << 14) | (3 << 11) | (4 << 7) | (4 << 3) | 1; }
+    if s == "dczid_el0" { return (3 << 14) | (3 << 11) | (0 << 7) | (0 << 3) | 7; }
+    if s == "midr_el1" { return (3 << 14) | (0 << 11) | (0 << 7) | (0 << 3) | 0; }
+    if s == "mpidr_el1" { return (3 << 14) | (0 << 11) | (0 << 7) | (0 << 3) | 5; }
+    if s == "currentel" { return (3 << 14) | (0 << 11) | (4 << 7) | (2 << 3) | 2; }
+    if s == "sp_el0" { return (3 << 14) | (0 << 11) | (4 << 7) | (1 << 3) | 0; }
+    return -1;
+}
+
+fn aasm_barrier_opt(str s) => int {
+    if s == "oshld" { return 1; }
+    if s == "oshst" { return 2; }
+    if s == "osh" { return 3; }
+    if s == "nshld" { return 5; }
+    if s == "nshst" { return 6; }
+    if s == "nsh" { return 7; }
+    if s == "ishld" { return 9; }
+    if s == "ishst" { return 10; }
+    if s == "ish" { return 11; }
+    if s == "ld" { return 13; }
+    if s == "st" { return 14; }
+    if s == "sy" { return 15; }
+    return -1;
+}

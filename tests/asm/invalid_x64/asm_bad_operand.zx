@@ -1,0 +1,8 @@
+fn main() => int {
+    int a = 1;
+    int b = 2;
+    @asm("x64") {
+        mov a, b
+    }
+    return a + b;
+}

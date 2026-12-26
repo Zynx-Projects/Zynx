@@ -1,0 +1,6 @@
+fn main() => int {
+    @asm("x64") {
+        not_a_real_insn eax, 1
+    }
+    return 0;
+}

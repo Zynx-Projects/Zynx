@@ -5,7 +5,7 @@
 **Zynx** (`/zɪŋks/`) is a statically compiled systems programming language without a garbage collector. It targets developers who want **direct memory and layout control, fast standalone native binaries, and no heavy cross-platform toolchain to maintain**—CLI tools, system daemons, low-level libraries, and socket primitives.
 
 - **File extensions**: `.zx` (source) · `.zm` (manifests `zynx.zm` / `mod.zm` / `std.zm`) · `.zp` (offline library package)
-- **Current version**: `v0.6.0-beta.1` (centered on `zynxc`; see [CLI & Companion Tools](#cli--companion-tools))
+- **Current version**: `v0.6.0-rc.1` (centered on `zynxc`; see [CLI & Companion Tools](#cli--companion-tools))
 
 ---
 
@@ -131,7 +131,7 @@ Standard modules live in `std/` as Zynx source and are loaded via `import "std/<
 | **Files & Directories** | `import "std/fs";` / `import "std/dir";` | `read_file`, `try_read_file`, `write_file`, `append_file`, `file_exists`, `file_size`, `mkdir_all`, `read_dir`, `remove_dir_all`, `getcwd`, `chdir` |
 | **Memory, Arenas & Paths** | `import "std/mem";` / `import "std/arena";` / `import "std/rc";` / `import "std/path";` | `alloc`/`realloc_bytes`/`copy_bytes`/`free`/`str_free`, generic helpers (`allocArray<T>`, `allocZeroed<T>`, `allocBytesAligned`, `sliceFromParts<T>`), RAII `Arena`, library `Rc<T>`/`Arc<T>`, `path_*` |
 | **OS, Process & Time** | `import "std/os";` / `import "std/process";` / `import "std/time";` | `os_id`, `arch_id`, `arg_count`, `arg_get`, `env_get`, `panicCode`, `run_cmd`, `run_capture`, `ProcessOutput`/`runProcessInto`, `clock_monotonic_ns`/`monotonicNs`/`wallClock*`/`unixToUtcDateTime`/`formatRfc3339*` |
-| **Concurrency & Async** | `import "std/sync";` / `import "std/thread";` / `import "std/async";` | `AtomicInt`, `Mutex`, RAII `Lock`, `WaitGroup`, `spawn_thread`/`join_thread`, `IntChannel`, cooperative `Executor` |
+| **Concurrency & Async** | `import "std/sync";` / `import "std/thread";` / `import "std/async";` | `AtomicInt`, `Mutex`, RAII `Lock`, `WaitGroup`, `spawn_thread`/`join_thread`, `Channel<T>`, `Reactor`, cooperative `Executor` |
 | **Containers, Math & Scope** | `import "std/option";` / `import "std/result";` / `import "std/vec";` / `import "std/string";` / `import "std/collections";` / `import "std/math";` / `import "std/scope";` | Generic `Option<T>`, `Result<T, E>`, RAII `Vec<T>` (`asSlice`)/`String`/`StringBuilder`/`Deque<T>`/`RingBuf<T>`/`BitSet`/`HashMap<K, V>`, string helpers (`split`/`join`/`replace`/`parseInt`/`parseFloat`/`formatFloat`), IEEE-754 math (`sin`/`cos`/`tan`/`atan*`/`exp`/`log*`/`pow`/`floor`/`ceil`/`round`/`fmod`/`isnan`/`isinf`), scope helpers `let`/`also`/`run` |
 | **FFI** | `import "std/ffi";` | `dl_open`/`dl_sym`/`dl_close`/`dl_error`/`openLibResult`/`ffi_call6`. **Platform limits**: Windows uses `LoadLibraryW`, macOS uses `dlopen`; static ELF64 on Linux has no dynamic loader, so `dl_open`/`dl_sym` return `null` with a `dl_error()` message, and `ffi_call6` accepts in-process pointers only |
 | **Basic Networking** | `import "std/net";` / `import "std/poll";` | C/S TCP/UDP (`TcpListener`/`TcpStream`/`UdpSocket`, `tcpConnectTimeout`, timeouts/non-blocking, `pollFds`/`pollOne`/`parseIpv4`) and Layer-2 primitives (`MacAddr`/`EthHeader`/`ifaceIndex`/`ifaceMacAddr`/`L2Socket`). Windows loads `ws2_32.dll` dynamically (no raw L2 without Npcap/NDIS); Linux calls `syscall` directly (**without `dl_open`**, `AF_INET` + `AF_PACKET`); macOS resolves `libSystem.B.dylib` via `std/ffi` (`__fcntl`/`__ioctl`, BPF L2). No DNS/HTTP expansion |
@@ -139,7 +139,7 @@ Standard modules live in `std/` as Zynx source and are loaded via `import "std/<
 | **JSON, Profiling & Debug** | `import "std/json";` / `import "std/prof";` / `import "std/dbg";` | JSON parser/serializer, `ZPROF1` trace recorder, isolated debugger helpers (for `zxdb`) |
 | **I/O Facade** | `import "std/io";` | Re-exports `std/console` and `std/fs`, plus `readTextInto`/`writeText`/`appendText` (`Result<int, IoError>`) |
 
-> **Deprecated / frozen**: Legacy `std/math` types (`Complex`, `Matrix`, `OptionInt`, `ResultInt`, `ResultStr`, `IntList`, `StrIntMap`) and `parseHttpRequestLine` in `std/net` are deprecated. `std/crypto` (Tier 1 unaudited) is frozen and deprecated as of `v0.6`, scheduled to move to `zx-crypto` in `v0.7` (see [docs/stdlib.md](docs/stdlib.md)).
+> **Extracted & removed items**: `std/crypto` (`zx-crypto`), `Complex`/`Matrix` from `std/math` (`zx-matrix`), and `HttpRequestLine`/`parseHttpRequestLine` from `std/net` (`zx-http`) moved to `Zynx-Packages`. Legacy non-generic / deprecated helpers (`OptionInt`, `ResultInt`, `ResultStr`, `IntList`, `StrIntMap`, `IntChannel`, `lastDlError`) have been removed from `std/` (see [docs/stdlib.md](docs/stdlib.md) and [docs/roadmap-v07-migration.md](docs/roadmap-v07-migration.md)).
 
 Local modules resolve `.zx` files or `mod.zm` directory manifests (e.g., `import "./utils";`), and `zynx.zm` declares local dependencies with `dep <alias> "<dir>";`.
 
@@ -196,11 +196,11 @@ zxpkg   pack|import|verify|list ...                                           # 
 .
 ├── bootstrap/             # stage0 lock manifest (bootstrap.lock) & guide (binaries are not committed; download from Release)
 ├── compiler_zx/           # Compiler source (`zynx.zm` + core/diag/lexer/ast/parser/sema/module/opt/native/* + main.zx)
-├── lib/                   # Shared tool libraries (`zynx_syntax` CST/parser, `zynx_binfmt` binary reader)
-├── std/                   # External standard library (30 modules + std.zm)
+├── lib/                   # Shared tool libraries (`zynx_syntax` CST/parser, `zynx_binfmt` binary reader & pure-Zynx verifier `verify.zx`)
+├── std/                   # External standard library (29 modules + std.zm)
 ├── tools/                 # Companion tool sources (see CLI & Companion Tools)
-├── benchmarks/            # Workload benchmarks (`matmul_1024.zx`, `tcp_echo.zx`)
-├── scripts/               # Bootstrap scripts, binary verifier `scripts/verify_binfmt.py`, and DDC helpers
+├── benchmarks/            # Workload benchmarks (`matmul_1024.zx`, `tcp_echo.zx`, `poll_echo.zx`)
+├── scripts/               # Bootstrap scripts, optional cross-check `scripts/verify_binfmt.py`, and DDC helpers
 ├── tests/                 # Example programs and differential test suite
 └── docs/                  # Tutorials, grammar reference, ADRs, and architecture docs
 ```

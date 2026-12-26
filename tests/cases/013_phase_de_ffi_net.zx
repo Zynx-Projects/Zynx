@@ -47,10 +47,10 @@ fn echoServer(*u8 arg) => void {
 }
 
 fn main() => int {
-    // HTTP request line parser check (cross-platform)
-    Result<HttpRequestLine, IoError> hr = parseHttpRequestLine("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    bool httpOk = match hr {
-        Ok(req) => req.method == "GET" && req.target == "/health",
+    // IPv4 parser check (cross-platform; HTTP moved to `zx-http`)
+    Result<Ipv4Addr, IoError> ipr = parseIpv4("127.0.0.1");
+    bool httpOk = match ipr {
+        Ok(ip) => ip.a == 127 && ip.b == 0 && ip.c == 0 && ip.d == 1,
         Err(e) => false,
     };
 

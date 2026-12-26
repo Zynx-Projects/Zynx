@@ -368,7 +368,7 @@ fn pkg_build_zxa1(*ArchiveList entries) => str {
 }
 
 fn pkg_emit_zpx1(str pkg_name, str source_lf, str bundle_zxa1) => str {
-    str comp_ver = "zynxc-0.6.0-beta.1";
+    str comp_ver = "zynxc-0.6.0-rc.1";
     // interface_sha256 = sha256(abi_version || target_id=0 || source)
     StrBuf iface_in = sb_new();
     pkg_push_u32(&iface_in, 1);
@@ -598,6 +598,34 @@ fn pkg_parse_manifest_meta(str text) => (str, str, str) {
         else if k == "kind" { kind = uv; }
     }
     return (name, version, kind);
+}
+
+fn pkg_parse_manifest_first_export(str text) => str {
+    bool in_section = false;
+    int pos = 0;
+    while pos < text.len {
+        int s0 = pos;
+        while pos < text.len && text[pos] != 10 { pos += 1; }
+        int s1 = pos;
+        if pos < text.len { pos += 1; }
+        str line = pkg_trim(pkg_slice(text, s0, s1));
+        if line.len == 0 || line[0] == 35 || pkg_starts_with(line, "//") { continue; }
+        if line[0] == 91 {
+            in_section = true;
+            continue;
+        }
+        if in_section { continue; }
+        ok, k, v = pkg_parse_kv(line);
+        if !ok || k != "exports" { continue; }
+        int q0 = pkg_find_byte(v, 34, 0);
+        if q0 >= 0 {
+            int q1 = pkg_find_byte(v, 34, q0 + 1);
+            if q1 > q0 + 1 {
+                return pkg_normalize_slashes(pkg_slice(v, q0 + 1, q1));
+            }
+        }
+    }
+    return "";
 }
 
 fn pkg_is_toml_lock(str text) => bool {
@@ -1003,7 +1031,7 @@ fn pkg_resolve_dep_hash_target(str root, str raw_dir) => str {
 // =========================================================================
 
 fn print_usage() => void {
-    print("zxpkg 0.6.0-beta.1 - Offline local .zp library package tool (lib-only; no network features)\n\n");
+    print("zxpkg 0.6.0-rc.1 - Offline local .zp library package tool (lib-only; no network features)\n\n");
     print("Usage:\n");
     print("  zxpkg pack [<entry.zx>] [--dir <dir>] [-o <out.zp>] [--zynxc <bin>] [--std-dir <dir>] [--lock <file>]\n");
     print("  zxpkg import <file.zp> [--dir <dir>] [--sha256 <hex>]\n");
@@ -1236,8 +1264,36 @@ fn cmd_pack(str entry, str dir, str out_zp, str zynxc, str std_dir, str lock_pat
         }
         al_sort(&files);
         if files.len > 0 {
-            export_rel = files.data[0].rel;
-            primary_src = files.data[0].content;
+            str exp0 = if manifest_text.len > 0 { pkg_parse_manifest_first_export(manifest_text) } else { "" };
+            bool picked = false;
+            if exp0.len > 0 {
+                int fi = 0;
+                while fi < files.len {
+                    if files.data[fi].rel == exp0 {
+                        export_rel = files.data[fi].rel;
+                        primary_src = files.data[fi].content;
+                        picked = true;
+                        break;
+                    }
+                    fi += 1;
+                }
+            }
+            if !picked {
+                int fi = 0;
+                while fi < files.len {
+                    if files.data[fi].rel == "src/lib.zx" {
+                        export_rel = files.data[fi].rel;
+                        primary_src = files.data[fi].content;
+                        picked = true;
+                        break;
+                    }
+                    fi += 1;
+                }
+            }
+            if !picked {
+                export_rel = files.data[0].rel;
+                primary_src = files.data[0].content;
+            }
         }
     }
 
@@ -1831,7 +1887,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxpkg 0.6.0-beta.1\n");
+        print("zxpkg 0.6.0-rc.1\n");
         return 0;
     }
 

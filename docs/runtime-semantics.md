@@ -1,4 +1,4 @@
-# Zynx 运行时安全语义（v0.6.0-beta.1）
+# Zynx 运行时安全语义（v0.6.0-rc.1）
 
 本规范描述三个原生目标（`macos-arm64`、`linux-x64`、`windows-x64`）上的运行时行为。实现位于 `compiler_zx/native/codegen_x64.zx`、`codegen_arm64.zx` 及对应 runtime。
 

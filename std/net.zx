@@ -592,41 +592,6 @@ pub class UdpSocket {
     }
 }
 
-/// Minimal parsed HTTP/1.1 request line (`METHOD TARGET VERSION`).
-/// Deprecated (v0.6): frozen against HTTP expansion; scheduled to move to `zx-http` in v0.7.
-pub struct HttpRequestLine {
-    str method;
-    str target;
-}
-
-/// Parses the request line from a raw HTTP/1.1 byte slice (`"GET /path HTTP/1.1\r\n..."`).
-/// Deprecated (v0.6): frozen against HTTP expansion; scheduled to move to `zx-http` in v0.7.
-///
-/// # Returns
-/// - `Result::Ok(HttpRequestLine)` borrowing slices inside `raw`, or `Result::Err`.
-pub fn parseHttpRequestLine(str raw) => Result<HttpRequestLine, IoError> {
-    int sp1 = -1;
-    int sp2 = -1;
-    int i = 0;
-    while i < raw.len && raw[i] != 10 && raw[i] != 13 {
-        if raw[i] == 32 {
-            if sp1 < 0 {
-                sp1 = i;
-            } else if sp2 < 0 {
-                sp2 = i;
-                break;
-            }
-        }
-        i += 1;
-    }
-    if sp1 <= 0 || sp2 <= sp1 + 1 {
-        return Result::Err(IoError::Other("malformed HTTP request line"));
-    }
-    str m = str_from_parts(raw.ptr, sp1);
-    str tgt = str_from_parts(&raw.ptr[sp1 + 1], sp2 - sp1 - 1);
-    return Result::Ok(HttpRequestLine { method: m, target: tgt });
-}
-
 // =========================================================================
 // Phase 2 socket-layer additions: IPv4 DNS, timeouts, non-blocking, poll
 // =========================================================================

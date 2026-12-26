@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Export a clean, standalone snapshot of the Rust seed compiler (`bootstrap_rs/`)
 # and differential oracle harness for archival in `Zynx-Seed`
-# (https://github.com/Zynx-Projects/Seed.git).
+# (https://github.com/Zynx-Projects/Seed.git, mirror: https://github.com/Zynx-Projects/Seed.git).
 #
 # This script ONLY writes to a local target directory; it NEVER runs `git push`.
 #

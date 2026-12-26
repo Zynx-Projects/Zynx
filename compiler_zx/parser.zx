@@ -1003,6 +1003,53 @@ fn parse_block_entry() => (bool, bool, int) {
         return (true, false, add_stmt(s));
     }
 
+    if t.kind == TK_AT && peek_kind(1) == TK_IDENT && g_toks[g_pos + 1].text == "asm" {
+        bump(); // @
+        bump(); // asm
+        str arch_lit = "";
+        int arch_err = 0;
+        if at(TK_LPAREN) {
+            bump(); // (
+            if at(TK_STR) {
+                arch_lit = bump().text;
+            } else {
+                arch_err = 1;
+                while !at(TK_RPAREN) && !at(TK_EOF) {
+                    bump();
+                }
+            }
+            if !expect(TK_RPAREN, "')' after @asm target") { return (false, false, -1); }
+        } else {
+            arch_err = 1;
+        }
+        if !expect(TK_LBRACE, "'{' to start @asm block") { return (false, false, -1); }
+        str raw_body = "";
+        int bline = t.line;
+        int bcol = t.col;
+        if at(TK_ASM_BODY) {
+            Token bt = bump();
+            raw_body = bt.text;
+            bline = bt.line;
+            bcol = bt.col;
+        }
+        if !expect(TK_RBRACE, "'}' to close @asm block") { return (false, false, -1); }
+        if arch_err != 0 || arch_lit.len == 0 {
+            parse_err("E0251", "@asm requires target architecture \"x64\" or \"arm64\"");
+            return (false, false, -1);
+        }
+        int asm_id = add_asm_stmt(AsmStmt {
+            target: arch_lit,
+            body: raw_body,
+            ref_start: 0,
+            ref_len: 0,
+            line: bline,
+            col: bcol,
+        });
+        StmtNode s = new_stmt(ST_ASM, t.line, t.col);
+        s.a = asm_id;
+        return (true, false, add_stmt(s));
+    }
+
     if t.kind == TK_DELETE {
         bump();
         int expr = parse_expr();
@@ -1368,10 +1415,16 @@ fn parse_postfix() => int {
             bump();
             ok, fname, fline, fcol = expect_ident();
             if !ok { return -1; }
-            ExprNode e = new_expr(EX_FIELD, fline, fcol);
-            e.a = expr;
-            e.sval = fname;
-            expr = add_expr(e);
+            if fname == "await" {
+                ExprNode ae = new_expr(EX_AWAIT, fline, fcol);
+                ae.a = expr;
+                expr = add_expr(ae);
+            } else {
+                ExprNode e = new_expr(EX_FIELD, fline, fcol);
+                e.a = expr;
+                e.sval = fname;
+                expr = add_expr(e);
+            }
         } else if t.kind == TK_PLUSPLUS || t.kind == TK_MINUSMINUS {
             bump();
             ExprNode e = new_expr(EX_UNARY, t.line, t.col);
@@ -1938,6 +1991,8 @@ fn parse_reset_arenas() => void {
     g_arms_len = 0;
     g_blocks_len = 0;
     g_stmts_len = 0;
+    g_asm_stmts_len = 0;
+    g_asm_refs_len = 0;
     g_exprs_len = 0;
     g_ints_len = 0;
     g_strs_len = 0;
@@ -2699,7 +2754,11 @@ fn parse_append_items() => bool {
                 });
                 clear_pending_item_attrs();
             }
-        } else if t.kind == TK_FN {
+        } else if t.kind == TK_FN || (t.kind == TK_IDENT && t.text == "async" && peek_kind(1) == TK_FN) {
+            if t.kind == TK_IDENT {
+                bump(); // contextual `async`
+                g_pending_is_async = 1;
+            }
             bump();
             nok, fname, fline, fcol = expect_ident();
             if !nok { return false; }

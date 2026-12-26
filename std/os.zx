@@ -38,7 +38,7 @@ fn panic(str msg) => void {
 }
 
 /// Prints a user-defined diagnostic code (e.g. `"EU0A3"`) with `msg` to stderr and exits `1`.
-/// Complements the planned compile-time `@error("EUXXX", ...)` attribute without compiler changes.
+/// Complements the compile-time `@error("EUXXX", ...)` attribute.
 ///
 /// # Parameters
 /// - `code`: user diagnostic identifier such as `"EU0A3"`.

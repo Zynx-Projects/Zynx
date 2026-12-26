@@ -1,0 +1,69 @@
+import "std/async";
+import "std/console";
+import "std/mem";
+import "std/poll";
+
+int g_wake_count = 0;
+
+fn countWake(*u8 raw) => void {
+    g_wake_count += 1;
+}
+
+async fn leafAdd(int a, int b) => int {
+    int x = yieldOnce(a).await;
+    int y = yieldOnce(b).await;
+    return x + y;
+}
+
+async fn outerCalc(int base) => int {
+    int s = leafAdd(base, 20).await;
+    int t = yieldOnce(s + 5).await;
+    return t * 2;
+}
+
+struct ReactorTask {
+    int step;
+    int total;
+}
+
+fn tickTask(*u8 raw) => bool {
+    *ReactorTask t = raw as *ReactorTask;
+    t.step += 1;
+    t.total += t.step;
+    return t.step >= 3;
+}
+
+fn main() => int {
+    g_wake_count = 0;
+    Waker w = Waker { wakeFn: countWake, data: null };
+    outerCalc__Future fut = outerCalc(10);
+    int polls = 0;
+    int result = -1;
+    bool done = false;
+    while !done && polls < 10 {
+        polls += 1;
+        match outerCalc__poll(&fut, &w) {
+            Ready(v) => {
+                result = v;
+                done = true;
+            },
+            Pending => {},
+        }
+    }
+    bool asyncOk = result == 70 && fut.state == -1 && polls == 4 && g_wake_count == 3;
+
+    // Verify Reactor wraps std/poll::Poller (epoll / IOCP / kqueue) and drives tasks to completion.
+    Reactor r = Reactor();
+    bool valid = r.isValid();
+    bool postOk = if valid { r.postWake(99) } else { false };
+    PollEvent ev0 = PollEvent { token: 0, events: 0 };
+    []PollEvent evs = sliceFromParts<PollEvent>(&ev0, 1);
+    int got = if postOk { r.waitEvents(evs, 500) } else { 0 };
+    ReactorTask rt = ReactorTask { step: 0, total: 0 };
+    r.spawn(tickTask, &rt as *u8);
+    int rounds = r.runUntilIdle();
+    bool reactorOk = valid && postOk && got == 1 && ev0.token == 99 && rt.total == 6 && rounds == 3;
+
+    printf("async={} result={} polls={} wakes={} reactor={}\n", asyncOk, result, polls, g_wake_count, reactorOk);
+    return if asyncOk && reactorOk { 0 } else { 1 };
+}

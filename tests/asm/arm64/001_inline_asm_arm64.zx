@@ -1,0 +1,30 @@
+import "std/console";
+
+fn sum_to(int n) => int {
+    int out = 0;
+    @asm("arm64") {
+        ldr x1, n
+        mov x0, #0
+    loop_head:
+        add x0, x0, x1
+        subs x1, x1, #1
+        b.ne loop_head
+        str x0, out
+        .inst 0xD503201F
+    }
+    return out;
+}
+
+fn main() => int {
+    int ticks = 0;
+    @asm("arm64") {
+        yield
+        mrs x0, cntvct_el0
+        str x0, ticks
+    }
+    printf("{}\n", sum_to(10));
+    if ticks >= 0 {
+        println("arm64-asm: OK");
+    }
+    return 0;
+}

@@ -1,0 +1,1152 @@
+import "../inline_asm_scan";
+import "./x64_asm";
+
+// =========================================================================
+// Pure-Zynx Intel-syntax x86-64 inline assembler & validator (`@asm("x64")`).
+// Emits instructions 1:1 in written order with zero optimization/reordering.
+// Only validates objective x86-64 encoding rules (`E0411`).
+// =========================================================================
+
+val int XOP_NONE = 0;
+val int XOP_REG = 1;
+val int XOP_IMM = 2;
+val int XOP_MEM = 3;
+val int XOP_SYM = 4; // label / global / fn symbol directly as target
+
+struct XAsmOp {
+    int kind;       // XOP_*
+    int reg;        // 0..15 for XOP_REG
+    int bits;       // 0|8|16|32|64
+    int is_high8;   // 1 for ah/ch/dh/bh
+    int imm;
+    // Memory addressing: [base + index*scale + disp], RIP-relative global/fn, or local [rbp - off]
+    int mem_size;   // 0=unspecified, 1, 2, 4, 8
+    int base;       // -1 if none, else 0..15
+    int index;      // -1 if none, else 0..15
+    int scale;      // 1, 2, 4, 8
+    int disp;
+    int sym_kind;   // 0=none, 1=local_lbl, 2=global, 3=fn
+    int sym_id;     // label id (local_lbl/fn) or data offset (global)
+    str sym_name;
+    int line;
+    int col;
+}
+
+str g_xasm_err = "";
+int g_xasm_err_line = 0;
+int g_xasm_err_col = 0;
+
+fn xasm_fail(str msg, int line, int col) => bool {
+    g_xasm_err = msg;
+    g_xasm_err_line = line;
+    g_xasm_err_col = col;
+    return false;
+}
+
+fn xasm_find_sym(*AsmResolvedSym syms, int syms_len, str name) => int {
+    int i = 0;
+    while i < syms_len {
+        if syms[i].name == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn xasm_find_lbl(*str names, int len, str lower) => int {
+    int i = 0;
+    while i < len {
+        if names[i] == lower {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn xasm_fits_i8(int v) => bool {
+    return v >= -128 && v <= 127;
+}
+
+fn xasm_fits_i32(int v) => bool {
+    return v >= -2147483648 && v <= 2147483647;
+}
+
+fn xasm_prefix(int bits, bool reg_hi, bool idx_hi, bool base_hi) => void {
+    if bits == 16 {
+        xin_emit(0x66);
+    }
+    bool w = bits == 64;
+    if w || reg_hi || idx_hi || base_hi {
+        xin_rex(w, reg_hi, idx_hi, base_hi);
+    }
+}
+
+fn xasm_prefix_8(bool need_rex, bool reg_hi, bool idx_hi, bool base_hi) => void {
+    if need_rex || reg_hi || idx_hi || base_hi {
+        xin_rex(false, reg_hi, idx_hi, base_hi);
+    }
+}
+
+fn xasm_is_low_rex_reg8(int reg, int bits, int is_high8) => bool {
+    return bits == 8 && is_high8 == 0 && reg >= 4 && reg <= 7;
+}
+
+fn xasm_emit_rm_op(int reg_field, XAsmOp rm) => void {
+    if rm.kind == XOP_REG {
+        xin_modrm(3, reg_field % 8, rm.reg % 8);
+        return;
+    }
+    if rm.sym_kind == 2 {
+        xin_modrm(0, reg_field % 8, 5);
+        int patch = xa_code_len;
+        xin_emit_i32(0);
+        xin_reloc_push(patch, XREL_DATA, rm.sym_id);
+        return;
+    }
+    if rm.sym_kind == 3 {
+        xin_modrm(0, reg_field % 8, 5);
+        int patch = xa_code_len;
+        xin_emit_i32(0);
+        xin_fixup_push(patch, rm.sym_id);
+        return;
+    }
+    if rm.base < 0 && rm.index < 0 {
+        // Absolute [disp32]
+        xin_modrm(0, reg_field % 8, 4);
+        xin_emit(0x25);
+        xin_emit_i32(rm.disp);
+        return;
+    }
+    if rm.index < 0 {
+        xin_emit_mem_disp(reg_field % 8, rm.base, rm.disp);
+        return;
+    }
+    int ss = 0;
+    if rm.scale == 2 { ss = 1; }
+    else if rm.scale == 4 { ss = 2; }
+    else if rm.scale == 8 { ss = 3; }
+    int b_low = if rm.base >= 0 { rm.base % 8 } else { 5 };
+    int i_low = rm.index % 8;
+    int sib = ss * 64 + i_low * 8 + b_low;
+    if rm.base < 0 {
+        xin_modrm(0, reg_field % 8, 4);
+        xin_emit(sib as u8);
+        xin_emit_i32(rm.disp);
+        return;
+    }
+    if rm.disp == 0 && b_low != 5 {
+        xin_modrm(0, reg_field % 8, 4);
+        xin_emit(sib as u8);
+    } else if xasm_fits_i8(rm.disp) {
+        xin_modrm(1, reg_field % 8, 4);
+        xin_emit(sib as u8);
+        xin_emit((((rm.disp + 256) % 256)) as u8);
+    } else {
+        xin_modrm(2, reg_field % 8, 4);
+        xin_emit(sib as u8);
+        xin_emit_i32(rm.disp);
+    }
+}
+
+fn xasm_emit_rex_rm(int bits, int reg_field, bool reg_is_r8, XAsmOp rm) => bool {
+    bool r_hi = reg_field >= 8;
+    bool x_hi = rm.kind == XOP_MEM && rm.index >= 8;
+    bool b_hi = (rm.kind == XOP_REG && rm.reg >= 8) || (rm.kind == XOP_MEM && rm.base >= 8);
+    if bits == 8 {
+        bool rm_high = rm.kind == XOP_REG && rm.is_high8 == 1;
+        bool need_rex = reg_is_r8 || (rm.kind == XOP_REG && xasm_is_low_rex_reg8(rm.reg, 8, rm.is_high8));
+        if (reg_is_r8 || rm_high) && (need_rex || r_hi || x_hi || b_hi) && (rm_high || (reg_is_r8 && !r_hi && reg_field >= 4 && reg_field <= 7)) {
+            if rm_high && (r_hi || x_hi || b_hi || need_rex) {
+                return xasm_fail("cannot combine high 8-bit register (ah/bh/ch/dh) with REX prefix", rm.line, rm.col);
+            }
+        }
+        xasm_prefix_8(need_rex, r_hi, x_hi, b_hi);
+    } else {
+        xasm_prefix(bits, r_hi, x_hi, b_hi);
+    }
+    return true;
+}
+
+fn xasm_cc(str m) => int {
+    if m == "o" { return 0; }
+    if m == "no" { return 1; }
+    if m == "b" || m == "nae" || m == "c" { return 2; }
+    if m == "ae" || m == "nb" || m == "nc" { return 3; }
+    if m == "e" || m == "z" { return 4; }
+    if m == "ne" || m == "nz" { return 5; }
+    if m == "be" || m == "na" { return 6; }
+    if m == "a" || m == "nbe" { return 7; }
+    if m == "s" { return 8; }
+    if m == "ns" { return 9; }
+    if m == "p" || m == "pe" { return 10; }
+    if m == "np" || m == "po" { return 11; }
+    if m == "l" || m == "nge" { return 12; }
+    if m == "ge" || m == "nl" { return 13; }
+    if m == "le" || m == "ng" { return 14; }
+    if m == "g" || m == "nle" { return 15; }
+    return -1;
+}
+
+fn xasm_parse_int_expr(int pos) => (bool, int, int) {
+    int sign = 1;
+    if pos < g_atok_len && g_atoks[pos].kind == ATOK_MINUS {
+        sign = -1;
+        pos += 1;
+    } else if pos < g_atok_len && g_atoks[pos].kind == ATOK_PLUS {
+        pos += 1;
+    }
+    if pos >= g_atok_len || g_atoks[pos].kind != ATOK_INT {
+        return (false, 0, pos);
+    }
+    return (true, sign * g_atoks[pos].ival, pos + 1);
+}
+
+fn xasm_parse_op(int pos, *AsmResolvedSym syms, int syms_len, *str lbl_names, *int lbl_ids, int lbl_len) => (bool, XAsmOp, int) {
+    AsmTok t0 = g_atoks[pos];
+    XAsmOp op = XAsmOp {
+        kind: XOP_NONE, reg: -1, bits: 0, is_high8: 0, imm: 0,
+        mem_size: 0, base: -1, index: -1, scale: 1, disp: 0,
+        sym_kind: 0, sym_id: -1, sym_name: "", line: t0.line, col: t0.col,
+    };
+
+    // Optional size qualifier: byte/word/dword/qword [ptr]
+    int sz_kw = 0;
+    if t0.kind == ATOK_IDENT {
+        int sk = xasm_is_size_kw(t0.lower);
+        if sk > 0 {
+            sz_kw = sk;
+            pos += 1;
+            if pos < g_atok_len && g_atoks[pos].kind == ATOK_IDENT && g_atoks[pos].lower == "ptr" {
+                pos += 1;
+            }
+            if pos >= g_atok_len || g_atoks[pos].kind == ATOK_EOL || g_atoks[pos].kind == ATOK_EOF {
+                return (xasm_fail("expected operand after size qualifier", t0.line, t0.col), op, pos);
+            }
+            t0 = g_atoks[pos];
+        }
+    }
+
+    // Memory operand: `[ ... ]`
+    if t0.kind == ATOK_LBRACKET {
+        op.kind = XOP_MEM;
+        op.mem_size = sz_kw;
+        pos += 1;
+        int sign = 1;
+        bool need_term = true;
+        while pos < g_atok_len && g_atoks[pos].kind != ATOK_RBRACKET && g_atoks[pos].kind != ATOK_EOL && g_atoks[pos].kind != ATOK_EOF {
+            AsmTok mt = g_atoks[pos];
+            if mt.kind == ATOK_PLUS { sign = 1; pos += 1; need_term = true; continue; }
+            if mt.kind == ATOK_MINUS { sign = -1; pos += 1; need_term = true; continue; }
+            if mt.kind == ATOK_INT {
+                op.disp += sign * mt.ival;
+                pos += 1;
+                need_term = false;
+                continue;
+            }
+            if mt.kind == ATOK_IDENT {
+                rn, rb, rh = xasm_reg_info(mt.lower);
+                if rb > 0 {
+                    if rb != 64 && rb != 32 {
+                        return (xasm_fail("invalid address register in memory operand", mt.line, mt.col), op, pos);
+                    }
+                    if sign < 0 {
+                        return (xasm_fail("cannot subtract register in memory operand", mt.line, mt.col), op, pos);
+                    }
+                    pos += 1;
+                    int sc = 1;
+                    bool has_scale = false;
+                    if pos < g_atok_len && g_atoks[pos].kind == ATOK_STAR {
+                        pos += 1;
+                        if pos >= g_atok_len || g_atoks[pos].kind != ATOK_INT {
+                            return (xasm_fail("expected scale factor (1, 2, 4, or 8)", mt.line, mt.col), op, pos);
+                        }
+                        sc = g_atoks[pos].ival;
+                        if sc != 1 && sc != 2 && sc != 4 && sc != 8 {
+                            return (xasm_fail("invalid scale factor (expected 1, 2, 4, or 8)", g_atoks[pos].line, g_atoks[pos].col), op, pos);
+                        }
+                        has_scale = true;
+                        pos += 1;
+                    }
+                    if has_scale || op.base >= 0 {
+                        if op.index >= 0 {
+                            return (xasm_fail("too many index registers in memory operand", mt.line, mt.col), op, pos);
+                        }
+                        if rn == 4 {
+                            return (xasm_fail("rsp cannot be used as index register", mt.line, mt.col), op, pos);
+                        }
+                        op.index = rn;
+                        op.scale = sc;
+                    } else {
+                        op.base = rn;
+                    }
+                    need_term = false;
+                    continue;
+                }
+                int si = xasm_find_sym(syms, syms_len, mt.text);
+                if si >= 0 {
+                    AsmResolvedSym rs = syms[si];
+                    if rs.kind == 1 {
+                        if op.base >= 0 {
+                            return (xasm_fail("cannot combine local variable with explicit base register", mt.line, mt.col), op, pos);
+                        }
+                        op.base = XRBP;
+                        op.disp += rs.offset;
+                        if op.mem_size == 0 { op.mem_size = rs.byte_size; }
+                    } else if rs.kind == 2 {
+                        op.sym_kind = 2;
+                        op.sym_id = rs.offset;
+                        op.sym_name = rs.name;
+                        if op.mem_size == 0 { op.mem_size = rs.byte_size; }
+                    } else {
+                        op.sym_kind = 3;
+                        op.sym_id = rs.label_id;
+                        op.sym_name = rs.name;
+                        if op.mem_size == 0 { op.mem_size = 8; }
+                    }
+                    pos += 1;
+                    need_term = false;
+                    continue;
+                }
+                return (xasm_fail(str_concat("unknown register or symbol in memory operand: ", mt.text), mt.line, mt.col), op, pos);
+            }
+            return (xasm_fail("unexpected token inside memory operand", mt.line, mt.col), op, pos);
+        }
+        if need_term || pos >= g_atok_len || g_atoks[pos].kind != ATOK_RBRACKET {
+            return (xasm_fail("expected ']' in memory operand", t0.line, t0.col), op, pos);
+        }
+        pos += 1;
+        return (true, op, pos);
+    }
+
+    // Immediate integer
+    if t0.kind == ATOK_INT || t0.kind == ATOK_MINUS || t0.kind == ATOK_PLUS {
+        if sz_kw != 0 {
+            return (xasm_fail("unexpected size qualifier before immediate", t0.line, t0.col), op, pos);
+        }
+        ok_i, iv, np = xasm_parse_int_expr(pos);
+        if !ok_i {
+            return (xasm_fail("expected integer immediate", t0.line, t0.col), op, pos);
+        }
+        op.kind = XOP_IMM;
+        op.imm = iv;
+        return (true, op, np);
+    }
+
+    // Register, local label, or direct Zynx symbol
+    if t0.kind == ATOK_IDENT {
+        rn, rb, rh = xasm_reg_info(t0.lower);
+        if rb > 0 {
+            if sz_kw != 0 {
+                return (xasm_fail("unexpected size qualifier before register", t0.line, t0.col), op, pos);
+            }
+            op.kind = XOP_REG;
+            op.reg = rn;
+            op.bits = rb;
+            op.is_high8 = rh;
+            return (true, op, pos + 1);
+        }
+        int li = xasm_find_lbl(lbl_names, lbl_len, t0.lower);
+        if li >= 0 {
+            op.kind = XOP_SYM;
+            op.sym_kind = 1;
+            op.sym_id = lbl_ids[li];
+            op.sym_name = t0.text;
+            return (true, op, pos + 1);
+        }
+        int si = xasm_find_sym(syms, syms_len, t0.text);
+        if si >= 0 {
+            AsmResolvedSym rs = syms[si];
+            if rs.kind == 1 {
+                op.kind = XOP_MEM;
+                op.base = XRBP;
+                op.disp = rs.offset;
+                op.mem_size = if sz_kw > 0 { sz_kw } else { rs.byte_size };
+                op.sym_name = rs.name;
+            } else if rs.kind == 2 {
+                op.kind = XOP_MEM;
+                op.sym_kind = 2;
+                op.sym_id = rs.offset;
+                op.mem_size = if sz_kw > 0 { sz_kw } else { rs.byte_size };
+                op.sym_name = rs.name;
+            } else {
+                op.kind = XOP_SYM;
+                op.sym_kind = 3;
+                op.sym_id = rs.label_id;
+                op.mem_size = 8;
+                op.sym_name = rs.name;
+            }
+            return (true, op, pos + 1);
+        }
+        return (xasm_fail(str_concat("unknown register, label, or symbol: ", t0.text), t0.line, t0.col), op, pos);
+    }
+
+    return (xasm_fail("invalid operand syntax in @asm(\"x64\")", t0.line, t0.col), op, pos);
+}
+
+fn xasm_op_bits(XAsmOp a, XAsmOp b) => int {
+    if a.kind == XOP_REG { return a.bits; }
+    if b.kind == XOP_REG { return b.bits; }
+    if a.kind == XOP_MEM && a.mem_size > 0 { return a.mem_size * 8; }
+    if b.kind == XOP_MEM && b.mem_size > 0 { return b.mem_size * 8; }
+    return 0;
+}
+
+// Scans written general-purpose registers (bitmask 0..15) for callee-saved preservation.
+// Explicitly never includes rsp (4) or rbp (5) in caller auto-save logic.
+fn xasm_scan_clobber_mask(str body, int start_line, int start_col) => int {
+    ok, _err, _el, _ec = asm_tokenize(body, start_line, start_col);
+    if !ok { return 0; }
+    int mask = 0;
+    int i = 0;
+    while i < g_atok_len {
+        AsmTok t = g_atoks[i];
+        if t.kind == ATOK_IDENT {
+            rn, rb, _rh = xasm_reg_info(t.lower);
+            if rb > 0 {
+                if rn == 0 || rn == 1 || rn == 2 || rn == 3 || rn == 6 || rn == 7 || rn >= 8 {
+                    mask = mask | (1 << rn);
+                }
+            }
+        }
+        i += 1;
+    }
+    return mask;
+}
+
+fn xasm_emit_alu_rm_r(int ext, int bits, XAsmOp dst, XAsmOp src) => bool {
+    if !xasm_emit_rex_rm(bits, src.reg, xasm_is_low_rex_reg8(src.reg, bits, src.is_high8), dst) { return false; }
+    int opc = ext * 8 + (if bits == 8 { 0 } else { 1 });
+    xin_emit(opc as u8);
+    xasm_emit_rm_op(src.reg, dst);
+    return true;
+}
+
+fn xasm_emit_alu_r_rm(int ext, int bits, XAsmOp dst, XAsmOp src) => bool {
+    if !xasm_emit_rex_rm(bits, dst.reg, xasm_is_low_rex_reg8(dst.reg, bits, dst.is_high8), src) { return false; }
+    int opc = ext * 8 + (if bits == 8 { 2 } else { 3 });
+    xin_emit(opc as u8);
+    xasm_emit_rm_op(dst.reg, src);
+    return true;
+}
+
+fn xasm_emit_alu_rm_imm(int ext, int bits, XAsmOp dst, int imm, int line, int col) => bool {
+    if bits == 64 && !xasm_fits_i32(imm) {
+        return xasm_fail("immediate exceeds signed 32-bit range for ALU instruction", line, col);
+    }
+    if !xasm_emit_rex_rm(bits, ext, false, dst) { return false; }
+    if bits == 8 {
+        xin_emit(0x80);
+        xasm_emit_rm_op(ext, dst);
+        xin_emit((((imm % 256) + 256) % 256) as u8);
+    } else if xasm_fits_i8(imm) {
+        xin_emit(0x83);
+        xasm_emit_rm_op(ext, dst);
+        xin_emit((((imm + 256) % 256)) as u8);
+    } else {
+        xin_emit(0x81);
+        xasm_emit_rm_op(ext, dst);
+        if bits == 16 { xin_emit_le(imm, 2); } else { xin_emit_i32(imm); }
+    }
+    return true;
+}
+
+fn xasm_alu_ext(str m) => int {
+    if m == "add" { return 0; }
+    if m == "or" { return 1; }
+    if m == "adc" { return 2; }
+    if m == "sbb" { return 3; }
+    if m == "and" { return 4; }
+    if m == "sub" { return 5; }
+    if m == "xor" { return 6; }
+    if m == "cmp" { return 7; }
+    return -1;
+}
+
+fn xasm_shift_ext(str m) => int {
+    if m == "rol" { return 0; }
+    if m == "ror" { return 1; }
+    if m == "shl" || m == "sal" { return 4; }
+    if m == "shr" { return 5; }
+    if m == "sar" { return 7; }
+    return -1;
+}
+
+fn xasm_emit_block(str body, int start_line, int start_col, *AsmResolvedSym syms, int syms_len) => (bool, str, int, int) {
+    g_xasm_err = "";
+    ok_t, terr, tl, tc = asm_tokenize(body, start_line, start_col);
+    if !ok_t { return (false, terr, tl, tc); }
+
+    // Pre-pass: collect local label definitions and bind native label ids.
+    int lbl_cap = 16;
+    *str lbl_names = alloc(lbl_cap * sizeof(str)) as *str;
+    *int lbl_ids = alloc(lbl_cap * 8) as *int;
+    int lbl_len = 0;
+
+    int ti = 0;
+    bool at_bol = true;
+    while ti < g_atok_len {
+        AsmTok tk = g_atoks[ti];
+        if tk.kind == ATOK_EOL { at_bol = true; ti += 1; continue; }
+        if tk.kind == ATOK_EOF { break; }
+        if at_bol && tk.kind == ATOK_IDENT && ti + 1 < g_atok_len && g_atoks[ti + 1].kind == ATOK_COLON {
+            if xasm_find_lbl(lbl_names, lbl_len, tk.lower) >= 0 {
+                free(lbl_names as *u8);
+                free(lbl_ids as *u8);
+                return (false, str_concat("duplicate local label in @asm: ", tk.text), tk.line, tk.col);
+            }
+            if lbl_len >= lbl_cap {
+                lbl_cap = lbl_cap * 2;
+                lbl_names = realloc_bytes(lbl_names as *u8, lbl_cap * sizeof(str)) as *str;
+                lbl_ids = realloc_bytes(lbl_ids as *u8, lbl_cap * 8) as *int;
+            }
+            lbl_names[lbl_len] = tk.lower;
+            lbl_ids[lbl_len] = xin_new_label();
+            lbl_len += 1;
+            ti += 2;
+            continue;
+        }
+        at_bol = false;
+        ti += 1;
+    }
+
+    bool ok = true;
+    ti = 0;
+    while ok && ti < g_atok_len {
+        while ti < g_atok_len && g_atoks[ti].kind == ATOK_EOL { ti += 1; }
+        if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOF { break; }
+
+        // Bind any leading local labels on this line
+        while ti + 1 < g_atok_len && g_atoks[ti].kind == ATOK_IDENT && g_atoks[ti + 1].kind == ATOK_COLON {
+            int li = xasm_find_lbl(lbl_names, lbl_len, g_atoks[ti].lower);
+            xin_peep_reset();
+            xin_bind_label(lbl_ids[li]);
+            ti += 2;
+        }
+        if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOL || g_atoks[ti].kind == ATOK_EOF {
+            continue;
+        }
+
+        AsmTok mtok = g_atoks[ti];
+
+        // Raw data directives: .byte / .word / .dword / .qword / .align
+        if mtok.kind == ATOK_DOT_IDENT {
+            str dir = mtok.lower;
+            ti += 1;
+            if dir == ".align" {
+                ok_i, av, np = xasm_parse_int_expr(ti);
+                if !ok_i || av <= 0 {
+                    ok = xasm_fail("invalid .align directive value", mtok.line, mtok.col);
+                    break;
+                }
+                while (xa_code_len % av) != 0 {
+                    xin_emit(0x90);
+                }
+                ti = np;
+            } else {
+                int dbits = 0;
+                if dir == ".byte" { dbits = 1; }
+                else if dir == ".word" { dbits = 2; }
+                else if dir == ".dword" || dir == ".long" { dbits = 4; }
+                else if dir == ".qword" || dir == ".quad" { dbits = 8; }
+                else {
+                    ok = xasm_fail(str_concat("unknown @asm directive: ", mtok.text), mtok.line, mtok.col);
+                    break;
+                }
+                int cnt = 0;
+                while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                    ok_i, dv, np = xasm_parse_int_expr(ti);
+                    if !ok_i {
+                        ok = xasm_fail("expected integer value in data directive", g_atoks[ti].line, g_atoks[ti].col);
+                        break;
+                    }
+                    xin_emit_le(dv, dbits);
+                    cnt += 1;
+                    ti = np;
+                    if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; }
+                    else { break; }
+                }
+                if ok && cnt == 0 {
+                    ok = xasm_fail("data directive requires at least one integer value", mtok.line, mtok.col);
+                }
+            }
+            if ok && ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                ok = xasm_fail("unexpected trailing token on directive line", g_atoks[ti].line, g_atoks[ti].col);
+            }
+            continue;
+        }
+
+        if mtok.kind != ATOK_IDENT {
+            ok = xasm_fail(str_concat("expected instruction mnemonic, got: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        str pfx = "";
+        str mnem = mtok.lower;
+        ti += 1;
+        if xasm_is_prefix_kw(mnem) {
+            pfx = mnem;
+            if ti >= g_atok_len || g_atoks[ti].kind != ATOK_IDENT {
+                ok = xasm_fail("expected mnemonic after prefix", mtok.line, mtok.col);
+                break;
+            }
+            mtok = g_atoks[ti];
+            mnem = mtok.lower;
+            ti += 1;
+        }
+
+        // Parse up to 3 operands
+        int nops = 0;
+        XAsmOp op0 = XAsmOp { kind: XOP_NONE, reg: -1, bits: 0, is_high8: 0, imm: 0, mem_size: 0, base: -1, index: -1, scale: 1, disp: 0, sym_kind: 0, sym_id: -1, sym_name: "", line: mtok.line, col: mtok.col };
+        XAsmOp op1 = op0;
+        XAsmOp op2 = op0;
+        while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+            if nops >= 3 {
+                ok = xasm_fail("too many operands for x86-64 instruction", g_atoks[ti].line, g_atoks[ti].col);
+                break;
+            }
+            ok_p, parsed, np = xasm_parse_op(ti, syms, syms_len, lbl_names, lbl_ids, lbl_len);
+            if !ok_p { ok = false; break; }
+            if nops == 0 { op0 = parsed; }
+            else if nops == 1 { op1 = parsed; }
+            else { op2 = parsed; }
+            nops += 1;
+            ti = np;
+            if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; }
+            else { break; }
+        }
+        if !ok { break; }
+        if ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+            ok = xasm_fail("unexpected trailing token in instruction", g_atoks[ti].line, g_atoks[ti].col);
+            break;
+        }
+
+        // Emit prefixes
+        if pfx == "lock" { xin_emit(0xF0); }
+        else if pfx == "rep" || pfx == "repe" || pfx == "repz" { xin_emit(0xF3); }
+        else if pfx == "repne" || pfx == "repnz" { xin_emit(0xF2); }
+
+        xin_peep_reset();
+
+        // --- Zero-operand instructions ---
+        if nops == 0 {
+            if mnem == "nop" { xin_emit(0x90); continue; }
+            if mnem == "pause" { xin_emit(0xF3); xin_emit(0x90); continue; }
+            if mnem == "ret" { xin_emit(0xC3); continue; }
+            if mnem == "int3" { xin_emit(0xCC); continue; }
+            if mnem == "hlt" { xin_emit(0xF4); continue; }
+            if mnem == "cli" { xin_emit(0xFA); continue; }
+            if mnem == "sti" { xin_emit(0xFB); continue; }
+            if mnem == "clc" { xin_emit(0xF8); continue; }
+            if mnem == "stc" { xin_emit(0xF9); continue; }
+            if mnem == "cld" { xin_emit(0xFC); continue; }
+            if mnem == "std" { xin_emit(0xFD); continue; }
+            if mnem == "pushf" || mnem == "pushfq" { xin_emit(0x9C); continue; }
+            if mnem == "popf" || mnem == "popfq" { xin_emit(0x9D); continue; }
+            if mnem == "cdq" { xin_emit(0x99); continue; }
+            if mnem == "cqo" { xin_emit(0x48); xin_emit(0x99); continue; }
+            if mnem == "syscall" { xin_emit(0x0F); xin_emit(0x05); continue; }
+            if mnem == "sysenter" { xin_emit(0x0F); xin_emit(0x34); continue; }
+            if mnem == "cpuid" { xin_emit(0x0F); xin_emit(0xA2); continue; }
+            if mnem == "rdtsc" { xin_emit(0x0F); xin_emit(0x31); continue; }
+            if mnem == "rdtscp" { xin_emit(0x0F); xin_emit(0x01); xin_emit(0xF9); continue; }
+            if mnem == "lfence" { xin_emit(0x0F); xin_emit(0xAE); xin_emit(0xE8); continue; }
+            if mnem == "mfence" { xin_emit(0x0F); xin_emit(0xAE); xin_emit(0xF0); continue; }
+            if mnem == "sfence" { xin_emit(0x0F); xin_emit(0xAE); xin_emit(0xF8); continue; }
+            if mnem == "movsb" { xin_emit(0xA4); continue; }
+            if mnem == "stosb" { xin_emit(0xAA); continue; }
+            if mnem == "movsq" { xin_emit(0x48); xin_emit(0xA5); continue; }
+            if mnem == "stosq" { xin_emit(0x48); xin_emit(0xAB); continue; }
+            ok = xasm_fail(str_concat("unknown or incomplete x86-64 instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        // --- Single-operand instructions ---
+        if nops == 1 {
+            if mnem == "int" && op0.kind == XOP_IMM {
+                xin_emit(0xCD);
+                xin_emit((((op0.imm % 256) + 256) % 256) as u8);
+                continue;
+            }
+            if mnem == "push" {
+                if op0.kind == XOP_REG {
+                    if op0.bits != 64 && op0.bits != 16 {
+                        ok = xasm_fail("push requires 16-bit or 64-bit operand on x86-64", mtok.line, mtok.col);
+                        break;
+                    }
+                    if op0.bits == 16 { xin_emit(0x66); }
+                    if op0.reg >= 8 { xin_rex(false, false, false, true); }
+                    xin_emit((0x50 + (op0.reg % 8)) as u8);
+                    continue;
+                }
+                if op0.kind == XOP_MEM {
+                    xasm_emit_rex_rm(32, 6, false, op0);
+                    xin_emit(0xFF);
+                    xasm_emit_rm_op(6, op0);
+                    continue;
+                }
+                if op0.kind == XOP_IMM {
+                    if xasm_fits_i8(op0.imm) {
+                        xin_emit(0x6A);
+                        xin_emit((((op0.imm + 256) % 256)) as u8);
+                    } else if xasm_fits_i32(op0.imm) {
+                        xin_emit(0x68);
+                        xin_emit_i32(op0.imm);
+                    } else {
+                        ok = xasm_fail("push immediate out of signed 32-bit range", mtok.line, mtok.col);
+                    }
+                    continue;
+                }
+            }
+            if mnem == "pop" {
+                if op0.kind == XOP_REG {
+                    if op0.bits != 64 && op0.bits != 16 {
+                        ok = xasm_fail("pop requires 16-bit or 64-bit operand on x86-64", mtok.line, mtok.col);
+                        break;
+                    }
+                    if op0.bits == 16 { xin_emit(0x66); }
+                    if op0.reg >= 8 { xin_rex(false, false, false, true); }
+                    xin_emit((0x58 + (op0.reg % 8)) as u8);
+                    continue;
+                }
+                if op0.kind == XOP_MEM {
+                    xasm_emit_rex_rm(32, 0, false, op0);
+                    xin_emit(0x8F);
+                    xasm_emit_rm_op(0, op0);
+                    continue;
+                }
+            }
+            if mnem == "jmp" {
+                if op0.kind == XOP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                    xin_jmp(op0.sym_id);
+                    xin_peep_reset();
+                    continue;
+                }
+                if op0.kind == XOP_REG && op0.bits == 64 {
+                    if op0.reg >= 8 { xin_rex(false, false, false, true); }
+                    xin_emit(0xFF);
+                    xin_modrm(3, 4, op0.reg % 8);
+                    continue;
+                }
+                if op0.kind == XOP_MEM {
+                    xasm_emit_rex_rm(32, 4, false, op0);
+                    xin_emit(0xFF);
+                    xasm_emit_rm_op(4, op0);
+                    continue;
+                }
+                ok = xasm_fail("invalid jmp target", op0.line, op0.col);
+                break;
+            }
+            if mnem == "call" {
+                if op0.kind == XOP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                    xin_call_label(op0.sym_id);
+                    continue;
+                }
+                if op0.kind == XOP_REG && op0.bits == 64 {
+                    xin_call_reg(op0.reg);
+                    continue;
+                }
+                if op0.kind == XOP_MEM {
+                    xasm_emit_rex_rm(32, 2, false, op0);
+                    xin_emit(0xFF);
+                    xasm_emit_rm_op(2, op0);
+                    continue;
+                }
+                ok = xasm_fail("invalid call target", op0.line, op0.col);
+                break;
+            }
+            if mnem.len >= 2 && mnem[0] == 106 {
+                int jcc = xasm_cc(asm_slice(mnem, 1, mnem.len));
+                if jcc >= 0 {
+                    if op0.kind == XOP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                        xin_jcc(jcc, op0.sym_id);
+                        continue;
+                    }
+                    ok = xasm_fail("conditional jump requires a label target", op0.line, op0.col);
+                    break;
+                }
+            }
+            if mnem.len >= 4 && mnem[0] == 115 && mnem[1] == 101 && mnem[2] == 116 {
+                int scc = xasm_cc(asm_slice(mnem, 3, mnem.len));
+                if scc >= 0 {
+                    if (op0.kind == XOP_REG && op0.bits == 8) || op0.kind == XOP_MEM {
+                        ok = xasm_emit_rex_rm(8, 0, false, op0);
+                        if !ok { break; }
+                        xin_emit(0x0F);
+                        xin_emit((0x90 + scc) as u8);
+                        xasm_emit_rm_op(0, op0);
+                        continue;
+                    }
+                }
+            }
+            if mnem == "bswap" && op0.kind == XOP_REG && (op0.bits == 32 || op0.bits == 64) {
+                if op0.bits == 64 || op0.reg >= 8 {
+                    xin_rex(op0.bits == 64, false, false, op0.reg >= 8);
+                }
+                xin_emit(0x0F);
+                xin_emit((0xC8 + (op0.reg % 8)) as u8);
+                continue;
+            }
+            int uext = -1;
+            int uopc = 0xF7;
+            if mnem == "inc" { uext = 0; uopc = 0xFF; }
+            else if mnem == "dec" { uext = 1; uopc = 0xFF; }
+            else if mnem == "not" { uext = 2; uopc = 0xF7; }
+            else if mnem == "neg" { uext = 3; uopc = 0xF7; }
+            else if mnem == "mul" { uext = 4; uopc = 0xF7; }
+            else if mnem == "imul" { uext = 5; uopc = 0xF7; }
+            else if mnem == "div" { uext = 6; uopc = 0xF7; }
+            else if mnem == "idiv" { uext = 7; uopc = 0xF7; }
+            if uext >= 0 {
+                int ubits = xasm_op_bits(op0, op0);
+                if ubits == 0 {
+                    ok = xasm_fail("ambiguous operand size; add byte/word/dword/qword ptr", mtok.line, mtok.col);
+                    break;
+                }
+                ok = xasm_emit_rex_rm(ubits, uext, false, op0);
+                if !ok { break; }
+                xin_emit((if ubits == 8 { uopc - 1 } else { uopc }) as u8);
+                xasm_emit_rm_op(uext, op0);
+                continue;
+            }
+            ok = xasm_fail(str_concat("unknown or invalid 1-operand x86-64 instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        // --- Two-operand instructions ---
+        if nops == 2 {
+            if mnem == "mov" {
+                if op0.kind == XOP_MEM && op1.kind == XOP_MEM {
+                    ok = xasm_fail("x86-64 does not support memory-to-memory mov", mtok.line, mtok.col);
+                    break;
+                }
+                if op0.kind == XOP_REG && op1.kind == XOP_REG {
+                    if op0.bits != op1.bits {
+                        ok = xasm_fail("mov register operand width mismatch", mtok.line, mtok.col);
+                        break;
+                    }
+                    ok = xasm_emit_rex_rm(op0.bits, op1.reg, xasm_is_low_rex_reg8(op1.reg, op1.bits, op1.is_high8), op0);
+                    if !ok { break; }
+                    xin_emit((if op0.bits == 8 { 0x88 } else { 0x89 }) as u8);
+                    xin_modrm(3, op1.reg % 8, op0.reg % 8);
+                    continue;
+                }
+                if op0.kind == XOP_REG && op1.kind == XOP_MEM {
+                    if op1.mem_size > 0 && op0.bits != op1.mem_size * 8 {
+                        ok = xasm_fail("mov operand width mismatch between register and memory", mtok.line, mtok.col);
+                        break;
+                    }
+                    ok = xasm_emit_rex_rm(op0.bits, op0.reg, xasm_is_low_rex_reg8(op0.reg, op0.bits, op0.is_high8), op1);
+                    if !ok { break; }
+                    xin_emit((if op0.bits == 8 { 0x8A } else { 0x8B }) as u8);
+                    xasm_emit_rm_op(op0.reg, op1);
+                    continue;
+                }
+                if op0.kind == XOP_MEM && op1.kind == XOP_REG {
+                    if op0.mem_size > 0 && op0.mem_size * 8 != op1.bits {
+                        ok = xasm_fail("mov operand width mismatch between memory and register", mtok.line, mtok.col);
+                        break;
+                    }
+                    ok = xasm_emit_rex_rm(op1.bits, op1.reg, xasm_is_low_rex_reg8(op1.reg, op1.bits, op1.is_high8), op0);
+                    if !ok { break; }
+                    xin_emit((if op1.bits == 8 { 0x88 } else { 0x89 }) as u8);
+                    xasm_emit_rm_op(op1.reg, op0);
+                    continue;
+                }
+                if op0.kind == XOP_REG && op1.kind == XOP_IMM {
+                    if op0.bits == 8 {
+                        xasm_prefix_8(xasm_is_low_rex_reg8(op0.reg, 8, op0.is_high8), false, false, op0.reg >= 8);
+                        xin_emit((0xB0 + (op0.reg % 8)) as u8);
+                        xin_emit((((op1.imm % 256) + 256) % 256) as u8);
+                    } else if op0.bits == 16 {
+                        xin_emit(0x66);
+                        if op0.reg >= 8 { xin_rex(false, false, false, true); }
+                        xin_emit((0xB8 + (op0.reg % 8)) as u8);
+                        xin_emit_le(op1.imm, 2);
+                    } else if op0.bits == 32 {
+                        if op0.reg >= 8 { xin_rex(false, false, false, true); }
+                        xin_emit((0xB8 + (op0.reg % 8)) as u8);
+                        xin_emit_i32(op1.imm);
+                    } else if xasm_fits_i32(op1.imm) {
+                        xin_rex(true, false, false, op0.reg >= 8);
+                        xin_emit(0xC7);
+                        xin_modrm(3, 0, op0.reg % 8);
+                        xin_emit_i32(op1.imm);
+                    } else {
+                        xin_rex(true, false, false, op0.reg >= 8);
+                        xin_emit((0xB8 + (op0.reg % 8)) as u8);
+                        xin_emit_u64(op1.imm);
+                    }
+                    continue;
+                }
+                if op0.kind == XOP_MEM && op1.kind == XOP_IMM {
+                    int mb = op0.mem_size * 8;
+                    if mb == 0 {
+                        ok = xasm_fail("ambiguous memory size for mov mem, imm", mtok.line, mtok.col);
+                        break;
+                    }
+                    if mb == 64 && !xasm_fits_i32(op1.imm) {
+                        ok = xasm_fail("immediate exceeds signed 32-bit range for mov mem, imm", mtok.line, mtok.col);
+                        break;
+                    }
+                    xasm_emit_rex_rm(mb, 0, false, op0);
+                    xin_emit((if mb == 8 { 0xC6 } else { 0xC7 }) as u8);
+                    xasm_emit_rm_op(0, op0);
+                    if mb == 8 { xin_emit((((op1.imm % 256) + 256) % 256) as u8); }
+                    else if mb == 16 { xin_emit_le(op1.imm, 2); }
+                    else { xin_emit_i32(op1.imm); }
+                    continue;
+                }
+            }
+            if mnem == "movabs" && op0.kind == XOP_REG && op0.bits == 64 && op1.kind == XOP_IMM {
+                xin_rex(true, false, false, op0.reg >= 8);
+                xin_emit((0xB8 + (op0.reg % 8)) as u8);
+                xin_emit_u64(op1.imm);
+                continue;
+            }
+            if mnem == "lea" && op0.kind == XOP_REG && op0.bits >= 16 {
+                if op1.kind == XOP_SYM && (op1.sym_kind == 1 || op1.sym_kind == 3) {
+                    xin_lea_rip_label(op0.reg, op1.sym_id);
+                    continue;
+                }
+                if op1.kind == XOP_MEM {
+                    ok = xasm_emit_rex_rm(op0.bits, op0.reg, false, op1);
+                    if !ok { break; }
+                    xin_emit(0x8D);
+                    xasm_emit_rm_op(op0.reg, op1);
+                    continue;
+                }
+                ok = xasm_fail("lea requires a memory or symbol source operand", op1.line, op1.col);
+                break;
+            }
+            if mnem == "movzx" && op0.kind == XOP_REG && op0.bits >= 16 && (op1.kind == XOP_REG || op1.kind == XOP_MEM) {
+                int sbits = if op1.kind == XOP_REG { op1.bits } else { op1.mem_size * 8 };
+                if sbits != 8 && sbits != 16 {
+                    ok = xasm_fail("movzx source must be 8-bit or 16-bit", mtok.line, mtok.col);
+                    break;
+                }
+                bool rhi = op0.reg >= 8;
+                bool xhi = op1.kind == XOP_MEM && op1.index >= 8;
+                bool bhi = (op1.kind == XOP_REG && op1.reg >= 8) || (op1.kind == XOP_MEM && op1.base >= 8);
+                xasm_prefix(op0.bits, rhi, xhi, bhi);
+                xin_emit(0x0F);
+                xin_emit((if sbits == 8 { 0xB6 } else { 0xB7 }) as u8);
+                xasm_emit_rm_op(op0.reg, op1);
+                continue;
+            }
+            if (mnem == "movsx" || mnem == "movsxd") && op0.kind == XOP_REG && op0.bits >= 16 && (op1.kind == XOP_REG || op1.kind == XOP_MEM) {
+                int sbits = if op1.kind == XOP_REG { op1.bits } else { op1.mem_size * 8 };
+                bool rhi = op0.reg >= 8;
+                bool xhi = op1.kind == XOP_MEM && op1.index >= 8;
+                bool bhi = (op1.kind == XOP_REG && op1.reg >= 8) || (op1.kind == XOP_MEM && op1.base >= 8);
+                if sbits == 32 && op0.bits == 64 {
+                    xin_rex(true, rhi, xhi, bhi);
+                    xin_emit(0x63);
+                    xasm_emit_rm_op(op0.reg, op1);
+                    continue;
+                }
+                if sbits == 8 || sbits == 16 {
+                    xasm_prefix(op0.bits, rhi, xhi, bhi);
+                    xin_emit(0x0F);
+                    xin_emit((if sbits == 8 { 0xBE } else { 0xBF }) as u8);
+                    xasm_emit_rm_op(op0.reg, op1);
+                    continue;
+                }
+                ok = xasm_fail("invalid movsx operand widths", mtok.line, mtok.col);
+                break;
+            }
+            if mnem == "xchg" {
+                if op0.kind == XOP_MEM && op1.kind == XOP_REG {
+                    ok = xasm_emit_rex_rm(op1.bits, op1.reg, xasm_is_low_rex_reg8(op1.reg, op1.bits, op1.is_high8), op0);
+                    if !ok { break; }
+                    xin_emit((if op1.bits == 8 { 0x86 } else { 0x87 }) as u8);
+                    xasm_emit_rm_op(op1.reg, op0);
+                    continue;
+                }
+                if (op0.kind == XOP_REG && op1.kind == XOP_MEM) || (op0.kind == XOP_REG && op1.kind == XOP_REG && op0.bits == op1.bits) {
+                    ok = xasm_emit_rex_rm(op0.bits, op0.reg, xasm_is_low_rex_reg8(op0.reg, op0.bits, op0.is_high8), op1);
+                    if !ok { break; }
+                    xin_emit((if op0.bits == 8 { 0x86 } else { 0x87 }) as u8);
+                    xasm_emit_rm_op(op0.reg, op1);
+                    continue;
+                }
+            }
+            if mnem == "xadd" || mnem == "cmpxchg" || mnem == "bts" || mnem == "btr" {
+                int ob = if op1.kind == XOP_REG { op1.bits } else { 0 };
+                if ob > 0 && (op0.kind == XOP_REG || op0.kind == XOP_MEM) {
+                    ok = xasm_emit_rex_rm(ob, op1.reg, xasm_is_low_rex_reg8(op1.reg, ob, op1.is_high8), op0);
+                    if !ok { break; }
+                    xin_emit(0x0F);
+                    int b2 = 0xC1;
+                    if mnem == "xadd" { b2 = if ob == 8 { 0xC0 } else { 0xC1 }; }
+                    else if mnem == "cmpxchg" { b2 = if ob == 8 { 0xB0 } else { 0xB1 }; }
+                    else if mnem == "bts" { b2 = 0xAB; }
+                    else { b2 = 0xB3; }
+                    xin_emit(b2 as u8);
+                    xasm_emit_rm_op(op1.reg, op0);
+                    continue;
+                }
+            }
+            int aext = xasm_alu_ext(mnem);
+            if aext >= 0 {
+                if op0.kind == XOP_MEM && op1.kind == XOP_MEM {
+                    ok = xasm_fail("x86-64 does not support memory-to-memory ALU instruction", mtok.line, mtok.col);
+                    break;
+                }
+                int abits = xasm_op_bits(op0, op1);
+                if abits == 0 {
+                    ok = xasm_fail("ambiguous operand size in ALU instruction", mtok.line, mtok.col);
+                    break;
+                }
+                if op0.kind == XOP_REG && op1.kind == XOP_REG && op0.bits != op1.bits {
+                    ok = xasm_fail("ALU register operand width mismatch", mtok.line, mtok.col);
+                    break;
+                }
+                if op1.kind == XOP_IMM { ok = xasm_emit_alu_rm_imm(aext, abits, op0, op1.imm, op1.line, op1.col); }
+                else if op0.kind == XOP_REG { ok = xasm_emit_alu_r_rm(aext, abits, op0, op1); }
+                else if op1.kind == XOP_REG { ok = xasm_emit_alu_rm_r(aext, abits, op0, op1); }
+                else { ok = xasm_fail("invalid ALU operands", mtok.line, mtok.col); }
+                if !ok { break; }
+                continue;
+            }
+            if mnem == "test" {
+                int tbits = xasm_op_bits(op0, op1);
+                if tbits == 0 {
+                    ok = xasm_fail("ambiguous operand size in test instruction", mtok.line, mtok.col);
+                    break;
+                }
+                if op1.kind == XOP_REG && (op0.kind == XOP_REG || op0.kind == XOP_MEM) {
+                    ok = xasm_emit_rex_rm(tbits, op1.reg, xasm_is_low_rex_reg8(op1.reg, tbits, op1.is_high8), op0);
+                    if !ok { break; }
+                    xin_emit((if tbits == 8 { 0x84 } else { 0x85 }) as u8);
+                    xasm_emit_rm_op(op1.reg, op0);
+                    continue;
+                }
+                if op1.kind == XOP_IMM && (op0.kind == XOP_REG || op0.kind == XOP_MEM) {
+                    if tbits == 64 && !xasm_fits_i32(op1.imm) {
+                        ok = xasm_fail("immediate exceeds signed 32-bit range for test", op1.line, op1.col);
+                        break;
+                    }
+                    ok = xasm_emit_rex_rm(tbits, 0, false, op0);
+                    if !ok { break; }
+                    xin_emit((if tbits == 8 { 0xF6 } else { 0xF7 }) as u8);
+                    xasm_emit_rm_op(0, op0);
+                    if tbits == 8 { xin_emit((((op1.imm % 256) + 256) % 256) as u8); }
+                    else if tbits == 16 { xin_emit_le(op1.imm, 2); }
+                    else { xin_emit_i32(op1.imm); }
+                    continue;
+                }
+            }
+            int sext = xasm_shift_ext(mnem);
+            if sext >= 0 {
+                int shb = xasm_op_bits(op0, op0);
+                if shb == 0 {
+                    ok = xasm_fail("ambiguous operand size in shift instruction", mtok.line, mtok.col);
+                    break;
+                }
+                if op1.kind == XOP_REG && op1.bits == 8 && op1.reg == 1 && op1.is_high8 == 0 {
+                    ok = xasm_emit_rex_rm(shb, sext, false, op0);
+                    if !ok { break; }
+                    xin_emit((if shb == 8 { 0xD2 } else { 0xD3 }) as u8);
+                    xasm_emit_rm_op(sext, op0);
+                    continue;
+                }
+                if op1.kind == XOP_IMM {
+                    ok = xasm_emit_rex_rm(shb, sext, false, op0);
+                    if !ok { break; }
+                    if op1.imm == 1 {
+                        xin_emit((if shb == 8 { 0xD0 } else { 0xD1 }) as u8);
+                        xasm_emit_rm_op(sext, op0);
+                    } else {
+                        xin_emit((if shb == 8 { 0xC0 } else { 0xC1 }) as u8);
+                        xasm_emit_rm_op(sext, op0);
+                        xin_emit((((op1.imm % 256) + 256) % 256) as u8);
+                    }
+                    continue;
+                }
+            }
+            if mnem == "imul" && op0.kind == XOP_REG && op0.bits >= 16 && (op1.kind == XOP_REG || op1.kind == XOP_MEM) {
+                ok = xasm_emit_rex_rm(op0.bits, op0.reg, false, op1);
+                if !ok { break; }
+                xin_emit(0x0F);
+                xin_emit(0xAF);
+                xasm_emit_rm_op(op0.reg, op1);
+                continue;
+            }
+            if (mnem == "bsf" || mnem == "bsr") && op0.kind == XOP_REG && op0.bits >= 16 && (op1.kind == XOP_REG || op1.kind == XOP_MEM) {
+                ok = xasm_emit_rex_rm(op0.bits, op0.reg, false, op1);
+                if !ok { break; }
+                xin_emit(0x0F);
+                xin_emit((if mnem == "bsf" { 0xBC } else { 0xBD }) as u8);
+                xasm_emit_rm_op(op0.reg, op1);
+                continue;
+            }
+            if mnem.len >= 5 && mnem[0] == 99 && mnem[1] == 109 && mnem[2] == 111 && mnem[3] == 118 {
+                int ccc = xasm_cc(asm_slice(mnem, 4, mnem.len));
+                if ccc >= 0 && op0.kind == XOP_REG && op0.bits >= 16 && (op1.kind == XOP_REG || op1.kind == XOP_MEM) {
+                    ok = xasm_emit_rex_rm(op0.bits, op0.reg, false, op1);
+                    if !ok { break; }
+                    xin_emit(0x0F);
+                    xin_emit((0x40 + ccc) as u8);
+                    xasm_emit_rm_op(op0.reg, op1);
+                    continue;
+                }
+            }
+            if mnem == "in" && op0.kind == XOP_REG && op0.reg == 0 {
+                if op0.bits == 16 { xin_emit(0x66); }
+                if op1.kind == XOP_IMM {
+                    xin_emit((if op0.bits == 8 { 0xE4 } else { 0xE5 }) as u8);
+                    xin_emit((((op1.imm % 256) + 256) % 256) as u8);
+                    continue;
+                }
+                if op1.kind == XOP_REG && op1.bits == 16 && op1.reg == 2 {
+                    xin_emit((if op0.bits == 8 { 0xEC } else { 0xED }) as u8);
+                    continue;
+                }
+            }
+            if mnem == "out" && op1.kind == XOP_REG && op1.reg == 0 {
+                if op1.bits == 16 { xin_emit(0x66); }
+                if op0.kind == XOP_IMM {
+                    xin_emit((if op1.bits == 8 { 0xE6 } else { 0xE7 }) as u8);
+                    xin_emit((((op0.imm % 256) + 256) % 256) as u8);
+                    continue;
+                }
+                if op0.kind == XOP_REG && op0.bits == 16 && op0.reg == 2 {
+                    xin_emit((if op1.bits == 8 { 0xEE } else { 0xEF }) as u8);
+                    continue;
+                }
+            }
+            ok = xasm_fail(str_concat("unknown or invalid 2-operand x86-64 instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        // --- Three-operand instructions ---
+        if nops == 3 && mnem == "imul" && op0.kind == XOP_REG && op0.bits >= 16 && (op1.kind == XOP_REG || op1.kind == XOP_MEM) && op2.kind == XOP_IMM {
+            if !xasm_fits_i32(op2.imm) {
+                ok = xasm_fail("imul immediate out of signed 32-bit range", op2.line, op2.col);
+                break;
+            }
+            ok = xasm_emit_rex_rm(op0.bits, op0.reg, false, op1);
+            if !ok { break; }
+            if xasm_fits_i8(op2.imm) {
+                xin_emit(0x6B);
+                xasm_emit_rm_op(op0.reg, op1);
+                xin_emit((((op2.imm + 256) % 256)) as u8);
+            } else {
+                xin_emit(0x69);
+                xasm_emit_rm_op(op0.reg, op1);
+                if op0.bits == 16 { xin_emit_le(op2.imm, 2); } else { xin_emit_i32(op2.imm); }
+            }
+            continue;
+        }
+
+        ok = xasm_fail(str_concat("unknown or invalid x86-64 instruction: ", mtok.text), mtok.line, mtok.col);
+        break;
+    }
+
+    xin_peep_reset();
+    free(lbl_names as *u8);
+    free(lbl_ids as *u8);
+    return (ok, g_xasm_err, g_xasm_err_line, g_xasm_err_col);
+}

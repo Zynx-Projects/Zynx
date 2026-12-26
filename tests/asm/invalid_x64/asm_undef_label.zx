@@ -1,0 +1,6 @@
+fn main() => int {
+    @asm("x64") {
+        jmp nowhere_label
+    }
+    return 0;
+}

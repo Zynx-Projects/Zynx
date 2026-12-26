@@ -1,6 +1,6 @@
 //! Zynx Standard Library: OS Entropy Source & Zeroization (`import "std/entropy";`).
-//! Minimal cross-platform hardware-seeded entropy layer extracted from `std/crypto`
-//! so `std/rand` does not depend on the deprecated `std/crypto` suite:
+//! Minimal cross-platform hardware-seeded entropy layer extracted from the former `std/crypto`
+//! so `std/rand` has zero dependency on the standalone `zx-crypto` package:
 //! - Windows x64: `bcrypt.dll` (`BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG`).
 //! - Linux x64 (static ELF64): `SYS_getrandom(318)` with `/dev/urandom` fallback on `ENOSYS`/`EPERM`.
 //! - macOS ARM64: `libSystem.B.dylib` (`arc4random_buf`).

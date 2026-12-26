@@ -1,3 +1,4 @@
+import "./inline_asm_arm64";
 import "./codegen_x64";
 import "./runtime_arm64";
 
@@ -21,6 +22,9 @@ int ag_try_dst = 0;
 int ag_try_rty = -1;
 int ag_cur_panic_file_roff = 0;
 int ag_cur_panic_file_len = 0;
+bool ag_fn_has_asm = false;
+int ag_asm_err = 0;
+*int ag_asm_save_slot = null;
 *int ag_panic_mod_roff = null;
 *int ag_panic_mod_len = null;
 int ag_panic_mod_cap = 0;
@@ -85,7 +89,15 @@ fn ag_emit_panic(int reason_id, int line) => void {
 
 *int ag_sym_off = null;
 *int ag_fn_label = null;
+*int ag_export_c_label = null;
 *int ag_clos_drop_label = null;
+
+fn ag_fn_ptr_label(int fn_id) => int {
+    if fn_id >= 0 && fn_id < g_fns_len && g_fns[fn_id].kind == FN_NORMAL && g_fns[fn_id].abi == "c" && ag_export_c_label[fn_id] >= 0 {
+        return ag_export_c_label[fn_id];
+    }
+    return ag_fn_label[fn_id];
+}
 *int ag_global_off = null;
 *int ag_class_ti_off = null;
 *int ag_class_vt_off = null;
@@ -163,6 +175,15 @@ fn ag_reset_frame() => void {
     ag_scratch = 0;
     ag_scratch_max = 0;
     ag_out_args = 0;
+    ag_fn_has_asm = false;
+    if ag_asm_save_slot == null {
+        ag_asm_save_slot = alloc(32 * 8) as *int;
+    }
+    int asi = 0;
+    while asi < 32 {
+        ag_asm_save_slot[asi] = 0;
+        asi += 1;
+    }
     ag_cur_fn = -1;
     ag_env_off = 0;
     ag_try_end_lbl = -1;
@@ -306,7 +327,7 @@ fn ag_load_sym_addr(int reg, int sym) => void {
         return;
     }
     if si.kind == SYM_FN {
-        aa_adr_label(reg, ag_fn_label[si.ref_id]);
+        aa_adr_label(reg, ag_fn_ptr_label(si.ref_id));
         return;
     }
     if si.is_boxed == 1 {
@@ -1029,7 +1050,7 @@ fn ag_ident(ExprNode e, int dst) => void {
     int sym = e.sym_id;
     SymInfo si = g_syms[sym];
     if si.kind == SYM_FN {
-        aa_adr_label(AX0, ag_fn_label[si.ref_id]);
+        aa_adr_label(AX0, ag_fn_ptr_label(si.ref_id));
         ag_store_reg(dst, AX0, e.ty);
         return;
     }
@@ -2943,7 +2964,7 @@ fn ag_leaf_check_block(int blk_id) => bool {
 
 fn ag_leaf_try_init(FnInfo f, int body_is_expr, int body_id) => bool {
     ag_leaf_len = 0;
-    if g_cli_opt < 2 || g_dwarf_enabled { return false; }
+    if g_cli_opt < 2 || g_dwarf_enabled || ag_fn_has_asm { return false; }
     if f.kind != FN_NORMAL && f.kind != FN_MONO { return false; }
     if f.cap_len > 0 || f.has_variadic != 0 { return false; }
     int rk = if f.ret_ty >= 0 { g_types[f.ret_ty].kind } else { TY_VOID };
@@ -3509,7 +3530,7 @@ fn ag_lr_emit_stmt(int s_id) => void {
 }
 
 fn ag_try_emit_reg_loop_core(int cond_id, int body_blk_id, int init_stmt_id, int step_stmt_id) => bool {
-    if g_dwarf_enabled || ag_leaf_len > 0 { return false; }
+    if g_dwarf_enabled || ag_leaf_len > 0 || ag_fn_has_asm { return false; }
     if cond_id < 0 || body_blk_id < 0 { return false; }
     ExprNode cond = g_exprs[cond_id];
     if cond.kind != EX_BINARY { return false; }
@@ -3808,6 +3829,61 @@ fn ag_stmt(int s_id) => void {
         aa_b(lcond);
 
         aa_bind_label(lbrk);
+        return;
+    }
+    if s.kind == ST_ASM {
+        int asm_id = s.a;
+        if asm_id < 0 || asm_id >= g_asm_stmts_len { return; }
+        AsmStmt a = g_asm_stmts[asm_id];
+        if a.target != "arm64" {
+            diag_error("E0411", str_concat("backend target mismatch for @asm target: ", a.target), s.line, s.col);
+            ag_asm_err = 1;
+            return;
+        }
+        aa_peep_reset();
+        int clob = aasm_scan_clobber_mask(a.body, a.line, a.col);
+        int sr = 19;
+        while sr <= 28 {
+            if (clob & (1 << sr)) != 0 && ag_asm_save_slot[sr] != 0 {
+                aa_str_64(AX29, ag_asm_save_slot[sr], sr);
+            }
+            sr += 1;
+        }
+        *AsmResolvedSym rsyms = null;
+        if a.ref_len > 0 {
+            rsyms = alloc(a.ref_len * sizeof(AsmResolvedSym)) as *AsmResolvedSym;
+            int ri = 0;
+            while ri < a.ref_len {
+                AsmSymRef rf = g_asm_refs[a.ref_start + ri];
+                int roff = 0;
+                int rlbl = -1;
+                if rf.kind == ASM_REF_VAR { roff = ag_sym_off[rf.sym_id]; }
+                else if rf.kind == ASM_REF_GLOBAL { roff = ag_global_off[rf.sym_id]; }
+                else { rlbl = ag_fn_label[rf.sym_id]; }
+                rsyms[ri] = AsmResolvedSym {
+                    name: rf.name,
+                    kind: rf.kind,
+                    offset: roff,
+                    label_id: rlbl,
+                    byte_size: rf.byte_size,
+                };
+                ri += 1;
+            }
+        }
+        ok_a, aerr, al, ac = aasm_emit_block(a.body, a.line, a.col, rsyms, a.ref_len);
+        if rsyms != null { free(rsyms as *u8); }
+        if !ok_a {
+            diag_error("E0411", aerr, al, ac);
+            ag_asm_err = 1;
+        }
+        sr = 28;
+        while sr >= 19 {
+            if (clob & (1 << sr)) != 0 && ag_asm_save_slot[sr] != 0 {
+                aa_ldr_64(sr, AX29, ag_asm_save_slot[sr]);
+            }
+            sr -= 1;
+        }
+        aa_peep_reset();
         return;
     }
     if s.kind == ST_LABEL {
@@ -4204,6 +4280,28 @@ fn ag_scan_stmt(int s_id) => void {
         }
         return;
     }
+    if s.kind == ST_ASM {
+        ag_fn_has_asm = true;
+        int asm_id = s.a;
+        if asm_id >= 0 && asm_id < g_asm_stmts_len {
+            AsmStmt a = g_asm_stmts[asm_id];
+            int ri = 0;
+            while ri < a.ref_len {
+                AsmSymRef rf = g_asm_refs[a.ref_start + ri];
+                if rf.kind == ASM_REF_VAR { ag_prepass_sym(rf.sym_id); }
+                ri += 1;
+            }
+            int clob = aasm_scan_clobber_mask(a.body, a.line, a.col);
+            int sr = 19;
+            while sr <= 28 {
+                if (clob & (1 << sr)) != 0 && ag_asm_save_slot[sr] == 0 {
+                    ag_asm_save_slot[sr] = ag_slot(8, 8);
+                }
+                sr += 1;
+            }
+        }
+        return;
+    }
     if s.kind == ST_DEFER || s.kind == ST_DELETE || s.kind == ST_EXPR {
         ag_scan_expr(s.a);
         return;
@@ -4294,7 +4392,281 @@ fn ag_scan_expr(int e_id) => void {
     }
 }
 
+fn zir_arm64_preg(int p) => int {
+    return AX19 + p; // Pool size 9: X19..X27
+}
+
+fn zir_arm64_load_vreg(int dst_reg, int v, int spill_base) => void {
+    ZirVreg vr = g_zir_vregs[v];
+    if vr.preg >= 0 {
+        int pr = zir_arm64_preg(vr.preg);
+        if pr != dst_reg {
+            aa_mov_rr(dst_reg, pr);
+        }
+        return;
+    }
+    int off = spill_base - (vr.spill_slot + 1) * 8;
+    aa_ldr_64(dst_reg, AX29, off);
+}
+
+fn zir_arm64_store_vreg(int v, int src_reg, int spill_base) => void {
+    ZirVreg vr = g_zir_vregs[v];
+    if vr.preg >= 0 {
+        int pr = zir_arm64_preg(vr.preg);
+        if pr != src_reg {
+            aa_mov_rr(pr, src_reg);
+        }
+        return;
+    }
+    if vr.spill_slot >= 0 {
+        int off = spill_base - (vr.spill_slot + 1) * 8;
+        aa_str_64(AX29, off, src_reg);
+    }
+}
+
+fn zir_try_emit_arm64(int fn_id) => bool {
+    if fn_id < 0 || fn_id >= g_zir_fn_map_cap { return false; }
+    int zfn_id = g_zir_fn_map[fn_id];
+    if zfn_id < 0 || zfn_id >= g_zir_fns_len { return false; }
+    ZirFn zf = g_zir_fns[zfn_id];
+    if zf.lowered == 0 || zf.bb_len <= 0 { return false; }
+
+    int bi = zf.bb_start;
+    int bend = zf.bb_start + zf.bb_len;
+    int max_call_args = 0;
+    while bi < bend {
+        ZirBb bb = g_zir_bbs[bi];
+        if bb.dead == 0 {
+            int ii = bb.inst_start;
+            int iend = ii + bb.inst_len;
+            while ii < iend {
+                ZirInst ins = g_zir_insts[ii];
+                if ins.op == ZOP_CALL {
+                    if ins.a < 0 || ins.a >= g_fns_len || ag_fn_label[ins.a] < 0 {
+                        return false;
+                    }
+                    if ins.aux > max_call_args {
+                        max_call_args = ins.aux;
+                    }
+                }
+                ii += 1;
+            }
+        }
+        bi += 1;
+    }
+
+    int save_count = zf.num_pregs_used;
+    int save_bytes = save_count * 8;
+    int slot_base = 0 - save_bytes;
+    int spill_base = slot_base - zf.slot_count * 8;
+    int local_bytes = save_bytes + zf.slot_count * 8 + zf.num_spills * 8;
+    int out_bytes = max_call_args * 8;
+    int frame = x_align_up(local_bytes + out_bytes, 16);
+    if frame < 16 { frame = 16; }
+
+    *int bb_lbls = alloc(zf.bb_len * 8) as *int;
+    int li = 0;
+    while li < zf.bb_len {
+        bb_lbls[li] = aa_new_label();
+        li += 1;
+    }
+    int ret_lbl = aa_new_label();
+    ag_set_panic_file(fn_id);
+
+    aa_bind_label(ag_fn_label[fn_id]);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int fp = aa_sub_sp_patchable();
+    aa_patch_sub_sp(fp, frame);
+
+    int si = 0;
+    while si < save_count {
+        aa_str_64(AX29, 0 - (si + 1) * 8, zir_arm64_preg(si));
+        si += 1;
+    }
+
+    ZirBb entry_bb = g_zir_bbs[zf.entry_bb];
+    int pi = 0;
+    while pi < entry_bb.param_len {
+        int pv = g_zir_bb_params[entry_bb.param_start + pi];
+        int p_off = 16 + pi * 8;
+        aa_ldr_64(AX9, AX29, p_off);
+        if g_zir_vregs[pv].ty == ZTY_BOOL {
+            aa_uxtb(AX9, AX9);
+        }
+        zir_arm64_store_vreg(pv, AX9, spill_base);
+        pi += 1;
+    }
+
+    bi = zf.bb_start;
+    while bi < bend {
+        ZirBb bb = g_zir_bbs[bi];
+        if bb.dead != 0 { bi += 1; continue; }
+        aa_bind_label(bb_lbls[bi - zf.bb_start]);
+        int ii = bb.inst_start;
+        int iend = ii + bb.inst_len;
+        while ii < iend {
+            ZirInst ins = g_zir_insts[ii];
+            int op = ins.op;
+            if op == ZOP_NOP {
+                ii += 1;
+                continue;
+            } else if op == ZOP_CONST_INT || op == ZOP_CONST_BOOL || op == ZOP_CONST_F64 {
+                aa_mov_ri64(AX9, ins.a);
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op == ZOP_COPY {
+                zir_arm64_load_vreg(AX9, ins.a, spill_base);
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op == ZOP_LOAD_SLOT {
+                int soff = slot_base - (ins.a + 1) * 8;
+                aa_ldr_64(AX9, AX29, soff);
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op == ZOP_STORE_SLOT {
+                int soff = slot_base - (ins.a + 1) * 8;
+                zir_arm64_load_vreg(AX9, ins.b, spill_base);
+                aa_str_64(AX29, soff, AX9);
+            } else if op == ZOP_NEG {
+                zir_arm64_load_vreg(AX9, ins.a, spill_base);
+                aa_neg_r(AX9, AX9);
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op == ZOP_FNEG {
+                zir_arm64_load_vreg(AX9, ins.a, spill_base);
+                aa_mov_ri64(AX10, zir_int_min());
+                aa_eor_rr(AX9, AX9, AX10);
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op == ZOP_BNOT {
+                zir_arm64_load_vreg(AX9, ins.a, spill_base);
+                aa_mvn_r(AX9, AX9);
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op == ZOP_NOT {
+                zir_arm64_load_vreg(AX9, ins.a, spill_base);
+                aa_cmp_ri(AX9, 0);
+                aa_cset(AX9, ACC_EQ);
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op == ZOP_ADD || op == ZOP_SUB || op == ZOP_MUL
+                || op == ZOP_AND || op == ZOP_OR || op == ZOP_XOR
+                || op == ZOP_SHL || op == ZOP_SHR {
+                zir_arm64_load_vreg(AX9, ins.a, spill_base);
+                zir_arm64_load_vreg(AX10, ins.b, spill_base);
+                if op == ZOP_ADD { aa_add_rr(AX9, AX9, AX10); }
+                else if op == ZOP_SUB { aa_sub_rr(AX9, AX9, AX10); }
+                else if op == ZOP_MUL { aa_mul_rr(AX9, AX9, AX10); }
+                else if op == ZOP_AND { aa_and_rr(AX9, AX9, AX10); }
+                else if op == ZOP_OR { aa_orr_rr(AX9, AX9, AX10); }
+                else if op == ZOP_XOR { aa_eor_rr(AX9, AX9, AX10); }
+                else if op == ZOP_SHL { aa_lslv_rr(AX9, AX9, AX10); }
+                else { aa_asrv_rr(AX9, AX9, AX10); }
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op == ZOP_SDIV || op == ZOP_SMOD {
+                zir_arm64_load_vreg(AX9, ins.a, spill_base);
+                zir_arm64_load_vreg(AX10, ins.b, spill_base);
+                if !g_cli_unchecked {
+                    int ok_div = aa_new_label();
+                    int ok_ovf = aa_new_label();
+                    aa_cbnz(AX10, ok_div);
+                    ag_emit_panic(1, ins.line);
+                    aa_bind_label(ok_div);
+                    aa_cmp_ri(AX10, -1);
+                    aa_b_cond(ACC_NE, ok_ovf);
+                    aa_mov_ri64(AX11, zir_int_min());
+                    aa_cmp_rr(AX9, AX11);
+                    aa_b_cond(ACC_NE, ok_ovf);
+                    ag_emit_panic(2, ins.line);
+                    aa_bind_label(ok_ovf);
+                }
+                aa_sdiv_rr(AX11, AX9, AX10);
+                if op == ZOP_SDIV {
+                    zir_arm64_store_vreg(ins.dst, AX11, spill_base);
+                } else {
+                    aa_msub_rrrr(AX9, AX11, AX10, AX9);
+                    zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+                }
+            } else if op >= ZOP_CMP_EQ && op <= ZOP_CMP_GE {
+                int cc = ACC_EQ;
+                if op == ZOP_CMP_NE { cc = ACC_NE; }
+                else if op == ZOP_CMP_LT { cc = ACC_LT; }
+                else if op == ZOP_CMP_LE { cc = ACC_LE; }
+                else if op == ZOP_CMP_GT { cc = ACC_GT; }
+                else if op == ZOP_CMP_GE { cc = ACC_GE; }
+                zir_arm64_load_vreg(AX9, ins.a, spill_base);
+                zir_arm64_load_vreg(AX10, ins.b, spill_base);
+                aa_cmp_rr(AX9, AX10);
+                aa_cset(AX9, cc);
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op >= ZOP_FADD && op <= ZOP_FDIV {
+                zir_arm64_load_vreg(AX9, ins.a, spill_base);
+                aa_fmov_gp_to_d(AD0, AX9);
+                zir_arm64_load_vreg(AX10, ins.b, spill_base);
+                aa_fmov_gp_to_d(AD1, AX10);
+                if op == ZOP_FADD { aa_fadd(AD0, AD0, AD1); }
+                else if op == ZOP_FSUB { aa_fsub(AD0, AD0, AD1); }
+                else if op == ZOP_FMUL { aa_fmul(AD0, AD0, AD1); }
+                else { aa_fdiv(AD0, AD0, AD1); }
+                aa_fmov_d_to_gp(AX9, AD0);
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op >= ZOP_FCMP_EQ && op <= ZOP_FCMP_GE {
+                zir_arm64_load_vreg(AX9, ins.a, spill_base);
+                aa_fmov_gp_to_d(AD0, AX9);
+                zir_arm64_load_vreg(AX10, ins.b, spill_base);
+                aa_fmov_gp_to_d(AD1, AX10);
+                aa_fcmp(AD0, AD1);
+                int fcc = ACC_EQ;
+                if op == ZOP_FCMP_NE { fcc = ACC_NE; }
+                else if op == ZOP_FCMP_LT { fcc = ACC_MI; }
+                else if op == ZOP_FCMP_LE { fcc = ACC_LS; }
+                else if op == ZOP_FCMP_GT { fcc = ACC_GT; }
+                else if op == ZOP_FCMP_GE { fcc = ACC_GE; }
+                aa_cset(AX9, fcc);
+                zir_arm64_store_vreg(ins.dst, AX9, spill_base);
+            } else if op == ZOP_CALL {
+                int ai = 0;
+                while ai < ins.aux {
+                    zir_arm64_load_vreg(AX9, g_zir_args[ins.b + ai], spill_base);
+                    aa_str_64(ASP, ai * 8, AX9);
+                    ai += 1;
+                }
+                aa_bl(ag_fn_label[ins.a]);
+                if ins.dst >= 0 {
+                    if g_zir_vregs[ins.dst].ty == ZTY_BOOL {
+                        aa_uxtb(AX0, AX0);
+                    }
+                    zir_arm64_store_vreg(ins.dst, AX0, spill_base);
+                }
+            }
+            ii += 1;
+        }
+        if bb.term_kind == ZTERM_RET {
+            if bb.term_val >= 0 {
+                zir_arm64_load_vreg(AX0, bb.term_val, spill_base);
+            }
+            aa_b(ret_lbl);
+        } else if bb.term_kind == ZTERM_BR {
+            aa_b(bb_lbls[bb.succ0 - zf.bb_start]);
+        } else if bb.term_kind == ZTERM_CBR {
+            zir_arm64_load_vreg(AX9, bb.term_val, spill_base);
+            aa_cbnz(AX9, bb_lbls[bb.succ0 - zf.bb_start]);
+            aa_b(bb_lbls[bb.succ1 - zf.bb_start]);
+        }
+        bi += 1;
+    }
+
+    aa_bind_label(ret_lbl);
+    si = 0;
+    while si < save_count {
+        aa_ldr_64(zir_arm64_preg(si), AX29, 0 - (si + 1) * 8);
+        si += 1;
+    }
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+    free(bb_lbls as *u8);
+    return true;
+}
+
 fn ag_emit_fn(int fn_id) => void {
+    if g_cli_zir && zir_try_emit_arm64(fn_id) {
+        return;
+    }
     FnInfo f = g_fns[fn_id];
     ag_reset_frame();
     ag_cur_fn = fn_id;
@@ -5087,14 +5459,37 @@ fn ag_emit_extern_c_stub(int fn_id) => void {
 
 fn ag_emit_export_c_wrapper(int fn_id) => void {
     FnInfo f = g_fns[fn_id];
+    if ag_export_c_label[fn_id] >= 0 {
+        aa_bind_label(ag_export_c_label[fn_id]);
+    }
     obj_add_export(f.name, aa_code_len);
     aa_stp_fp_lr_pre();
     aa_mov_rr(AX29, ASP);
-    int sbytes = x_align_up(f.params_len * 8, 16);
+    // Preserve AAPCS64 callee-saved GPRs x19..x28 (80B) and d8..d15 (64B) = 144B (16B aligned).
+    aa_add_ri64(ASP, ASP, -144);
+    int sr = 0;
+    while sr < 10 {
+        aa_str_64(AX29, -8 - sr * 8, 19 + sr);
+        sr += 1;
+    }
+    int sd = 0;
+    while sd < 8 {
+        aa_fmov_d_to_gp(AX9, 8 + sd);
+        aa_str_64(AX29, -88 - sd * 8, AX9);
+        sd += 1;
+    }
+    int total_arg_bytes = 0;
+    int ak = 0;
+    while ak < f.params_len {
+        total_arg_bytes = total_arg_bytes + xl_arg_slot(g_params[g_ints[f.params_start + ak]].ty);
+        ak += 1;
+    }
+    int sbytes = x_align_up(total_arg_bytes, 16);
     if sbytes < 16 { sbytes = 16; }
     aa_add_ri64(ASP, ASP, -sbytes);
     int int_i = 0;
     int fp_i = 0;
+    int stk_i = 0;
     int off = 0;
     int k = 0;
     while k < f.params_len {
@@ -5104,10 +5499,18 @@ fn ag_emit_export_c_wrapper(int fn_id) => void {
                 aa_fmov_d_to_gp(AX9, fp_i);
                 aa_str_64(ASP, off, AX9);
                 fp_i += 1;
+            } else {
+                aa_ldr_64(AX9, AX29, 16 + stk_i * 8);
+                aa_str_64(ASP, off, AX9);
+                stk_i += 1;
             }
         } else if int_i < 8 {
             aa_str_64(ASP, off, int_i);
             int_i += 1;
+        } else {
+            aa_ldr_64(AX9, AX29, 16 + stk_i * 8);
+            aa_str_64(ASP, off, AX9);
+            stk_i += 1;
         }
         off = off + xl_arg_slot(pty);
         k += 1;
@@ -5115,6 +5518,17 @@ fn ag_emit_export_c_wrapper(int fn_id) => void {
     aa_bl(ag_fn_label[fn_id]);
     if f.ret_ty >= 0 && g_types[f.ret_ty].kind == TY_FLOAT {
         aa_fmov_gp_to_d(AD0, AX0);
+    }
+    int rd = 0;
+    while rd < 8 {
+        aa_ldr_64(AX9, AX29, -88 - rd * 8);
+        aa_fmov_gp_to_d(8 + rd, AX9);
+        rd += 1;
+    }
+    int rr = 0;
+    while rr < 10 {
+        aa_ldr_64(19 + rr, AX29, -8 - rr * 8);
+        rr += 1;
     }
     aa_mov_rr(ASP, AX29);
     aa_ldp_fp_lr_post();
@@ -5126,8 +5540,10 @@ fn ag_compile() => bool {
     dw_reset();
     obj_reset_syms();
     ag_failed = 0;
+    ag_asm_err = 0;
     ag_sym_off = xg_alloc_table(g_syms_len);
     ag_fn_label = xg_alloc_table(g_fns_len);
+    ag_export_c_label = xg_alloc_table(g_fns_len);
     ag_clos_drop_label = xg_alloc_table(g_fns_len);
     ag_global_off = xg_alloc_table(g_items_len);
     ag_defer_base = xg_alloc_table(g_stmts_len);
@@ -5140,6 +5556,7 @@ fn ag_compile() => bool {
     int i = 0;
     while i < g_fns_len {
         ag_fn_label[i] = -1;
+        ag_export_c_label[i] = -1;
         ag_clos_drop_label[i] = -1;
         i += 1;
     }
@@ -5177,6 +5594,9 @@ fn ag_compile() => bool {
             }
         } else {
             ag_fn_label[i] = aa_new_label();
+            if g_fns[i].kind == FN_NORMAL && g_fns[i].abi == "c" {
+                ag_export_c_label[i] = aa_new_label();
+            }
             if g_fns[i].kind == FN_LAMBDA && g_fns[i].cap_len > 0 {
                 ag_clos_drop_label[i] = aa_new_label();
             }
@@ -5335,5 +5755,5 @@ fn ag_compile() => bool {
         diag_error("E0402", "native backend: unbound arm64 code label", 0, 0);
         ag_failed = 1;
     }
-    return ag_failed == 0;
+    return ag_failed == 0 && ag_asm_err == 0;
 }

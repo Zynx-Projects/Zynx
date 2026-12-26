@@ -1,0 +1,1396 @@
+import "./ast";
+
+// =========================================================================
+// Section 5b: Stackless `async`/`await` State-Machine Lowering (ADR-004)
+// Desugars contextual `async fn` & postfix `.await` into plain Zynx AST:
+//   - `struct <name>__Future` (state, params, lifted locals, child futures)
+//   - `fn <name>__zero() => <name>__Future`
+//   - `fn <name>(params) => <name>__Future`
+//   - `fn <name>__poll(*<name>__Future self, *Waker waker) => Poll<R>`
+// Preserves the 43-keyword budget and works identically on x64 and ARM64.
+// =========================================================================
+
+struct AsyncFnEntry {
+    int item_id;
+    str name;
+    str fut_name;
+    str poll_name;
+    str zero_name;
+    int ret_ty;
+    int is_builtin;
+    int is_void;
+}
+
+*AsyncFnEntry g_async_fns = null;
+int g_async_fns_len = 0;
+int g_async_fns_cap = 0;
+
+struct AsyncLocal {
+    str name;
+    int ty;
+}
+
+*AsyncLocal g_al_locals = null;
+int g_al_locals_len = 0;
+int g_al_locals_cap = 0;
+
+*int g_al_child_entry = null;
+*int g_al_child_expr = null;
+int g_al_awaits_len = 0;
+int g_al_awaits_cap = 0;
+
+*int g_al_defers = null;
+int g_al_defers_len = 0;
+int g_al_defers_cap = 0;
+
+int g_al_next_state = 1;
+int g_al_cur_is_void = 0;
+int g_al_cur_ret_ty = -1;
+
+int g_al_seq = 0;
+
+fn al_alloc_state() => int {
+    int s = g_al_next_state;
+    g_al_next_state += 1;
+    return s;
+}
+
+fn al_push_defer(int expr_id) => void {
+    if g_al_defers_len >= g_al_defers_cap {
+        int ncap = if g_al_defers_cap == 0 { 16 } else { g_al_defers_cap * 2 };
+        g_al_defers = realloc_bytes(g_al_defers as *u8, ncap * 8) as *int;
+        g_al_defers_cap = ncap;
+    }
+    g_al_defers[g_al_defers_len] = expr_id;
+    g_al_defers_len += 1;
+}
+
+fn al_reset() => void {
+    g_async_fns_len = 0;
+    g_al_seq = 0;
+}
+
+fn al_push_fn(AsyncFnEntry e) => int {
+    if g_async_fns_len >= g_async_fns_cap {
+        int ncap = if g_async_fns_cap == 0 { 32 } else { g_async_fns_cap * 2 };
+        g_async_fns = realloc_bytes(g_async_fns as *u8, ncap * sizeof(AsyncFnEntry)) as *AsyncFnEntry;
+        g_async_fns_cap = ncap;
+    }
+    int idx = g_async_fns_len;
+    g_async_fns[idx] = e;
+    g_async_fns_len += 1;
+    return idx;
+}
+
+fn al_find_fn(str name) => int {
+    int i = 0;
+    while i < g_async_fns_len {
+        if g_async_fns[i].name == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn al_push_local(str name, int ty) => void {
+    int i = 0;
+    while i < g_al_locals_len {
+        if g_al_locals[i].name == name {
+            return;
+        }
+        i += 1;
+    }
+    if g_al_locals_len >= g_al_locals_cap {
+        int ncap = if g_al_locals_cap == 0 { 32 } else { g_al_locals_cap * 2 };
+        g_al_locals = realloc_bytes(g_al_locals as *u8, ncap * sizeof(AsyncLocal)) as *AsyncLocal;
+        g_al_locals_cap = ncap;
+    }
+    g_al_locals[g_al_locals_len] = AsyncLocal { name: name, ty: ty };
+    g_al_locals_len += 1;
+}
+
+fn al_is_lifted(str name) => bool {
+    int i = 0;
+    while i < g_al_locals_len {
+        if g_al_locals[i].name == name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn al_add_await(int child_idx, int call_expr) => int {
+    if g_al_awaits_len >= g_al_awaits_cap {
+        int ncap = if g_al_awaits_cap == 0 { 16 } else { g_al_awaits_cap * 2 };
+        g_al_child_entry = realloc_bytes(g_al_child_entry as *u8, ncap * 8) as *int;
+        g_al_child_expr = realloc_bytes(g_al_child_expr as *u8, ncap * 8) as *int;
+        g_al_awaits_cap = ncap;
+    }
+    int idx = g_al_awaits_len;
+    g_al_child_entry[idx] = child_idx;
+    g_al_child_expr[idx] = call_expr;
+    g_al_awaits_len += 1;
+    return idx + 1;
+}
+
+fn al_push_int(int v) => int {
+    if g_ints_len >= g_ints_cap {
+        int ncap = if g_ints_cap == 0 { 256 } else { g_ints_cap * 2 };
+        g_ints = realloc_bytes(g_ints as *u8, ncap * 8) as *int;
+        g_ints_cap = ncap;
+    }
+    int idx = g_ints_len;
+    g_ints[idx] = v;
+    g_ints_len += 1;
+    return idx;
+}
+
+fn al_make_int_ty(int line, int col) => int {
+    return add_type(TypeNode { kind: TY_INT, name: "int", inner: -1, list_start: 0, list_len: 0, line: line, col: col });
+}
+
+fn al_make_named_ty(str name, int line, int col) => int {
+    return add_type(TypeNode { kind: TY_NAMED, name: name, inner: -1, list_start: 0, list_len: 0, line: line, col: col });
+}
+
+fn al_make_ptr_ty(int inner, int line, int col) => int {
+    return add_type(TypeNode { kind: TY_PTR, name: "", inner: inner, list_start: 0, list_len: 0, line: line, col: col });
+}
+
+fn al_make_poll_ty(int ret_ty, int line, int col) => int {
+    int st = al_push_int(ret_ty);
+    return add_type(TypeNode { kind: TY_GENERIC, name: "Poll", inner: -1, list_start: st, list_len: 1, line: line, col: col });
+}
+
+fn al_make_int_expr(int v, int line, int col) => int {
+    ExprNode e = new_expr(EX_INT, line, col);
+    e.ival = v;
+    e.sval = "";
+    return add_expr(e);
+}
+
+fn al_make_ident_expr(str name, int line, int col) => int {
+    ExprNode e = new_expr(EX_IDENT, line, col);
+    e.sval = name;
+    return add_expr(e);
+}
+
+fn al_make_self_field(str field, int line, int col) => int {
+    ExprNode e = new_expr(EX_FIELD, line, col);
+    e.a = al_make_ident_expr("self", line, col);
+    e.sval = field;
+    return add_expr(e);
+}
+
+fn al_make_poll_ready(int val_expr, int line, int col) => int {
+    int a_st = al_push_int(val_expr);
+    ExprNode e = new_expr(EX_ENUM, line, col);
+    e.sval = "Poll";
+    e.sval2 = "Ready";
+    e.ival = 1;
+    e.list_start = a_st;
+    e.list_len = 1;
+    return add_expr(e);
+}
+
+fn al_make_poll_pending(int line, int col) => int {
+    ExprNode e = new_expr(EX_ENUM, line, col);
+    e.sval = "Poll";
+    e.sval2 = "Pending";
+    e.ival = 0;
+    e.list_start = 0;
+    e.list_len = 0;
+    return add_expr(e);
+}
+
+fn al_make_zero_expr(int ty_id, int line, int col) => int {
+    if ty_id < 0 || ty_id >= g_types_len {
+        return al_make_int_expr(0, line, col);
+    }
+    TypeNode t = g_types[ty_id];
+    if t.kind == TY_INT || t.kind == TY_U8 || t.kind == TY_I8 || t.kind == TY_I16
+        || t.kind == TY_I32 || t.kind == TY_U16 || t.kind == TY_U32 || t.kind == TY_U64 {
+        return al_make_int_expr(0, line, col);
+    }
+    if t.kind == TY_FLOAT || t.kind == TY_F32 {
+        ExprNode fe = new_expr(EX_FLOAT, line, col);
+        fe.sval = "0.0";
+        return add_expr(fe);
+    }
+    if t.kind == TY_BOOL {
+        ExprNode be = new_expr(EX_BOOL, line, col);
+        be.ival = 0;
+        return add_expr(be);
+    }
+    if t.kind == TY_STR {
+        ExprNode se = new_expr(EX_STR, line, col);
+        se.sval = "";
+        return add_expr(se);
+    }
+    if t.kind == TY_PTR {
+        return add_expr(new_expr(EX_NULL, line, col));
+    }
+    if t.kind == TY_NAMED {
+        if t.name == "i8" || t.name == "i16" || t.name == "i32" || t.name == "i64"
+            || t.name == "u16" || t.name == "u32" || t.name == "u64" {
+            return al_make_int_expr(0, line, col);
+        }
+        if t.name == "f32" || t.name == "f64" {
+            ExprNode fe = new_expr(EX_FLOAT, line, col);
+            fe.sval = "0.0";
+            return add_expr(fe);
+        }
+        int i = 0;
+        while i < g_async_fns_len {
+            if g_async_fns[i].fut_name == t.name {
+                ExprNode ce = new_expr(EX_CALL, line, col);
+                ce.a = al_make_ident_expr(g_async_fns[i].zero_name, line, col);
+                return add_expr(ce);
+            }
+            i += 1;
+        }
+    }
+    diag_error("E0250", "unsupported local or field type inside async fn (expected primitive, str, pointer, or async future)", line, col);
+    return -1;
+}
+
+fn al_check_no_await_expr(int e_id) => bool {
+    if e_id < 0 || e_id >= g_exprs_len { return true; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_AWAIT {
+        diag_error("E0250", "'.await' is only allowed as a direct statement, let initializer, assignment RHS, or return value inside an async fn", e.line, e.col);
+        return false;
+    }
+    if e.kind == EX_UNARY {
+        return al_check_no_await_expr(e.b);
+    }
+    if e.kind == EX_CAST || e.kind == EX_TRY || e.kind == EX_UNWRAP {
+        return al_check_no_await_expr(e.a);
+    }
+    if e.kind == EX_BINARY {
+        return al_check_no_await_expr(e.b) && al_check_no_await_expr(e.c);
+    }
+    if e.kind == EX_CALL {
+        if !al_check_no_await_expr(e.a) { return false; }
+        int i = 0;
+        while i < e.list_len {
+            if !al_check_no_await_expr(g_ints[e.list_start + i]) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+    if e.kind == EX_INDEX {
+        return al_check_no_await_expr(e.a) && al_check_no_await_expr(e.b);
+    }
+    if e.kind == EX_FIELD {
+        return al_check_no_await_expr(e.a);
+    }
+    if e.kind == EX_STRUCT {
+        int i = 0;
+        while i < e.list_len {
+            if !al_check_no_await_expr(g_finits[g_ints[e.list_start + i]].expr_id) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+    if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE {
+        int i = 0;
+        while i < e.list_len {
+            if !al_check_no_await_expr(g_ints[e.list_start + i]) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK {
+        return al_check_no_await_block(e.a);
+    }
+    if e.kind == EX_IF {
+        if !al_check_no_await_expr(e.a) { return false; }
+        if !al_check_no_await_block(e.b) { return false; }
+        if e.d == 1 { return al_check_no_await_expr(e.c); }
+        if e.d == 0 { return al_check_no_await_block(e.c); }
+        return true;
+    }
+    if e.kind == EX_MATCH {
+        if !al_check_no_await_expr(e.a) { return false; }
+        int i = 0;
+        while i < e.list_len {
+            if !al_check_no_await_expr(g_arms[g_ints[e.list_start + i]].body_expr) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+    return true;
+}
+
+fn al_check_no_await_stmt(int s_id) => bool {
+    if s_id < 0 || s_id >= g_stmts_len { return true; }
+    StmtNode s = g_stmts[s_id];
+    if s.kind == ST_BLOCK { return al_check_no_await_block(s.a); }
+    if s.kind == ST_WHILE { return al_check_no_await_expr(s.a) && al_check_no_await_block(s.b); }
+    if s.kind == ST_LOOP { return al_check_no_await_block(s.a); }
+    if s.kind == ST_FOR_C { return al_check_no_await_stmt(s.a) && al_check_no_await_expr(s.b) && al_check_no_await_stmt(s.c) && al_check_no_await_block(s.d); }
+    if s.kind == ST_FOR_RANGE { return al_check_no_await_expr(s.b) && al_check_no_await_block(s.d); }
+    if s.kind == ST_LET { return al_check_no_await_expr(s.b); }
+    if s.kind == ST_ASSIGN { return al_check_no_await_expr(s.a) && al_check_no_await_expr(s.c); }
+    if s.kind == ST_RETURN || s.kind == ST_EXPR || s.kind == ST_DEFER || s.kind == ST_DELETE { return al_check_no_await_expr(s.a); }
+    return true;
+}
+
+fn al_check_no_await_block(int blk_id) => bool {
+    if blk_id < 0 || blk_id >= g_blocks_len { return true; }
+    BlockNode b = g_blocks[blk_id];
+    int i = 0;
+    while i < b.stmts_len {
+        if !al_check_no_await_stmt(g_ints[b.stmts_start + i]) { return false; }
+        i += 1;
+    }
+    return al_check_no_await_expr(b.tail_expr);
+}
+
+fn al_rewrite_expr(int e_id) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_IDENT {
+        if al_is_lifted(e.sval) {
+            int ln = e.line;
+            int cl = e.col;
+            str nm = e.sval;
+            e.kind = EX_FIELD;
+            e.a = al_make_ident_expr("self", ln, cl);
+            e.sval = nm;
+            g_exprs[e_id] = e;
+        }
+        return;
+    }
+    if e.kind == EX_UNARY {
+        al_rewrite_expr(e.b);
+        return;
+    }
+    if e.kind == EX_CAST || e.kind == EX_TRY || e.kind == EX_UNWRAP {
+        al_rewrite_expr(e.a);
+        return;
+    }
+    if e.kind == EX_BINARY {
+        al_rewrite_expr(e.b);
+        al_rewrite_expr(e.c);
+        return;
+    }
+    if e.kind == EX_CALL {
+        // Keep bare callee ident untouched if it names a function (only rewrite args & field receivers).
+        if g_exprs[e.a].kind != EX_IDENT {
+            al_rewrite_expr(e.a);
+        }
+        int i = 0;
+        while i < e.list_len {
+            al_rewrite_expr(g_ints[e.list_start + i]);
+            i += 1;
+        }
+        return;
+    }
+    if e.kind == EX_INDEX {
+        al_rewrite_expr(e.a);
+        al_rewrite_expr(e.b);
+        return;
+    }
+    if e.kind == EX_FIELD {
+        al_rewrite_expr(e.a);
+        return;
+    }
+    if e.kind == EX_STRUCT {
+        int i = 0;
+        while i < e.list_len {
+            al_rewrite_expr(g_finits[g_ints[e.list_start + i]].expr_id);
+            i += 1;
+        }
+        return;
+    }
+    if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE {
+        int i = 0;
+        while i < e.list_len {
+            al_rewrite_expr(g_ints[e.list_start + i]);
+            i += 1;
+        }
+        return;
+    }
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK {
+        al_rewrite_block(e.a);
+        return;
+    }
+    if e.kind == EX_IF {
+        al_rewrite_expr(e.a);
+        al_rewrite_block(e.b);
+        if e.d == 1 { al_rewrite_expr(e.c); }
+        else if e.d == 0 { al_rewrite_block(e.c); }
+        return;
+    }
+    if e.kind == EX_MATCH {
+        al_rewrite_expr(e.a);
+        int i = 0;
+        while i < e.list_len {
+            al_rewrite_expr(g_arms[g_ints[e.list_start + i]].body_expr);
+            i += 1;
+        }
+        return;
+    }
+}
+
+fn al_rewrite_stmt(int s_id) => void {
+    if s_id < 0 || s_id >= g_stmts_len { return; }
+    StmtNode s = g_stmts[s_id];
+    if s.kind == ST_BLOCK { al_rewrite_block(s.a); return; }
+    if s.kind == ST_WHILE { al_rewrite_expr(s.a); al_rewrite_block(s.b); return; }
+    if s.kind == ST_LOOP { al_rewrite_block(s.a); return; }
+    if s.kind == ST_FOR_C {
+        al_rewrite_stmt(s.a);
+        al_rewrite_expr(s.b);
+        al_rewrite_stmt(s.c);
+        al_rewrite_block(s.d);
+        return;
+    }
+    if s.kind == ST_FOR_RANGE { al_rewrite_expr(s.b); al_rewrite_block(s.d); return; }
+    if s.kind == ST_LET {
+        al_rewrite_expr(s.b);
+        if al_is_lifted(s.name) {
+            s.kind = ST_ASSIGN;
+            s.a = al_make_self_field(s.name, s.line, s.col);
+            s.c = s.b;
+            s.b = TK_EQ;
+            g_stmts[s_id] = s;
+        }
+        return;
+    }
+    if s.kind == ST_ASSIGN {
+        al_rewrite_expr(s.a);
+        al_rewrite_expr(s.c);
+        return;
+    }
+    if s.kind == ST_RETURN {
+        if s.a >= 0 {
+            al_rewrite_expr(s.a);
+        }
+        return;
+    }
+    if s.kind == ST_EXPR || s.kind == ST_DELETE || s.kind == ST_DEFER { al_rewrite_expr(s.a); return; }
+}
+
+fn al_rewrite_block(int blk_id) => void {
+    if blk_id < 0 || blk_id >= g_blocks_len { return; }
+    BlockNode b = g_blocks[blk_id];
+    int i = 0;
+    while i < b.stmts_len {
+        al_rewrite_stmt(g_ints[b.stmts_start + i]);
+        i += 1;
+    }
+    al_rewrite_expr(b.tail_expr);
+}
+
+fn al_make_state_set_stmt(int state_val, int line, int col) => int {
+    StmtNode st = new_stmt(ST_ASSIGN, line, col);
+    st.a = al_make_self_field("state", line, col);
+    st.b = TK_EQ;
+    st.c = al_make_int_expr(state_val, line, col);
+    return add_stmt(st);
+}
+
+fn al_make_ret_ready_stmt(int val_expr, int line, int col) => int {
+    StmtNode st = new_stmt(ST_RETURN, line, col);
+    st.a = al_make_poll_ready(val_expr, line, col);
+    return add_stmt(st);
+}
+
+fn al_make_state_if_stmt(int state_val, *IntBuf body_stmts, int line, int col) => int {
+    int st_start = 0;
+    int st_len = 0;
+    st_start, st_len = ib_commit(body_stmts);
+    int blk = add_block(BlockNode { stmts_start: st_start, stmts_len: st_len, tail_expr: -1, line: line, col: col });
+    ExprNode cmp = new_expr(EX_BINARY, line, col);
+    cmp.a = TK_EQEQ;
+    cmp.b = al_make_self_field("state", line, col);
+    cmp.c = al_make_int_expr(state_val, line, col);
+    int cond = add_expr(cmp);
+    ExprNode ife = new_expr(EX_IF, line, col);
+    ife.a = cond;
+    ife.b = blk;
+    ife.c = -1;
+    ife.d = -1;
+    StmtNode ss = new_stmt(ST_EXPR, line, col);
+    ss.a = add_expr(ife);
+    return add_stmt(ss);
+}
+
+fn al_copy_item_meta(int new_id, int orig_id) => void {
+    g_item_mod[new_id] = g_item_mod[orig_id];
+    g_item_files[new_id] = g_item_files[orig_id];
+}
+
+fn al_resolve_await_call(int await_expr) => (bool, int, int) {
+    ExprNode aw = g_exprs[await_expr];
+    int inner = aw.a;
+    if inner < 0 || g_exprs[inner].kind != EX_CALL {
+        diag_error("E0250", "'.await' operand must be a direct call to an async fn or yieldOnce(...)", aw.line, aw.col);
+        return (false, -1, -1);
+    }
+    ExprNode ce = g_exprs[inner];
+    if g_exprs[ce.a].kind != EX_IDENT {
+        diag_error("E0250", "'.await' operand must be a direct call to an async fn or yieldOnce(...)", aw.line, aw.col);
+        return (false, -1, -1);
+    }
+    int cidx = al_find_fn(g_exprs[ce.a].sval);
+    if cidx < 0 {
+        diag_error("E0250", str_concat("'.await' target is not a known async fn: ", g_exprs[ce.a].sval), aw.line, aw.col);
+        return (false, -1, -1);
+    }
+    return (true, cidx, inner);
+}
+
+fn al_has_await_expr(int e_id) => bool {
+    if e_id < 0 || e_id >= g_exprs_len { return false; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_AWAIT { return true; }
+    if e.kind == EX_UNARY { return al_has_await_expr(e.b); }
+    if e.kind == EX_CAST || e.kind == EX_TRY || e.kind == EX_UNWRAP || e.kind == EX_FIELD {
+        return al_has_await_expr(e.a);
+    }
+    if e.kind == EX_BINARY { return al_has_await_expr(e.b) || al_has_await_expr(e.c); }
+    if e.kind == EX_INDEX { return al_has_await_expr(e.a) || al_has_await_expr(e.b); }
+    if e.kind == EX_CALL {
+        if al_has_await_expr(e.a) { return true; }
+        int i = 0;
+        while i < e.list_len {
+            if al_has_await_expr(g_ints[e.list_start + i]) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+    if e.kind == EX_STRUCT {
+        int i = 0;
+        while i < e.list_len {
+            if al_has_await_expr(g_finits[g_ints[e.list_start + i]].expr_id) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+    if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE {
+        int i = 0;
+        while i < e.list_len {
+            if al_has_await_expr(g_ints[e.list_start + i]) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK { return al_has_await_block(e.a); }
+    if e.kind == EX_IF {
+        if al_has_await_expr(e.a) || al_has_await_block(e.b) { return true; }
+        if e.d == 1 { return al_has_await_expr(e.c); }
+        if e.d == 0 { return al_has_await_block(e.c); }
+        return false;
+    }
+    if e.kind == EX_MATCH {
+        if al_has_await_expr(e.a) { return true; }
+        int i = 0;
+        while i < e.list_len {
+            if al_has_await_expr(g_arms[g_ints[e.list_start + i]].body_expr) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn al_has_await_stmt(int s_id) => bool {
+    if s_id < 0 || s_id >= g_stmts_len { return false; }
+    StmtNode s = g_stmts[s_id];
+    if s.kind == ST_BLOCK { return al_has_await_block(s.a); }
+    if s.kind == ST_WHILE { return al_has_await_expr(s.a) || al_has_await_block(s.b); }
+    if s.kind == ST_LOOP { return al_has_await_block(s.a); }
+    if s.kind == ST_FOR_C { return al_has_await_stmt(s.a) || al_has_await_expr(s.b) || al_has_await_stmt(s.c) || al_has_await_block(s.d); }
+    if s.kind == ST_FOR_RANGE { return al_has_await_expr(s.b) || al_has_await_block(s.d); }
+    if s.kind == ST_LET { return al_has_await_expr(s.b); }
+    if s.kind == ST_ASSIGN { return al_has_await_expr(s.a) || al_has_await_expr(s.c); }
+    if s.kind == ST_RETURN || s.kind == ST_EXPR || s.kind == ST_DEFER || s.kind == ST_DELETE {
+        return al_has_await_expr(s.a);
+    }
+    return false;
+}
+
+fn al_has_return_expr(int e_id, int in_await_loop) => bool {
+    if e_id < 0 || e_id >= g_exprs_len { return false; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK { return al_has_return_block(e.a, in_await_loop); }
+    if e.kind == EX_IF {
+        if al_has_return_block(e.b, in_await_loop) { return true; }
+        if e.d == 1 { return al_has_return_expr(e.c, in_await_loop); }
+        if e.d == 0 { return al_has_return_block(e.c, in_await_loop); }
+    }
+    return false;
+}
+
+fn al_has_return_stmt(int s_id, int in_await_loop) => bool {
+    if s_id < 0 || s_id >= g_stmts_len { return false; }
+    StmtNode s = g_stmts[s_id];
+    if s.kind == ST_RETURN { return true; }
+    if in_await_loop != 0 && (s.kind == ST_BREAK || s.kind == ST_CONTINUE) { return true; }
+    if s.kind == ST_BLOCK { return al_has_return_block(s.a, in_await_loop); }
+    if s.kind == ST_WHILE { return al_has_return_block(s.b, 0); }
+    if s.kind == ST_LOOP { return al_has_return_block(s.a, 0); }
+    if s.kind == ST_FOR_C { return al_has_return_block(s.d, 0); }
+    if s.kind == ST_FOR_RANGE { return al_has_return_block(s.d, 0); }
+    if s.kind == ST_EXPR { return al_has_return_expr(s.a, in_await_loop); }
+    return false;
+}
+
+fn al_has_return_block(int blk_id, int in_await_loop) => bool {
+    if blk_id < 0 || blk_id >= g_blocks_len { return false; }
+    BlockNode b = g_blocks[blk_id];
+    int i = 0;
+    while i < b.stmts_len {
+        if al_has_return_stmt(g_ints[b.stmts_start + i], in_await_loop) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn al_has_await_block(int blk_id) => bool {
+    if blk_id < 0 || blk_id >= g_blocks_len { return false; }
+    BlockNode b = g_blocks[blk_id];
+    int i = 0;
+    while i < b.stmts_len {
+        if al_has_await_stmt(g_ints[b.stmts_start + i]) { return true; }
+        i += 1;
+    }
+    return al_has_await_expr(b.tail_expr);
+}
+
+fn al_clone_expr(int e_id) => int {
+    if e_id < 0 || e_id >= g_exprs_len { return -1; }
+    ExprNode src = g_exprs[e_id];
+    ExprNode dst = src;
+    if src.kind == EX_UNARY {
+        dst.b = al_clone_expr(src.b);
+    } else if src.kind == EX_CAST || src.kind == EX_TRY || src.kind == EX_UNWRAP || src.kind == EX_FIELD {
+        dst.a = al_clone_expr(src.a);
+    } else if src.kind == EX_BINARY {
+        dst.b = al_clone_expr(src.b);
+        dst.c = al_clone_expr(src.c);
+    } else if src.kind == EX_INDEX {
+        dst.a = al_clone_expr(src.a);
+        dst.b = al_clone_expr(src.b);
+    } else if src.kind == EX_CALL {
+        dst.a = al_clone_expr(src.a);
+        if src.list_len > 0 {
+            IntBuf args = ib_new();
+            int i = 0;
+            while i < src.list_len {
+                ib_push(&args, al_clone_expr(g_ints[src.list_start + i]));
+                i += 1;
+            }
+            ls, ll = ib_commit(&args);
+            dst.list_start = ls;
+            dst.list_len = ll;
+        }
+    } else if src.kind == EX_STRUCT {
+        if src.list_len > 0 {
+            IntBuf fis = ib_new();
+            int i = 0;
+            while i < src.list_len {
+                FieldInitNode fi = g_finits[g_ints[src.list_start + i]];
+                fi.expr_id = al_clone_expr(fi.expr_id);
+                ib_push(&fis, add_finit(fi));
+                i += 1;
+            }
+            ls, ll = ib_commit(&fis);
+            dst.list_start = ls;
+            dst.list_len = ll;
+        }
+    } else if src.kind == EX_ENUM || src.kind == EX_SLICE || src.kind == EX_TUPLE {
+        if src.list_len > 0 {
+            IntBuf es = ib_new();
+            int i = 0;
+            while i < src.list_len {
+                ib_push(&es, al_clone_expr(g_ints[src.list_start + i]));
+                i += 1;
+            }
+            ls, ll = ib_commit(&es);
+            dst.list_start = ls;
+            dst.list_len = ll;
+        }
+    } else if src.kind == EX_BLOCK || src.kind == EX_TRY_BLOCK {
+        dst.a = al_clone_block(src.a);
+    } else if src.kind == EX_IF {
+        dst.a = al_clone_expr(src.a);
+        dst.b = al_clone_block(src.b);
+        if src.d == 1 { dst.c = al_clone_expr(src.c); }
+        else if src.d == 0 { dst.c = al_clone_block(src.c); }
+    } else if src.kind == EX_MATCH {
+        dst.a = al_clone_expr(src.a);
+        if src.list_len > 0 {
+            IntBuf ams = ib_new();
+            int i = 0;
+            while i < src.list_len {
+                ArmNode arm = g_arms[g_ints[src.list_start + i]];
+                arm.body_expr = al_clone_expr(arm.body_expr);
+                ib_push(&ams, add_arm(arm));
+                i += 1;
+            }
+            ls, ll = ib_commit(&ams);
+            dst.list_start = ls;
+            dst.list_len = ll;
+        }
+    }
+    return add_expr(dst);
+}
+
+fn al_clone_stmt(int s_id) => int {
+    if s_id < 0 || s_id >= g_stmts_len { return -1; }
+    StmtNode src = g_stmts[s_id];
+    StmtNode dst = src;
+    if src.kind == ST_BLOCK { dst.a = al_clone_block(src.a); }
+    else if src.kind == ST_LET { dst.b = al_clone_expr(src.b); }
+    else if src.kind == ST_ASSIGN { dst.a = al_clone_expr(src.a); dst.c = al_clone_expr(src.c); }
+    else if src.kind == ST_RETURN || src.kind == ST_EXPR || src.kind == ST_DELETE || src.kind == ST_DEFER {
+        dst.a = al_clone_expr(src.a);
+    } else if src.kind == ST_WHILE { dst.a = al_clone_expr(src.a); dst.b = al_clone_block(src.b); }
+    else if src.kind == ST_LOOP { dst.a = al_clone_block(src.a); }
+    else if src.kind == ST_FOR_C {
+        dst.a = al_clone_stmt(src.a);
+        dst.b = al_clone_expr(src.b);
+        dst.c = al_clone_stmt(src.c);
+        dst.d = al_clone_block(src.d);
+    } else if src.kind == ST_FOR_RANGE {
+        dst.b = al_clone_expr(src.b);
+        dst.d = al_clone_block(src.d);
+    }
+    return add_stmt(dst);
+}
+
+fn al_clone_block(int blk_id) => int {
+    if blk_id < 0 || blk_id >= g_blocks_len { return -1; }
+    BlockNode b = g_blocks[blk_id];
+    IntBuf st = ib_new();
+    int i = 0;
+    while i < b.stmts_len {
+        ib_push(&st, al_clone_stmt(g_ints[b.stmts_start + i]));
+        i += 1;
+    }
+    ns, nl = ib_commit(&st);
+    return add_block(BlockNode { stmts_start: ns, stmts_len: nl, tail_expr: al_clone_expr(b.tail_expr), line: b.line, col: b.col });
+}
+
+fn al_push_continue_stmt(*IntBuf seg, int line, int col) => void {
+    ib_push(seg, add_stmt(new_stmt(ST_CONTINUE, line, col)));
+}
+
+fn al_emit_goto_state(*IntBuf seg, int target_state, int line, int col) => void {
+    ib_push(seg, al_make_state_set_stmt(target_state, line, col));
+    al_push_continue_stmt(seg, line, col);
+}
+
+fn al_emit_defers_lifo(*IntBuf seg, int line, int col) => void {
+    int di = g_al_defers_len - 1;
+    while di >= 0 {
+        StmtNode ds = new_stmt(ST_EXPR, line, col);
+        ds.a = al_clone_expr(g_al_defers[di]);
+        ib_push(seg, add_stmt(ds));
+        di -= 1;
+    }
+}
+
+fn al_emit_return_ready(*IntBuf seg, int val_expr, bool is_bound_ident, int line, int col) => void {
+    if g_al_cur_is_void != 0 {
+        al_emit_defers_lifo(seg, line, col);
+        ib_push(seg, al_make_state_set_stmt(-1, line, col));
+        ib_push(seg, al_make_ret_ready_stmt(al_make_int_expr(0, line, col), line, col));
+        return;
+    }
+    if g_al_defers_len > 0 && !is_bound_ident {
+        StmtNode tmp = new_stmt(ST_LET, line, col);
+        tmp.name = "__al_ret";
+        tmp.a = g_al_cur_ret_ty;
+        tmp.b = val_expr;
+        ib_push(seg, add_stmt(tmp));
+        al_emit_defers_lifo(seg, line, col);
+        ib_push(seg, al_make_state_set_stmt(-1, line, col));
+        ib_push(seg, al_make_ret_ready_stmt(al_make_ident_expr("__al_ret", line, col), line, col));
+        return;
+    }
+    if g_al_defers_len > 0 {
+        al_emit_defers_lifo(seg, line, col);
+    }
+    ib_push(seg, al_make_state_set_stmt(-1, line, col));
+    ib_push(seg, al_make_ret_ready_stmt(val_expr, line, col));
+}
+
+fn al_make_branch_stmt(int cond, int then_state, int else_state, int line, int col) => int {
+    IntBuf tb = ib_new();
+    al_emit_goto_state(&tb, then_state, line, col);
+    ts, tl = ib_commit(&tb);
+    int tblk = add_block(BlockNode { stmts_start: ts, stmts_len: tl, tail_expr: -1, line: line, col: col });
+
+    IntBuf eb = ib_new();
+    al_emit_goto_state(&eb, else_state, line, col);
+    es, el = ib_commit(&eb);
+    int eblk = add_block(BlockNode { stmts_start: es, stmts_len: el, tail_expr: -1, line: line, col: col });
+
+    ExprNode ife = new_expr(EX_IF, line, col);
+    ife.a = cond;
+    ife.b = tblk;
+    ife.c = eblk;
+    ife.d = 0;
+    StmtNode ss = new_stmt(ST_EXPR, line, col);
+    ss.a = add_expr(ife);
+    return add_stmt(ss);
+}
+
+fn al_lower_block_into(*IntBuf state_stmts, int blk_id, int start_state, int exit_state, int brk_state, int cont_state, int depth) => (bool, bool) {
+    BlockNode body = g_blocks[blk_id];
+    int cur_state = start_state;
+    IntBuf cur_seg = ib_new();
+    bool terminated = false;
+    int ln = body.line;
+    int cl = body.col;
+
+    int si = 0;
+    int total_stmts = body.stmts_len + (if body.tail_expr >= 0 { 1 } else { 0 });
+    while si < total_stmts && !terminated {
+        int s_id = -1;
+        if si >= body.stmts_len {
+            StmtNode ts = new_stmt(ST_RETURN, ln, cl);
+            ts.a = body.tail_expr;
+            s_id = add_stmt(ts);
+        } else {
+            s_id = g_ints[body.stmts_start + si];
+        }
+        StmtNode s = g_stmts[s_id];
+        if s.kind == ST_DEFER {
+            if depth > 0 {
+                diag_error("E0250", "'defer' inside conditional or loop branch in async fn is not supported", s.line, s.col);
+                ib_free(&cur_seg);
+                return (false, false);
+            }
+            if !al_check_no_await_expr(s.a) {
+                ib_free(&cur_seg);
+                return (false, false);
+            }
+            al_rewrite_expr(s.a);
+            al_push_defer(s.a);
+            si += 1;
+            continue;
+        }
+        if s.kind == ST_BREAK && brk_state >= 0 {
+            al_emit_goto_state(&cur_seg, brk_state, s.line, s.col);
+            ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, s.line, s.col));
+            cur_seg = ib_new();
+            terminated = true;
+            si += 1;
+            continue;
+        }
+        if s.kind == ST_CONTINUE && cont_state >= 0 {
+            al_emit_goto_state(&cur_seg, cont_state, s.line, s.col);
+            ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, s.line, s.col));
+            cur_seg = ib_new();
+            terminated = true;
+            si += 1;
+            continue;
+        }
+        int in_al = if brk_state >= 0 || cont_state >= 0 { 1 } else { 0 };
+        if s.kind == ST_BLOCK && (al_has_await_block(s.a) || al_has_return_block(s.a, in_al)) {
+            int inner_state = al_alloc_state();
+            int next_after = al_alloc_state();
+            al_emit_goto_state(&cur_seg, inner_state, s.line, s.col);
+            ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, s.line, s.col));
+            cur_seg = ib_new();
+            ok_b, end_b = al_lower_block_into(state_stmts, s.a, inner_state, next_after, brk_state, cont_state, depth + 1);
+            if !ok_b { ib_free(&cur_seg); return (false, false); }
+            cur_state = next_after;
+            if end_b && exit_state >= 0 && si == total_stmts - 1 {
+                terminated = true;
+            }
+            si += 1;
+            continue;
+        }
+        if s.kind == ST_WHILE && (al_has_await_stmt(s_id) || al_has_return_block(s.b, 0)) {
+            if !al_check_no_await_expr(s.a) {
+                ib_free(&cur_seg);
+                return (false, false);
+            }
+            al_rewrite_expr(s.a);
+            int hdr_state = al_alloc_state();
+            int body_state = al_alloc_state();
+            int after_state = al_alloc_state();
+            al_emit_goto_state(&cur_seg, hdr_state, s.line, s.col);
+            ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, s.line, s.col));
+            cur_seg = ib_new();
+            ib_push(&cur_seg, al_make_branch_stmt(s.a, body_state, after_state, s.line, s.col));
+            ib_push(state_stmts, al_make_state_if_stmt(hdr_state, &cur_seg, s.line, s.col));
+            cur_seg = ib_new();
+            ok_w, _end_w = al_lower_block_into(state_stmts, s.b, body_state, hdr_state, after_state, hdr_state, depth + 1);
+            if !ok_w { ib_free(&cur_seg); return (false, false); }
+            cur_state = after_state;
+            si += 1;
+            continue;
+        }
+        if s.kind == ST_LOOP && (al_has_await_stmt(s_id) || al_has_return_block(s.a, 0)) {
+            int body_state = al_alloc_state();
+            int after_state = al_alloc_state();
+            al_emit_goto_state(&cur_seg, body_state, s.line, s.col);
+            ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, s.line, s.col));
+            cur_seg = ib_new();
+            ok_l, _end_l = al_lower_block_into(state_stmts, s.a, body_state, body_state, after_state, body_state, depth + 1);
+            if !ok_l { ib_free(&cur_seg); return (false, false); }
+            cur_state = after_state;
+            si += 1;
+            continue;
+        }
+        if s.kind == ST_EXPR && s.a >= 0 && g_exprs[s.a].kind == EX_IF && (al_has_await_expr(s.a) || al_has_return_expr(s.a, in_al)) {
+            ExprNode ife = g_exprs[s.a];
+            if !al_check_no_await_expr(ife.a) {
+                ib_free(&cur_seg);
+                return (false, false);
+            }
+            al_rewrite_expr(ife.a);
+            int then_state = al_alloc_state();
+            int after_state = al_alloc_state();
+            int else_state = if ife.d >= 0 { al_alloc_state() } else { after_state };
+            ib_push(&cur_seg, al_make_branch_stmt(ife.a, then_state, else_state, s.line, s.col));
+            ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, s.line, s.col));
+            cur_seg = ib_new();
+            ok_t, end_t = al_lower_block_into(state_stmts, ife.b, then_state, after_state, brk_state, cont_state, depth + 1);
+            if !ok_t { ib_free(&cur_seg); return (false, false); }
+            bool end_e = false;
+            if ife.d == 0 {
+                ok_e, e_term = al_lower_block_into(state_stmts, ife.c, else_state, after_state, brk_state, cont_state, depth + 1);
+                if !ok_e { ib_free(&cur_seg); return (false, false); }
+                end_e = e_term;
+            } else if ife.d == 1 {
+                StmtNode es = new_stmt(ST_EXPR, s.line, s.col);
+                es.a = ife.c;
+                int eblk = add_block(BlockNode { stmts_start: al_push_int(add_stmt(es)), stmts_len: 1, tail_expr: -1, line: s.line, col: s.col });
+                ok_e, e_term = al_lower_block_into(state_stmts, eblk, else_state, after_state, brk_state, cont_state, depth + 1);
+                if !ok_e { ib_free(&cur_seg); return (false, false); }
+                end_e = e_term;
+            }
+            cur_state = after_state;
+            if ife.d >= 0 && end_t && end_e && si == total_stmts - 1 {
+                terminated = true;
+            }
+            si += 1;
+            continue;
+        }
+
+        // Detect supported direct `.await` positions.
+        int await_expr = -1;
+        str assign_dst = "";
+        bool is_ret_await = false;
+        if s.kind == ST_LET && s.b >= 0 && g_exprs[s.b].kind == EX_AWAIT {
+            if s.a < 0 {
+                diag_error("E0250", "local variable initialized with '.await' inside async fn must have an explicit type", s.line, s.col);
+                ib_free(&cur_seg);
+                return (false, false);
+            }
+            al_push_local(s.name, s.a);
+            await_expr = s.b;
+            assign_dst = s.name;
+        } else if s.kind == ST_ASSIGN && s.b == TK_EQ && s.c >= 0 && g_exprs[s.c].kind == EX_AWAIT {
+            if g_exprs[s.a].kind != EX_IDENT || !al_is_lifted(g_exprs[s.a].sval) {
+                diag_error("E0250", "'.await' assignment target must be a local or parameter of the async fn", s.line, s.col);
+                ib_free(&cur_seg);
+                return (false, false);
+            }
+            await_expr = s.c;
+            assign_dst = g_exprs[s.a].sval;
+        } else if s.kind == ST_EXPR && s.a >= 0 && g_exprs[s.a].kind == EX_AWAIT {
+            await_expr = s.a;
+        } else if s.kind == ST_RETURN && s.a >= 0 && g_exprs[s.a].kind == EX_AWAIT {
+            await_expr = s.a;
+            is_ret_await = true;
+        }
+
+        if await_expr >= 0 {
+            ok_aw, cidx, call_expr = al_resolve_await_call(await_expr);
+            if !ok_aw {
+                ib_free(&cur_seg);
+                return (false, false);
+            }
+            if g_async_fns[cidx].is_void != 0 && assign_dst.len > 0 {
+                diag_error("E0250", "void async fn result cannot be bound or assigned", s.line, s.col);
+                ib_free(&cur_seg);
+                return (false, false);
+            }
+            if is_ret_await && g_al_cur_is_void == 0 && g_async_fns[cidx].is_void != 0 {
+                diag_error("E0250", "cannot return void async call from non-void async fn", s.line, s.col);
+                ib_free(&cur_seg);
+                return (false, false);
+            }
+            al_rewrite_expr(call_expr);
+            int k = al_add_await(cidx, call_expr);
+            int poll_state = al_alloc_state();
+            int next_state = if is_ret_await { -1 } else { al_alloc_state() };
+            str fut_field = str_concat("__fut_", int_to_str_tmp(k));
+
+            StmtNode assign_fut = new_stmt(ST_ASSIGN, s.line, s.col);
+            assign_fut.a = al_make_self_field(fut_field, s.line, s.col);
+            assign_fut.b = TK_EQ;
+            assign_fut.c = call_expr;
+            ib_push(&cur_seg, add_stmt(assign_fut));
+            al_emit_goto_state(&cur_seg, poll_state, s.line, s.col);
+            ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, s.line, s.col));
+            cur_seg = ib_new();
+
+            ExprNode addr_fut = new_expr(EX_UNARY, s.line, s.col);
+            addr_fut.a = TK_AMP;
+            addr_fut.b = al_make_self_field(fut_field, s.line, col_or(s.col));
+            int arg0 = al_push_int(add_expr(addr_fut));
+            al_push_int(al_make_ident_expr("waker", s.line, s.col));
+            ExprNode poll_call = new_expr(EX_CALL, s.line, s.col);
+            poll_call.a = al_make_ident_expr(g_async_fns[cidx].poll_name, s.line, s.col);
+            poll_call.list_start = arg0;
+            poll_call.list_len = 2;
+
+            IntBuf ready_stmts = ib_new();
+            str bind_name = str_concat("__aw_", int_to_str_tmp(k));
+            if is_ret_await {
+                al_emit_return_ready(&ready_stmts, al_make_ident_expr(bind_name, s.line, s.col), true, s.line, s.col);
+                terminated = true;
+            } else {
+                if assign_dst.len > 0 {
+                    StmtNode set_dst = new_stmt(ST_ASSIGN, s.line, s.col);
+                    set_dst.a = al_make_self_field(assign_dst, s.line, s.col);
+                    set_dst.b = TK_EQ;
+                    set_dst.c = al_make_ident_expr(bind_name, s.line, s.col);
+                    ib_push(&ready_stmts, add_stmt(set_dst));
+                }
+                al_emit_goto_state(&ready_stmts, next_state, s.line, s.col);
+            }
+            rs_st, rs_ln = ib_commit(&ready_stmts);
+            int ready_blk = add_block(BlockNode { stmts_start: rs_st, stmts_len: rs_ln, tail_expr: -1, line: s.line, col: s.col });
+            ExprNode ready_expr = new_expr(EX_BLOCK, s.line, s.col);
+            ready_expr.a = ready_blk;
+
+            StmtNode pend_ret = new_stmt(ST_RETURN, s.line, s.col);
+            pend_ret.a = al_make_poll_pending(s.line, s.col);
+            int ps_st = al_push_int(add_stmt(pend_ret));
+            int pend_blk = add_block(BlockNode { stmts_start: ps_st, stmts_len: 1, tail_expr: -1, line: s.line, col: s.col });
+            ExprNode pend_expr = new_expr(EX_BLOCK, s.line, s.col);
+            pend_expr.a = pend_blk;
+
+            int arm_r = add_arm(ArmNode {
+                pat_kind: PAT_VARIANT, pat_name: "Ready", pat_bind: bind_name,
+                pat_ival: 0, pat_ty: -1, body_expr: add_expr(ready_expr),
+                line: s.line, col: s.col, res_kind: 0, res_enum_id: -1, res_vidx: -1, res_sym_id: -1, res_ty: -1,
+            });
+            int arm_p = add_arm(ArmNode {
+                pat_kind: PAT_BIND, pat_name: "Pending", pat_bind: "",
+                pat_ival: 0, pat_ty: -1, body_expr: add_expr(pend_expr),
+                line: s.line, col: s.col, res_kind: 0, res_enum_id: -1, res_vidx: -1, res_sym_id: -1, res_ty: -1,
+            });
+            int arms_st = al_push_int(arm_r);
+            al_push_int(arm_p);
+            ExprNode me = new_expr(EX_MATCH, s.line, s.col);
+            me.a = add_expr(poll_call);
+            me.list_start = arms_st;
+            me.list_len = 2;
+            StmtNode ms = new_stmt(ST_EXPR, s.line, s.col);
+            ms.a = add_expr(me);
+            ib_push(&cur_seg, add_stmt(ms));
+            ib_push(state_stmts, al_make_state_if_stmt(poll_state, &cur_seg, s.line, s.col));
+            cur_seg = ib_new();
+            cur_state = next_state;
+        } else {
+            if !al_check_no_await_stmt(s_id) {
+                ib_free(&cur_seg);
+                return (false, false);
+            }
+            if s.kind == ST_LET {
+                if s.a < 0 {
+                    diag_error("E0250", "local variable inside async fn must have an explicit type annotation", s.line, s.col);
+                    ib_free(&cur_seg);
+                    return (false, false);
+                }
+                al_push_local(s.name, s.a);
+            }
+            al_rewrite_stmt(s_id);
+            if s.kind == ST_RETURN {
+                al_emit_return_ready(&cur_seg, s.a, false, s.line, s.col);
+                ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, s.line, s.col));
+                cur_seg = ib_new();
+                terminated = true;
+            } else {
+                ib_push(&cur_seg, s_id);
+            }
+        }
+        si += 1;
+    }
+
+    if !terminated {
+        if exit_state >= 0 {
+            al_emit_goto_state(&cur_seg, exit_state, ln, cl);
+            ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, ln, cl));
+            cur_seg = ib_new();
+        } else if g_al_cur_is_void != 0 {
+            al_emit_return_ready(&cur_seg, -1, true, ln, cl);
+            ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, ln, cl));
+            cur_seg = ib_new();
+            terminated = true;
+        } else if cur_seg.len > 0 {
+            ib_push(state_stmts, al_make_state_if_stmt(cur_state, &cur_seg, ln, cl));
+            cur_seg = ib_new();
+        }
+    }
+    ib_free(&cur_seg);
+    return (true, terminated);
+}
+
+fn al_lower_one_fn(int entry_idx) => bool {
+    AsyncFnEntry ae = g_async_fns[entry_idx];
+    ItemNode orig = g_items[ae.item_id];
+    int ln = orig.line;
+    int cl = orig.col;
+
+    g_al_locals_len = 0;
+    g_al_awaits_len = 0;
+    g_al_defers_len = 0;
+    g_al_next_state = 1;
+    g_al_cur_is_void = ae.is_void;
+    g_al_cur_ret_ty = ae.ret_ty;
+
+    // 1. Lift all parameter names into future struct fields.
+    int pi = 0;
+    while pi < orig.list_len {
+        ParamNode p = g_params[g_ints[orig.list_start + pi]];
+        al_push_local(p.name, p.ty);
+        pi += 1;
+    }
+
+    // 2. Normalize expression body into a single-statement return block.
+    int body_blk = orig.body_id;
+    if orig.body_is_expr == 1 {
+        StmtNode rs = new_stmt(ST_RETURN, ln, cl);
+        rs.a = orig.body_id;
+        int rsid = add_stmt(rs);
+        int st0 = al_push_int(rsid);
+        body_blk = add_block(BlockNode { stmts_start: st0, stmts_len: 1, tail_expr: -1, line: ln, col: cl });
+    }
+
+    // 3. Recursively lower body statements (including .await in if/while/loop, defer, void).
+    IntBuf state_stmts = ib_new();
+    ok_body, _term = al_lower_block_into(&state_stmts, body_blk, 0, -1, -1, -1, 0);
+    if !ok_body {
+        ib_free(&state_stmts);
+        return false;
+    }
+
+    // 4. Emit `struct <name>__Future`.
+    IntBuf flds = ib_new();
+    ib_push(&flds, add_field(FieldNode { name: "state", ty: al_make_int_ty(ln, cl), line: ln, col: cl }));
+    int li = 0;
+    while li < g_al_locals_len {
+        ib_push(&flds, add_field(FieldNode { name: g_al_locals[li].name, ty: g_al_locals[li].ty, line: ln, col: cl }));
+        li += 1;
+    }
+    int ai = 0;
+    while ai < g_al_awaits_len {
+        int cidx = g_al_child_entry[ai];
+        str fname = str_concat("__fut_", int_to_str_tmp(ai + 1));
+        ib_push(&flds, add_field(FieldNode { name: fname, ty: al_make_named_ty(g_async_fns[cidx].fut_name, ln, cl), line: ln, col: cl }));
+        ai += 1;
+    }
+    f_st, f_ln = ib_commit(&flds);
+    int st_item = add_item(ItemNode {
+        kind: IT_STRUCT, name: ae.fut_name, abi: "", is_val: 0, ty: -1,
+        body_is_expr: 0, body_id: -1, list_start: f_st, list_len: f_ln,
+        line: ln, col: cl, sem_id: -1, tp_start: 0, tp_len: 0,
+    });
+    al_copy_item_meta(st_item, ae.item_id);
+
+    // 5. Emit `fn <name>__zero() => <name>__Future`.
+    IntBuf zinits = ib_new();
+    ib_push(&zinits, add_finit(FieldInitNode { name: "state", expr_id: al_make_int_expr(0, ln, cl), line: ln, col: cl }));
+    li = 0;
+    while li < g_al_locals_len {
+        int ze = al_make_zero_expr(g_al_locals[li].ty, ln, cl);
+        if ze < 0 { ib_free(&zinits); ib_free(&state_stmts); return false; }
+        ib_push(&zinits, add_finit(FieldInitNode { name: g_al_locals[li].name, expr_id: ze, line: ln, col: cl }));
+        li += 1;
+    }
+    ai = 0;
+    while ai < g_al_awaits_len {
+        int cidx = g_al_child_entry[ai];
+        ExprNode zc = new_expr(EX_CALL, ln, cl);
+        zc.a = al_make_ident_expr(g_async_fns[cidx].zero_name, ln, cl);
+        ib_push(&zinits, add_finit(FieldInitNode { name: str_concat("__fut_", int_to_str_tmp(ai + 1)), expr_id: add_expr(zc), line: ln, col: cl }));
+        ai += 1;
+    }
+    zi_st, zi_ln = ib_commit(&zinits);
+    ExprNode zstruct = new_expr(EX_STRUCT, ln, cl);
+    zstruct.sval = ae.fut_name;
+    zstruct.list_start = zi_st;
+    zstruct.list_len = zi_ln;
+    StmtNode zret = new_stmt(ST_RETURN, ln, cl);
+    zret.a = add_expr(zstruct);
+    int zblk = add_block(BlockNode { stmts_start: al_push_int(add_stmt(zret)), stmts_len: 1, tail_expr: -1, line: ln, col: cl });
+    int zfn_item = add_item(ItemNode {
+        kind: IT_FN, name: ae.zero_name, abi: "", is_val: 0,
+        ty: al_make_named_ty(ae.fut_name, ln, cl),
+        body_is_expr: 0, body_id: zblk, list_start: 0, list_len: 0,
+        line: ln, col: cl, sem_id: -1, tp_start: 0, tp_len: 0,
+    });
+    al_copy_item_meta(zfn_item, ae.item_id);
+
+    // 6. Rewrite original `fn <name>(params)` to construct and return `<name>__Future`.
+    IntBuf cinits = ib_new();
+    ib_push(&cinits, add_finit(FieldInitNode { name: "state", expr_id: al_make_int_expr(0, ln, cl), line: ln, col: cl }));
+    li = 0;
+    while li < g_al_locals_len {
+        int val_e = -1;
+        if li < orig.list_len {
+            ParamNode p = g_params[g_ints[orig.list_start + li]];
+            val_e = al_make_ident_expr(p.name, ln, cl);
+        } else {
+            val_e = al_make_zero_expr(g_al_locals[li].ty, ln, cl);
+            if val_e < 0 { ib_free(&cinits); ib_free(&state_stmts); return false; }
+        }
+        ib_push(&cinits, add_finit(FieldInitNode { name: g_al_locals[li].name, expr_id: val_e, line: ln, col: cl }));
+        li += 1;
+    }
+    ai = 0;
+    while ai < g_al_awaits_len {
+        int cidx = g_al_child_entry[ai];
+        ExprNode zc = new_expr(EX_CALL, ln, cl);
+        zc.a = al_make_ident_expr(g_async_fns[cidx].zero_name, ln, cl);
+        ib_push(&cinits, add_finit(FieldInitNode { name: str_concat("__fut_", int_to_str_tmp(ai + 1)), expr_id: add_expr(zc), line: ln, col: cl }));
+        ai += 1;
+    }
+    ci_st, ci_ln = ib_commit(&cinits);
+    ExprNode cstruct = new_expr(EX_STRUCT, ln, cl);
+    cstruct.sval = ae.fut_name;
+    cstruct.list_start = ci_st;
+    cstruct.list_len = ci_ln;
+    StmtNode cret = new_stmt(ST_RETURN, ln, cl);
+    cret.a = add_expr(cstruct);
+    int cblk = add_block(BlockNode { stmts_start: al_push_int(add_stmt(cret)), stmts_len: 1, tail_expr: -1, line: ln, col: cl });
+    orig.ty = al_make_named_ty(ae.fut_name, ln, cl);
+    orig.body_is_expr = 0;
+    orig.body_id = cblk;
+    g_items[ae.item_id] = orig;
+    g_item_is_async[ae.item_id] = 0;
+
+    // 7. Emit `fn <name>__poll(*<name>__Future self, *Waker waker) => Poll<R>`.
+    StmtNode fallback_pend = new_stmt(ST_RETURN, ln, cl);
+    fallback_pend.a = al_make_poll_pending(ln, cl);
+    ib_push(&state_stmts, add_stmt(fallback_pend));
+    lb_st, lb_ln = ib_commit(&state_stmts);
+    int loop_blk = add_block(BlockNode { stmts_start: lb_st, stmts_len: lb_ln, tail_expr: -1, line: ln, col: cl });
+    StmtNode loop_stmt = new_stmt(ST_LOOP, ln, cl);
+    loop_stmt.a = loop_blk;
+    int pblk = add_block(BlockNode { stmts_start: al_push_int(add_stmt(loop_stmt)), stmts_len: 1, tail_expr: -1, line: ln, col: cl });
+
+    int p_self = add_param(ParamNode { name: "self", ty: al_make_ptr_ty(al_make_named_ty(ae.fut_name, ln, cl), ln, cl), is_variadic: 0, line: ln, col: cl, sym_id: -1 });
+    int p_waker = add_param(ParamNode { name: "waker", ty: al_make_ptr_ty(al_make_named_ty("Waker", ln, cl), ln, cl), is_variadic: 0, line: ln, col: cl, sym_id: -1 });
+    int pp_st = al_push_int(p_self);
+    al_push_int(p_waker);
+    int pfn_item = add_item(ItemNode {
+        kind: IT_FN, name: ae.poll_name, abi: "", is_val: 0,
+        ty: al_make_poll_ty(ae.ret_ty, ln, cl),
+        body_is_expr: 0, body_id: pblk, list_start: pp_st, list_len: 2,
+        line: ln, col: cl, sem_id: -1, tp_start: 0, tp_len: 0,
+    });
+    al_copy_item_meta(pfn_item, ae.item_id);
+    return true;
+}
+
+fn col_or(int c) => int {
+    return if c > 0 { c } else { 1 };
+}
+
+fn int_to_str_tmp(int v) => str {
+    StrBuf sb = sb_new();
+    sb_push_int(&sb, v);
+    return sb_as_str(&sb);
+}
+
+fn async_lower_program() => bool {
+    al_reset();
+    // Quick scan: if no async fn exists, still verify no stray `.await` outside async fn.
+    int async_count = 0;
+    int i = 0;
+    while i < g_items_len {
+        if g_items[i].kind == IT_FN && g_item_is_async[i] != 0 {
+            async_count += 1;
+        }
+        i += 1;
+    }
+    if async_count == 0 {
+        i = 0;
+        while i < g_items_len {
+            if g_items[i].kind == IT_FN && g_items[i].body_id >= 0 {
+                if g_items[i].body_is_expr == 1 {
+                    if !al_check_no_await_expr(g_items[i].body_id) { return false; }
+                } else {
+                    if !al_check_no_await_block(g_items[i].body_id) { return false; }
+                }
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    // Register built-in yieldOnce future from std/async.
+    al_push_fn(AsyncFnEntry {
+        item_id: -1,
+        name: "yieldOnce",
+        fut_name: "YieldOnce",
+        poll_name: "YieldOnce__poll",
+        zero_name: "YieldOnce__zero",
+        ret_ty: al_make_int_ty(0, 0),
+        is_builtin: 1,
+        is_void: 0,
+    });
+
+    // Register all user-defined async functions.
+    i = 0;
+    while i < g_items_len {
+        ItemNode it = g_items[i];
+        if it.kind == IT_FN && g_item_is_async[i] != 0 {
+            if it.tp_len != 0 {
+                diag_error("E0250", "generic async fn is not yet supported", it.line, it.col);
+                return false;
+            }
+            if it.name == "main" {
+                diag_error("E0250", "'main' cannot be declared async; poll the future from synchronous main", it.line, it.col);
+                return false;
+            }
+            int is_v = if it.ty < 0 || g_types[it.ty].kind == TY_VOID { 1 } else { 0 };
+            int eff_ret_ty = if is_v != 0 { al_make_int_ty(it.line, it.col) } else { it.ty };
+            al_push_fn(AsyncFnEntry {
+                item_id: i,
+                name: it.name,
+                fut_name: str_concat(it.name, "__Future"),
+                poll_name: str_concat(it.name, "__poll"),
+                zero_name: str_concat(it.name, "__zero"),
+                ret_ty: eff_ret_ty,
+                is_builtin: 0,
+                is_void: is_v,
+            });
+        } else if it.kind == IT_FN && it.body_id >= 0 {
+            if it.body_is_expr == 1 {
+                if !al_check_no_await_expr(it.body_id) { return false; }
+            } else {
+                if !al_check_no_await_block(it.body_id) { return false; }
+            }
+        }
+        i += 1;
+    }
+
+    // Lower every user-defined async fn (skip built-in index 0).
+    int ei = 1;
+    while ei < g_async_fns_len {
+        if !al_lower_one_fn(ei) {
+            return false;
+        }
+        ei += 1;
+    }
+    return true;
+}

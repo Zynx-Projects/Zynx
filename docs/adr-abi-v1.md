@@ -55,7 +55,7 @@ Zynx **explicitly distinguishes** non-capturing function pointers from capturing
 
 1. **Bare function pointer** (`fn(A) => B`, 8 bytes):
    - Holds a direct instruction address.
-   - Zero heap allocation; directly comparable (`f == g`); directly passable to `@extern("c")` callbacks (via C-ABI thunk when signature is FFI-safe).
+   - Zero heap allocation; directly comparable (`f == g`); directly passable to `@extern("c")` callbacks (via C-ABI thunk when signature is FFI-safe). Taking a bare `fn` pointer to an `@export("c") pub` function resolves to the generated C-ABI wrapper entry (`xg_export_c_label` / `ag_export_c_label`), which preserves callee-saved GPRs (and `XMM6..XMM15` on Win64 / `D8..D15` on AAPCS64) and forwards register + stack arguments.
    - Non-capturing lambdas coerce implicitly to bare `fn` AND to capturing `Fn` (with `env_ptr = null`).
 2. **Capturing closure** (`Fn(A) => B`, 16 bytes):
    - Layout: `{ *void fn_ptr @ 0, *void env_ptr @ 8 }`.

@@ -121,22 +121,8 @@ fn main() => int {
     hmOk = hmOk && im.len() == 40 && unwrapOr(im.get(39), -1) == 1521;
     bool colOk = d1 == 1 && d2 == 3 && dq.len() == 1 && rbOk && bsOk && hmOk;
 
-    // std/math
-    Complex c1 = complexNew(3.0, 4.0);
-    Complex c2 = complexNew(1.0, 2.0);
-    Complex cm = complexMul(c1, c2);
-    float mag = complexAbs(c1);
-    Matrix ma = Matrix(2, 2);
-    Matrix mb = Matrix(2, 2);
-    Matrix mc = Matrix(2, 2);
-    ma.set(0, 0, 1.0);
-    ma.set(0, 1, 2.0);
-    ma.set(1, 0, 3.0);
-    ma.set(1, 1, 4.0);
-    mb.setIdentity();
-    mb.scale(2.0);
-    bool matOk = mc.mulInto(&ma, &mb) && mc.get(1, 1) == 8.0 && mc.get(0, 1) == 4.0;
-    bool mathOk = powInt(2, 10) == 1024 && absFloat(mag - 5.0) < 1e-9 && cm.re == -5.0 && cm.im == 10.0 && matOk;
+    // std/math scalar helpers (`Complex`/`Matrix` extracted to `zx-matrix`)
+    bool mathOk = powInt(2, 10) == 1024 && absFloat(sqrtFloat(25.0) - 5.0) < 1e-9;
 
     // std/process L2 wrapper
     str cmd = if os_id() == OS_WINDOWS { "cmd /c echo proc_l2" } else { "/bin/sh -c 'printf proc_l2'" };

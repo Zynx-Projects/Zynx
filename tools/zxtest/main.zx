@@ -790,6 +790,58 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
     check_invalid_dir(zynxc, std_dir, target, work_dir, d_inv, "invalid/", stats);
     str_free(d_inv);
 
+    // Verify inline @asm suite (host-arch positive + invalid + cross-arch E0251 rejection)
+    int host_aid = arch_id();
+    str asm_sub = if host_aid == 2 { "arm64" } else { "x64" };
+    str opp_target = if host_aid == 2 { "windows-x64" } else { "macos-arm64" };
+    str opp_sub = if host_aid == 2 { "x64" } else { "arm64" };
+    str d_asm_pos = join_path(root, s_cat("tests/asm/", asm_sub));
+    StrVec asm_cases = sv_new();
+    collect_direct_zx(d_asm_pos, &asm_cases);
+    str_free(d_asm_pos);
+    int ai = 0;
+    while ai < asm_cases.len {
+        check_positive_fixture_mode(zynxc, std_dir, target, root, work_dir, asm_cases.data[ai], "asm/", ai, false, false, stats);
+        str xout = join_path(work_dir, "asm_cross_fail.bin");
+        xrc, xb_out, xb_err = build_with_zynxc(zynxc, std_dir, opp_target, asm_cases.data[ai], xout);
+        str xcomb = s_cat(xb_out, xb_err);
+        if xrc != 0 && s_contains(xcomb, "E0251") {
+            record_pass(stats, "asm/ cross-arch rejected -> E0251");
+        } else {
+            record_fail(stats, "asm/ cross-arch rejected", "expected non-zero exit with E0251");
+        }
+        str_free(xcomb);
+        str_free(xb_out);
+        str_free(xb_err);
+        str_free(xout);
+        ai += 1;
+    }
+    sv_free(&asm_cases);
+    str d_asm_inv = join_path(root, s_cat("tests/asm/invalid_", asm_sub));
+    check_invalid_dir(zynxc, std_dir, target, work_dir, d_asm_inv, "asm_invalid/", stats);
+    str_free(d_asm_inv);
+    str d_asm_opp = join_path(root, s_cat("tests/asm/", opp_sub));
+    StrVec opp_cases = sv_new();
+    collect_direct_zx(d_asm_opp, &opp_cases);
+    str_free(d_asm_opp);
+    ai = 0;
+    while ai < opp_cases.len {
+        str oout = join_path(work_dir, "asm_opp_fail.bin");
+        orc, ob_out, ob_err = build_with_zynxc(zynxc, std_dir, target, opp_cases.data[ai], oout);
+        str ocomb = s_cat(ob_out, ob_err);
+        if orc != 0 && s_contains(ocomb, "E0251") {
+            record_pass(stats, "asm/ opposite-arch rejected -> E0251");
+        } else {
+            record_fail(stats, "asm/ opposite-arch rejected", "expected non-zero exit with E0251");
+        }
+        str_free(ocomb);
+        str_free(ob_out);
+        str_free(ob_err);
+        str_free(oout);
+        ai += 1;
+    }
+    sv_free(&opp_cases);
+
     str d_dinv = join_path(root, "tests/differential/invalid");
     check_invalid_dir(zynxc, std_dir, target, work_dir, d_dinv, "differential/", stats);
     str_free(d_dinv);
@@ -818,19 +870,20 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
     str_free(src_out);
     str_free(src_err);
 
-    // Verify copy of class with ~Class() emits W0205 by default and E0248 under --strict
+    // Verify copy of class with ~Class() emits E0248 by default and under --strict,
+    // while @allow("copy") opts back in cleanly.
     str cpy_src = join_path(work_dir, "copy_dtor.zx");
     write_file(cpy_src, "class Res {\n    pub int x;\n    pub Res(int x) { this.x = x; }\n    ~Res() {}\n}\nfn main() => int {\n    Res a = Res(1);\n    Res b = a;\n    return b.x - 1;\n}\n");
     str cpy_out = join_path(work_dir, "copy_dtor.bin");
     str cpy_w_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --std-dir ", quote_arg(std_dir)), " ", s_cat3(quote_arg(cpy_src), " -o ", quote_arg(cpy_out)));
     w_rc, w_out, w_err = run_capture(cpy_w_cmd);
     str_free(cpy_w_cmd);
-    if w_rc == 0 && s_contains(w_err, "W0205") {
+    if w_rc != 0 && s_contains(w_err, "E0248") {
         stats.passed += 1;
-        println("  [PASS] default copy_dtor -> W0205 warning");
+        println("  [PASS] default copy_dtor -> E0248");
     } else {
         stats.failed += 1;
-        println("  [FAIL] default copy_dtor -> expected W0205 warning");
+        println("  [FAIL] default copy_dtor -> expected E0248");
         println(w_err);
     }
     str_free(w_out);
@@ -838,8 +891,6 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
     str cpy_e_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --strict --std-dir ", quote_arg(std_dir)), " ", s_cat3(quote_arg(cpy_src), " -o ", quote_arg(cpy_out)));
     e_rc, e_out, e_err = run_capture(cpy_e_cmd);
     str_free(cpy_e_cmd);
-    str_free(cpy_out);
-    str_free(cpy_src);
     if e_rc != 0 && s_contains(e_err, "E0248") {
         stats.passed += 1;
         println("  [PASS] --strict copy_dtor -> E0248");
@@ -850,6 +901,22 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
     }
     str_free(e_out);
     str_free(e_err);
+    write_file(cpy_src, "class Res {\n    pub int x;\n    pub Res(int x) { this.x = x; }\n    ~Res() {}\n}\n@allow(\"copy\")\nfn main() => int {\n    Res a = Res(1);\n    Res b = a;\n    return b.x - 1;\n}\n");
+    str cpy_a_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --std-dir ", quote_arg(std_dir)), " ", s_cat3(quote_arg(cpy_src), " -o ", quote_arg(cpy_out)));
+    a_rc, a_out, a_err = run_capture(cpy_a_cmd);
+    str_free(cpy_a_cmd);
+    str_free(cpy_out);
+    str_free(cpy_src);
+    if a_rc == 0 {
+        stats.passed += 1;
+        println("  [PASS] @allow(\"copy\") copy_dtor allowed");
+    } else {
+        stats.failed += 1;
+        println("  [FAIL] @allow(\"copy\") copy_dtor rejected");
+        println(a_err);
+    }
+    str_free(a_out);
+    str_free(a_err);
 }
 
 fn run_cross_target_determinism(str zynxc, str std_dir, str root, str work_dir, *SuiteStats stats) => void {
@@ -1254,7 +1321,7 @@ fn main() => int {
             str_free(root); str_free(std_dir); str_free(zynxc);
             return run_verify_binfmt_cli(i + 1, argc);
         } else if arg == "-h" || arg == "--help" {
-            println("zxtest 0.6.0-beta.1 - Pure Zynx native test runner");
+            println("zxtest 0.6.0-rc.1 - Pure Zynx native test runner");
             println("");
             println("Usage:");
             println("  zxtest [--root <dir>] [--std-dir <dir>] [--zynxc <path>] [--opt] [--binfmt-verify] [--fixed-point]");

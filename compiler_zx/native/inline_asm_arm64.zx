@@ -1,0 +1,741 @@
+import "../inline_asm_scan";
+import "./arm64_asm";
+
+// =========================================================================
+// Pure-Zynx ARM64 (A64) inline assembler & validator (`@asm("arm64")`).
+// Emits 32-bit A64 instructions 1:1 in written order with zero optimization.
+// Only validates objective A64 encoding rules (`E0411`).
+// =========================================================================
+
+val int AOP_NONE = 0;
+val int AOP_REG = 1;
+val int AOP_IMM = 2;
+val int AOP_MEM = 3;
+val int AOP_SYM = 4; // label / global / fn / var name
+
+struct AAsmOp {
+    int kind;       // AOP_*
+    int reg;        // 0..31
+    int bits;       // 32 or 64
+    int is_sp;
+    int is_zr;
+    int imm;
+    int mem_base;   // 0..31
+    int mem_off;
+    int mem_mode;   // 0=[base,#imm], 1=[base,#imm]!, 2=[base],#imm
+    int sym_kind;   // 1=local_lbl, 2=global, 3=fn, 4=local_var
+    int sym_id;     // label_id / data_off / positive x29 stack off
+    int sym_bytes;
+    str sym_name;
+    int line;
+    int col;
+}
+
+str g_aasm_err = "";
+int g_aasm_err_line = 0;
+int g_aasm_err_col = 0;
+
+fn aasm_fail(str msg, int line, int col) => bool {
+    g_aasm_err = msg;
+    g_aasm_err_line = line;
+    g_aasm_err_col = col;
+    return false;
+}
+
+fn aasm_find_sym(*AsmResolvedSym syms, int syms_len, str name) => int {
+    int i = 0;
+    while i < syms_len {
+        if syms[i].name == name { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn aasm_find_lbl(*str names, int len, str lower) => int {
+    int i = 0;
+    while i < len {
+        if names[i] == lower { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn aasm_cond_code(str m) => int {
+    if m == "eq" { return 0; }
+    if m == "ne" { return 1; }
+    if m == "cs" || m == "hs" { return 2; }
+    if m == "cc" || m == "lo" { return 3; }
+    if m == "mi" { return 4; }
+    if m == "pl" { return 5; }
+    if m == "vs" { return 6; }
+    if m == "vc" { return 7; }
+    if m == "hi" { return 8; }
+    if m == "ls" { return 9; }
+    if m == "ge" { return 10; }
+    if m == "lt" { return 11; }
+    if m == "gt" { return 12; }
+    if m == "le" { return 13; }
+    if m == "al" { return 14; }
+    return -1;
+}
+
+fn aasm_parse_int_expr(int pos) => (bool, int, int) {
+    if pos < g_atok_len && g_atoks[pos].kind == ATOK_HASH {
+        pos += 1;
+    }
+    int sign = 1;
+    if pos < g_atok_len && g_atoks[pos].kind == ATOK_MINUS {
+        sign = -1;
+        pos += 1;
+    } else if pos < g_atok_len && g_atoks[pos].kind == ATOK_PLUS {
+        pos += 1;
+    }
+    if pos >= g_atok_len || g_atoks[pos].kind != ATOK_INT {
+        return (false, 0, pos);
+    }
+    return (true, sign * g_atoks[pos].ival, pos + 1);
+}
+
+fn aasm_parse_op(int pos, *AsmResolvedSym syms, int syms_len, *str lbl_names, *int lbl_ids, int lbl_len) => (bool, AAsmOp, int) {
+    AsmTok t0 = g_atoks[pos];
+    AAsmOp op = AAsmOp {
+        kind: AOP_NONE, reg: -1, bits: 0, is_sp: 0, is_zr: 0, imm: 0,
+        mem_base: -1, mem_off: 0, mem_mode: 0,
+        sym_kind: 0, sym_id: -1, sym_bytes: 8, sym_name: "", line: t0.line, col: t0.col,
+    };
+
+    if t0.kind == ATOK_LBRACKET {
+        op.kind = AOP_MEM;
+        pos += 1;
+        if pos >= g_atok_len || g_atoks[pos].kind != ATOK_IDENT {
+            return (aasm_fail("expected base register in ARM64 memory operand", t0.line, t0.col), op, pos);
+        }
+        rn, rb, rsp_f, rzr_f = aasm_reg_info(g_atoks[pos].lower);
+        if rb != 64 || rzr_f != 0 {
+            return (aasm_fail("ARM64 memory base must be x0..x30 or sp", g_atoks[pos].line, g_atoks[pos].col), op, pos);
+        }
+        op.mem_base = rn;
+        pos += 1;
+        if pos < g_atok_len && g_atoks[pos].kind == ATOK_COMMA {
+            pos += 1;
+            ok_i, iv, np = aasm_parse_int_expr(pos);
+            if !ok_i {
+                return (aasm_fail("expected integer offset in ARM64 memory operand", g_atoks[pos].line, g_atoks[pos].col), op, pos);
+            }
+            op.mem_off = iv;
+            pos = np;
+        }
+        if pos >= g_atok_len || g_atoks[pos].kind != ATOK_RBRACKET {
+            return (aasm_fail("expected ']' in ARM64 memory operand", t0.line, t0.col), op, pos);
+        }
+        pos += 1;
+        if pos < g_atok_len && g_atoks[pos].kind == ATOK_BANG {
+            op.mem_mode = 1;
+            pos += 1;
+        } else if pos + 1 < g_atok_len && g_atoks[pos].kind == ATOK_COMMA && (g_atoks[pos + 1].kind == ATOK_HASH || g_atoks[pos + 1].kind == ATOK_INT || g_atoks[pos + 1].kind == ATOK_MINUS) {
+            ok_p, pv, np = aasm_parse_int_expr(pos + 1);
+            if ok_p {
+                op.mem_off = pv;
+                op.mem_mode = 2;
+                pos = np;
+            }
+        }
+        return (true, op, pos);
+    }
+
+    if t0.kind == ATOK_HASH || t0.kind == ATOK_INT || t0.kind == ATOK_MINUS || t0.kind == ATOK_PLUS {
+        ok_i, iv, np = aasm_parse_int_expr(pos);
+        if !ok_i {
+            return (aasm_fail("expected integer immediate in @asm(\"arm64\")", t0.line, t0.col), op, pos);
+        }
+        op.kind = AOP_IMM;
+        op.imm = iv;
+        return (true, op, np);
+    }
+
+    if t0.kind == ATOK_IDENT {
+        rn, rb, rsp_f, rzr_f = aasm_reg_info(t0.lower);
+        if rb > 0 {
+            op.kind = AOP_REG;
+            op.reg = rn;
+            op.bits = rb;
+            op.is_sp = rsp_f;
+            op.is_zr = rzr_f;
+            return (true, op, pos + 1);
+        }
+        int li = aasm_find_lbl(lbl_names, lbl_len, t0.lower);
+        if li >= 0 {
+            op.kind = AOP_SYM;
+            op.sym_kind = 1;
+            op.sym_id = lbl_ids[li];
+            op.sym_name = t0.text;
+            return (true, op, pos + 1);
+        }
+        int si = aasm_find_sym(syms, syms_len, t0.text);
+        if si >= 0 {
+            AsmResolvedSym rs = syms[si];
+            op.kind = AOP_SYM;
+            op.sym_name = rs.name;
+            op.sym_bytes = rs.byte_size;
+            if rs.kind == 1 {
+                op.sym_kind = 4;
+                op.sym_id = rs.offset;
+            } else if rs.kind == 2 {
+                op.sym_kind = 2;
+                op.sym_id = rs.offset;
+            } else {
+                op.sym_kind = 3;
+                op.sym_id = rs.label_id;
+            }
+            return (true, op, pos + 1);
+        }
+        op.kind = AOP_SYM;
+        op.sym_kind = 0;
+        op.sym_name = t0.text;
+        return (true, op, pos + 1);
+    }
+
+    return (aasm_fail("invalid operand syntax in @asm(\"arm64\")", t0.line, t0.col), op, pos);
+}
+
+// Scans referenced general-purpose registers (x0..x30) for callee-saved save/restore.
+// Caller auto-save only touches x19..x28 (never x29/x30/sp).
+fn aasm_scan_clobber_mask(str body, int start_line, int start_col) => int {
+    ok, _err, _el, _ec = asm_tokenize(body, start_line, start_col);
+    if !ok { return 0; }
+    int mask = 0;
+    int i = 0;
+    while i < g_atok_len {
+        AsmTok t = g_atoks[i];
+        if t.kind == ATOK_IDENT {
+            rn, rb, rsp_f, rzr_f = aasm_reg_info(t.lower);
+            if rb > 0 && rsp_f == 0 && rzr_f == 0 && rn >= 19 && rn <= 28 {
+                mask = mask | (1 << rn);
+            }
+        }
+        i += 1;
+    }
+    return mask;
+}
+
+fn aasm_emit_ldst_unscaled(int size_log2, bool is_load, int rt, int rn, int simm9, int line, int col) => bool {
+    if simm9 < -256 || simm9 > 255 {
+        return aasm_fail("unscaled ldr/str offset out of range [-256, 255]", line, col);
+    }
+    int imm9 = aa_mask(simm9, 512);
+    int opc = if is_load { 0x00400000 } else { 0 };
+    int insn = (size_log2 << 30) | 0x38000000 | opc | (imm9 << 12) | (rn << 5) | rt;
+    aa_emit_u32(insn);
+    return true;
+}
+
+fn aasm_emit_ldst(int size_log2, bool is_load, int rt, AAsmOp mem) => bool {
+    if mem.kind == AOP_SYM && mem.sym_kind == 4 {
+        return aasm_emit_ldst_unscaled(size_log2, is_load, rt, 29, mem.sym_id, mem.line, mem.col);
+    }
+    if mem.kind != AOP_MEM {
+        return aasm_fail("ldr/str requires a memory operand or local variable", mem.line, mem.col);
+    }
+    int scale = 1 << size_log2;
+    int opc = if is_load { 0x00400000 } else { 0 };
+    if mem.mem_mode == 1 || mem.mem_mode == 2 {
+        if mem.mem_off < -256 || mem.mem_off > 255 {
+            return aasm_fail("pre/post-index offset out of range [-256, 255]", mem.line, mem.col);
+        }
+        int imm9 = aa_mask(mem.mem_off, 512);
+        int idx_bits = if mem.mem_mode == 1 { 0x00000C00 } else { 0x00000400 };
+        int insn = (size_log2 << 30) | 0x38000000 | opc | (imm9 << 12) | idx_bits | (mem.mem_base << 5) | rt;
+        aa_emit_u32(insn);
+        return true;
+    }
+    if mem.mem_off >= 0 && (mem.mem_off % scale) == 0 && (mem.mem_off / scale) <= 4095 {
+        int u12 = mem.mem_off / scale;
+        int insn = (size_log2 << 30) | 0x39000000 | opc | (u12 << 10) | (mem.mem_base << 5) | rt;
+        aa_emit_u32(insn);
+        return true;
+    }
+    return aasm_emit_ldst_unscaled(size_log2, is_load, rt, mem.mem_base, mem.mem_off, mem.line, mem.col);
+}
+
+fn aasm_emit_mov_imm(int sf, int rd, int imm) => bool {
+    if sf == 0 {
+        int v32 = aa_mask(imm, 0x100000000);
+        if v32 <= 0xFFFF {
+            aa_emit_u32(0x52800000 | (v32 << 5) | rd);
+            return true;
+        }
+        int inv = aa_mask(-imm - 1, 0x100000000);
+        if inv <= 0xFFFF {
+            aa_emit_u32(0x12800000 | (inv << 5) | rd);
+            return true;
+        }
+        aa_emit_u32(0x52800000 | ((v32 & 0xFFFF) << 5) | rd);
+        aa_emit_u32(0x72A00000 | (((v32 >> 16) & 0xFFFF) << 5) | rd);
+        return true;
+    }
+    if imm >= 0 && imm <= 0xFFFF {
+        aa_emit_u32(0xD2800000 | ((imm & 0xFFFF) << 5) | rd);
+        return true;
+    }
+    if imm < 0 && imm >= -65536 {
+        int inv = -imm - 1;
+        aa_emit_u32(0x92800000 | ((inv & 0xFFFF) << 5) | rd);
+        return true;
+    }
+    int c0 = aa_mask(imm, 65536);
+    int c1 = aa_mask(imm >> 16, 65536);
+    int c2 = aa_mask(imm >> 32, 65536);
+    int c3 = aa_mask(imm >> 48, 65536);
+    aa_emit_u32(0xD2800000 | (c0 << 5) | rd);
+    if c1 != 0 { aa_emit_u32(0xF2A00000 | (c1 << 5) | rd); }
+    if c2 != 0 { aa_emit_u32(0xF2C00000 | (c2 << 5) | rd); }
+    if c3 != 0 { aa_emit_u32(0xF2E00000 | (c3 << 5) | rd); }
+    return true;
+}
+
+fn aasm_emit_addsub_imm(int sf, int is_sub, int set_flags, int rd, int rn, int imm, int line, int col) => bool {
+    int op = if is_sub != 0 { 0x40000000 } else { 0 };
+    int fl = if set_flags != 0 { 0x20000000 } else { 0 };
+    int v = imm;
+    if v < 0 {
+        op = if is_sub != 0 { 0 } else { 0x40000000 };
+        v = -v;
+    }
+    int sh = 0;
+    if v >= 0 && v <= 4095 {
+        sh = 0;
+    } else if v >= 0 && (v % 4096) == 0 && (v / 4096) <= 4095 {
+        sh = 1;
+        v = v / 4096;
+    } else {
+        return aasm_fail("add/sub immediate out of 12-bit (optionally <<12) range", line, col);
+    }
+    aa_emit_u32((sf << 31) | op | fl | 0x11000000 | (sh << 22) | (v << 10) | (rn << 5) | rd);
+    return true;
+}
+
+fn aasm_emit_block(str body, int start_line, int start_col, *AsmResolvedSym syms, int syms_len) => (bool, str, int, int) {
+    g_aasm_err = "";
+    ok_t, terr, tl, tc = asm_tokenize(body, start_line, start_col);
+    if !ok_t { return (false, terr, tl, tc); }
+
+    int lbl_cap = 16;
+    *str lbl_names = alloc(lbl_cap * sizeof(str)) as *str;
+    *int lbl_ids = alloc(lbl_cap * 8) as *int;
+    int lbl_len = 0;
+
+    int ti = 0;
+    bool at_bol = true;
+    while ti < g_atok_len {
+        AsmTok tk = g_atoks[ti];
+        if tk.kind == ATOK_EOL { at_bol = true; ti += 1; continue; }
+        if tk.kind == ATOK_EOF { break; }
+        if at_bol && tk.kind == ATOK_IDENT && ti + 1 < g_atok_len && g_atoks[ti + 1].kind == ATOK_COLON {
+            if aasm_find_lbl(lbl_names, lbl_len, tk.lower) >= 0 {
+                free(lbl_names as *u8);
+                free(lbl_ids as *u8);
+                return (false, str_concat("duplicate local label in @asm: ", tk.text), tk.line, tk.col);
+            }
+            if lbl_len >= lbl_cap {
+                lbl_cap = lbl_cap * 2;
+                lbl_names = realloc_bytes(lbl_names as *u8, lbl_cap * sizeof(str)) as *str;
+                lbl_ids = realloc_bytes(lbl_ids as *u8, lbl_cap * 8) as *int;
+            }
+            lbl_names[lbl_len] = tk.lower;
+            lbl_ids[lbl_len] = aa_new_label();
+            lbl_len += 1;
+            ti += 2;
+            continue;
+        }
+        at_bol = false;
+        ti += 1;
+    }
+
+    bool ok = true;
+    ti = 0;
+    while ok && ti < g_atok_len {
+        while ti < g_atok_len && g_atoks[ti].kind == ATOK_EOL { ti += 1; }
+        if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOF { break; }
+
+        while ti + 1 < g_atok_len && g_atoks[ti].kind == ATOK_IDENT && g_atoks[ti + 1].kind == ATOK_COLON {
+            int li = aasm_find_lbl(lbl_names, lbl_len, g_atoks[ti].lower);
+            aa_peep_reset();
+            aa_bind_label(lbl_ids[li]);
+            ti += 2;
+        }
+        if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOL || g_atoks[ti].kind == ATOK_EOF {
+            continue;
+        }
+
+        AsmTok mtok = g_atoks[ti];
+        if mtok.kind == ATOK_DOT_IDENT {
+            str dir = mtok.lower;
+            ti += 1;
+            if dir == ".align" {
+                ok_i, av, np = aasm_parse_int_expr(ti);
+                if !ok_i || av <= 0 {
+                    ok = aasm_fail("invalid .align directive value", mtok.line, mtok.col);
+                    break;
+                }
+                while (aa_code_len % av) != 0 {
+                    aa_emit_u32(0xD503201F);
+                }
+                ti = np;
+            } else if dir == ".inst" {
+                int cnt = 0;
+                while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                    ok_i, iv, np = aasm_parse_int_expr(ti);
+                    if !ok_i {
+                        ok = aasm_fail("expected 32-bit integer after .inst", g_atoks[ti].line, g_atoks[ti].col);
+                        break;
+                    }
+                    aa_emit_u32(iv);
+                    cnt += 1;
+                    ti = np;
+                    if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+                }
+                if ok && cnt == 0 { ok = aasm_fail(".inst requires at least one integer value", mtok.line, mtok.col); }
+            } else if dir == ".byte" || dir == ".word" || dir == ".dword" || dir == ".qword" {
+                int dbytes = 1;
+                if dir == ".word" { dbytes = 2; }
+                else if dir == ".dword" { dbytes = 4; }
+                else if dir == ".qword" { dbytes = 8; }
+                int cnt = 0;
+                while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                    ok_i, dv, np = aasm_parse_int_expr(ti);
+                    if !ok_i { ok = aasm_fail("expected integer value in data directive", g_atoks[ti].line, g_atoks[ti].col); break; }
+                    int x = dv;
+                    int bi = 0;
+                    while bi < dbytes {
+                        aa_reserve_code(1);
+                        int b = x % 256;
+                        if b < 0 { b += 256; }
+                        aa_code[aa_code_len] = b as u8;
+                        aa_code_len += 1;
+                        x = (x - b) / 256;
+                        bi += 1;
+                    }
+                    cnt += 1;
+                    ti = np;
+                    if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+                }
+                if ok && cnt == 0 { ok = aasm_fail("data directive requires at least one integer value", mtok.line, mtok.col); }
+            } else {
+                ok = aasm_fail(str_concat("unknown @asm directive: ", mtok.text), mtok.line, mtok.col);
+                break;
+            }
+            if ok && ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                ok = aasm_fail("unexpected trailing token on directive line", g_atoks[ti].line, g_atoks[ti].col);
+            }
+            continue;
+        }
+
+        if mtok.kind != ATOK_IDENT {
+            ok = aasm_fail(str_concat("expected ARM64 mnemonic, got: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+        str mnem = mtok.lower;
+        ti += 1;
+
+        int nops = 0;
+        AAsmOp op0 = AAsmOp { kind: AOP_NONE, reg: -1, bits: 0, is_sp: 0, is_zr: 0, imm: 0, mem_base: -1, mem_off: 0, mem_mode: 0, sym_kind: 0, sym_id: -1, sym_bytes: 8, sym_name: "", line: mtok.line, col: mtok.col };
+        AAsmOp op1 = op0;
+        AAsmOp op2 = op0;
+        AAsmOp op3 = op0;
+        while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+            if nops >= 4 {
+                ok = aasm_fail("too many operands for ARM64 instruction", g_atoks[ti].line, g_atoks[ti].col);
+                break;
+            }
+            ok_p, parsed, np = aasm_parse_op(ti, syms, syms_len, lbl_names, lbl_ids, lbl_len);
+            if !ok_p { ok = false; break; }
+            if nops == 0 { op0 = parsed; }
+            else if nops == 1 { op1 = parsed; }
+            else if nops == 2 { op2 = parsed; }
+            else { op3 = parsed; }
+            nops += 1;
+            ti = np;
+            if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+        }
+        if !ok { break; }
+        if ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+            ok = aasm_fail("unexpected trailing token in instruction", g_atoks[ti].line, g_atoks[ti].col);
+            break;
+        }
+
+        aa_peep_reset();
+
+        if nops == 0 {
+            if mnem == "nop" { aa_emit_u32(0xD503201F); continue; }
+            if mnem == "yield" { aa_emit_u32(0xD503203F); continue; }
+            if mnem == "wfe" { aa_emit_u32(0xD503205F); continue; }
+            if mnem == "wfi" { aa_emit_u32(0xD503207F); continue; }
+            if mnem == "isb" { aa_emit_u32(0xD5033FDF); continue; }
+            if mnem == "ret" { aa_emit_u32(0xD65F03C0); continue; }
+            ok = aasm_fail(str_concat("unknown or incomplete ARM64 instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 1 {
+            if mnem == "ret" && op0.kind == AOP_REG && op0.bits == 64 { aa_emit_u32(0xD65F0000 | (op0.reg << 5)); continue; }
+            if mnem == "br" && op0.kind == AOP_REG && op0.bits == 64 { aa_emit_u32(0xD61F0000 | (op0.reg << 5)); continue; }
+            if mnem == "blr" && op0.kind == AOP_REG && op0.bits == 64 { aa_emit_u32(0xD63F0000 | (op0.reg << 5)); continue; }
+            if mnem == "svc" && op0.kind == AOP_IMM { aa_emit_u32(0xD4000001 | ((op0.imm & 0xFFFF) << 5)); continue; }
+            if mnem == "brk" && op0.kind == AOP_IMM { aa_emit_u32(0xD4200000 | ((op0.imm & 0xFFFF) << 5)); continue; }
+            if mnem == "dmb" && op0.kind == AOP_SYM {
+                int bo = aasm_barrier_opt(asm_lower_str(op0.sym_name));
+                if bo >= 0 { aa_emit_u32(0xD50330BF | (bo << 8)); continue; }
+            }
+            if mnem == "dsb" && op0.kind == AOP_SYM {
+                int bo = aasm_barrier_opt(asm_lower_str(op0.sym_name));
+                if bo >= 0 { aa_emit_u32(0xD503309F | (bo << 8)); continue; }
+            }
+            if mnem == "b" && op0.kind == AOP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                aa_b(op0.sym_id);
+                aa_peep_reset();
+                continue;
+            }
+            if mnem == "bl" && op0.kind == AOP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                aa_bl(op0.sym_id);
+                continue;
+            }
+            if mnem.len == 4 && mnem[0] == 98 && mnem[1] == 46 {
+                int cc = aasm_cond_code(asm_slice(mnem, 2, 4));
+                if cc >= 0 && op0.kind == AOP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                    aa_b_cond(cc, op0.sym_id);
+                    continue;
+                }
+            }
+            ok = aasm_fail(str_concat("unknown or invalid 1-operand ARM64 instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 2 {
+            if mnem == "mov" && op0.kind == AOP_REG {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                if op1.kind == AOP_REG && op1.bits == op0.bits {
+                    if op0.is_sp != 0 || op1.is_sp != 0 {
+                        aa_emit_u32((sf << 31) | 0x11000000 | (op1.reg << 5) | op0.reg);
+                    } else {
+                        aa_emit_u32((sf << 31) | 0x2A0003E0 | (op1.reg << 16) | op0.reg);
+                    }
+                    continue;
+                }
+                if op1.kind == AOP_IMM {
+                    ok = aasm_emit_mov_imm(sf, op0.reg, op1.imm);
+                    continue;
+                }
+            }
+            if mnem == "mvn" && op0.kind == AOP_REG && op1.kind == AOP_REG && op0.bits == op1.bits {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                aa_emit_u32((sf << 31) | 0x2A2003E0 | (op1.reg << 16) | op0.reg);
+                continue;
+            }
+            if mnem == "neg" && op0.kind == AOP_REG && op1.kind == AOP_REG && op0.bits == op1.bits {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                aa_emit_u32((sf << 31) | 0x4B0003E0 | (op1.reg << 16) | op0.reg);
+                continue;
+            }
+            if mnem == "clz" && op0.kind == AOP_REG && op1.kind == AOP_REG && op0.bits == op1.bits {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                aa_emit_u32((sf << 31) | 0x5AC01000 | (op1.reg << 5) | op0.reg);
+                continue;
+            }
+            if mnem == "rev" && op0.kind == AOP_REG && op1.kind == AOP_REG && op0.bits == op1.bits {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                int opc = if sf != 0 { 0x5AC00C00 } else { 0x5AC00800 };
+                aa_emit_u32((sf << 31) | opc | (op1.reg << 5) | op0.reg);
+                continue;
+            }
+            if mnem == "mrs" && op0.kind == AOP_REG && op0.bits == 64 && op1.kind == AOP_SYM {
+                int sr = aasm_sysreg_enc(asm_lower_str(op1.sym_name));
+                if sr >= 0 {
+                    aa_emit_u32(0xD5300000 | ((sr & 0x3FFF) << 5) | op0.reg);
+                    continue;
+                }
+                ok = aasm_fail(str_concat("unknown ARM64 system register: ", op1.sym_name), op1.line, op1.col);
+                break;
+            }
+            if mnem == "msr" && op0.kind == AOP_SYM && op1.kind == AOP_REG && op1.bits == 64 {
+                int sr = aasm_sysreg_enc(asm_lower_str(op0.sym_name));
+                if sr >= 0 {
+                    aa_emit_u32(0xD5100000 | ((sr & 0x3FFF) << 5) | op1.reg);
+                    continue;
+                }
+                ok = aasm_fail(str_concat("unknown ARM64 system register: ", op0.sym_name), op0.line, op0.col);
+                break;
+            }
+            if mnem == "adr" && op0.kind == AOP_REG && op0.bits == 64 && op1.kind == AOP_SYM {
+                if op1.sym_kind == 1 || op1.sym_kind == 3 { aa_adr_label(op0.reg, op1.sym_id); continue; }
+                if op1.sym_kind == 2 { aa_load_addr(op0.reg, AREL_DATA, op1.sym_id); continue; }
+            }
+            if (mnem == "ldr" || mnem == "str" || mnem == "ldrb" || mnem == "strb" || mnem == "ldrh" || mnem == "strh") && op0.kind == AOP_REG {
+                bool is_ld = mnem[0] == 108;
+                int sz = if op0.bits == 64 { 3 } else { 2 };
+                if mnem == "ldrb" || mnem == "strb" { sz = 0; }
+                else if mnem == "ldrh" || mnem == "strh" { sz = 1; }
+                ok = aasm_emit_ldst(sz, is_ld, op0.reg, op1);
+                if !ok { break; }
+                continue;
+            }
+            if (mnem == "ldur" || mnem == "stur") && op0.kind == AOP_REG && op1.kind == AOP_MEM {
+                int sz = if op0.bits == 64 { 3 } else { 2 };
+                ok = aasm_emit_ldst_unscaled(sz, mnem[0] == 108, op0.reg, op1.mem_base, op1.mem_off, op1.line, op1.col);
+                if !ok { break; }
+                continue;
+            }
+            if (mnem == "ldaxr" || mnem == "ldxr") && op0.kind == AOP_REG && op1.kind == AOP_MEM {
+                int sz = if op0.bits == 64 { 3 } else { 2 };
+                int base_opc = if mnem == "ldaxr" { 0x085FFC00 } else { 0x085F7C00 };
+                aa_emit_u32((sz << 30) | base_opc | (op1.mem_base << 5) | op0.reg);
+                continue;
+            }
+            if (mnem == "cmp" || mnem == "cmn" || mnem == "tst") && op0.kind == AOP_REG {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                if mnem == "cmp" {
+                    if op1.kind == AOP_REG && op1.bits == op0.bits { aa_emit_u32((sf << 31) | 0x6B00001F | (op1.reg << 16) | (op0.reg << 5)); continue; }
+                    if op1.kind == AOP_IMM { ok = aasm_emit_addsub_imm(sf, 1, 1, 31, op0.reg, op1.imm, op1.line, op1.col); if !ok { break; } continue; }
+                } else if mnem == "cmn" {
+                    if op1.kind == AOP_REG && op1.bits == op0.bits { aa_emit_u32((sf << 31) | 0x2B00001F | (op1.reg << 16) | (op0.reg << 5)); continue; }
+                    if op1.kind == AOP_IMM { ok = aasm_emit_addsub_imm(sf, 0, 1, 31, op0.reg, op1.imm, op1.line, op1.col); if !ok { break; } continue; }
+                } else if mnem == "tst" && op1.kind == AOP_REG && op1.bits == op0.bits {
+                    aa_emit_u32((sf << 31) | 0x6A00001F | (op1.reg << 16) | (op0.reg << 5));
+                    continue;
+                }
+            }
+            if (mnem == "cbz" || mnem == "cbnz") && op0.kind == AOP_REG && op1.kind == AOP_SYM && (op1.sym_kind == 1 || op1.sym_kind == 3) {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                int nz = if mnem == "cbnz" { 1 } else { 0 };
+                int off = aa_code_len;
+                aa_emit_u32((sf << 31) | 0x34000000 | (nz << 24) | op0.reg);
+                aa_add_fixup(off, op1.sym_id, if nz != 0 { ABR_CBNZ19 } else { ABR_CBZ19 }, op0.reg);
+                continue;
+            }
+            if mnem == "cset" && op0.kind == AOP_REG && op1.kind == AOP_SYM {
+                int cc = aasm_cond_code(asm_lower_str(op1.sym_name));
+                if cc >= 0 {
+                    int sf = if op0.bits == 64 { 1 } else { 0 };
+                    int inv = aa_inv_cond(cc);
+                    aa_emit_u32((sf << 31) | 0x1A9F07E0 | (inv << 12) | op0.reg);
+                    continue;
+                }
+            }
+            ok = aasm_fail(str_concat("unknown or invalid 2-operand ARM64 instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 3 {
+            if (mnem == "add" || mnem == "adds" || mnem == "sub" || mnem == "subs") && op0.kind == AOP_REG && op1.kind == AOP_REG && op0.bits == op1.bits {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                int is_sub = if mnem[0] == 115 { 1 } else { 0 };
+                int fl = if mnem.len == 4 { 1 } else { 0 };
+                if op2.kind == AOP_REG && op2.bits == op0.bits {
+                    aa_emit_u32((sf << 31) | (is_sub << 30) | (fl << 29) | 0x0B000000 | (op2.reg << 16) | (op1.reg << 5) | op0.reg);
+                    continue;
+                }
+                if op2.kind == AOP_IMM {
+                    ok = aasm_emit_addsub_imm(sf, is_sub, fl, op0.reg, op1.reg, op2.imm, op2.line, op2.col);
+                    if !ok { break; }
+                    continue;
+                }
+            }
+            if (mnem == "mul" || mnem == "sdiv" || mnem == "udiv") && op0.kind == AOP_REG && op1.kind == AOP_REG && op2.kind == AOP_REG && op0.bits == op1.bits && op1.bits == op2.bits {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                int base = 0x1B007C00;
+                if mnem == "sdiv" { base = 0x1AC00C00; }
+                else if mnem == "udiv" { base = 0x1AC00800; }
+                aa_emit_u32((sf << 31) | base | (op2.reg << 16) | (op1.reg << 5) | op0.reg);
+                continue;
+            }
+            if (mnem == "and" || mnem == "orr" || mnem == "eor" || mnem == "ands") && op0.kind == AOP_REG && op1.kind == AOP_REG && op2.kind == AOP_REG && op0.bits == op1.bits && op1.bits == op2.bits {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                int opc = 0;
+                if mnem == "orr" { opc = 1; }
+                else if mnem == "eor" { opc = 2; }
+                else if mnem == "ands" { opc = 3; }
+                aa_emit_u32((sf << 31) | (opc << 29) | 0x0A000000 | (op2.reg << 16) | (op1.reg << 5) | op0.reg);
+                continue;
+            }
+            if (mnem == "lsl" || mnem == "lsr" || mnem == "asr") && op0.kind == AOP_REG && op1.kind == AOP_REG && op0.bits == op1.bits {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                if op2.kind == AOP_REG && op2.bits == op0.bits {
+                    int op2b = 8;
+                    if mnem == "lsr" { op2b = 9; } else if mnem == "asr" { op2b = 10; }
+                    aa_emit_u32((sf << 31) | 0x1AC02000 | (op2.reg << 16) | (op2b << 10) | (op1.reg << 5) | op0.reg);
+                    continue;
+                }
+                if op2.kind == AOP_IMM {
+                    int wbits = op0.bits;
+                    int sh = op2.imm;
+                    if sh < 0 || sh >= wbits {
+                        ok = aasm_fail("shift amount out of range", op2.line, op2.col);
+                        break;
+                    }
+                    int nbit = if sf != 0 { 1 << 22 } else { 0 };
+                    if mnem == "lsl" {
+                        int immr = (wbits - sh) % wbits;
+                        int imms = (wbits - 1) - sh;
+                        aa_emit_u32((sf << 31) | 0x53000000 | nbit | (immr << 16) | (imms << 10) | (op1.reg << 5) | op0.reg);
+                    } else if mnem == "lsr" {
+                        aa_emit_u32((sf << 31) | 0x53000000 | nbit | (sh << 16) | ((wbits - 1) << 10) | (op1.reg << 5) | op0.reg);
+                    } else {
+                        aa_emit_u32((sf << 31) | 0x13000000 | nbit | (sh << 16) | ((wbits - 1) << 10) | (op1.reg << 5) | op0.reg);
+                    }
+                    continue;
+                }
+            }
+            if (mnem == "stlxr" || mnem == "stxr") && op0.kind == AOP_REG && op0.bits == 32 && op1.kind == AOP_REG && op2.kind == AOP_MEM {
+                int sz = if op1.bits == 64 { 3 } else { 2 };
+                int base_opc = if mnem == "stlxr" { 0x0800FC00 } else { 0x08007C00 };
+                aa_emit_u32((sz << 30) | base_opc | (op0.reg << 16) | (op2.mem_base << 5) | op1.reg);
+                continue;
+            }
+            if (mnem == "ldp" || mnem == "stp") && op0.kind == AOP_REG && op1.kind == AOP_REG && op0.bits == op1.bits && op2.kind == AOP_MEM {
+                int opc = if op0.bits == 64 { 2 } else { 0 };
+                int scale = if op0.bits == 64 { 8 } else { 4 };
+                if (op2.mem_off % scale) != 0 {
+                    ok = aasm_fail("ldp/stp offset must be aligned to register size", op2.line, op2.col);
+                    break;
+                }
+                int simm7 = op2.mem_off / scale;
+                if simm7 < -64 || simm7 > 63 {
+                    ok = aasm_fail("ldp/stp scaled offset out of range [-64, 63]", op2.line, op2.col);
+                    break;
+                }
+                int imm7 = aa_mask(simm7, 128);
+                int mode_bits = 0x01000000;
+                if op2.mem_mode == 1 { mode_bits = 0x01800000; }
+                else if op2.mem_mode == 2 { mode_bits = 0x00800000; }
+                int lbit = if mnem == "ldp" { 0x00400000 } else { 0 };
+                aa_emit_u32((opc << 30) | 0x28000000 | mode_bits | lbit | (imm7 << 15) | (op1.reg << 10) | (op2.mem_base << 5) | op0.reg);
+                continue;
+            }
+            ok = aasm_fail(str_concat("unknown or invalid 3-operand ARM64 instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 4 {
+            if mnem == "madd" && op0.kind == AOP_REG && op1.kind == AOP_REG && op2.kind == AOP_REG && op3.kind == AOP_REG {
+                int sf = if op0.bits == 64 { 1 } else { 0 };
+                aa_emit_u32((sf << 31) | 0x1B000000 | (op2.reg << 16) | (op3.reg << 10) | (op1.reg << 5) | op0.reg);
+                continue;
+            }
+            if mnem == "csel" && op0.kind == AOP_REG && op1.kind == AOP_REG && op2.kind == AOP_REG && op3.kind == AOP_SYM {
+                int cc = aasm_cond_code(asm_lower_str(op3.sym_name));
+                if cc >= 0 {
+                    int sf = if op0.bits == 64 { 1 } else { 0 };
+                    aa_emit_u32((sf << 31) | 0x1A800000 | (op2.reg << 16) | (cc << 12) | (op1.reg << 5) | op0.reg);
+                    continue;
+                }
+            }
+        }
+
+        ok = aasm_fail(str_concat("unknown or invalid ARM64 instruction: ", mtok.text), mtok.line, mtok.col);
+        break;
+    }
+
+    aa_peep_reset();
+    free(lbl_names as *u8);
+    free(lbl_ids as *u8);
+    return (ok, g_aasm_err, g_aasm_err_line, g_aasm_err_col);
+}

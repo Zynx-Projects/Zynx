@@ -5,7 +5,7 @@
 **Zynx**（`/zɪŋks/`）是一门无 GC 的静态编译系统编程语言。它面向需要**直接控制内存与布局、快速产出独立原生二进制、并且不想维护重型跨平台构建链**的场景（命令行工具、系统守护进程、底层库与网络原语）。
 
 - **文件后缀**：`.zx`（源码） · `.zm`（清单 `zynx.zm` / `mod.zm` / `std.zm`） · `.zp`（离线库包）
-- **当前版本**：`v0.6.0-beta.1`（编译器与配套工具以 `zynxc` 为核心，详见 [CLI 与配套工具](#cli-与配套工具)）
+- **当前版本**：`v0.6.0-rc.1`（编译器与配套工具以 `zynxc` 为核心，详见 [CLI 与配套工具](#cli-与配套工具)）
 
 ---
 
@@ -131,7 +131,7 @@ bash scripts/bootstrap_selfhosted.sh
 | **文件与目录** | `import "std/fs";` / `import "std/dir";` | `read_file`、`try_read_file`、`write_file`、`append_file`、`file_exists`、`file_size`、`mkdir_all`、`read_dir`、`remove_dir_all`、`getcwd`、`chdir` |
 | **内存、区域分配与路径** | `import "std/mem";` / `import "std/arena";` / `import "std/rc";` / `import "std/path";` | `alloc`/`realloc_bytes`/`copy_bytes`/`free`/`str_free`、泛型封装（`allocArray<T>`、`allocZeroed<T>`、`allocBytesAligned`、`sliceFromParts<T>`）、RAII `Arena`、库级 `Rc<T>`/`Arc<T>`、`path_*` |
 | **系统、进程与时间** | `import "std/os";` / `import "std/process";` / `import "std/time";` | `os_id`、`arch_id`、`arg_count`、`arg_get`、`env_get`、`panicCode`、`run_cmd`、`run_capture`、`ProcessOutput`/`runProcessInto`、`clock_monotonic_ns`/`monotonicNs`/`wallClock*`/`unixToUtcDateTime`/`formatRfc3339*` |
-| **并发与异步** | `import "std/sync";` / `import "std/thread";` / `import "std/async";` | `AtomicInt`、`Mutex`、RAII `Lock`、`WaitGroup`、`spawn_thread`/`join_thread`、`IntChannel`、协作式 `Executor` |
+| **并发与异步** | `import "std/sync";` / `import "std/thread";` / `import "std/async";` | `AtomicInt`、`Mutex`、RAII `Lock`、`WaitGroup`、`spawn_thread`/`join_thread`、`Channel<T>`、`Reactor`、协作式 `Executor` |
 | **容器、数学与作用域** | `import "std/option";` / `import "std/result";` / `import "std/vec";` / `import "std/string";` / `import "std/collections";` / `import "std/math";` / `import "std/scope";` | 泛型 `Option<T>`、`Result<T, E>`、RAII `Vec<T>`（含 `asSlice`）/`String`/`StringBuilder`/`Deque<T>`/`RingBuf<T>`/`BitSet`/`HashMap<K, V>`、字符串工具（`split`/`join`/`replace`/`parseInt`/`parseFloat`/`formatFloat`）、IEEE-754 基础数学（`sin`/`cos`/`tan`/`atan*`/`exp`/`log*`/`pow`/`floor`/`ceil`/`round`/`fmod`/`isnan`/`isinf`）、作用域函数 `let`/`also`/`run` |
 | **FFI** | `import "std/ffi";` | `dl_open`/`dl_sym`/`dl_close`/`dl_error`/`openLibResult`/`ffi_call6`。**平台限制**：Windows 走 `LoadLibraryW`，macOS 走 `dlopen`；Linux 静态 ELF64 无动态链接器，`dl_open`/`dl_sym` 返回 `null` 并通过 `dl_error()` 说明原因，`ffi_call6` 仅可用于进程内指针 |
 | **基础网络** | `import "std/net";` / `import "std/poll";` | C/S TCP/UDP（`TcpListener`/`TcpStream`/`UdpSocket`、`tcpConnectTimeout`、超时/非阻塞、`pollFds`/`pollOne`/`parseIpv4`）与二层原语（`MacAddr`/`EthHeader`/`ifaceIndex`/`ifaceMacAddr`/`L2Socket`）。Windows 运行时动态加载 `ws2_32.dll`（无内置原始 L2，需 Npcap/NDIS）；Linux 直接走 `syscall`（**不经过 `dl_open`**，`AF_INET` + `AF_PACKET`）；macOS 经 `std/ffi` 解析 `libSystem.B.dylib`（含 `__fcntl`/`__ioctl` 与 BPF L2）。不做 DNS/HTTP 扩张 |
@@ -139,7 +139,7 @@ bash scripts/bootstrap_selfhosted.sh
 | **JSON / 调试 / 性能** | `import "std/json";` / `import "std/prof";` / `import "std/dbg";` | JSON 解析与序列化、`ZPROF1` 追踪记录器、调试辅助原语（供 `zxdb` 使用） |
 | **I/O 门面** | `import "std/io";` | 同时导出 `std/console` 与 `std/fs`，并提供 `readTextInto`/`writeText`/`appendText`（`Result<int, IoError>`） |
 
-> **已弃用 / 冻结项**：`std/math` 中的旧非泛型/历史类型（`Complex`、`Matrix`、`OptionInt`、`ResultInt`、`ResultStr`、`IntList`、`StrIntMap`）与 `std/net` 中的 `parseHttpRequestLine` 已标记 deprecated；`std/crypto`（Tier 1 未审计）已于 `v0.6` 冻结并标记 deprecated，计划 `v0.7` 迁出为独立包 `zx-crypto`（详见 [docs/stdlib.md](docs/stdlib.md)）。
+> **已迁出与已清理项**：`std/crypto`（→ `zx-crypto`）、`std/math` 中的 `Complex`/`Matrix`（→ `zx-matrix`）与 `std/net` 中的 `HttpRequestLine`/`parseHttpRequestLine`（→ `zx-http`）已迁至官方包仓库 `Zynx-Packages`；旧非泛型/弃用 API（`OptionInt`、`ResultInt`、`ResultStr`、`IntList`、`StrIntMap`、`IntChannel`、`lastDlError`）已从 `std/` 移除（详见 [docs/stdlib.md](docs/stdlib.md) 与 [docs/roadmap-v07-migration.md](docs/roadmap-v07-migration.md)）。
 
 用户本地模块支持 `.zx` 与目录模块 `mod.zm`（如 `import "./utils";`），可在 `zynx.zm` 中用 `dep <别名> "<目录>";` 声明依赖。
 
@@ -196,11 +196,11 @@ zxpkg   pack|import|verify|list ...                                           # 
 .
 ├── bootstrap/             # stage0 锁定清单（bootstrap.lock）与再生说明（二进制不随仓库提交，需从 Release 下载）
 ├── compiler_zx/           # 编译器源码（zynx.zm + core/diag/lexer/ast/parser/sema/module/opt/native/* + main.zx）
-├── lib/                   # 工具共享库（zynx_syntax CST/parser、zynx_binfmt 二进制读取器）
-├── std/                   # 独立标准库（30 个模块 + std.zm）
+├── lib/                   # 工具共享库（zynx_syntax CST/parser、zynx_binfmt 二进制读取器与纯 Zynx 格式校验器 verify.zx）
+├── std/                   # 独立标准库（29 个模块 + std.zm）
 ├── tools/                 # 配套工具源码（见「CLI 与配套工具」）
-├── benchmarks/            # 性能基准（matmul_1024.zx、tcp_echo.zx）
-├── scripts/               # 构建/自举脚本、格式校验脚本 scripts/verify_binfmt.py 与 DDC 脚本
+├── benchmarks/            # 性能基准（matmul_1024.zx、tcp_echo.zx、poll_echo.zx）
+├── scripts/               # 构建/自举脚本、可选跨语言校验脚本 scripts/verify_binfmt.py 与 DDC 脚本
 ├── tests/                 # 示例程序与差分测试集
 └── docs/                  # 教学文档、文法参考、ADR 与架构设计
 ```

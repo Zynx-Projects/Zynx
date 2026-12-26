@@ -1,0 +1,128 @@
+import "std/async";
+import "std/console";
+
+fn appendDigit(*int log, int d) => void {
+    *log = *log * 10 + d;
+}
+
+async fn stepVoid(*int log) => void {
+    yieldOnce(1).await;
+    appendDigit(log, 1);
+}
+
+async fn withDefers(*int log, bool early) => int {
+    defer appendDigit(log, 8);
+    int v = yieldOnce(5).await;
+    defer appendDigit(log, 7);
+    if early {
+        return v + 1;
+    }
+    int w = yieldOnce(6).await;
+    return v + w;
+}
+
+async fn sumWhile(int n) => int {
+    int i = 1;
+    int acc = 0;
+    while i <= n {
+        int cur = yieldOnce(i).await;
+        if cur % 2 == 0 {
+            int bonus = yieldOnce(cur).await;
+            acc += bonus * 10;
+        } else {
+            acc += cur;
+        }
+        i += 1;
+    }
+    return acc;
+}
+
+async fn loopBreakCont() => int {
+    int i = 0;
+    int acc = 0;
+    loop {
+        i += 1;
+        if i == 2 {
+            yieldOnce(0).await;
+            continue;
+        }
+        if i == 5 {
+            break;
+        }
+        int x = yieldOnce(i).await;
+        acc += x;
+    }
+    return acc;
+}
+
+fn driveVoid(*stepVoid__Future f, *Waker w) => int {
+    int polls = 0;
+    while polls < 20 {
+        polls += 1;
+        match stepVoid__poll(f, w) {
+            Ready(_) => { return polls; },
+            Pending => {},
+        }
+    }
+    return -1;
+}
+
+fn driveDefers(*withDefers__Future f, *Waker w) => int {
+    int polls = 0;
+    while polls < 20 {
+        polls += 1;
+        match withDefers__poll(f, w) {
+            Ready(v) => { return v; },
+            Pending => {},
+        }
+    }
+    return -1;
+}
+
+fn driveWhile(*sumWhile__Future f, *Waker w) => int {
+    int polls = 0;
+    while polls < 40 {
+        polls += 1;
+        match sumWhile__poll(f, w) {
+            Ready(v) => { return v; },
+            Pending => {},
+        }
+    }
+    return -1;
+}
+
+fn driveLoop(*loopBreakCont__Future f, *Waker w) => int {
+    int polls = 0;
+    while polls < 40 {
+        polls += 1;
+        match loopBreakCont__poll(f, w) {
+            Ready(v) => { return v; },
+            Pending => {},
+        }
+    }
+    return -1;
+}
+
+fn main() => int {
+    Waker w = noopWaker();
+    int log1 = 0;
+    stepVoid__Future f1 = stepVoid(&log1);
+    int p1 = driveVoid(&f1, &w);
+
+    int log2 = 0;
+    withDefers__Future f2 = withDefers(&log2, true);
+    int r2 = driveDefers(&f2, &w);
+
+    int log3 = 0;
+    withDefers__Future f3 = withDefers(&log3, false);
+    int r3 = driveDefers(&f3, &w);
+
+    sumWhile__Future f4 = sumWhile(4);
+    int r4 = driveWhile(&f4, &w);
+
+    loopBreakCont__Future f5 = loopBreakCont();
+    int r5 = driveLoop(&f5, &w);
+
+    printf("void_p=%d log1=%d early=%d log2=%d full=%d log3=%d while=%d loop=%d\n", p1, log1, r2, log2, r3, log3, r4, r5);
+    return 0;
+}

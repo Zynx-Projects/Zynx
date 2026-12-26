@@ -14,10 +14,6 @@ fn dc_new(*u8 data, int off, int len) => DwCursor {
     return DwCursor { data: data, pos: off, end: off + len };
 }
 
-fn dc_rem(*DwCursor c) => int {
-    return c.end - c.pos;
-}
-
 fn dc_u8(*DwCursor c) => int {
     if c.pos >= c.end { return 0; }
     int v = c.data[c.pos] as int;

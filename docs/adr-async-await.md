@@ -1,6 +1,8 @@
 # ADR-004: `async`/`await` Design (Deferred to v0.7)
 
-- **Status**: Accepted design record (design only in v0.6; no compiler state-machine implementation yet)
+- **Status**: State-Machine Lowering Implemented (`compiler_zx/async_lower.zx` + `std/async::Reactor`; version held at `0.6.0-beta.1`)
+- **Implemented Scope**: Contextual `async fn` and postfix `.await` (still 43 keywords), state-machine lowering into `<name>__Future` / `<name>__zero()` / constructor wrapper / `<name>__poll(*<name>__Future, *Waker) => Poll<R>`, `void` `async fn` (lowered to `Poll<int>` `Ready(0)` with binding/return rejection), top-level LIFO `defer` cleanup across `.await` points and early returns, `.await` inside `if`/`else if`/`else`/`while`/`loop` (with `break`/`continue`), `Poll<T>` / `Waker` / `YieldOnce` / `yieldOnce` / `std/poll`-backed RAII `Reactor`, `E0250` diagnostics, and `module.zx` `own_is_async` preservation (`035_async_await_and_reactor` and `036_async_advanced` pass on `-O0`/`-O2` and verify across all 3 targets).
+- **Remaining Work**: Partial `~Class()` drop tracking on cancellation, `async fn` generics, `.await` inside `for` loops and nested value expressions, borrowing across `.await`, and multi-threaded work-stealing scheduling.
 - **Date**: 2026-12-23
 - **Scope**: `compiler_zx` (`ast`/`parser`/`sema`/`codegen_*`), `std/async`, `std/poll`
 

@@ -1,6 +1,6 @@
 # 模块加载器、`.zm` 清单与跨文档仲裁规范（SSOT）
 
-本文件是 Zynx `v0.6.0-beta.1` 标准库查找路径、`.zm` 清单语义、`std_hash` 信任边界与跨文档一致性的**单一事实来源（Single Source of Truth）**。若其他文档的表述与本文件冲突，以本文件及 `compiler_zx/module.zx` / `scripts/bootstrap_selfhosted.sh` 的实际行为为准；修改加载规则时只修改本文件与实现/测试。
+本文件是 Zynx `v0.6.0-rc.1` 标准库查找路径、`.zm` 清单语义、`std_hash` 信任边界与跨文档一致性的**单一事实来源（Single Source of Truth）**。若其他文档的表述与本文件冲突，以本文件及 `compiler_zx/module.zx` / `scripts/bootstrap_selfhosted.sh` 的实际行为为准；修改加载规则时只修改本文件与实现/测试。
 
 ## 1. 跨文档权威索引
 
@@ -34,7 +34,7 @@
 
 1. 先按 §2 的 5 级标准库查找规则找 `spec`（因此 `import "console";` 可命中 `std/console.zx`）；
 2. 再匹配入口项目 `zynx.zm` 的 `dep <alias> "<dir>";`（或 TOML `[dependencies]` 中的 `<alias> = { version = "...", source = "local" }` → `deps/<alias>`）：`spec == alias` 依次找 `<dir>/mod.zm`、`<dir>/src/lib.zx`、`<dir>.zx`；`spec == alias/rest` 在 `<dir>/rest` 下找 `rest.zx` 或 `rest/mod.zm`；
-3. 再找 `.zp` 包：`-L <dir>` 指定的目录、`<入口目录>/libs/`、`<入口目录>/` 下的 `<spec>.zp`；命中后校验 `ZPX1` 头与 SHA-256，解析包内源码载荷并继续加载（不是直接链接目标码）；`@dep("<spec>")` 与 `@bind("<spec>")` 同样按 `"local"` → `"std/..."` → `zynx.zm` `dep` 别名 → 当前文件已导入模块别名 → `.zp` 包（`-L` / `./libs/` / 当前目录，不污染 `g_imp_*`）解析；
+3. 再找 `.zp` 包：`-L <dir>` 指定的目录、`<入口目录>/libs/`、`<入口目录>/` 下的 `<spec>.zp`；命中后校验 `ZPX1` 头与 SHA-256，若内嵌 `ZXA1` v1 多文件归档则直接在内存中注册虚拟包（按 `manifest.zm` `exports[0]` → `src/lib.zx` → 首 `.zx` 选择入口，包内相对 `import "./..."` / `"../..."` 在内存解析且禁止越界/符号链接，`std/` 导入与本地依赖仍回退文件系统）；非 `ZXA1` 旧单文件包仍按 `primary_src` 加载；`@dep("<spec>")` 与 `@bind("<spec>")` 走同一逻辑且不污染 `g_imp_*`；
 4. 最后按当前文件目录解析相对路径：`spec` 已带 `.zx`/`.zm` 时直接查找，否则先 `<spec>.zx` 再 `<spec>/mod.zm`。
 
 相对 import（`./` 或 `../` 开头）只走第 4 步的相对解析。任意路径均做规范路径去重；同一路径只加载一次，导入环报 `E0107`。
@@ -51,7 +51,7 @@
 | 指令 | 适用文件 | 语义 |
 | --- | --- | --- |
 | `module IDENT;` | 全部 `.zm` | 声明模块/包名 |
-| `version STRING;` | 全部 `.zm` | 声明版本号（如 `"0.6.0-beta.1"`） |
+| `version STRING;` | 全部 `.zm` | 声明版本号（如 `"0.6.0-rc.1"`） |
 | `entry STRING;` | `zynx.zm` | 声明默认入口文件（相对清单目录） |
 | `std STRING;` | `zynx.zm` | 指定项目级标准库目录（第 3 级优先级） |
 | `dep IDENT STRING;` | `zynx.zm` | 注册本地依赖别名 `dep foo "../foo";` |

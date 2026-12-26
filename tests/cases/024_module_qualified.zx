@@ -1,7 +1,5 @@
 import "std/console";
-import "std/crypto" as crypto;
 import "std/math";
-import "std/mem";
 import "./mod_q/a" as a;
 import "./mod_q/b" as b;
 
@@ -11,17 +9,6 @@ fn main() => int {
     int rb = b::sha256("hi");
     if ra != 1002 || rb != 2002 { return 1; }
     if a::TAG != 100 || b::TAG != 200 { return 2; }
-
-    // Disambiguate `std/crypto::sha256` against user module `a::sha256`.
-    *u8 digest = allocZeroed<u8>(32);
-    []u8 empty = sliceFromParts<u8>(null, 0);
-    []u8 outSl = sliceFromParts<u8>(digest, 32);
-    bool cryptoOk = match crypto::sha256(empty, outSl) {
-        Ok(n) => n == 32 && digest[0] == 0xE3 && digest[1] == 0xB0,
-        Err(e) => false,
-    };
-    free(digest);
-    if !cryptoOk { return 8; }
 
     // Overload sets live strictly within each module.
     if a::pick(5) != 6 || a::pick("abc") != 13 || b::pick(5) != 7 { return 3; }

@@ -1,0 +1,6 @@
+fn main() => int {
+    @asm("x64") {
+        mov r99, 1
+    }
+    return 0;
+}

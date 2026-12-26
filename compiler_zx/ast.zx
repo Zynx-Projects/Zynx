@@ -164,6 +164,29 @@ val int ST_FOR_RANGE = 13;
 val int ST_LABEL = 14;
 val int ST_GOTO = 15;
 val int ST_DELETE = 16;
+val int ST_ASM = 17;
+
+val int ASM_REF_VAR = 1;
+val int ASM_REF_GLOBAL = 2;
+val int ASM_REF_FN = 3;
+
+struct AsmSymRef {
+    str name;
+    int kind;      // ASM_REF_*
+    int sym_id;    // local sym_id / global id / fn id
+    int byte_size;
+    int line;
+    int col;
+}
+
+struct AsmStmt {
+    str target;    // required: "x64" | "arm64"
+    str body;      // raw text from TK_ASM_BODY
+    int ref_start;
+    int ref_len;
+    int line;
+    int col;
+}
 
 struct StmtNode {
     int kind;
@@ -217,6 +240,7 @@ val int EX_TRY = 26;
 val int EX_UNWRAP = 27;
 val int EX_TRY_BLOCK = 28;
 val int EX_CHAR = 29;
+val int EX_AWAIT = 30;
 
 struct ExprNode {
     int kind;
@@ -271,6 +295,9 @@ int g_item_mod_cap = 0;
 // Per-item function attribute side-tables (`@allow("unwrap"|"copy")` bitmask: 1=unwrap, 2=copy; `@dep("...")`, `@bind("...")`).
 *int g_item_allow_unwrap = null;
 int g_item_allow_unwrap_cap = 0;
+*int g_item_is_async = null;
+int g_item_is_async_cap = 0;
+int g_pending_is_async = 0;
 *int g_cmethod_allow = null;
 int g_cmethod_allow_cap = 0;
 int g_pending_cmethod_allow = 0;
@@ -350,6 +377,7 @@ fn where_bound_push(str tp_name, str bound_name, int line, int col) => int {
 
 fn clear_pending_item_attrs() => void {
     g_pending_allow_unwrap = 0;
+    g_pending_is_async = 0;
     g_pending_dep_start = 0;
     g_pending_dep_len = 0;
     g_pending_bind_spec = "";
@@ -406,6 +434,14 @@ int g_blocks_cap = 0;
 *StmtNode g_stmts = null;
 int g_stmts_len = 0;
 int g_stmts_cap = 0;
+
+*AsmStmt g_asm_stmts = null;
+int g_asm_stmts_len = 0;
+int g_asm_stmts_cap = 0;
+
+*AsmSymRef g_asm_refs = null;
+int g_asm_refs_len = 0;
+int g_asm_refs_cap = 0;
 
 *ExprNode g_exprs = null;
 int g_exprs_len = 0;
@@ -659,6 +695,11 @@ fn add_item(ItemNode it) => int {
         g_item_allow_unwrap = realloc_bytes(g_item_allow_unwrap as *u8, acap * sizeof(int)) as *int;
         g_item_allow_unwrap_cap = acap;
     }
+    if g_items_len >= g_item_is_async_cap {
+        int ascap = if g_item_is_async_cap == 0 { 64 } else { g_item_is_async_cap * 2 };
+        g_item_is_async = realloc_bytes(g_item_is_async as *u8, ascap * sizeof(int)) as *int;
+        g_item_is_async_cap = ascap;
+    }
     if g_items_len >= g_item_attr_cap {
         int xcap = if g_item_attr_cap == 0 { 64 } else { g_item_attr_cap * 2 };
         g_item_dep_start = realloc_bytes(g_item_dep_start as *u8, xcap * sizeof(int)) as *int;
@@ -680,6 +721,7 @@ fn add_item(ItemNode it) => int {
     g_item_files[id] = g_cur_file;
     g_item_mod[id] = g_cur_mod_id;
     g_item_allow_unwrap[id] = 0;
+    g_item_is_async[id] = 0;
     g_item_dep_start[id] = 0;
     g_item_dep_len[id] = 0;
     g_item_bind_spec[id] = "";
@@ -690,6 +732,7 @@ fn add_item(ItemNode it) => int {
     g_item_where_len[id] = 0;
     if it.kind == IT_FN {
         g_item_allow_unwrap[id] = g_pending_allow_unwrap;
+        g_item_is_async[id] = g_pending_is_async;
     }
     if it.kind == IT_FN || it.kind == IT_EXTERN {
         g_item_dep_start[id] = g_pending_dep_start;
@@ -912,6 +955,30 @@ fn add_stmt(StmtNode s) => int {
     int id = g_stmts_len;
     g_stmts[id] = s;
     g_stmts_len += 1;
+    return id;
+}
+
+fn add_asm_stmt(AsmStmt a) => int {
+    if g_asm_stmts_len >= g_asm_stmts_cap {
+        int ncap = if g_asm_stmts_cap == 0 { 32 } else { g_asm_stmts_cap * 2 };
+        g_asm_stmts = realloc_bytes(g_asm_stmts as *u8, ncap * sizeof(AsmStmt)) as *AsmStmt;
+        g_asm_stmts_cap = ncap;
+    }
+    int id = g_asm_stmts_len;
+    g_asm_stmts[id] = a;
+    g_asm_stmts_len += 1;
+    return id;
+}
+
+fn add_asm_ref(AsmSymRef r) => int {
+    if g_asm_refs_len >= g_asm_refs_cap {
+        int ncap = if g_asm_refs_cap == 0 { 64 } else { g_asm_refs_cap * 2 };
+        g_asm_refs = realloc_bytes(g_asm_refs as *u8, ncap * sizeof(AsmSymRef)) as *AsmSymRef;
+        g_asm_refs_cap = ncap;
+    }
+    int id = g_asm_refs_len;
+    g_asm_refs[id] = r;
+    g_asm_refs_len += 1;
     return id;
 }
 

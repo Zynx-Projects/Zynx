@@ -1,6 +1,6 @@
 import "std/net";
 
-fn use(std::HttpRequestLine r) => int {
+fn use(std::TcpStream r) => int {
     return 0;
 }
 

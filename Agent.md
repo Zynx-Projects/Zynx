@@ -15,7 +15,7 @@
 > | 版本号（SemVer 2.0.0）、五阶段发布与 `Zynx-Seed` 兼容 | [docs/release.md](docs/release.md) |
 > | 性能测量记录 | [docs/performance.md](docs/performance.md) |
 >
-> 最后更新：2026-12-25；当前版本：**Zynx v0.6.0-beta.1**。
+> 最后更新：2026-12-26；当前版本：**Zynx v0.6.0-rc.1**。
 
 ## 1. 项目概览
 
@@ -32,7 +32,7 @@ Zynx 是面向系统底层开发、独立原生工具链与可复现自举构建
 
 CLI 严格要求源码参数带 `.zx` 或 `.zm` 后缀；不带后缀且不是已知命令的词元按未知命令处理（退出码 `2`）。`lex`/`parse` 只接受 `.zx`。
 
-> 历史说明：原 Rust 种子编译器（`bootstrap_rs/`）与 C99 后端（`codegen_c.rs`、`runtime/`）已迁出主仓库，归档于 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。`scripts/bootstrap.sh` 与 `scripts/bootstrap.ps1` 是早期 C99 链路遗留脚本，当前不可用；不要按它们操作。
+> 历史说明：原 Rust 种子编译器（`bootstrap_rs/`）、C99 后端（`codegen_c.rs`、`runtime/`）及早期 C99 链路脚本（原 `scripts/bootstrap.{sh,ps1}`，已从主仓库移除）均已归档于 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)。
 
 ## 2. 仓库地图
 
@@ -52,10 +52,10 @@ CLI 严格要求源码参数带 `.zx` 或 `.zm` 后缀；不带后缀且不是�
 │   ├── sema.zx           # 类型检查、单态化、作用域、泛型、OOP、defer
 │   ├── module.zx         # .zm 清单、import 解析、外部 std/ 加载
 │   └── native/           # 布局、x64/ARM64 代码生成、运行时桩、PE/ELF/Mach-O、对象/库等
-├── lib/                  # 工具共享纯 Zynx 库：zynx_syntax、zynx_binfmt（含 DWARF 读取）
+├── lib/                  # 工具共享纯 Zynx 库：zynx_syntax、zynx_binfmt（含 DWARF 读取与纯 Zynx 格式校验器 verify.zx）
 ├── std/                  # 外置纯 Zynx 标准库（见 std/std.zm）
 ├── tools/                # zxtest / zxfmt / zxdoc / zxdb / zxprof / zxpkg
-├── benchmarks/           # matmul_1024.zx / tcp_echo.zx
+├── benchmarks/           # matmul_1024.zx / tcp_echo.zx / poll_echo.zx
 ├── scripts/              # bootstrap_selfhosted.{sh,ps1}、ddc_check.sh 等
 ├── tests/                # 示例、cases/、invalid/、differential/{positive,invalid}/
 └── docs/                 # 文法、设计、标准库契约、运行时语义与 ADR
@@ -103,7 +103,9 @@ entry (.zx/.zm)
   └─ module.zx：读清单、递归展开 import、合并为单个 Program
        └─ lexer.zx（共享 lib/zynx_syntax/lexer.zx）→ parser.zx → ast.zx
             └─ sema.zx：类型检查、单态化、重载/变参/any、OOP、defer 清理计划
-                 └─ native/*：
+                 └─ async_lower.zx（上下文 async fn / .await -> Future 状态机）
+                      └─ opt.zx（仅 -O1/-O2/-O3）→ zir.zx（可选 --zir/--emit=zir）
+                           └─ native/*：
                       layout.zx        → 类型大小/对齐/字段偏移（str 16B，slice 24B，any 24B）
                       codegen_x64.zx   → Windows/Linux x86-64 + runtime_x64.zx（约 40 个原生原语）
                       codegen_arm64.zx → macOS ARM64 + runtime_arm64.zx
@@ -120,7 +122,7 @@ entry (.zx/.zm)
 - AST/类型/符号是全局 arena + 整数索引；Sema 把解析结果写回节点与侧表，不依赖对象图或指针归属。
 - 符号/名字查找可用开放寻址索引，但**遍历顺序必须保持数组/注册顺序**；禁止依赖哈希遍历顺序、时间戳、随机数、进程 id 或绝对路径生成输出。
 - 运行时检查默认开启：切片/字符串越界、除零/取余零、`INT_MIN / -1` 溢出陷阱，失败写 stderr 并以 **101** 退出；`zynxc build --unchecked` 可关闭。`std/os::panic` 是库函数，按 `std/os` 契约以 1 退出——两者不要混淆。
-- 优化等级支持 `-O0`（**默认永久关闭**）、`-O1`（单轮折叠+窥孔）、`-O`/`-O2`（2 轮折叠+DCE+可执行产物函数裁剪+扩展 LSRA/叶子寄存器提升）、`-O3`（纯标量单表达式叶子内联+不可变局部常量传播+最多 6 轮不动点收敛）；`-g` 自动降级为 `-O0`，库输出默认保留全部 `pub` 符号。二进制产物格式由零依赖脚本 `scripts/verify_binfmt.py` 校验（支持 `zxtest --opt --binfmt-verify`）；任何涉及 `binfmt.zx`/`dynlib.zx`/`x64_asm.zx`/`arm64_asm.zx` 或寄存器分配的改动合入前均须重跑格式校验。
+- 优化等级支持 `-O0`（**默认永久关闭**）、`-O1`（单轮折叠+窥孔）、`-O`/`-O2`（2 轮折叠+DCE+可执行产物函数裁剪+扩展 LSRA/叶子寄存器提升）、`-O3`（纯标量单表达式叶子内联+不可变局部常量传播+最多 6 轮不动点收敛）；`-g` 自动降级为 `-O0`，库输出默认保留全部 `pub` 符号。二进制产物格式由纯 Zynx 校验器 `lib/zynx_binfmt/verify.zx` 校验（已接入 `zxtest --opt --binfmt-verify` 与 `bootstrap_selfhosted.{sh,ps1}`；`scripts/verify_binfmt.py` 仅作可选跨语言 CI 对照脚本）；任何涉及 `binfmt.zx`/`dynlib.zx`/`x64_asm.zx`/`arm64_asm.zx` 或寄存器分配的改动合入前均须重跑格式校验。
 - `--strict` 禁止隐式变量声明（`E0243`）。CLI 细节、退出码与完整错误码表见 [docs/design.md](docs/design.md)。
 - 标准库搜索顺序与 `std_hash` 信任边界**只在** [docs/module-loader.md](docs/module-loader.md) 维护；不要在 README/其它文档重复另一套顺序。
 - `compiler_zx/` 不允许循环 import（会报 `E0107`）；模块依赖保持 DAG。
@@ -140,7 +142,7 @@ entry (.zx/.zm)
 | `E0001`–`E0005` | 词法 |
 | `E0100`–`E0106` | 语法 |
 | `E0107`–`E0108` | 模块/清单加载、`.zp` 包 |
-| `E0200`–`E0245` | 语义、类型、OOP、`try`、`--strict`、`delete` 保守检查 |
+| `E0200`–`E0250` | 语义、类型、OOP、`try`、`--strict`、`delete`、`@dep`/`@bind`、`E0248`、`where`、`async`/`await` |
 | `E0400`–`E0410` | 原生后端、对象读取与链接 |
 
 新增诊断前先查 `docs/design.md` 的完整表，选同区间未占用的码并同步文档与测试。
@@ -149,7 +151,7 @@ entry (.zx/.zm)
 - `defer`：词法作用域、编译期展开、LIFO；禁止在 `if`/`while`/`match` 体内注册（`E0218`）。修改语义前先改文法/运行时文档与测试。
 - 结构体字面量在 `if`/`while`/`match` 的 scrutinee 中必须加括号。
 - Lambda 捕获检查在 Sema；`fn(...)` 是无捕获函数指针，`Fn(...)` 是捕获闭包。
-- 词法/语法/语义限制（如不支持二进制/八进制字面量、`i64::MIN` 字面量）以 `docs/grammar.md` 为准。
+- 词法/语法/语义限制（如暂不支持 raw string、Unicode `'\u{...}'` 字符字面量）以 `docs/grammar.md` 为准。
 
 ## 6. 代码与协作约定
 

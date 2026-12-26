@@ -1,8 +1,160 @@
-// Zynx Standard Library: Cooperative Async Executor & Thread-Safe Channel (`import "std/async";`).
+// Zynx Standard Library: Async Primitives, Reactor, Cooperative Executor & Channel (`import "std/async";`).
 
 import "std/mem";
 import "std/option";
+import "std/poll";
 import "std/sync";
+
+/// Result of polling a stackless state-machine future (`docs/adr-async-await.md`).
+pub enum Poll<T> {
+    Ready(T),
+    Pending,
+}
+
+/// Callback handle invoked to reschedule a suspended task onto a reactor/executor.
+pub struct Waker {
+    fn(*u8) => void wakeFn;
+    *u8 data;
+}
+
+/// Invokes `w.wakeFn(w.data)` if both `w` and `w.wakeFn` are non-null.
+///
+/// # Safety
+/// - `w.data` must remain valid for the duration of the wake callback.
+pub fn wakerWake(*Waker w) => void {
+    if w != null && w.wakeFn != null {
+        fn(*u8) => void cb = w.wakeFn;
+        cb(w.data);
+    }
+}
+
+/// No-op wake callback for synchronous polling.
+pub fn noopWake(*u8 data) => void {}
+
+/// Returns a `Waker` whose callback performs no action.
+pub fn noopWaker() => Waker => Waker { wakeFn: noopWake, data: null };
+
+/// Built-in yield-once future that returns `Poll::Pending` on first poll (invoking `waker`)
+/// and `Poll::Ready(value)` on the second poll.
+pub struct YieldOnce {
+    int state;
+    int value;
+}
+
+/// Returns a zeroed `YieldOnce` value (used by `async fn` lowering).
+pub fn YieldOnce__zero() => YieldOnce => YieldOnce { state: 0, value: 0 };
+
+/// Constructs a `YieldOnce` future resolving to `value` after one suspension point.
+pub fn yieldOnce(int value) => YieldOnce => YieldOnce { state: 0, value: value };
+
+/// Polls a `YieldOnce` future according to the `async fn` state-machine ABI.
+pub fn YieldOnce__poll(*YieldOnce self, *Waker waker) => Poll<int> {
+    if self.state == 0 {
+        self.state = 1;
+        wakerWake(waker);
+        return Poll<int>::Pending;
+    }
+    if self.state == 1 {
+        self.state = -1;
+        return Poll<int>::Ready(self.value);
+    }
+    return Poll<int>::Pending;
+}
+
+/// Single-threaded event reactor wrapping `std/poll::Poller` (`epoll` / `IOCP` / `kqueue`).
+///
+/// # Ownership
+/// - Owns its underlying `Poller` and task queue; `~Reactor()` closes and frees them.
+pub class Reactor {
+    private Poller poller;
+    private *AsyncTask tasks;
+    private int len;
+    private int cap;
+
+    /// Creates a new reactor backed by the host OS multiplexer (`epoll` / `IOCP` / `kqueue`).
+    pub Reactor() {
+        this.poller = Poller();
+        this.tasks = null;
+        this.len = 0;
+        this.cap = 0;
+    }
+
+    ~Reactor() {
+        this.close();
+        if this.tasks != null {
+            free(this.tasks as *u8);
+            this.tasks = null;
+        }
+        this.len = 0;
+        this.cap = 0;
+    }
+
+    /// Returns `true` if the underlying OS poller initialized successfully.
+    pub fn isValid() => bool => this.poller.isValid();
+
+    /// Returns the active OS multiplexer name (`"epoll"`, `"iocp"`, or `"kqueue"`).
+    pub fn backendName() => str => this.poller.backendName();
+
+    /// Registers interest flags (`POLL_READ` / `POLL_WRITE`) for `fd` mapped to `token`.
+    pub fn registerFd(int fd, int token, int interests) => bool => this.poller.add(fd, token, interests);
+
+    /// Removes `fd` from the reactor multiplexer.
+    pub fn unregisterFd(int fd) => bool => this.poller.remove(fd);
+
+    /// Posts a synthetic wake/readiness token to the reactor queue.
+    pub fn postWake(int token) => bool => this.poller.post(token, POLL_READ);
+
+    /// Waits for up to `out.len` readiness events, returning event count or `-1` on error.
+    pub fn waitEvents([]PollEvent out, int timeoutMs) => int => this.poller.wait(out, timeoutMs);
+
+    /// Enqueues a poll-based task returning `true` when complete or `false` when pending.
+    pub fn spawn(fn(*u8) => bool pollFn, *u8 ctx) => void {
+        if this.len >= this.cap {
+            int ncap = if this.cap == 0 { 16 } else { this.cap * 2 };
+            this.tasks = realloc_bytes(this.tasks as *u8, ncap * sizeof(AsyncTask)) as *AsyncTask;
+            this.cap = ncap;
+        }
+        this.tasks[this.len] = AsyncTask { poll: pollFn, ctx: ctx, done: false };
+        this.len += 1;
+    }
+
+    /// Drives all spawned tasks until none remain pending, waiting briefly on `Poller` between rounds.
+    /// Returns the number of poll rounds executed.
+    pub fn runUntilIdle() => int {
+        *PollEvent evBuf = allocArray<PollEvent>(8);
+        []PollEvent evs = sliceFromParts<PollEvent>(evBuf, 8);
+        int rounds = 0;
+        while true {
+            int pending = 0;
+            int i = 0;
+            while i < this.len {
+                if !this.tasks[i].done {
+                    fn(*u8) => bool p = this.tasks[i].poll;
+                    if p(this.tasks[i].ctx) {
+                        this.tasks[i].done = true;
+                    } else {
+                        pending += 1;
+                    }
+                }
+                i += 1;
+            }
+            rounds += 1;
+            if pending == 0 {
+                break;
+            }
+            if this.poller.isValid() {
+                this.poller.wait(evs, 0);
+            }
+        }
+        free(evBuf as *u8);
+        return rounds;
+    }
+
+    /// Closes the underlying OS poller (idempotent).
+    pub fn close() => void {
+        this.poller.close();
+    }
+}
 
 /// Thread-safe bounded RAII generic channel backed by a contiguous ring buffer.
 ///
@@ -146,95 +298,6 @@ pub class Channel<T> {
         }
         return Option::None;
     }
-}
-
-pub struct IntChannel {
-    Mutex lock;
-    *int ring;
-    int cap;
-    int head;
-    int tail;
-    int count;
-    bool closed;
-}
-
-pub fn chan_new(int capacity) => IntChannel {
-    int c = if capacity < 1 { 1 } else { capacity };
-    return IntChannel {
-        lock: mutex_new(),
-        ring: alloc(c * 8) as *int,
-        cap: c,
-        head: 0,
-        tail: 0,
-        count: 0,
-        closed: false,
-    };
-}
-
-pub fn chan_free(*IntChannel ch) => void {
-    if ch.ring != null {
-        free(ch.ring as *u8);
-        ch.ring = null;
-    }
-}
-
-pub fn chan_close(*IntChannel ch) => void {
-    mutex_lock(&ch.lock);
-    ch.closed = true;
-    mutex_unlock(&ch.lock);
-}
-
-pub fn chan_try_send(*IntChannel ch, int item) => bool {
-    mutex_lock(&ch.lock);
-    if ch.closed || ch.count >= ch.cap {
-        mutex_unlock(&ch.lock);
-        return false;
-    }
-    ch.ring[ch.tail] = item;
-    ch.tail = (ch.tail + 1) % ch.cap;
-    ch.count += 1;
-    mutex_unlock(&ch.lock);
-    return true;
-}
-
-pub fn chan_send(*IntChannel ch, int item) => bool {
-    while true {
-        mutex_lock(&ch.lock);
-        if ch.closed {
-            mutex_unlock(&ch.lock);
-            return false;
-        }
-        if ch.count < ch.cap {
-            ch.ring[ch.tail] = item;
-            ch.tail = (ch.tail + 1) % ch.cap;
-            ch.count += 1;
-            mutex_unlock(&ch.lock);
-            return true;
-        }
-        mutex_unlock(&ch.lock);
-        sleep_ms(1);
-    }
-    return false;
-}
-
-pub fn chan_recv(*IntChannel ch) => (bool, int) {
-    while true {
-        mutex_lock(&ch.lock);
-        if ch.count > 0 {
-            int item = ch.ring[ch.head];
-            ch.head = (ch.head + 1) % ch.cap;
-            ch.count -= 1;
-            mutex_unlock(&ch.lock);
-            return (true, item);
-        }
-        if ch.closed {
-            mutex_unlock(&ch.lock);
-            return (false, 0);
-        }
-        mutex_unlock(&ch.lock);
-        sleep_ms(1);
-    }
-    return (false, 0);
 }
 
 // Cooperative poll-based task executor: task returns true when complete, false to yield.

@@ -11,6 +11,9 @@ bool g_cli_unchecked = false;
 bool g_cli_strict = false;
 bool g_cli_no_dep_lock = false;
 int g_cli_opt = 0; // 0=-O0 (default), 1=-O1, 2=-O/-O2, 3=-O3
+bool g_cli_zir = false;
+bool g_cli_emit_zir = false;
+int g_compile_target = 0; // 1=windows-x64, 2=linux-x64, 3=macos-arm64
 *int g_fn_live = null;
 int g_fn_live_len = 0;
 
@@ -58,11 +61,6 @@ fn sb_push(*StrBuf b, str s) => void {
     b.data[b.len] = 0;
 }
 
-fn sb_push_ln(*StrBuf b, str s) => void {
-    sb_push(b, s);
-    sb_push_byte(b, 10);
-}
-
 fn sb_push_int(*StrBuf b, int v) => void {
     if v == 0 {
         sb_push_byte(b, 48);
@@ -86,14 +84,6 @@ fn sb_push_int(*StrBuf b, int v) => void {
         i -= 1;
     }
     free(digits);
-}
-
-fn sb_push_indent(*StrBuf b, int indent) => void {
-    int i = 0;
-    while i < indent {
-        sb_push(b, "    ");
-        i += 1;
-    }
 }
 
 fn sb_as_str(*StrBuf b) => str {

@@ -1,15 +1,14 @@
 # v0.7 标准库迁移骨架与准备说明
 
-本文件对应 Zynx v0.6 计划第 #12 项，仅记录 **v0.7 移除前的非破坏性迁移准备**。
-**v0.6 不从 `std/` 删除任何已标记 deprecated 的模块或符号**，保证现有项目与自举测试零破坏迁移。
+本文件记录 Zynx v0.7 拆包与破坏性变更的迁移状态。当前分支已完成 `std/` 拆包、`W0205 -> E0248`、opt-in `ZIR`（x86-64）及 `async`/`await` MVP 落地（版本号仍保持 `0.6.0-beta.1`，暂未升版）。
 
 ## 1. 迁出清单（v0.6 冻结 → v0.7 拆包）
 
 | 原位置（v0.6 保留并标记 deprecated） | 目标独立离线包（`.zp`） | 迁移状态（v0.6） | 备注 |
 | --- | --- | --- | --- |
-| `std/crypto.zx`（含熵函数转接） | `zx-crypto` | 冻结，仅安全修复；熵函数优先用 `std/entropy` | 仍注明“未经独立第三方安全审计”，v0.7 拆出为独立 `.zp` 库包 |
-| `std/math.zx`：`Complex`、`Matrix`（第 690 行起） | `zx-matrix` | 标记 deprecated (v0.6) | 基础标量数学与 FDLIBM 超越函数留在 `std/math` |
-| `std/net.zx`：`HttpRequestLine`、`parseHttpRequestLine`（第 597 行起） | `zx-http` | 标记 deprecated (v0.6) | 底层 TCP/UDP/socket 原语留在 `std/net`，I/O 多路复用见 `std/poll` |
+| `std/crypto.zx`（含熵函数转接） | `zx-crypto` | **已完成迁出**（`Zynx-Packages/packages/zx-crypto`） | 已从 `std/` 删除；仍注明“未经独立第三方安全审计” |
+| `std/math.zx`：`Complex`、`Matrix` | `zx-matrix` | **已完成迁出**（`Zynx-Packages/packages/zx-matrix`） | 基础标量数学与 FDLIBM 超越函数留在 `std/math` |
+| `std/net.zx`：`HttpRequestLine`、`parseHttpRequestLine` | `zx-http` | **已完成迁出**（`Zynx-Packages/packages/zx-http`） | 底层 TCP/UDP/socket 原语留在 `std/net`，I/O 多路复用见 `std/poll` |
 
 ## 2. 独立包目录骨架（基于 v0.6 离线 `zxpkg`）
 
@@ -39,7 +38,9 @@ zx-http/
 3. 在消费者项目中执行 `zxpkg import <pkg>-0.1.0.zp --sha256 <hex>`、`zxpkg verify`、`zxpkg list`，确认 `deps/<name>/`、`zynx.zm` 与 TOML `zynx.lock`（`lock_version = 2`）三处一致。
 4. 在 `std/` 中保留一个 minor 过渡期的弃用提示或直接按 SemVer `0.7.0` 移除，并同步更新 `bootstrap/bootstrap.lock` 中的 `std_hash`、相关测试与文档。
 
-## 4. 其它 v0.7 预排期破坏性变更
+## 4. 其它 v0.7 变更状态
 
-- `W0205`（拷贝/捕获带 `~Class()` 的类型未标注 `@allow("copy")`）计划在 v0.7 从默认警告升级为默认错误（`E0248`）。
-- 闭包 `Fn` 与 `ZIR` 优化管线（见 [adr-zir-optimizer.md](adr-zir-optimizer.md)）及 `async/await` 状态机（见 [adr-async-await.md](adr-async-await.md)）在 v0.7 视实测进展推进。
+- **已清理旧非泛型/弃用 API**：`std/collections`（`IntList`/`StrIntMap`）、`std/result`（`OptionInt`/`ResultInt`/`ResultStr` 及辅助函数）、`std/async`（`IntChannel` 及 `chan_*`）与 `std/ffi`（`lastDlError`）已从 `std/` 删除并迁移测试至泛型/线程安全替代品；`std/async::Executor`（无 OS 轮询的轻量协作式任务循环）与 `std/ffi::dl_error`（内部加锁原语）暂保留。
+- `W0205`（拷贝/捕获带 `~Class()` 的类型未标注 `@allow("copy")`）：**已升级为默认错误 `E0248`**（`compiler_zx/sema.zx`）。
+- `ZIR` 优化管线（见 [adr-zir-optimizer.md](adr-zir-optimizer.md)）：**已实现 opt-in x86-64 与 ARM64 标量原型**（`--zir` / `--emit=zir`，覆盖 `i64`/`bool`/`f64`/`void`，默认仍走直降路径）；聚合体/取地址 SSA、LICM、聚合体 ABI 与 v0.8 SIMD 向量化仍待后续推进。
+- `async/await` 状态机（见 [adr-async-await.md](adr-async-await.md)）：**已实现上下文关键字状态机降低与 `std/async::Reactor`**（错误码 `E0250`，保持 43 个保留关键字；支持 `void` `async fn`、顶层 LIFO `defer` 及 `if`/`while`/`loop` 内 `.await`）；泛型 `async fn`、`for`/嵌套表达式 `.await`、取消局部析构与跨 `.await` 借用检查仍待后续完善。

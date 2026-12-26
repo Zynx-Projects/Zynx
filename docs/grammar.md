@@ -1,4 +1,4 @@
-# Zynx v0.6.0-beta.1 形式文法
+# Zynx v0.6.0-rc.1 形式文法
 
 > 状态：已由自举 `compiler_zx/` 与工具共享库 `lib/zynx_syntax/` 实现，涵盖核心语法、§10 的面向对象/闭包/链接/泛型类型/`try` 错误传播/`--strict` 约束，以及 §10.5 的 Phase B/C 定宽类型、属性诊断、默认/命名参数、扩展函数、解构声明与 `!!` 解包。
 
@@ -185,6 +185,7 @@ Stmt           := Block
                 | "break" ";"
                 | "continue" ";"
                 | DeleteStmt
+                | AsmStmt
                 | LetStmt
                 | MultiAssignStmt
                 | AssignStmt
@@ -209,6 +210,8 @@ AssignOp       := "=" | "+=" | "-=" | "*=" | "/=" | "%="
 AssignStmtNoSemi := Expr AssignOp Expr
 AssignStmt     := AssignStmtNoSemi ";"
 DeleteStmt     := "delete" Expr ";"
+AsmStmt        := "@" "asm" "(" AsmTarget ")" "{" AsmRawBody "}"
+AsmTarget      := "\"x64\"" | "\"arm64\""
 ExprStmt       := Expr ";"
                 | IfExpr ";"?
                 | MatchExpr ";"?
@@ -220,6 +223,7 @@ ReturnStmt     := "return" Expr? ";"
 说明：
 
 - `Block` 末尾不带分号的 `Expr` 是块的值（表达式块）。没有尾表达式时块类型为 `void`。
+- `@asm("x64") { ... }` / `@asm("arm64") { ... }` 为 MSVC `__asm` 风格的无限制裸内联汇编块（不新增保留字，仍保持 43 个关键字）：必须声明 `"x64"`（Intel 语法）或 `"arm64"`（ARM A64 语法），严禁跨架构编译与静默跳过（`E0251`）；支持直接引用当前作用域局部变量/参数/全局变量/函数与块内局部标签跳转（`label:`）；不对 `@asm` 及所在函数做任何优化（直接绕过 `opt.zx` 与 ZIR，1:1 按书写顺序发射目标机器码）；不封禁 `rsp`/`rbp`/`sp`/`x29`/`x30`、`val` 或 `async fn`，仅由汇编检查器校验指令编码合法性（`E0411`）。
 - `if` / `match` / `try { ... }` 是表达式；作为语句时尾部 `;` 可省略。`loop` / `while` / `for` 是语句，不需要 `;`。
 - 普通表达式语句必须有 `;`。
 - `break` / `continue` 只允许出现在循环（`loop` / `while` / `for`）体内（违反报 `E0214`）；在 `for` 中 `continue` 跳至步进子句或迭代计数器递增。
@@ -344,7 +348,7 @@ Literal := INT | FLOAT | STRING | "true" | "false" | "null"
 - `IDENT(binding)` 匹配带载荷的变体，并把载荷绑定到 `binding`。
 - 字面量模式匹配整数、浮点、布尔、字符串、null。
 - 变体模式不写枚举名；由 scrutinee 类型解析。构造时必须写 `Enum::Variant`。
-- v0.6.0-beta.1 不支持嵌套模式、范围模式和 `|` 或模式。
+- v0.6.0-rc.1 不支持嵌套模式、范围模式和 `|` 或模式。
 
 ## 7. 歧义消解
 

@@ -79,19 +79,6 @@ fn fb_push_indent(*FmtBuf b, int level) => void {
     }
 }
 
-fn fb_as_str(*FmtBuf b) => str {
-    return str_from_parts(b.data, b.len);
-}
-
-fn fb_free(*FmtBuf b) => void {
-    if b.data != null {
-        free(b.data);
-    }
-    b.data = null;
-    b.len = 0;
-    b.cap = 0;
-}
-
 fn is_word_tok(int k) => bool {
     if k == TK_IDENT || k == TK_INT || k == TK_FLOAT || k == TK_STR || k == TK_CHAR { return true; }
     if k >= TK_FN && k <= TK_ANY_TY { return true; }
@@ -103,11 +90,6 @@ fn is_expr_end_tok(int k) => bool {
     return k == TK_IDENT || k == TK_INT || k == TK_FLOAT || k == TK_STR || k == TK_CHAR
     || k == TK_TRUE || k == TK_FALSE || k == TK_NULL || k == TK_THIS || k == TK_SUPER
     || k == TK_RPAREN || k == TK_RBRACKET;
-}
-
-fn is_type_kw(int k) => bool {
-    return k == TK_INT_TY || k == TK_U8_TY || k == TK_FLOAT_TY
-    || k == TK_BOOL_TY || k == TK_STR_TY || k == TK_VOID_TY || k == TK_ANY_TY;
 }
 
 fn is_binop_spaced(int k) => bool {
@@ -417,8 +399,45 @@ fn format_source(str src) => (bool, str) {
     while i < g_syn_tok_len {
         SynToken tok = g_syn_toks[i];
         int k = tok.kind;
+        if k == TK_ASM_BODY {
+            fb_push_str(&out, tok.raw);
+            emitted_any = true;
+            at_bol = false;
+            prev_prev_kind = if prev_tok_idx >= 0 { g_syn_toks[prev_tok_idx].kind }else { -1 };
+            prev_tok_idx = i;
+            i += 1;
+            continue;
+        }
         int gid = g_cst_tok_group[i];
         bool is_ml_brace = (k == TK_LBRACE || k == TK_RBRACE) && gid >= 0 && g_cst_groups[gid].has_newline;
+        if k == TK_LBRACE && i + 1 < g_syn_tok_len && g_syn_toks[i + 1].kind == TK_ASM_BODY {
+            is_ml_brace = false;
+        }
+        if k == TK_RBRACE && prev_tok_idx >= 0 && g_syn_toks[prev_tok_idx].kind == TK_ASM_BODY {
+            fb_push_str(&out, tok.raw);
+            emitted_any = true;
+            at_bol = false;
+            prev_was_open_brace = false;
+            generic_depth = 0;
+            prev_prev_kind = g_syn_toks[prev_tok_idx].kind;
+            prev_tok_idx = i;
+            int rts = tok.trail_start;
+            int rtl = tok.trail_len;
+            int rti = 0;
+            while rti < rtl {
+                SynTrivia rtr = g_syn_trivia[rts + rti];
+                if rtr.kind == TRIVIA_LINE_COMMENT || rtr.kind == TRIVIA_BLOCK_COMMENT {
+                    fb_push_byte(&out, 32);
+                    fb_push_comment(&out, rtr);
+                }else if rtr.kind == TRIVIA_NEWLINE {
+                    fb_push_byte(&out, 10);
+                    at_bol = true;
+                }
+                rti += 1;
+            }
+            i += 1;
+            continue;
+        }
 
         // Track generic angle bracket nesting (tight `<` after ident).
 
@@ -616,7 +635,7 @@ fn format_source(str src) => (bool, str) {
 }
 
 fn print_usage() => void {
-    println("zxfmt 0.6.0-beta.1 - Pure Zynx CST-based source formatter");
+    println("zxfmt 0.6.0-rc.1 - Pure Zynx CST-based source formatter");
     println("");
     println("Usage:");
     println("  zxfmt <path...>                     Format file(s) and print to stdout");

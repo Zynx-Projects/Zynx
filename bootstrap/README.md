@@ -33,7 +33,7 @@ Values below are copied from `bootstrap.lock`; if they differ, the lock file and
   - `macos-arm64`: SHA-256 `c9bafc24863a33271e0dbb870649ab1cdc951771a757d020fbcf2983c00ab769`
   - `linux-x64`: SHA-256 `610e4606a56cb2226508bab141d6eeb60fc15cecc87762b915db76ba3298429b`
   - `windows-x64`: SHA-256 `a0dce65d75d4e57f0d250aa047093d24c92ac808f20f4c3e26f490ff6e42e525`
-  - `std_hash`: `65f384e4c44b290b1a1fc04c833c254de9c40901f1a39012b94af86058662bc4` (updated for `std/std.zm` `0.4.0` manifest bump; `stage0` binaries remain `0.2.2`)
+  - `std_hash`: `fb1de81b41698a47893d3c02743c18211e5ea8507db0c9b786a97a61aef8615a` (matches `bootstrap.lock`; `stage0` binaries remain `0.2.2`)
 
 Earlier stage0 snapshots and their checksums live in git history; only the current lock values are maintained here.
 
@@ -44,4 +44,4 @@ Earlier stage0 snapshots and their checksums live in git history; only the curre
 3. Normal builds, tests (`zxtest`), formatting (`zxfmt`), and CI use `scripts/bootstrap_selfhosted.{sh,ps1}` with no Rust toolchain required. `scripts/bootstrap_native.{sh,ps1}` are forwarding wrappers for the same flow.
 4. The Rust seed compiler (`bootstrap_rs/`) and the legacy C99 runtime were split out to [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git). This repository is not a Cargo workspace; the old `bootstrap_native.* --with-rust-seed` branches predate the split and are not supported here. Use the archived repository for seed maintenance and `scripts/ddc_check.sh` for a differential check.
 5. `bash scripts/export_seed_repo.sh /tmp/zynx-seed-export` produces a clean export snapshot of the archived seed layout for upstream maintenance.
-6. `scripts/bootstrap.sh` and `scripts/bootstrap.ps1` are retired C99-stage scripts retained for history; they are not part of the current build or CI path.
+6. Legacy C99-stage `scripts/bootstrap.sh` and `scripts/bootstrap.ps1` have been removed from the main repository (see `Zynx-Seed` for historical archives).

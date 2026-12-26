@@ -209,6 +209,7 @@ fn opt_replace_with_child(int e_id, int child_id) => void {
 // Per-function flag tracking whether a block/function uses defer/label/goto.
 bool g_opt_fn_has_label_goto = false;
 bool g_opt_fn_has_defer = false;
+bool g_opt_fn_has_asm = false;
 
 fn opt_scan_block_flags(int blk_id) => void {
     if blk_id < 0 || blk_id >= g_blocks_len { return; }
@@ -231,6 +232,10 @@ fn opt_scan_stmt_flags(int s_id) => void {
     }
     if st.kind == ST_LABEL || st.kind == ST_GOTO {
         g_opt_fn_has_label_goto = true;
+        return;
+    }
+    if st.kind == ST_ASM {
+        g_opt_fn_has_asm = true;
         return;
     }
     if st.kind == ST_BLOCK { opt_scan_block_flags(st.a); return; }
@@ -845,6 +850,19 @@ fn opt_count_stmt(int s_id) => void {
         opt_count_expr(st.a);
         return;
     }
+    if st.kind == ST_ASM {
+        int asm_id = st.a;
+        if asm_id >= 0 && asm_id < g_asm_stmts_len {
+            AsmStmt a = g_asm_stmts[asm_id];
+            int k = 0;
+            while k < a.ref_len {
+                AsmSymRef r = g_asm_refs[a.ref_start + k];
+                if r.kind == ASM_REF_VAR { opt_ref_sym(r.sym_id); }
+                k += 1;
+            }
+        }
+        return;
+    }
     if st.kind == ST_RETURN { if st.a >= 0 { opt_count_expr(st.a); } return; }
     if st.kind == ST_EXPR || st.kind == ST_DELETE { opt_count_expr(st.a); return; }
 }
@@ -1178,6 +1196,21 @@ fn opt_reach_stmt(int s_id) => void {
         return;
     }
     if st.kind == ST_EXPR { opt_reach_expr(st.a); return; }
+    if st.kind == ST_ASM {
+        int asm_id = st.a;
+        if asm_id >= 0 && asm_id < g_asm_stmts_len {
+            AsmStmt a = g_asm_stmts[asm_id];
+            int k = 0;
+            while k < a.ref_len {
+                AsmSymRef r = g_asm_refs[a.ref_start + k];
+                if r.kind == ASM_REF_FN && r.sym_id >= 0 && r.sym_id < g_fn_live_len {
+                    opt_mark_fn_live(r.sym_id);
+                }
+                k += 1;
+            }
+        }
+        return;
+    }
 }
 
 fn opt_reach_block(int blk_id) => void {
@@ -1294,7 +1327,7 @@ fn opt_compute_live_fns() => void {
 }
 
 // Per-function flag cache (valid for entire opt_run because inlining only inserts pure scalar expressions).
-*int g_opt_fn_flags = null; // -1=uncached, bit0=has_label_goto, bit1=has_defer
+*int g_opt_fn_flags = null; // -1=uncached, bit0=has_label_goto, bit1=has_defer, bit2=has_asm
 int g_opt_fn_flags_len = 0;
 
 fn opt_flags_reset() => void {
@@ -1313,20 +1346,25 @@ fn opt_load_fn_flags(int fid, int is_expr, int body_id) => void {
         int mask = g_opt_fn_flags[fid];
         g_opt_fn_has_label_goto = (mask & 1) != 0;
         g_opt_fn_has_defer = (mask & 2) != 0;
+        g_opt_fn_has_asm = (mask & 4) != 0;
         return;
     }
     g_opt_fn_has_label_goto = false;
     g_opt_fn_has_defer = false;
+    g_opt_fn_has_asm = false;
     if is_expr != 0 { opt_scan_expr_flags(body_id); }
     else { opt_scan_block_flags(body_id); }
     if fid >= 0 && fid < g_opt_fn_flags_len {
-        int mask = (if g_opt_fn_has_label_goto { 1 } else { 0 }) | (if g_opt_fn_has_defer { 2 } else { 0 });
+        int mask = (if g_opt_fn_has_label_goto { 1 } else { 0 })
+            | (if g_opt_fn_has_defer { 2 } else { 0 })
+            | (if g_opt_fn_has_asm { 4 } else { 0 });
         g_opt_fn_flags[fid] = mask;
     }
 }
 
 fn opt_run_body(int fid, int is_expr, int body_id, bool do_fold, bool do_dce) => void {
     opt_load_fn_flags(fid, is_expr, body_id);
+    if g_opt_fn_has_asm { return; }
     if is_expr != 0 {
         if do_fold { opt_expr(body_id); }
         if do_dce { opt_dce_expr(body_id); }
@@ -1699,7 +1737,7 @@ fn opt_cp_apply_expr(int e_id) => void {
 
 fn opt_cp_run_body(int fid, int is_expr, int body_id) => void {
     opt_load_fn_flags(fid, is_expr, body_id);
-    if g_opt_fn_has_label_goto { return; }
+    if g_opt_fn_has_label_goto || g_opt_fn_has_asm { return; }
     opt_cp_reset();
     if is_expr != 0 { opt_cp_collect_expr(body_id); }
     else { opt_cp_collect_block(body_id); }
@@ -2094,8 +2132,13 @@ fn opt_run_all_bodies(int mode) => void {
             if mode == 0 { opt_run_body(i, is_expr, body_id, true, false); }
             else if mode == 1 { opt_run_body(i, is_expr, body_id, false, true); }
             else if mode == 2 { opt_cp_run_body(i, is_expr, body_id); }
-            else if is_expr != 0 { opt_inl_apply_expr(body_id); }
-            else { opt_inl_apply_block(body_id); }
+            else {
+                opt_load_fn_flags(i, is_expr, body_id);
+                if !g_opt_fn_has_asm {
+                    if is_expr != 0 { opt_inl_apply_expr(body_id); }
+                    else { opt_inl_apply_block(body_id); }
+                }
+            }
         }
         i += 1;
     }

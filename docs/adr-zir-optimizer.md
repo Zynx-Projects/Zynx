@@ -1,6 +1,8 @@
 # ADR: ZIR (Zynx Intermediate Representation) & Optimizer Pipeline
 
-- **Status**: Proposed (Design ADR for v0.7+)
+- **Status**: Opt-in Prototype Implemented on x86-64 and ARM64 (`compiler_zx/zir.zx`, `--zir`, `--emit=zir`; version held at `0.6.0-beta.1`)
+- **Implemented Scope**: Flat-pool block-parameter SSA lowering for scalar functions (`TY_INT`/`TY_BOOL`/`TY_FLOAT`/`TY_VOID`), IR verifier, intra-block `mem2reg` forwarding, constant folding (preserving exit-101 traps; floats never folded to preserve NaN/`-0.0`/rounding), algebraic simplification, copy prop, dead-store/DCE, unreachable-block pruning, target-aware LSRA (Win64 6 regs / SysV 4 regs / ARM64 9 regs `X19..X27`), and ABI v1 x86-64 + ARM64 emission (`sumLoop` compiles with `spills=0`; all 35 `tests/cases/*.zx` `.out` tests pass under `--zir -O2`; `037_zir_float` and `014_reg_loop_opt` verified across Windows/Linux/macOS-ARM64 binary format checks).
+- **Remaining Work**: Aggregate/address-taken SSA lowering, LICM/dominance-based bounds-check elimination, register-pair aggregate ABI, native ARM64/Linux runtime validation on CI runners, and v0.8 SIMD vectorization.
 - **Target Version**: v0.7 (ZIR + SSA + linear-scan RA) / v0.8 (optional SIMD vectorization)
 - **Context**: Zynx v0.6 plan item #11
 

@@ -1,0 +1,9 @@
+fn main() => int {
+    @asm("x64") {
+        nop
+    }
+    @asm("arm64") {
+        nop
+    }
+    return 0;
+}

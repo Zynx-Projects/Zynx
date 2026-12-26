@@ -1,0 +1,9 @@
+import "std/async";
+
+fn bad() => int {
+    return yieldOnce(1).await;
+}
+
+fn main() => int {
+    return bad();
+}

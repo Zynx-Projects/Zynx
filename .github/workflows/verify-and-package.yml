@@ -129,7 +129,7 @@ jobs:
             # zxfmt (multi-path, --recursive, --verify)
             & "$bin/zxfmt.exe" --verify tools/zxfmt/main.zx
             if ($LASTEXITCODE -ne 0) { throw "zxfmt --verify failed on tools/zxfmt/main.zx" }
-            & "$bin/zxfmt.exe" --check std/crypto.zx std/rand.zx
+            & "$bin/zxfmt.exe" --check std/entropy.zx std/rand.zx
             if ($LASTEXITCODE -ne 0) { throw "zxfmt multi-path --check failed" }
             $rDir = "$tmp/fmt_rec/sub"
             New-Item -ItemType Directory -Force -Path $rDir | Out-Null
@@ -140,8 +140,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "zxfmt --recursive --check failed" }
 
             # zxdoc (--deny-missing, --check-markers, -o, --symbol)
-            & "$bin/zxdoc.exe" --deny-missing std/crypto.zx
-            if ($LASTEXITCODE -ne 0) { throw "zxdoc --deny-missing failed on std/crypto.zx" }
+            & "$bin/zxdoc.exe" --deny-missing std/entropy.zx
+            if ($LASTEXITCODE -ne 0) { throw "zxdoc --deny-missing failed on std/entropy.zx" }
             & "$bin/zxdoc.exe" --deny-missing std/rand.zx
             if ($LASTEXITCODE -ne 0) { throw "zxdoc --deny-missing failed on std/rand.zx" }
             & "$bin/zxdoc.exe" --check-markers lib/zynx_syntax
@@ -176,7 +176,7 @@ jobs:
             $ps = (& "$bin/zxprof.exe" summary $pt | Out-String)
             if ($pc -notmatch '"traceEvents"' -or $pf -notmatch 'compile;sema' -or $ps -notmatch 'codegen') { throw "zxprof verification failed" }
 
-            # zxpkg (omitted from default user installs; still built & tested in CI/Release)
+            # zxpkg (offline local .zp lib tool; included in default user installs since v0.6.0-alpha.1)
             $pkV = (& "$bin/zxpkg.exe" --version | Out-String).Trim()
             if ($pkV -notmatch '^zxpkg \d') { throw "zxpkg --version failed: $pkV" }
             $pd = "$tmp/pkg"
@@ -365,7 +365,7 @@ jobs:
 
           # zxfmt (multi-path, --recursive, --verify)
           "$bin/zxfmt" --verify tools/zxfmt/main.zx
-          "$bin/zxfmt" --check std/crypto.zx std/rand.zx
+          "$bin/zxfmt" --check std/entropy.zx std/rand.zx
           mkdir -p "$tmp/fmt_rec/sub"
           cp tests/hello.zx "$tmp/fmt_rec/sub/a.zx"
           set +e
@@ -379,7 +379,7 @@ jobs:
           "$bin/zxfmt" --recursive --check "$tmp/fmt_rec"
 
           # zxdoc (--deny-missing, --check-markers, -o, --symbol)
-          "$bin/zxdoc" --deny-missing std/crypto.zx
+          "$bin/zxdoc" --deny-missing std/entropy.zx
           "$bin/zxdoc" --deny-missing std/rand.zx
           "$bin/zxdoc" --check-markers lib/zynx_syntax
           "$bin/zxdoc" std/rc.zx -o "$tmp/docs" --format md
@@ -404,7 +404,7 @@ jobs:
           "$bin/zxprof" flamegraph "$tmp/sample.zprof" | grep -q 'compile;sema'
           "$bin/zxprof" summary "$tmp/sample.zprof" | grep -q 'codegen'
 
-          # zxpkg (omitted from default user installs; still built & tested in CI/Release)
+          # zxpkg (offline local .zp lib tool; included in default user installs since v0.6.0-alpha.1)
           "$bin/zxpkg" --version | grep -qE '^zxpkg [0-9]'
           mkdir -p "$tmp/pkg/deps/liba"
           printf 'fn helper() => int { return 7; }\n' > "$tmp/pkg/deps/liba/liba.zx"
