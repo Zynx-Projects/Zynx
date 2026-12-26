@@ -550,7 +550,7 @@ fn aasm_emit_block(str body, int start_line, int start_col, *AsmResolvedSym syms
             if mnem == "mrs" && op0.kind == AOP_REG && op0.bits == 64 && op1.kind == AOP_SYM {
                 int sr = aasm_sysreg_enc(asm_lower_str(op1.sym_name));
                 if sr >= 0 {
-                    aa_emit_u32(0xD5300000 | ((sr & 0x3FFF) << 5) | op0.reg);
+                    aa_emit_u32(0xD5300000 | ((sr & 0x7FFF) << 5) | op0.reg);
                     continue;
                 }
                 ok = aasm_fail(str_concat("unknown ARM64 system register: ", op1.sym_name), op1.line, op1.col);
@@ -559,7 +559,7 @@ fn aasm_emit_block(str body, int start_line, int start_col, *AsmResolvedSym syms
             if mnem == "msr" && op0.kind == AOP_SYM && op1.kind == AOP_REG && op1.bits == 64 {
                 int sr = aasm_sysreg_enc(asm_lower_str(op0.sym_name));
                 if sr >= 0 {
-                    aa_emit_u32(0xD5100000 | ((sr & 0x3FFF) << 5) | op1.reg);
+                    aa_emit_u32(0xD5100000 | ((sr & 0x7FFF) << 5) | op1.reg);
                     continue;
                 }
                 ok = aasm_fail(str_concat("unknown ARM64 system register: ", op0.sym_name), op0.line, op0.col);
