@@ -15,7 +15,7 @@ str g_cli_emit_header = "";
 // =========================================================================
 
 fn print_usage() => void {
-    print("zynxc 0.6.0-rc.1 - Zynx native compiler\n\n");
+    print("zynxc 0.6.0 - Zynx native compiler\n\n");
     print("Usage:\n");
     print("  zynxc lex <file.zx>\n");
     print("  zynxc parse <file.zx>\n");
@@ -322,7 +322,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zynxc 0.6.0-rc.1\n");
+        print("zynxc 0.6.0\n");
         return 0;
     }
 

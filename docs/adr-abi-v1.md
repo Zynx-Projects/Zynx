@@ -86,6 +86,7 @@ The following types are **rejected at compile time** (`E0225`) on C ABI declarat
 - **Windows x64**: Microsoft x64 ABI (`rcx, rdx, r8, r9` / `xmm0..xmm3`, 32-byte shadow space, 16-byte stack alignment).
 - **Linux x64**: System V AMD64 ABI (`rdi, rsi, rdx, rcx, r8, r9` / `xmm0..xmm7`, 16-byte stack alignment).
 - **macOS ARM64**: Apple AAPCS64 (`x0..x7` / `d0..d7`, `x8` indirect result, variadic args on stack).
+- **Runtime trampoline (`std/ffi`)**: `ffi_call_abi` / `ffi_call_abi_f64` (and `ffiCallAbi` / `ffiCallAbiF64` / `ffiCallInts`) support up to 16 mixed integer/pointer/`f64` arguments following the three platform ABIs above (retaining `ffi_call6` for 6-integer fast calls).
 
 ### 4.3 Linker & Symbol Resolution Rules (`link` + CLI `-l`)
 

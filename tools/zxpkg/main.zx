@@ -368,7 +368,7 @@ fn pkg_build_zxa1(*ArchiveList entries) => str {
 }
 
 fn pkg_emit_zpx1(str pkg_name, str source_lf, str bundle_zxa1) => str {
-    str comp_ver = "zynxc-0.6.0-rc.1";
+    str comp_ver = "zynxc-0.6.0";
     // interface_sha256 = sha256(abi_version || target_id=0 || source)
     StrBuf iface_in = sb_new();
     pkg_push_u32(&iface_in, 1);
@@ -1031,7 +1031,7 @@ fn pkg_resolve_dep_hash_target(str root, str raw_dir) => str {
 // =========================================================================
 
 fn print_usage() => void {
-    print("zxpkg 0.6.0-rc.1 - Offline local .zp library package tool (lib-only; no network features)\n\n");
+    print("zxpkg 0.6.0 - Offline local .zp library package tool (lib-only; no network features)\n\n");
     print("Usage:\n");
     print("  zxpkg pack [<entry.zx>] [--dir <dir>] [-o <out.zp>] [--zynxc <bin>] [--std-dir <dir>] [--lock <file>]\n");
     print("  zxpkg import <file.zp> [--dir <dir>] [--sha256 <hex>]\n");
@@ -1887,7 +1887,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxpkg 0.6.0-rc.1\n");
+        print("zxpkg 0.6.0\n");
         return 0;
     }
 

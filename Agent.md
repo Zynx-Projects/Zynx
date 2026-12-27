@@ -15,7 +15,7 @@
 > | 版本号（SemVer 2.0.0）、五阶段发布与 `Zynx-Seed` 兼容 | [docs/release.md](docs/release.md) |
 > | 性能测量记录 | [docs/performance.md](docs/performance.md) |
 >
-> 最后更新：2026-12-26；当前版本：**Zynx v0.6.0-rc.1**。
+> 最后更新：2026-12-27；当前版本：**Zynx v0.6.0**。
 
 ## 1. 项目概览
 
@@ -49,15 +49,19 @@ CLI 严格要求源码参数带 `.zx` 或 `.zm` 后缀；不带后缀且不是�
 │   ├── lexer.zx          # 编译器侧词法封装
 │   ├── ast.zx            # Arena AST 定义
 │   ├── parser.zx         # 递归下降 + Pratt 解析器
-│   ├── sema.zx           # 类型检查、单态化、作用域、泛型、OOP、defer
-│   ├── module.zx         # .zm 清单、import 解析、外部 std/ 加载
-│   └── native/           # 布局、x64/ARM64 代码生成、运行时桩、PE/ELF/Mach-O、对象/库等
+│   ├── sema.zx           # 类型检查、单态化、作用域、泛型、OOP、defer、@asm 目标/符号解析
+│   ├── async_lower.zx    # 上下文 async fn / .await 状态机降级
+│   ├── opt.zx            # -O1/-O2/-O3 AST 优化管线（对含 ST_ASM 函数整体跳过）
+│   ├── zir.zx            # 可选 ZIR 块参数 SSA IR、优化与 LSRA（--zir / --emit=zir）
+│   ├── inline_asm_scan.zx # @asm 裸块共享词法扫描与寄存器表
+│   ├── module.zx         # .zm 清单、import 解析、ZXA1 虚拟归档与外部 std/ 加载
+│   └── native/           # 布局、x64/ARM64 代码生成、inline_asm_{x64,arm64}.zx、运行时桩、PE/ELF/Mach-O、对象/库等
 ├── lib/                  # 工具共享纯 Zynx 库：zynx_syntax、zynx_binfmt（含 DWARF 读取与纯 Zynx 格式校验器 verify.zx）
-├── std/                  # 外置纯 Zynx 标准库（见 std/std.zm）
+├── std/                  # 外置纯 Zynx 标准库（29 个模块，见 std/std.zm）
 ├── tools/                # zxtest / zxfmt / zxdoc / zxdb / zxprof / zxpkg
 ├── benchmarks/           # matmul_1024.zx / tcp_echo.zx / poll_echo.zx
 ├── scripts/              # bootstrap_selfhosted.{sh,ps1}、ddc_check.sh 等
-├── tests/                # 示例、cases/、invalid/、differential/{positive,invalid}/
+├── tests/                # 示例、cases/、asm/（分架构与跨架构拒绝）、invalid/、differential/{positive,invalid}/
 └── docs/                 # 文法、设计、标准库契约、运行时语义与 ADR
 ```
 

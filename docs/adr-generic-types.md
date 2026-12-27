@@ -5,7 +5,7 @@
 Accepted and implemented in Zynx v0.1.0. This ADR records the design rationale; current syntax and diagnostics are defined by [grammar.md](./grammar.md) and [design.md](./design.md).
 
 ## Context
-早期版本已经支持编译期泛型函数（`fn f<T>(...)`）的单态化，但缺少泛型数据类型（`struct`、`enum`、`class`），`std/` 只能手写 `OptionInt`、`ResultInt`、`ResultStr`、`IntList`、`StrIntMap` 等特化类型。泛型 `Result<T, E>` 同时也是 `try` 错误传播的前提。v0.1.0 已补齐泛型数据类型，旧特化类型仅作为 deprecated 兼容 API 保留。
+早期版本已经支持编译期泛型函数（`fn f<T>(...)`）的单态化，但缺少泛型数据类型（`struct`、`enum`、`class`），`std/` 只能手写 `OptionInt`、`ResultInt`、`ResultStr`、`IntList`、`StrIntMap` 等特化类型。泛型 `Result<T, E>` 同时也是 `try` 错误传播的前提。v0.1.0 已补齐泛型数据类型，旧特化类型已在 v0.6.0 中移除。
 
 ## Design Decisions
 

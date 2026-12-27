@@ -5,7 +5,7 @@
 **Zynx** (`/zɪŋks/`) is a statically compiled systems programming language without a garbage collector. It targets developers who want **direct memory and layout control, fast standalone native binaries, and no heavy cross-platform toolchain to maintain**—CLI tools, system daemons, low-level libraries, and socket primitives.
 
 - **File extensions**: `.zx` (source) · `.zm` (manifests `zynx.zm` / `mod.zm` / `std.zm`) · `.zp` (offline library package)
-- **Current version**: `v0.6.0-rc.1` (centered on `zynxc`; see [CLI & Companion Tools](#cli--companion-tools))
+- **Current version**: `v0.6.0` (centered on `zynxc`; see [CLI & Companion Tools](#cli--companion-tools))
 
 ---
 
@@ -41,7 +41,7 @@ Zynx aims at a narrower middle ground:
   - **macOS ARM64 (Mach-O)**: Emits 16 KiB-aligned Mach-O binaries (`LC_DYLD_CHAINED_FIXUPS` and built-in SHA-256 ad-hoc `LC_CODE_SIGNATURE`) linking only `/usr/lib/libSystem.B.dylib`; `std/net` resolves `libSystem` symbols through `std/ffi` (`dlopen`/`dlsym`).
 - **Inspectable, independently updatable `std/`**: Console formatting, generic containers, filesystem/process helpers, concurrency, and networking live in `std/` as Zynx source so they can be audited or updated without rebuilding the compiler. Search order, `.zm` manifests, and the `std_hash` trust boundary are defined solely in [docs/module-loader.md](docs/module-loader.md).
 - **C-level directness with modern systems ergonomics**:
-  - 43 keywords cover fixed-width numbers (`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`, aliases `i64`/`f64`), `@repr(C)`, raw `*T`, slices `[]T`, tagged `enum`s with exhaustive `match`, tuple multi-returns and destructuring `val (a, b) = ...;`, monomorphized generics, `class`/`interface`, capturing closures `Fn`, variadic `...T`, boxed `any`, default/named arguments, `this`-receiver extensions, postfix `!!` unwrap, and `@error("EUXXX", "msg");`.
+  - 43 keywords cover fixed-width numbers (`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`, aliases `i64`/`f64`), `@repr(C)`, raw `*T`, slices `[]T`, tagged `enum`s with exhaustive `match`, tuple multi-returns and destructuring `val (a, b) = ...;`, monomorphized generics, `class`/`interface`, capturing closures `Fn`, variadic `...T`, boxed `any`, default/named arguments, `this`-receiver extensions, postfix `!!` unwrap, contextual `async fn`/`.await`, unrestricted MSVC-style inline assembly blocks `@asm("x64"|"arm64") { ... }`, and `@error("EUXXX", "msg");`.
   - Normal returns and `try` propagation run LIFO `defer` and RAII destructors; runtime traps (exit **101**) and `panic` (exit **1**) do **not** unwind the stack.
   - `--strict` forbids implicit variable declarations (`E0243`); conservative static `delete` analysis flags obvious double deletes (`E0244`) and use-after-delete (`E0245`).
   - Progressive `camelCase` conventions sit alongside C-style freedom (see [docs/style.md](docs/style.md) and [docs/comments.md](docs/comments.md)).
@@ -133,7 +133,7 @@ Standard modules live in `std/` as Zynx source and are loaded via `import "std/<
 | **OS, Process & Time** | `import "std/os";` / `import "std/process";` / `import "std/time";` | `os_id`, `arch_id`, `arg_count`, `arg_get`, `env_get`, `panicCode`, `run_cmd`, `run_capture`, `ProcessOutput`/`runProcessInto`, `clock_monotonic_ns`/`monotonicNs`/`wallClock*`/`unixToUtcDateTime`/`formatRfc3339*` |
 | **Concurrency & Async** | `import "std/sync";` / `import "std/thread";` / `import "std/async";` | `AtomicInt`, `Mutex`, RAII `Lock`, `WaitGroup`, `spawn_thread`/`join_thread`, `Channel<T>`, `Reactor`, cooperative `Executor` |
 | **Containers, Math & Scope** | `import "std/option";` / `import "std/result";` / `import "std/vec";` / `import "std/string";` / `import "std/collections";` / `import "std/math";` / `import "std/scope";` | Generic `Option<T>`, `Result<T, E>`, RAII `Vec<T>` (`asSlice`)/`String`/`StringBuilder`/`Deque<T>`/`RingBuf<T>`/`BitSet`/`HashMap<K, V>`, string helpers (`split`/`join`/`replace`/`parseInt`/`parseFloat`/`formatFloat`), IEEE-754 math (`sin`/`cos`/`tan`/`atan*`/`exp`/`log*`/`pow`/`floor`/`ceil`/`round`/`fmod`/`isnan`/`isinf`), scope helpers `let`/`also`/`run` |
-| **FFI** | `import "std/ffi";` | `dl_open`/`dl_sym`/`dl_close`/`dl_error`/`openLibResult`/`ffi_call6`. **Platform limits**: Windows uses `LoadLibraryW`, macOS uses `dlopen`; static ELF64 on Linux has no dynamic loader, so `dl_open`/`dl_sym` return `null` with a `dl_error()` message, and `ffi_call6` accepts in-process pointers only |
+| **FFI** | `import "std/ffi";` | `dl_open`/`dl_sym`/`dl_close`/`dl_error`/`openLibResult`/`loadSymResult`/`ffi_call6`/`ffi_call_abi`/`ffi_call_abi_f64` (plus `ffiCallAbi*`/`ffiCallInts`). **Platform limits**: Windows uses `LoadLibraryW`, macOS uses `dlopen`; static ELF64 on Linux has no dynamic loader, so `dl_open`/`dl_sym` return `null` with a `dl_error()` message, and `ffi_call6`/`ffi_call_abi*` accept in-process pointers only |
 | **Basic Networking** | `import "std/net";` / `import "std/poll";` | C/S TCP/UDP (`TcpListener`/`TcpStream`/`UdpSocket`, `tcpConnectTimeout`, timeouts/non-blocking, `pollFds`/`pollOne`/`parseIpv4`) and Layer-2 primitives (`MacAddr`/`EthHeader`/`ifaceIndex`/`ifaceMacAddr`/`L2Socket`). Windows loads `ws2_32.dll` dynamically (no raw L2 without Npcap/NDIS); Linux calls `syscall` directly (**without `dl_open`**, `AF_INET` + `AF_PACKET`); macOS resolves `libSystem.B.dylib` via `std/ffi` (`__fcntl`/`__ioctl`, BPF L2). No DNS/HTTP expansion |
 | **Entropy & Random** | `import "std/entropy";` / `import "std/rand";` | Cross-platform OS entropy `std/entropy`; decoupled PRNG `std/rand` (`SplitMix64`, `Xoshiro256**`, `deviceRandom*`) |
 | **JSON, Profiling & Debug** | `import "std/json";` / `import "std/prof";` / `import "std/dbg";` | JSON parser/serializer, `ZPROF1` trace recorder, isolated debugger helpers (for `zxdb`) |
@@ -148,7 +148,7 @@ Local modules resolve `.zx` files or `mod.zm` directory manifests (e.g., `import
 ## CLI & Companion Tools
 
 ```text
-zynxc build [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked] [--emit=obj|--lib=static|--lib=dynamic|--lib=zp] [--emit-header <path.h>] [-L <dir>] [-l <lib>] <file.zx|file.zm> [-o <out>]
+zynxc build [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [--zir] [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked] [--emit=obj|--emit=zir|--lib=static|--lib=dynamic|--lib=zp] [--emit-header <path.h>] [-L <dir>] [-l <lib>] <file.zx|file.zm> [-o <out>]
 zynxc run   [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [-g|--debug] [--timings] [-L <dir>] [-l <lib>] <file.zx|file.zm>
 zynxc lex   <file.zx>
 zynxc parse <file.zx>

@@ -201,7 +201,7 @@ import "std/os";
 | 子进程 | 是 | 是 | 是 | shell 语义不同 |
 | 网络（C/S、TCP/UDP 与二层） | 部分（TCP/UDP/poll/超时/非阻塞；无内置原始 L2） | 是（`AF_INET` + `AF_PACKET`） | 是（`libSystem` + BPF） | 仅基础 C/S、TCP/UDP 与二层，无 DNS/HTTP 扩张；Linux/macOS L2 需相应权限 |
 | 动态库 / C ABI 跳板（`std/ffi`） | 是（`LoadLibraryW` + `GetLastError()`） | 部分（静态 ELF64 不可动态加载；`dl_error()` 返回原因） | 是（`libSystem` + `dlerror()`） | `openLibResult`/`loadSymResult` 通过内置互斥锁串行化并返回堆所有权错误串（线程安全）；低层 `dl_error()` 保留但非线程安全 |
-| OS 硬件熵源（`std/entropy` / `std/crypto` / `std/rand::deviceRandom*`） | 是 | 是 | 是 | Windows `bcrypt.dll` `BCryptGenRandom` / Linux `SYS_getrandom(318)`（`ENOSYS`/`EPERM` 回退 `/dev/urandom`） / macOS `libSystem` `arc4random_buf` |
+| OS 硬件熵源（`std/entropy` / `std/rand::deviceRandom*`） | 是 | 是 | 是 | Windows `bcrypt.dll` `BCryptGenRandom` / Linux `SYS_getrandom(318)`（`ENOSYS`/`EPERM` 回退 `/dev/urandom`） / macOS `libSystem` `arc4random_buf` |
 | 目录遍历/创建 | 是 | 是 | 是 | 不跟随符号链接；`DirEntries` 需显式释放 |
 | 线程/并发/原子 | 是 | 是 | 是 | 原生 OS 线程（`pthread` / `clone`+`futex` / `CreateThread`）与原子指令（`std/thread` / `std/sync` / `std/async`） |
 
@@ -216,7 +216,7 @@ import "std/os";
 - `openLibResult` / `loadSymResult` 通过 `std/ffi` 内置互斥锁串行化调用并返回堆所有权 `Err(str)`（非空须 `str_free`），**线程安全**。旧包装 `lastDlError()` 已移除；低层原语 `dl_error()` 仍保留供 `openLibResult`/`loadSymResult` 内部加锁读取（直接调用非线程安全）。
 - `ffi_call_abi(*u8 fnPtr, *int args, *u8 kinds, int count) => int` 与 `ffi_call_abi_f64(...) => float`（及驼峰包装 `ffiCallAbi`、`ffiCallAbiF64`、`ffiCallInts`）：支持最多 16 个混合整数/指针与 IEEE-754 `f64` 参数（`kinds == null` 表示全整数，`kinds[i] != 0` 表示 `f64` 位模式），按目标平台 C ABI（Win64 位置槽 `0..3` + `[rsp+32..]`、SysV 分离池 + `AL = fpCount`、AAPCS64 `X0..X7`/`D0..D7` 兼容 4×`f64` HFA）调用外部函数指针；参数越界或 `fnPtr == null` 时安全返回 `0`。
 
-### `std/` 裸 `null` 返回审计表（v0.6.0-beta.1，非破坏性策略）
+### `std/` 裸 `null` 返回审计表（v0.6.0，非破坏性策略）
 
 底层裸指针原语保持签名不变（避免破坏 `compiler_zx/` 自举依赖与 C ABI 零开销），在文档注释中明示保留原因并提供高层安全包装：
 
@@ -279,7 +279,7 @@ import "std/os";
 
 ### 体积预算说明
 
-当前 `std/*.zx` 合计 29 个模块、7,452 行（不含 `std.zm`），在迁出 `zx-crypto`、`Complex`/`Matrix` 与 `HttpRequestLine` 后已回落至约 9,000 行预算之内。
+当前 `std/*.zx` 合计 29 个模块、8,022 行（不含 `std.zm`），在迁出 `zx-crypto`、`Complex`/`Matrix` 与 `HttpRequestLine` 后已回落至约 9,000 行预算之内。
 
 ### Phase A 新增 L2 封装与 `camelCase` API
 
@@ -290,7 +290,7 @@ import "std/os";
 - `std/sync`：`ORDER_RELAXED`/`ORDER_ACQUIRE`/`ORDER_RELEASE`/`ORDER_SEQ_CST`、`atomicNew`/`atomicLoad`/`atomicStore`（无锁 CAS 循环）/`atomicFetchAdd`/`atomicCompareExchange`、RAII `Lock` 守卫。
 - `std/option`：`isSome`/`isNone`/`unwrapOr`。
 - `std/os`：`panicCode(code, msg)`（打印 `error[CODE]: msg` 到 stderr 并以 `1` 退出，配合 `EUXXX` 约定）。
-- `std/collections`：泛型 RAII `Deque<T>`、`RingBuf<T>`、`BitSet`、`HashMap<K, V>`（附 `hashInt`/`eqInt`/`hashStr`/`eqStr`）；旧 `IntList`/`StrIntMap` 标记 deprecated。
+- `std/collections`：泛型 RAII `Deque<T>`、`RingBuf<T>`、`BitSet`、`HashMap<K, V>`（附 `hashInt`/`eqInt`/`hashStr`/`eqStr`）；旧 `IntList`/`StrIntMap` 已在 v0.6.0 移除。
 
 - `std/net` 已在上面独立列出；旧 `@extern("c") socket` 草案已废弃，统一使用基于 `std/ffi` 的实现。
 

@@ -5,7 +5,7 @@
 **Zynx**（`/zɪŋks/`）是一门无 GC 的静态编译系统编程语言。它面向需要**直接控制内存与布局、快速产出独立原生二进制、并且不想维护重型跨平台构建链**的场景（命令行工具、系统守护进程、底层库与网络原语）。
 
 - **文件后缀**：`.zx`（源码） · `.zm`（清单 `zynx.zm` / `mod.zm` / `std.zm`） · `.zp`（离线库包）
-- **当前版本**：`v0.6.0-rc.1`（编译器与配套工具以 `zynxc` 为核心，详见 [CLI 与配套工具](#cli-与配套工具)）
+- **当前版本**：`v0.6.0`（编译器与配套工具以 `zynxc` 为核心，详见 [CLI 与配套工具](#cli-与配套工具)）
 
 ---
 
@@ -41,7 +41,7 @@ Zynx 选择的是一个更窄但清晰的折中点：
   - **macOS ARM64（Mach-O）**：生成 16 KiB 页对齐的 Mach-O（`LC_DYLD_CHAINED_FIXUPS` 与内置 SHA-256 ad-hoc `LC_CODE_SIGNATURE`），仅链接 `/usr/lib/libSystem.B.dylib`；`std/net` 通过 `std/ffi`（`dlopen`/`dlsym`）解析 `libSystem` 符号。
 - **可独立更新和校验的外置 `std/`**：控制台格式化、泛型容器、文件/进程、并发、网络等均在 `std/` 目录中以 Zynx 源码实现，无需重编编译器即可查阅、审计或升级。搜索顺序、`.zm` 清单与 `std_hash` 校验边界统一见 [docs/module-loader.md](docs/module-loader.md)。
 - **贴近 C 的掌控 + 现代系统语言人体工学**：
-  - 43 个关键字覆盖定宽数值（`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`，别名 `i64`/`f64`）、`@repr(C)`、裸指针 `*T`、切片 `[]T`、带载荷 `enum` 与穷尽 `match`、元组多返回值与解构 `val (a, b) = ...;`、编译期单态化泛型、`class`/`interface`、捕获闭包 `Fn`、变长参数 `...T`、`any` 动态箱、默认与命名参数、`this` 接收者扩展、后缀 `!!` 解包与 `@error("EUXXX", "msg");`。
+  - 43 个关键字覆盖定宽数值（`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`，别名 `i64`/`f64`）、`@repr(C)`、裸指针 `*T`、切片 `[]T`、带载荷 `enum` 与穷尽 `match`、元组多返回值与解构 `val (a, b) = ...;`、编译期单态化泛型、`class`/`interface`、捕获闭包 `Fn`、变长参数 `...T`、`any` 动态箱、默认与命名参数、`this` 接收者扩展、后缀 `!!` 解包、上下文 `async fn`/`.await`、无限制 MSVC 风格内联汇编块 `@asm("x64"|"arm64") { ... }` 与 `@error("EUXXX", "msg");`。
   - 正常返回与 `try` 传播沿词法作用域按 LIFO 执行 `defer` 与 RAII 析构；运行时安全陷阱（退出码 **101**）与 `panic`（退出码 **1**）**不做栈展开**。
   - 可选 `--strict` 模式禁止隐式变量声明（`E0243`）；静态 `delete` 检查拦截局部明显重复释放（`E0244`）与释放后使用（`E0245`）。
   - 编码风格鼓励渐进式 `camelCase` 并保留 C 式自由（见 [docs/style.md](docs/style.md) 与 [docs/comments.md](docs/comments.md)）。
@@ -133,7 +133,7 @@ bash scripts/bootstrap_selfhosted.sh
 | **系统、进程与时间** | `import "std/os";` / `import "std/process";` / `import "std/time";` | `os_id`、`arch_id`、`arg_count`、`arg_get`、`env_get`、`panicCode`、`run_cmd`、`run_capture`、`ProcessOutput`/`runProcessInto`、`clock_monotonic_ns`/`monotonicNs`/`wallClock*`/`unixToUtcDateTime`/`formatRfc3339*` |
 | **并发与异步** | `import "std/sync";` / `import "std/thread";` / `import "std/async";` | `AtomicInt`、`Mutex`、RAII `Lock`、`WaitGroup`、`spawn_thread`/`join_thread`、`Channel<T>`、`Reactor`、协作式 `Executor` |
 | **容器、数学与作用域** | `import "std/option";` / `import "std/result";` / `import "std/vec";` / `import "std/string";` / `import "std/collections";` / `import "std/math";` / `import "std/scope";` | 泛型 `Option<T>`、`Result<T, E>`、RAII `Vec<T>`（含 `asSlice`）/`String`/`StringBuilder`/`Deque<T>`/`RingBuf<T>`/`BitSet`/`HashMap<K, V>`、字符串工具（`split`/`join`/`replace`/`parseInt`/`parseFloat`/`formatFloat`）、IEEE-754 基础数学（`sin`/`cos`/`tan`/`atan*`/`exp`/`log*`/`pow`/`floor`/`ceil`/`round`/`fmod`/`isnan`/`isinf`）、作用域函数 `let`/`also`/`run` |
-| **FFI** | `import "std/ffi";` | `dl_open`/`dl_sym`/`dl_close`/`dl_error`/`openLibResult`/`ffi_call6`。**平台限制**：Windows 走 `LoadLibraryW`，macOS 走 `dlopen`；Linux 静态 ELF64 无动态链接器，`dl_open`/`dl_sym` 返回 `null` 并通过 `dl_error()` 说明原因，`ffi_call6` 仅可用于进程内指针 |
+| **FFI** | `import "std/ffi";` | `dl_open`/`dl_sym`/`dl_close`/`dl_error`/`openLibResult`/`loadSymResult`/`ffi_call6`/`ffi_call_abi`/`ffi_call_abi_f64`（及 `ffiCallAbi*`/`ffiCallInts`）。**平台限制**：Windows 走 `LoadLibraryW`，macOS 走 `dlopen`；Linux 静态 ELF64 无动态链接器，`dl_open`/`dl_sym` 返回 `null` 并通过 `dl_error()` 说明原因，`ffi_call6`/`ffi_call_abi*` 仅可用于进程内指针 |
 | **基础网络** | `import "std/net";` / `import "std/poll";` | C/S TCP/UDP（`TcpListener`/`TcpStream`/`UdpSocket`、`tcpConnectTimeout`、超时/非阻塞、`pollFds`/`pollOne`/`parseIpv4`）与二层原语（`MacAddr`/`EthHeader`/`ifaceIndex`/`ifaceMacAddr`/`L2Socket`）。Windows 运行时动态加载 `ws2_32.dll`（无内置原始 L2，需 Npcap/NDIS）；Linux 直接走 `syscall`（**不经过 `dl_open`**，`AF_INET` + `AF_PACKET`）；macOS 经 `std/ffi` 解析 `libSystem.B.dylib`（含 `__fcntl`/`__ioctl` 与 BPF L2）。不做 DNS/HTTP 扩张 |
 | **熵源与随机** | `import "std/entropy";` / `import "std/rand";` | 跨平台 OS 硬件熵源 `std/entropy`；独立通用 PRNG `std/rand`（`SplitMix64`、`Xoshiro256**`、`deviceRandom*`） |
 | **JSON / 调试 / 性能** | `import "std/json";` / `import "std/prof";` / `import "std/dbg";` | JSON 解析与序列化、`ZPROF1` 追踪记录器、调试辅助原语（供 `zxdb` 使用） |
@@ -148,7 +148,7 @@ bash scripts/bootstrap_selfhosted.sh
 ## CLI 与配套工具
 
 ```text
-zynxc build [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked] [--emit=obj|--lib=static|--lib=dynamic|--lib=zp] [--emit-header <path.h>] [-L <dir>] [-l <lib>] <file.zx|file.zm> [-o <out>]
+zynxc build [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [--zir] [-g|--debug] [--timings] [--profile <trace>] [--strict] [--unchecked] [--emit=obj|--emit=zir|--lib=static|--lib=dynamic|--lib=zp] [--emit-header <path.h>] [-L <dir>] [-l <lib>] <file.zx|file.zm> [-o <out>]
 zynxc run   [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [-g|--debug] [--timings] [-L <dir>] [-l <lib>] <file.zx|file.zm>
 zynxc lex   <file.zx>
 zynxc parse <file.zx>

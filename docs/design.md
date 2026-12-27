@@ -1,4 +1,4 @@
-# Zynx 架构与设计（v0.6.0-rc.1）
+# Zynx 架构与设计（v0.6.0）
 
 本文件描述当前主仓库（纯 Zynx 实现，`compiler_zx/` + `lib/` + `std/` + `tools/`）的编译管线、模块划分、原生后端、错误码和验证策略。
 
@@ -21,11 +21,15 @@
 ```text
 zynxc (compiler_zx/main.zx)
   ├─ CLI 参数解析、目标校验、输出路径
-  ├─ module.zx：入口 (.zx/.zm)、最近 zynx.zm、import 递归展开
-  │    └─ parser.zx → ast.zx，词法由 lib/zynx_syntax/lexer.zx 提供
-  ├─ sema.zx：类型检查、单态化、重载/变参/any、OOP、defer 清理计划
+  ├─ module.zx：入口 (.zx/.zm)、最近 zynx.zm、import 递归展开与 ZXA1 内存归档
+  │    └─ parser.zx → ast.zx，词法由 lib/zynx_syntax/lexer.zx 提供（含 TK_ASM_BODY）
+  ├─ async_lower.zx：上下文 async fn / .await 状态机降级
+  ├─ sema.zx：类型检查、单态化、重载/变参/any、OOP、defer 清理计划、@asm 架构与符号校验
+  ├─ opt.zx：-O1/-O2/-O3 优化管线（对含 ST_ASM 函数整体跳过）
+  ├─ zir.zx：可选 ZIR 块参数 SSA（--zir / --emit=zir；含 ST_ASM 函数回退直降）
   └─ native/*：
        ├─ layout.zx                          类型大小/对齐/字段偏移
+       ├─ inline_asm_x64.zx / inline_asm_arm64.zx  1:1 无优化 @asm 汇编检查与机器码发射
        ├─ codegen_x64.zx + runtime_x64.zx    x86-64（windows-x64 / linux-x64）
        ├─ codegen_arm64.zx + runtime_arm64.zx ARM64（macos-arm64）
        ├─ binfmt.zx                          PE32+ / ELF64 封装
@@ -283,5 +287,5 @@ zynxc --help | --version
 ## 9. 历史
 
 - 初始版本先有 Rust 宿主编译器（`bootstrap_rs/`，仅用标准库、禁用 unsafe）与 C99 后端；随后以 Zynx 重写为 `compiler_zx/` 并完成三阶段不动点。
-- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.6.0-rc.1` 发布线不同。
+- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.6.0` 发布线不同。
 - 需要审计旧实现时请访问 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)；历史上跟踪的 C99 错误码/阶段编号不属于当前错误码表。

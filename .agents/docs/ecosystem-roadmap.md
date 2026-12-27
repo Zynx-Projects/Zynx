@@ -11,7 +11,7 @@
 3. 接口稳定、可长期兼容,不依赖领域约定。
 4. 不能在包里实现得同样好。
 
-预算:std 总行数 ≤ 约 9000(当前 `std/*.zx` 共 9,737 行,不含 `std.zm`)。超出需要 ADR。`std/crypto`(2,015 行)分两步迁出:v0.5–v0.6 冻结,v0.6 已标记弃用并抽离 `std/entropy` 供 `std/rand` 使用;v0.7 迁为独立 `.zp` 包 `zx-crypto`。
+预算:std 总行数 ≤ 约 9000(当前 `std/*.zx` 共 29 个模块、8,022 行,不含 `std.zm`)。超出需要 ADR。原 `std/crypto`(2,015 行)已于 v0.6 迁出至独立 `.zp` 包 `Zynx-Packages/packages/zx-crypto`,OS 熵源与清零原语抽离为 `std/entropy` 供 `std/rand` 与 `zx-crypto` 共用。
 
 ## P1 网络包
 
@@ -21,7 +21,7 @@
 | `zx-http` | 服务端(路由、头、体、keep-alive、chunked)与客户端 | `std/net`、`std/thread` |
 | `zx-eventloop` | epoll/kqueue/IOCP 事件循环、`Channel<T>` | Linux 动态加载、`std/ffi` |
 | `zx-json` | 完整 JSON 值树(数组、对象、浮点) | `[]` 重载 |
-| `zx-tls` | TLS 1.3 客户端,复用 `std/crypto` 原语 | `zx-http` |
+| `zx-tls` | TLS 1.3 客户端,复用 `zx-crypto` / `std/entropy` 原语 | `zx-http` |
 
 交付物:不到 100 行的 REST 原型,返回 JSON,能被 `curl` 访问。
 
