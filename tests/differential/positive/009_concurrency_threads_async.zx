@@ -1,7 +1,7 @@
-import "std/console";
-import "std/sync";
-import "std/thread";
-import "std/async";
+import "std/io/console";
+import "std/sync/sync";
+import "std/sync/thread";
+import "std/sync/async";
 
 struct SharedState {
     AtomicInt atomic_sum;

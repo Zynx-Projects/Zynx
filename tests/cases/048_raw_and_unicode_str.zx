@@ -1,0 +1,95 @@
+import "std/io/console";
+import "std/core/mem";
+import "std/text/regex";
+import "std/core/result";
+import "std/text/string";
+
+fn main() => int {
+    // Identifier `r` must remain valid.
+    int r = 5;
+    if r != 5 { return 1; }
+
+    // Basic raw strings (no escape interpretation).
+    str win = r"C:\Users\name\file";
+    if win != "C:\\Users\\name\\file" { return 2; }
+    if win.len != 18 { return 3; }
+
+    str empty1 = r"";
+    str empty2 = r#""#;
+    if empty1.len != 0 || empty2.len != 0 { return 4; }
+
+    str quoted = r#"say "hi""#;
+    if quoted != "say \"hi\"" { return 5; }
+
+    str nested = r##"a "# b"##;
+    if nested != "a \"# b" { return 6; }
+
+    str trail = r#"abc\"#;
+    if trail != "abc\\" { return 7; }
+
+    // Raw string paired directly with std/text/regex.
+    str pat = r"\d{4}-\d{2}-\d{2}";
+    Regex re = match compileRegex(pat) {
+        Ok(x) => x,
+        Err(_) => { return 8; },
+    };
+    bool m1 = regexIsMatch(&re, "date=2026-12-28!");
+    bool m2 = regexIsMatch(&re, "date=2026/12/28!");
+    regexFree(&re);
+    if !m1 { return 9; }
+    if m2 { return 10; }
+
+    // Multi-line raw string (Rust style, preserves exact bytes).
+    str multi = r"line1\nraw
+line2";
+    if multi != "line1\\nraw\nline2" { return 11; }
+
+    // \uXXXX and \u{H...} UTF-8 encodings.
+    str u1 = "\u0041";
+    str u2 = "\u{41}";
+    if u1 != "A" || u2 != "A" { return 12; }
+
+    // 2-byte UTF-8: U+00E9 (é) -> C3 A9
+    str e_acute = "\u00E9";
+    if e_acute.len != 2 || (e_acute[0] as int) != 0xC3 || (e_acute[1] as int) != 0xA9 { return 13; }
+
+    // 3-byte UTF-8: U+4E2D (中) U+6587 (文)
+    str zh = "\u4E2D\u6587";
+    if zh != "中文" || zh.len != 6 { return 14; }
+
+    // Replacement character U+FFFD -> EF BF BD
+    str rep = "\uFFFD";
+    if rep.len != 3 || (rep[0] as int) != 0xEF || (rep[1] as int) != 0xBF || (rep[2] as int) != 0xBD { return 15; }
+
+    // 4-byte UTF-8: U+1F600 (😀) -> F0 9F 98 80
+    str emoji = "\u{1F600}";
+    if emoji.len != 4
+        || (emoji[0] as int) != 0xF0
+        || (emoji[1] as int) != 0x9F
+        || (emoji[2] as int) != 0x98
+        || (emoji[3] as int) != 0x80 {
+        return 16;
+    }
+
+    // Embedded NUL via \u{0}.
+    str nul = "a\u{0}b";
+    if nul.len != 3 || (nul[1] as int) != 0 { return 17; }
+
+    // Keep existing \xHH behavior intact (Latin-1 U+00E9 -> C3 A9).
+    str x_e9 = "\xE9";
+    if x_e9 != e_acute { return 18; }
+
+    // Raw string with trailing backslash combined with \u{21}.
+    String mix = String(r#"\"#);
+    mix.append("\u{21}");
+    if mix.view() != "\\!" { return 19; }
+
+    // Wait: confirm regex literal with \d works across CRLF/LF raw string lines too.
+    str multi_hash = r#"a
+"b"
+c"#;
+    if multi_hash != "a\n\"b\"\nc" { return 20; }
+
+    println("raw_and_unicode_ok");
+    return 0;
+}

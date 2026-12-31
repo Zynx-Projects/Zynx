@@ -12,6 +12,56 @@ import "./sema";
 // =========================================================================
 
 bool g_opt_changed = false;
+bool g_opt_pkg_mode = false;
+bool g_opt_fold_target_calls = true;
+*int g_opt_pkg_mod_mask = null;
+int g_opt_pkg_mod_len = 0;
+int g_opt_cur_mod = -1;
+
+fn opt_mod_in_pkg(int mod_id) => bool {
+    if !g_opt_pkg_mode { return true; }
+    if mod_id < 0 || mod_id >= g_opt_pkg_mod_len || g_opt_pkg_mod_mask == null {
+        return false;
+    }
+    return g_opt_pkg_mod_mask[mod_id] != 0;
+}
+
+fn opt_class_mod(int cid) => int {
+    int k = 0;
+    while k < g_items_len {
+        if g_items[k].kind == IT_CLASS && g_items[k].sem_id == cid {
+            return g_item_mod[k];
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+fn opt_fn_mod(int fid) => int {
+    FnInfo f = g_fns[fid];
+    if f.kind == FN_NORMAL {
+        if f.item_or_expr >= 0 && f.item_or_expr < g_items_len {
+            return g_item_mod[f.item_or_expr];
+        }
+        return -1;
+    }
+    if f.kind == FN_CLASS_CTOR || f.kind == FN_CLASS_DTOR {
+        return opt_class_mod(f.item_or_expr);
+    }
+    if f.kind == FN_CLASS_METHOD {
+        int cid = 0;
+        while cid < g_classes_len {
+            ClassInfo c = g_classes[cid];
+            ClassDeclNode decl = g_cdecls[c.decl_id];
+            if f.item_or_expr >= decl.methods_start && f.item_or_expr < decl.methods_start + decl.methods_len {
+                return opt_class_mod(cid);
+            }
+            cid += 1;
+        }
+        return -1;
+    }
+    return -1;
+}
 
 fn opt_int_min() => int {
     return (-9223372036854775807) - 1;
@@ -329,6 +379,31 @@ fn opt_block_has_defer(int blk_id) => bool {
     return false;
 }
 
+fn opt_try_const_int(int e_id, *int out_val) => bool {
+    if e_id < 0 || e_id >= g_exprs_len { return false; }
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_INT && opt_is_int_ty(e.ty) {
+        *out_val = opt_int_norm(e.ival, e.ty);
+        return true;
+    }
+    if e.kind == EX_IDENT && e.sym_id >= 0 && e.sym_id < g_syms_len {
+        SymInfo si = g_syms[e.sym_id];
+        if si.kind == SYM_GLOBAL && si.is_val == 1 && si.is_boxed == 0
+            && opt_is_int_ty(si.ty) && si.ref_id >= 0 && si.ref_id < g_items_len {
+            ItemNode it = g_items[si.ref_id];
+            if it.kind == IT_GLOBAL && it.is_val == 1 && it.body_id >= 0
+                && (!g_opt_pkg_mode || opt_mod_in_pkg(g_item_mod[si.ref_id])) {
+                ExprNode init = g_exprs[it.body_id];
+                if init.kind == EX_INT && opt_ty_kind(init.ty) == opt_ty_kind(si.ty) {
+                    *out_val = opt_int_norm(init.ival, si.ty);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn opt_fold_binary(int e_id) => void {
     ExprNode e = g_exprs[e_id];
     int op = e.a;
@@ -428,6 +503,24 @@ fn opt_fold_binary(int e_id) => void {
         return;
     }
 
+    // 3b. Comparison between integer literal / immutable val int global
+    if otk == TY_BOOL && ltk == rtk && opt_is_int_ty(le.ty)
+        && (op == TK_EQEQ || op == TK_NOTEQ || op == TK_LT || op == TK_LTEQ || op == TK_GT || op == TK_GTEQ) {
+        int clv = 0;
+        int crv = 0;
+        if opt_try_const_int(lhs_id, &clv) && opt_try_const_int(rhs_id, &crv) {
+            bool u64_high = ltk == TY_U64 && (clv < 0 || crv < 0);
+            if op == TK_EQEQ { opt_set_bool_lit(e_id, if clv == crv { 1 } else { 0 }, e.ty); return; }
+            if op == TK_NOTEQ { opt_set_bool_lit(e_id, if clv != crv { 1 } else { 0 }, e.ty); return; }
+            if !u64_high {
+                if op == TK_LT { opt_set_bool_lit(e_id, if clv < crv { 1 } else { 0 }, e.ty); return; }
+                if op == TK_LTEQ { opt_set_bool_lit(e_id, if clv <= crv { 1 } else { 0 }, e.ty); return; }
+                if op == TK_GT { opt_set_bool_lit(e_id, if clv > crv { 1 } else { 0 }, e.ty); return; }
+                if op == TK_GTEQ { opt_set_bool_lit(e_id, if clv >= crv { 1 } else { 0 }, e.ty); return; }
+            }
+        }
+    }
+
     // 4. Algebraic identities & strength reduction on integer types (never floats)
     if ltk == rtk && otk == ltk && opt_is_int_ty(le.ty) {
         int bits = opt_int_bits(le.ty);
@@ -480,13 +573,26 @@ fn opt_fold_binary(int e_id) => void {
                     }
                 }
             }
+        } else if op == TK_PERCENT {
+            if re.kind == EX_INT && (ltk == TY_U8 || ltk == TY_U16 || ltk == TY_U32 || ltk == TY_U64) {
+                int rnv = opt_int_norm(re.ival, re.ty);
+                int sh = opt_is_pow2_pos(rnv);
+                if sh >= 1 && sh <= max_sh {
+                    e.a = TK_AMP;
+                    g_exprs[e_id] = e;
+                    opt_set_int_lit(rhs_id, rnv - 1, re.ty);
+                    return;
+                }
+            }
         } else if op == TK_LTLT || op == TK_GTGT {
             if re.kind == EX_INT && opt_int_norm(re.ival, re.ty) == 0 { opt_replace_with_child(e_id, lhs_id); return; }
         } else if op == TK_PIPE || op == TK_CARET {
             if re.kind == EX_INT && opt_int_norm(re.ival, re.ty) == 0 { opt_replace_with_child(e_id, lhs_id); return; }
             if le.kind == EX_INT && opt_int_norm(le.ival, le.ty) == 0 { opt_replace_with_child(e_id, rhs_id); return; }
             if op == TK_CARET && opt_same_simple_ident(lhs_id, rhs_id) { opt_set_int_lit(e_id, 0, e.ty); return; }
+            if op == TK_PIPE && opt_same_simple_ident(lhs_id, rhs_id) { opt_replace_with_child(e_id, lhs_id); return; }
         } else if op == TK_AMP {
+            if opt_same_simple_ident(lhs_id, rhs_id) { opt_replace_with_child(e_id, lhs_id); return; }
             if re.kind == EX_INT {
                 int rnv = opt_int_norm(re.ival, re.ty);
                 if opt_int_all_ones(rnv, re.ty) {
@@ -601,6 +707,27 @@ fn opt_expr(int e_id) => void {
             opt_expr(g_ints[e.list_start + i]);
             i += 1;
         }
+        if g_opt_fold_target_calls && !g_opt_pkg_mode && g_compile_target >= 1 && g_compile_target <= 10
+            && e.call_kind == 0 && e.list_len == 0 && opt_ty_kind(e.ty) == TY_INT
+            && e.call_fn_id >= 0 && e.call_fn_id < g_fns_len {
+            FnInfo cf = g_fns[e.call_fn_id];
+            if cf.kind == FN_EXTERN && cf.abi == "native" {
+                if cf.name == "os_id" {
+                    int osv = target_os(g_compile_target);
+                    if osv > 0 {
+                        opt_set_int_lit(e_id, osv, e.ty);
+                        return;
+                    }
+                }
+                if cf.name == "arch_id" {
+                    int archv = target_arch(g_compile_target);
+                    if archv > 0 {
+                        opt_set_int_lit(e_id, archv, e.ty);
+                        return;
+                    }
+                }
+            }
+        }
         return;
     }
     if k == EX_INDEX {
@@ -654,6 +781,20 @@ fn opt_stmt(int s_id) => void {
         if st.b >= 0 { opt_expr(st.b); }
         if st.c >= 0 { opt_stmt(st.c); }
         opt_block(st.d);
+        if st.b >= 0 && g_exprs[st.b].kind == EX_BOOL && g_exprs[st.b].ival == 0 {
+            if st.a >= 0 {
+                g_stmts[s_id] = g_stmts[st.a];
+            } else {
+                int eb = opt_make_empty_block(st.line, st.col);
+                st.kind = ST_BLOCK;
+                st.a = eb;
+                st.b = 0;
+                st.c = 0;
+                st.d = 0;
+                g_stmts[s_id] = st;
+            }
+            g_opt_changed = true;
+        }
         return;
     }
     if st.kind == ST_FOR_RANGE {
@@ -1221,7 +1362,12 @@ fn opt_reach_block(int blk_id) => void {
     if blk.tail_expr >= 0 { opt_reach_expr(blk.tail_expr); }
 }
 
-fn opt_compute_live_fns() => void {
+fn opt_is_prelude_fn(int fid) => bool {
+    if fid < 0 || fid >= g_fn_mod_cap { return false; }
+    return mod_is_prelude(g_fn_mod[fid]);
+}
+
+fn opt_compute_live_fns_ex(bool lib_mode) => void {
     g_fn_live_len = g_fns_len;
     if g_fn_live_len <= 0 { return; }
     g_fn_live = realloc_bytes(g_fn_live as *u8, g_fn_live_len * 8) as *int;
@@ -1231,14 +1377,27 @@ fn opt_compute_live_fns() => void {
     g_opt_wl_tail = 0;
 
     // Entry point
-    if g_entry_fn >= 0 { opt_mark_fn_live(g_entry_fn); }
+    if !lib_mode && g_entry_fn >= 0 { opt_mark_fn_live(g_entry_fn); }
 
-    // Keep externs, @export("c"), ctors, dtors, drop glue, vtables, iface impls, dtor cleanups
+    // Keep externs, ctors, dtors, drop glue, vtables, iface impls, dtor cleanups.
+    // Executable mode keeps @export("c") only when referenced; library mode keeps
+    // every non-prelude function while pruning unused implicit std::core prelude helpers.
     i = 0;
     while i < g_fns_len {
         FnInfo f = g_fns[i];
-        if f.kind == FN_EXTERN || (f.kind == FN_NORMAL && f.abi == "c")
-            || f.kind == FN_CLASS_CTOR || f.kind == FN_CLASS_DTOR || f.kind == FN_DROP_GLUE {
+        bool is_root = f.kind == FN_EXTERN
+            || (f.kind == FN_NORMAL && f.abi == "wasm")
+            || (!lib_mode && (f.kind == FN_CLASS_CTOR || f.kind == FN_CLASS_DTOR || f.kind == FN_DROP_GLUE))
+            || (lib_mode && !opt_is_prelude_fn(i) && (
+                (f.kind == FN_NORMAL && f.tp_len == 0)
+                || f.kind == FN_MONO
+                || (f.kind == FN_CLASS_METHOD && f.tp_len == 0)
+                || f.kind == FN_CLASS_CTOR
+                || f.kind == FN_CLASS_DTOR
+                || f.kind == FN_DROP_GLUE
+                || f.kind == FN_LAMBDA
+            ));
+        if is_root {
             opt_mark_fn_live(i);
         }
         i += 1;
@@ -1246,6 +1405,10 @@ fn opt_compute_live_fns() => void {
     i = 0;
     while i < g_classes_len {
         ClassInfo c = g_classes[i];
+        if lib_mode && c.ctor_fn >= 0 && opt_is_prelude_fn(c.ctor_fn) {
+            i += 1;
+            continue;
+        }
         if c.ctor_fn >= 0 { opt_mark_fn_live(c.ctor_fn); }
         if c.dtor_fn >= 0 { opt_mark_fn_live(c.dtor_fn); }
         int vi = 0;
@@ -1266,10 +1429,25 @@ fn opt_compute_live_fns() => void {
         i += 1;
     }
     i = 0;
-    while i < g_drop_glue_len { opt_mark_fn_live(g_drop_glue_fns[i]); i += 1; }
+    while i < g_drop_glue_len {
+        int dfn = g_drop_glue_fns[i];
+        if !lib_mode || !opt_is_prelude_fn(dfn) { opt_mark_fn_live(dfn); }
+        i += 1;
+    }
+    i = 0;
+    while i < g_items_len {
+        if g_items[i].kind == IT_STRUCT && i < g_item_fut_cancel_cap && g_item_fut_cancel[i].len > 0 {
+            if !lib_mode || !mod_is_prelude(sema_item_mod(i)) {
+                int cfn = sema_future_cancel_fn(i);
+                if cfn >= 0 { opt_mark_fn_live(cfn); }
+            }
+        }
+        i += 1;
+    }
     i = 0;
     while i < g_dtor_cleanups_len {
-        if g_dtor_cleanups[i].dtor_fn >= 0 { opt_mark_fn_live(g_dtor_cleanups[i].dtor_fn); }
+        int dfn = g_dtor_cleanups[i].dtor_fn;
+        if dfn >= 0 && (!lib_mode || !opt_is_prelude_fn(dfn)) { opt_mark_fn_live(dfn); }
         i += 1;
     }
 
@@ -1277,7 +1455,9 @@ fn opt_compute_live_fns() => void {
     i = 0;
     while i < g_items_len {
         if g_items[i].kind == IT_GLOBAL && g_items[i].body_id >= 0 {
-            opt_reach_expr(g_items[i].body_id);
+            if !lib_mode || !mod_is_prelude(sema_item_mod(i)) {
+                opt_reach_expr(g_items[i].body_id);
+            }
         }
         i += 1;
     }
@@ -1324,6 +1504,14 @@ fn opt_compute_live_fns() => void {
             if decl.has_dtor != 0 && decl.dtor_body_block >= 0 { opt_reach_block(decl.dtor_body_block); }
         }
     }
+}
+
+fn opt_compute_live_fns() => void {
+    opt_compute_live_fns_ex(false);
+}
+
+fn opt_compute_live_fns_lib() => void {
+    opt_compute_live_fns_ex(true);
 }
 
 // Per-function flag cache (valid for entire opt_run because inlining only inserts pure scalar expressions).
@@ -1829,9 +2017,13 @@ fn opt_inl_discover(bool reset_all) => void {
         FnInfo f = g_fns[i];
         if i == g_entry_fn || (f.kind != FN_NORMAL && f.kind != FN_MONO)
             || f.tp_len != 0 || f.has_variadic != 0 || f.cap_len != 0
-            || f.abi == "c" || f.params_len > 4
+            || f.abi == "c" || f.abi == "wasm" || f.params_len > 4
             || !opt_inl_is_scalar_ty(f.ret_ty)
             || sema_fn_unavail_pkg(i).len > 0 {
+            i += 1;
+            continue;
+        }
+        if g_opt_pkg_mode && (f.kind != FN_NORMAL || !opt_mod_in_pkg(opt_fn_mod(i))) {
             i += 1;
             continue;
         }
@@ -1953,6 +2145,7 @@ fn opt_inl_try_call(int e_id) => void {
     if fid < 0 || fid >= g_opt_inl_fn_len { return; }
     int ci = g_opt_inl_fn[fid];
     if ci < 0 { return; }
+    if g_opt_pkg_mode && opt_fn_mod(fid) != g_opt_cur_mod { return; }
     FnInfo f = g_fns[fid];
     int plen = g_opt_inl_plen[ci];
     if e.list_len != plen { return; }
@@ -2081,7 +2274,8 @@ fn opt_run_all_bodies(int mode) => void {
     int i = 0;
     if mode == 0 || mode == 3 {
         while i < g_items_len {
-            if g_items[i].kind == IT_GLOBAL && g_items[i].body_id >= 0 {
+            if g_items[i].kind == IT_GLOBAL && g_items[i].body_id >= 0 && opt_mod_in_pkg(g_item_mod[i]) {
+                g_opt_cur_mod = g_item_mod[i];
                 if mode == 0 { opt_expr(g_items[i].body_id); }
                 else { opt_inl_apply_expr(g_items[i].body_id); }
             }
@@ -2090,11 +2284,21 @@ fn opt_run_all_bodies(int mode) => void {
     }
     i = 0;
     while i < g_fns_len {
+        if g_fn_live_len > 0 && i < g_fn_live_len && g_fn_live[i] == 0 {
+            i += 1;
+            continue;
+        }
         FnInfo f = g_fns[i];
         if sema_fn_unavail_pkg(i).len > 0 {
             i += 1;
             continue;
         }
+        int fmod = if g_opt_pkg_mode { opt_fn_mod(i) } else { -1 };
+        if g_opt_pkg_mode && !opt_mod_in_pkg(fmod) {
+            i += 1;
+            continue;
+        }
+        g_opt_cur_mod = fmod;
         int is_expr = -1;
         int body_id = -1;
         if f.kind == FN_LAMBDA {
@@ -2149,18 +2353,35 @@ fn opt_run(int level, bool prune_fns) => void {
         g_fn_live_len = 0;
         return;
     }
+    g_opt_fold_target_calls = level >= 2;
     opt_flags_reset();
 
     // -O1: single pass folding/simplification/truncation only.
     if level == 1 {
+        if prune_fns {
+            opt_compute_live_fns();
+        } else {
+            g_fn_live_len = 0;
+        }
         g_opt_changed = false;
         opt_run_all_bodies(0);
         g_fn_live_len = 0;
         return;
     }
 
-    // -O / -O2: <=2-pass folding + refcount DCE only + executable-only fn pruning.
+    // -O / -O2: prune dead functions FIRST (skip wasting passes on dead code),
+    // fold + immutable scalar const-prop (enables target branch pruning such as
+    // `int oid = os_id(); if oid == OS_LINUX { ... }`) + refcount DCE + final
+    // executable-only fn pruning.
     if level == 2 {
+        if prune_fns {
+            opt_compute_live_fns();
+        } else {
+            g_fn_live_len = 0;
+        }
+        g_opt_changed = false;
+        opt_run_all_bodies(0);
+        opt_run_all_bodies(2);
         int pass = 0;
         while pass < 2 {
             g_opt_changed = false;
@@ -2178,10 +2399,15 @@ fn opt_run(int level, bool prune_fns) => void {
         return;
     }
 
-    // -O3: initial fold -> collect pure leaf inline candidates ->
+    // -O3: prune dead functions FIRST -> initial fold -> collect pure leaf inline candidates ->
     //      up to 6 fixed-point iterations of (inline + O(1) epoch const-prop + fold,
     //      with up to 2 incremental wrapper-chain rediscovery rounds) ->
-    //      DCE only -> executable-only fn pruning.
+    //      DCE only -> final executable-only fn pruning.
+    if prune_fns {
+        opt_compute_live_fns();
+    } else {
+        g_fn_live_len = 0;
+    }
     g_opt_changed = false;
     opt_run_all_bodies(0);
     opt_inl_discover(true);

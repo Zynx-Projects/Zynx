@@ -1,0 +1,75 @@
+import "std/io/console";
+import "std/core/mem";
+import "std/sys/os";
+import "std/sys/process";
+import "std/text/string";
+import "std/sys/sys";
+import "std/collections/vec";
+
+fn main() => int {
+    int p = pid();
+    int pp = ppid();
+    int cpus = cpuCount();
+    int pg = pageSize();
+    str h = hostname();
+    str hm = homeDir();
+    str td = tempDir();
+    str exe = currentExePath();
+    bool ttyCheck = isTty(-1);
+
+    if p <= 0 { return 1; }
+    if cpus < 1 { return 2; }
+    if pg < 4096 { return 3; }
+    if h.len == 0 { return 4; }
+    if hm.len == 0 { return 5; }
+    if td.len == 0 { return 6; }
+    if exe.len == 0 { return 7; }
+    if ttyCheck { return 8; }
+
+    str_free(h);
+    str_free(hm);
+    str_free(td);
+    str_free(exe);
+
+    // Environment set/get/replace/child-inheritance/list/unset.
+    str key = "ZYNX_OS_EXT_TEST_VAR";
+    if !setEnv(key, "hello_zynx") { return 9; }
+    if env_get(key) != "hello_zynx" { return 10; }
+    if !setEnv(key, "updated_val") { return 11; }
+    if env_get(key) != "updated_val" { return 12; }
+
+    // Verify listEnv contains the updated variable.
+    Vec<str> envs = Vec<str>();
+    int cnt = listEnv(&envs);
+    bool found = false;
+    []str es = envs.asSlice();
+    int i = 0;
+    while i < es.len {
+        if es[i] == "ZYNX_OS_EXT_TEST_VAR=updated_val" {
+            found = true;
+        }
+        str_free(es[i]);
+        i += 1;
+    }
+    if cnt <= 0 || !found { return 13; }
+
+    // Verify child process inherits setEnv.
+    str cmd = if os_id() == OS_WINDOWS {
+        "cmd.exe /c echo %ZYNX_OS_EXT_TEST_VAR%"
+    } else {
+        "echo $ZYNX_OS_EXT_TEST_VAR"
+    };
+    rc, so, se = run_capture(cmd);
+    str trimmed = str_trim(so);
+    bool childOk = rc == 0 && trimmed == "updated_val";
+    str_free(so);
+    str_free(se);
+    if !childOk { return 14; }
+
+    // Verify unsetEnv removes it.
+    if !unsetEnv(key) { return 15; }
+    if env_get(key).len != 0 { return 16; }
+
+    printf("os_ext=OK ppid_ok=%d\n", if pp >= 0 { 1 } else { 0 });
+    return 0;
+}

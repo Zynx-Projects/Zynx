@@ -1,0 +1,6 @@
+module sys;
+entry "./sys.zx";
+import "./os";
+import "./process";
+import "./ffi";
+import "./wasm_rt";

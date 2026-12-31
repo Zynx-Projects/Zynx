@@ -1,0 +1,3 @@
+module diag;
+import "./dbg";
+import "./prof";

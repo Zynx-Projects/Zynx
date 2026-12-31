@@ -1,0 +1,161 @@
+import "std/core/mem";
+import "std/io/console";
+import "std/math/math";
+import "std/time/time";
+import "std/sync/sync";
+
+struct Tri {
+    int a;
+    int b;
+    int c;
+}
+
+fn many_gp(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, int a9) => int {
+    return a0 * 1 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5 + a5 * 6 + a6 * 7 + a7 * 8 + a8 * 9 + a9 * 10;
+}
+
+fn many_fp(float f0, float f1, float f2, float f3, float f4, float f5, float f6, float f7, float f8, float f9) => float {
+    return f0 + f1 * 2.0 + f2 * 3.0 + f3 * 4.0 + f4 * 5.0 + f5 * 6.0 + f6 * 7.0 + f7 * 8.0 + f8 * 9.0 + f9 * 10.0;
+}
+
+fn many_f32(f32 a, f32 b, f32 c, f32 d, f32 e, f32 f, f32 g, f32 h, f32 i, f32 j) => f32 {
+    return a + b + c + d + e + f + g + h + i + j;
+}
+
+fn mixed_sret(
+    int g0, float f0, str s0, int g1, f32 s32, int g2, float f1, int g3, int g4,
+    int g5, int g6, int g7, int g8, float f2, float f3, float f4, float f5, float f6, float f7, float f8, str s1
+) => Tri {
+    int sum = g0 + g1 + g2 + g3 + g4 + g5 + g6 + g7 + g8;
+    int fsum = (f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8) as int + (s32 as int);
+    return Tri { a: sum, b: fsum, c: s0.len * 100 + s1.len };
+}
+
+fn leaf8(int a, int b, int c, int d, int e, int f, int g, int h) => int {
+    return (a + b) * (c + d) + (e + f) * (g + h);
+}
+
+fn make_adder(int base) => Fn(int, int, int, int, int, int, int, int, int) => int {
+    return (int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8) => int {
+        return base + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8;
+    };
+}
+
+fn noncap_fn(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8) => int {
+    return a0 * 2 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8;
+}
+
+fn call_clos9(Fn(int, int, int, int, int, int, int, int, int) => int f) => int {
+    return f(1, 2, 3, 4, 5, 6, 7, 8, 9);
+}
+
+fn boxed_param(int x, float y, int z) => Fn() => int {
+    return () => int {
+        x = x + z;
+        return x + (y as int);
+    };
+}
+
+fn rec_mix(int n, float acc) => float {
+    if n <= 0 {
+        return acc;
+    }
+    return rec_mix(n - 1, acc + (n as float) * 0.5);
+}
+
+fn test_matmul_odd(int n) => bool {
+    *float a = alloc((n * n * 8) as int) as *float;
+    *float b = alloc((n * n * 8) as int) as *float;
+    *float c = alloc((n * n * 8) as int) as *float;
+    int i = 0;
+    while i < n * n {
+        a[i] = 1.0;
+        b[i] = 2.0;
+        c[i] = 0.0;
+        i += 1;
+    }
+    // Classic i-k-j kernel exercising NEON 4x8 + scalar tail when n % 8 != 0
+    int r = 0;
+    while r < n {
+        int k = 0;
+        while k < n {
+            float aik = a[r * n + k];
+            int col = 0;
+            while col < n {
+                c[r * n + col] = c[r * n + col] + aik * b[k * n + col];
+                col += 1;
+            }
+            k += 1;
+        }
+        r += 1;
+    }
+    float expected = (n as float) * 2.0;
+    bool ok = c[0] == expected && c[n * n - 1] == expected && c[n + n - 1] == expected;
+    free(a as *u8);
+    free(b as *u8);
+    free(c as *u8);
+    return ok;
+}
+
+fn test_alloc_align16() => bool {
+    int i = 0;
+    int mis = 0;
+    while i < 128 {
+        *u8 p = alloc(17 + i);
+        if ((p as int) & 15) != 0 {
+            mis += 1;
+        }
+        free(p);
+        i += 1;
+    }
+    return mis == 0;
+}
+
+fn main() => int {
+    int gp = many_gp(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    float fp = many_fp(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0);
+    f32 s32 = many_f32(1.0 as f32, 2.0 as f32, 3.0 as f32, 4.0 as f32, 5.0 as f32, 6.0 as f32, 7.0 as f32, 8.0 as f32, 9.0 as f32, 10.0 as f32);
+    Tri t = mixed_sret(1, 1.0, "hello", 2, 2.5 as f32, 3, 2.0, 4, 5, 6, 7, 8, 9, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, "world!");
+    int l8 = leaf8(1, 2, 3, 4, 5, 6, 7, 8);
+    Fn(int, int, int, int, int, int, int, int, int) => int c1 = make_adder(100);
+    Fn(int, int, int, int, int, int, int, int, int) => int c2 = (int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8) => int {
+        return 1000 + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8;
+    };
+    Fn() => int bx = boxed_param(10, 3.0, 5);
+    float rm = rec_mix(10, 0.0);
+
+    // Math intrinsics & edge cases
+    float nanv = 0.0 / 0.0;
+    float infv = 1.0 / 0.0;
+    float ninfv = -1.0 / 0.0;
+    bool math_ok = floor(2.9) == 2.0 && floor(-2.1) == -3.0
+        && ceil(2.1) == 3.0 && ceil(-2.9) == -2.0
+        && round(2.5) == 3.0 && round(-2.5) == -3.0
+        && absFloat(-3.5) == 3.5 && sqrtFloat(9.0) == 3.0
+        && sqrtFloat(-1.0) == 0.0 && sqrtFloat(0.0) == 0.0
+        && !(floor(nanv) == floor(nanv))
+        && ceil(infv) == infv && floor(ninfv) == ninfv;
+
+    // Sleep smoke
+    int t0 = clock_monotonic_ns();
+    sleep_ms(5);
+    int dt = clock_monotonic_ns() - t0;
+
+    if gp == 385 && fp == 385.0 && (s32 as int) == 55
+        && t.a == 45 && t.b == 47 && t.c == 506
+        && l8 == 186
+        && call_clos9(c1) == 145
+        && call_clos9(noncap_fn) == 46
+        && call_clos9(c2) == 1045
+        && bx() == 18 && bx() == 23
+        && rm == 27.5
+        && math_ok
+        && test_matmul_odd(13)
+        && test_alloc_align16()
+        && dt > 0 {
+        println("abi_v2_and_arm64_opt=ok");
+        return 0;
+    }
+    println("abi_v2_and_arm64_opt=fail");
+    return 1;
+}

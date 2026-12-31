@@ -1,4 +1,4 @@
-import "std/result";
+import "std/core/result";
 
 fn sub() => Result<int, IoError> => Result::Ok(1);
 

@@ -1,0 +1,254 @@
+import "std/sync/async";
+import "std/io/console";
+
+fn pushDigit(*int log, int d) => void {
+    *log = *log * 10 + d;
+}
+
+class Guard {
+    int id;
+    *int log;
+
+    pub Guard(int id, *int log) {
+        this.id = id;
+        this.log = log;
+    }
+
+    ~Guard() {
+        if this.log != null {
+            pushDigit(this.log, this.id);
+        }
+    }
+}
+
+class Holder {
+    Guard inner;
+
+    pub Holder(int id, *int log) {
+        this.inner = Guard(id, log);
+    }
+}
+
+struct WrapGuard {
+    Guard g;
+}
+
+// 1. Implicit scope-exit cancel with partial init, partial defers, and param drop.
+async fn partialCancel(Guard p, *int log) => int {
+    defer pushDigit(log, 8);
+    Guard a = Guard(2, log);
+    yieldOnce(1).await;
+    defer pushDigit(log, 7);
+    Guard b = Guard(3, log);
+    yieldOnce(2).await;
+    return 99;
+}
+
+// 2. Explicit cancel while suspended inside nested child future.
+async fn childWork(*int log) => int {
+    defer pushDigit(log, 9);
+    Guard c = Guard(4, log);
+    yieldOnce(10).await;
+    return 10;
+}
+
+async fn parentWork(*int log) => int {
+    defer pushDigit(log, 8);
+    Guard o = Guard(1, log);
+    int v = childWork(log).await;
+    return v + 1;
+}
+
+// 3. Normal Ready completion followed by explicit cancel + scope exit (no double-drop).
+async fn normalComplete(*int log) => int {
+    defer pushDigit(log, 8);
+    Guard g = Guard(5, log);
+    int v = yieldOnce(42).await;
+    return v;
+}
+
+// 4. Returning a lifted RAII local transfers ownership without dangling or double-drop.
+async fn returnGuard(*int log) => Guard {
+    defer pushDigit(log, 9);
+    Guard keep = Guard(6, log);
+    Guard temp = Guard(7, log);
+    yieldOnce(0).await;
+    return keep;
+}
+
+// 5. Reassigning a lifted RAII local drops the old value first.
+async fn reassignGuard(*int log) => int {
+    Guard g = Guard(1, log);
+    yieldOnce(0).await;
+    g = Guard(2, log);
+    yieldOnce(0).await;
+    return 0;
+}
+
+// 6. Struct wrapper & class-without-explicit-dtor holding RAII field.
+async fn compositeLocals(*int log) => int {
+    WrapGuard w = WrapGuard { g: Guard(3, log) };
+    Holder h = Holder(4, log);
+    yieldOnce(0).await;
+    return 1;
+}
+
+fn testImplicitPartialCancel() => int {
+    int log = 0;
+    {
+        partialCancel__Future f = partialCancel(Guard(1, &log), &log);
+        Waker w = noopWaker();
+        match partialCancel__poll(&f, &w) {
+            Pending => {},
+            Ready(_) => { return -1; },
+        }
+        // Leaves scope while suspended at first `.await`:
+        // defer 8 runs first, then local a (2), then param p (1).
+        // defer 7 and local b (3) were NOT reached and must NOT run.
+    }
+    return log;
+}
+
+fn testNestedExplicitCancel() => int {
+    int log = 0;
+    {
+        parentWork__Future f = parentWork(&log);
+        Waker w = noopWaker();
+        match parentWork__poll(&f, &w) {
+            Pending => {},
+            Ready(_) => { return -1; },
+        }
+        // Cancel explicitly while suspended inside childWork.
+        // Expected order: child defer (9), child guard (4), parent defer (8), parent guard (1).
+        parentWork__cancel(&f);
+        // Second explicit cancel must be a no-op.
+        parentWork__cancel(&f);
+    }
+    return log;
+}
+
+fn testNormalCompleteNoDoubleDrop() => int {
+    int log = 0;
+    int got = -1;
+    {
+        normalComplete__Future f = normalComplete(&log);
+        Waker w = noopWaker();
+        int i = 0;
+        while i < 10 {
+            match normalComplete__poll(&f, &w) {
+                Ready(v) => { got = v; break; },
+                Pending => {},
+            }
+            i += 1;
+        }
+        normalComplete__cancel(&f);
+    }
+    return got * 100 + log;
+}
+
+@allow("copy")
+fn testReturnLocalOwnership() => int {
+    int log = 0;
+    {
+        returnGuard__Future f = returnGuard(&log);
+        Waker w = noopWaker();
+        Guard out = Guard(0, null);
+        int i = 0;
+        while i < 10 {
+            match returnGuard__poll(&f, &w) {
+                Ready(g) => {
+                    out = g;
+                    break;
+                },
+                Pending => {},
+            }
+            i += 1;
+        }
+        // After poll returns Ready: defer (9) and temp (7) ran, keep (6) is still alive in `out`.
+        if log != 97 {
+            return -log;
+        }
+    }
+    // After `out` leaves scope: keep (6) runs once -> 976.
+    return log;
+}
+
+fn testReassignAndComposite() => int {
+    int log1 = 0;
+    {
+        reassignGuard__Future f = reassignGuard(&log1);
+        Waker w = noopWaker();
+        int i = 0;
+        while i < 10 {
+            match reassignGuard__poll(&f, &w) {
+                Ready(_) => { break; },
+                Pending => {},
+            }
+            i += 1;
+        }
+    }
+    int log2 = 0;
+    {
+        compositeLocals__Future f2 = compositeLocals(&log2);
+        Waker w = noopWaker();
+        match compositeLocals__poll(&f2, &w) {
+            Pending => {},
+            Ready(_) => { return -1; },
+        }
+    }
+    return log1 * 100 + log2;
+}
+
+// 7. Inner block & loop break/continue drop locals immediately.
+async fn innerAndLoopDrops(*int log) => int {
+    Guard outer = Guard(9, log);
+    bool cond = true;
+    if cond {
+        Guard scoped = Guard(1, log);
+        yieldOnce(0).await;
+    }
+    pushDigit(log, 2);
+    int i = 0;
+    while i < 3 {
+        Guard iter = Guard(i + 3, log);
+        yieldOnce(i).await;
+        if i == 0 {
+            i += 1;
+            continue;
+        }
+        if i == 1 {
+            break;
+        }
+        i += 1;
+    }
+    pushDigit(log, 5);
+    return 0;
+}
+
+fn testInnerAndLoopDrops() => int {
+    int log = 0;
+    {
+        innerAndLoopDrops__Future f = innerAndLoopDrops(&log);
+        Waker w = noopWaker();
+        int i = 0;
+        while i < 30 {
+            match innerAndLoopDrops__poll(&f, &w) {
+                Ready(_) => { break; },
+                Pending => {},
+            }
+            i += 1;
+        }
+    }
+    return log;
+}
+
+fn main() => int {
+    int r1 = testImplicitPartialCancel();
+    int r2 = testNestedExplicitCancel();
+    int r3 = testNormalCompleteNoDoubleDrop();
+    int r4 = testReturnLocalOwnership();
+    int r5 = testReassignAndComposite();
+    int r6 = testInnerAndLoopDrops();
+    printf("partial=%d nested=%d complete=%d ret=%d re_comp=%d inner=%d\n", r1, r2, r3, r4, r5, r6);
+    return 0;
+}

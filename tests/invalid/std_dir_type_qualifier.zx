@@ -1,4 +1,4 @@
-import "std/net";
+import "std/net/net";
 
 fn use(std::TcpStream r) => int {
     return 0;

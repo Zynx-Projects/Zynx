@@ -1,6 +1,6 @@
-// Zynx Hello World example using `std/console` and `printf`.
+// Zynx Hello World example using `std/io/console` and `printf`.
 
-import "std/console";
+import "std/io/console";
 
 fn main() => int {
     printf("Hello, Zynx!\n");

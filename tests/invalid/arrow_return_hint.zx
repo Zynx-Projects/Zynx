@@ -1,0 +1,7 @@
+fn bad(int x) -> int {
+    return x;
+}
+
+fn main() => int {
+    return bad(1);
+}

@@ -1,9 +1,9 @@
-import "std/console";
+import "std/io/console";
 
 fn absInt(int x) => int => 999;
 
-@dep("std/math")
-@bind("std/math")
+@dep("std/math/math")
+@bind("std/math/math")
 fn stdAbs(int x) => int => absInt(x);
 
 @bind("local")
@@ -15,8 +15,8 @@ fn softFallback(int x) => int => absInt(x);
 @dep("nonexistent_hard_pkg")
 fn unusedUnavailable() => int => missingFn();
 
-@dep("std/math")
-@bind("std/math")
+@dep("std/math/math")
+@bind("std/math/math")
 fn closureAbs() => int {
     Fn() => int f = () => int {
         return absInt(-42);
@@ -24,8 +24,8 @@ fn closureAbs() => int {
     return f();
 }
 
-@dep("std/math")
-@bind("std/math")
+@dep("std/math/math")
+@bind("std/math/math")
 fn genericAbs<T>(T dummy) => int {
     if dummy == dummy {
         return absInt(-7);

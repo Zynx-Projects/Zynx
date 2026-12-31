@@ -1,6 +1,6 @@
-import "std/console";
-import "std/math";
-import "std/mem";
+import "std/io/console";
+import "std/math/math";
+import "std/core/mem";
 
 class TestMat {
     private int rowCount;

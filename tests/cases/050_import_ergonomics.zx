@@ -1,0 +1,27 @@
+import std::{math as m, sys::os, text::string, time,};
+import "std/core" as { mem as cm, result };
+import "std/io/console";
+
+fn main() => int {
+    // Implicit Prelude provides mem, option, result without explicit import:
+    Option<int> o = Option<int>::Some(40);
+    Result<int, str> r = Result<int, str>::Ok(2);
+    *u8 buf = cm::alloc(8);
+    if buf == null { return 1; }
+    cm::free(buf);
+
+    int a = match o {
+        Some(v) => v,
+        None => 0,
+    };
+    int b = match r {
+        Ok(v) => v,
+        Err(_) => 0,
+    };
+    int f = m::floor(3.9) as int;
+    if a + b != 42 || f != 3 { return 2; }
+    if os_id() <= 0 || time::monotonicNs() < 0 { return 3; }
+    if string::cmpStr("abc", "abc") != 0 { return 4; }
+    println("import_ergonomics_ok");
+    return 0;
+}

@@ -1,0 +1,638 @@
+//! Windows ARMv7 Thumb-2 (PE32 `0x01C4`) runtime using `kernel32.dll` (AAPCS, zero CRT deps).
+//!
+//! Uses the exact same 45 `kernel32.dll` import table order as `xp_import_name(k)` in `binfmt.zx`.
+//! Internal Zynx-to-Zynx calls use the uniform stack ABI (`[fp+8..]`, `R1:R0`, `D0`/`S0`, `sret`),
+//! while Win32 API calls use standard AAPCS (`R0..R3` + stack, caller cleans).
+
+import "./thumb2_asm";
+
+// kernel32.dll import indices (matching `xp_import_name`).
+val int WA_EXIT_PROCESS = 0;
+val int WA_GET_STD_HANDLE = 1;
+val int WA_WRITE_FILE = 2;
+val int WA_GET_PROCESS_HEAP = 3;
+val int WA_HEAP_ALLOC = 4;
+val int WA_HEAP_FREE = 5;
+val int WA_HEAP_REALLOC = 6;
+val int WA_CREATE_FILE_W = 7;
+val int WA_READ_FILE = 8;
+val int WA_GET_FILE_SIZE_EX = 9;
+val int WA_CLOSE_HANDLE = 10;
+val int WA_DELETE_FILE_W = 11;
+val int WA_GET_FILE_ATTRIBUTES_W = 12;
+val int WA_GET_COMMAND_LINE_W = 13;
+val int WA_MOVE_FILE_EX_W = 14;
+val int WA_CREATE_PROCESS_W = 15;
+val int WA_WAIT_FOR_SINGLE_OBJECT = 16;
+val int WA_GET_EXIT_CODE_PROCESS = 17;
+val int WA_GET_CONSOLE_OUTPUT_CP = 18;
+val int WA_SET_CONSOLE_OUTPUT_CP = 19;
+val int WA_GET_CONSOLE_CP = 20;
+val int WA_SET_CONSOLE_CP = 21;
+val int WA_MULTI_BYTE_TO_WIDE_CHAR = 22;
+val int WA_WIDE_CHAR_TO_MULTI_BYTE = 23;
+val int WA_GET_ENVIRONMENT_VARIABLE_W = 24;
+val int WA_CREATE_DIRECTORY_W = 25;
+val int WA_REMOVE_DIRECTORY_W = 26;
+val int WA_FIND_FIRST_FILE_W = 27;
+val int WA_FIND_NEXT_FILE_W = 28;
+val int WA_FIND_CLOSE = 29;
+val int WA_GET_LAST_ERROR = 30;
+val int WA_GET_CURRENT_DIRECTORY_W = 31;
+val int WA_SET_CURRENT_DIRECTORY_W = 32;
+val int WA_CREATE_PIPE = 33;
+val int WA_SET_HANDLE_INFORMATION = 34;
+val int WA_PEEK_NAMED_PIPE = 35;
+val int WA_GET_ENVIRONMENT_STRINGS_W = 36;
+val int WA_FREE_ENVIRONMENT_STRINGS_W = 37;
+val int WA_SLEEP = 38;
+val int WA_QUERY_PERFORMANCE_COUNTER = 39;
+val int WA_QUERY_PERFORMANCE_FREQUENCY = 40;
+val int WA_CREATE_THREAD = 41;
+val int WA_LOAD_LIBRARY_W = 42;
+val int WA_GET_PROC_ADDRESS = 43;
+val int WA_FREE_LIBRARY = 44;
+
+// Runtime labels.
+int rwa_entry_start = -1;
+int rwa_print = -1;
+int rwa_eprint = -1;
+int rwa_read_byte = -1;
+int rwa_exit_proc = -1;
+int rwa_alloc = -1;
+int rwa_realloc_bytes = -1;
+int rwa_free = -1;
+int rwa_str_free = -1;
+int rwa_copy_bytes = -1;
+int rwa_str_eq = -1;
+int rwa_str_cmp = -1;
+int rwa_str_concat = -1;
+int rwa_str_from_parts = -1;
+int rwa_arg_count = -1;
+int rwa_arg_get = -1;
+int rwa_env_get = -1;
+int rwa_env_raw_ptr = -1;
+int rwa_env_swap_raw = -1;
+int rwa_read_file = -1;
+int rwa_write_file = -1;
+int rwa_append_file = -1;
+int rwa_file_exists = -1;
+int rwa_file_size = -1;
+int rwa_remove_file = -1;
+int rwa_rename_file = -1;
+int rwa_is_dir = -1;
+int rwa_is_file = -1;
+int rwa_is_symlink = -1;
+int rwa_mkdir = -1;
+int rwa_rmdir = -1;
+int rwa_dir_open = -1;
+int rwa_dir_next_raw = -1;
+int rwa_dir_close = -1;
+int rwa_getcwd_raw = -1;
+int rwa_chdir = -1;
+int rwa_run_cmd = -1;
+int rwa_run_cmd_capture_raw = -1;
+int rwa_clock_monotonic_ns = -1;
+int rwa_sleep_ms = -1;
+int rwa_atomic_add = -1;
+int rwa_atomic_cas = -1;
+int rwa_thread_spawn = -1;
+int rwa_thread_join = -1;
+int rwa_dl_open = -1;
+int rwa_dl_sym = -1;
+int rwa_dl_close = -1;
+int rwa_dl_error = -1;
+int rwa_ffi_call6 = -1;
+int rwa_ffi_call_abi = -1;
+int rwa_ffi_call_abi_f64 = -1;
+int rwa_linux_syscall6 = -1;
+int rwa_panic_loc = -1;
+int rwa_closure_retain = -1;
+int rwa_closure_release = -1;
+int rwa_os_id = -1;
+int rwa_arch_id = -1;
+int rwa_udivmod64 = -1;
+int rwa_udiv64 = -1;
+int rwa_urem64 = -1;
+int rwa_idiv64 = -1;
+int rwa_irem64 = -1;
+int rwa_shl64 = -1;
+int rwa_shr_u64 = -1;
+int rwa_shr_s64 = -1;
+int rwa_u64_to_f64 = -1;
+int rwa_f64_to_i64 = -1;
+int rwa_f64_to_u64 = -1;
+int rwa_utf8_to_utf16 = -1;
+int rwa_utf16_to_utf8 = -1;
+
+// `.data` offsets.
+int rwa_h_stdin = 0;
+int rwa_h_stdout = 0;
+int rwa_h_stderr = 0;
+int rwa_h_heap = 0;
+int rwa_orig_out_cp = 0;
+int rwa_orig_in_cp = 0;
+int rwa_qpc_freq_lo = 0;
+int rwa_env_cache = 0;
+int rwa_argc_off = 0;
+int rwa_ptrs_off = 0;
+int rwa_lens_off = 0;
+int rwa_dl_err_ptr = 0;
+int rwa_dl_err_len = 0;
+int rwa_dl_err_buf = 0;
+val int RWA_MAX_ARGS = 64;
+
+fn rwa_call_iat(int idx) => void {
+    t2_mov_reloc(T2_IP, T2_REL_IAT, idx);
+    t2_ldr(T2_IP, T2_IP, 0);
+    t2_blx(T2_IP);
+}
+fn rwa_load_data(int rd, int off) => void { t2_mov_reloc(T2_IP, T2_REL_DATA, off); t2_ldr(rd, T2_IP, 0); }
+fn rwa_store_data(int off, int rs) => void { t2_mov_reloc(T2_IP, T2_REL_DATA, off); t2_str(rs, T2_IP, 0); }
+
+fn rwa_allocate() => void {
+    rwa_entry_start = t2_new_label();
+    rwa_print = t2_new_label(); rwa_eprint = t2_new_label();
+    rwa_read_byte = t2_new_label(); rwa_exit_proc = t2_new_label();
+    rwa_alloc = t2_new_label(); rwa_realloc_bytes = t2_new_label();
+    rwa_free = t2_new_label(); rwa_str_free = t2_new_label();
+    rwa_copy_bytes = t2_new_label(); rwa_str_eq = t2_new_label();
+    rwa_str_cmp = t2_new_label(); rwa_str_concat = t2_new_label();
+    rwa_str_from_parts = t2_new_label(); rwa_arg_count = t2_new_label();
+    rwa_arg_get = t2_new_label(); rwa_env_get = t2_new_label();
+    rwa_env_raw_ptr = t2_new_label(); rwa_env_swap_raw = t2_new_label();
+    rwa_read_file = t2_new_label(); rwa_write_file = t2_new_label();
+    rwa_append_file = t2_new_label(); rwa_file_exists = t2_new_label();
+    rwa_file_size = t2_new_label(); rwa_remove_file = t2_new_label();
+    rwa_rename_file = t2_new_label(); rwa_is_dir = t2_new_label();
+    rwa_is_file = t2_new_label(); rwa_is_symlink = t2_new_label();
+    rwa_mkdir = t2_new_label(); rwa_rmdir = t2_new_label();
+    rwa_dir_open = t2_new_label(); rwa_dir_next_raw = t2_new_label();
+    rwa_dir_close = t2_new_label(); rwa_getcwd_raw = t2_new_label();
+    rwa_chdir = t2_new_label(); rwa_run_cmd = t2_new_label();
+    rwa_run_cmd_capture_raw = t2_new_label(); rwa_clock_monotonic_ns = t2_new_label();
+    rwa_sleep_ms = t2_new_label(); rwa_atomic_add = t2_new_label();
+    rwa_atomic_cas = t2_new_label(); rwa_thread_spawn = t2_new_label();
+    rwa_thread_join = t2_new_label(); rwa_dl_open = t2_new_label();
+    rwa_dl_sym = t2_new_label(); rwa_dl_close = t2_new_label();
+    rwa_dl_error = t2_new_label(); rwa_ffi_call6 = t2_new_label();
+    rwa_ffi_call_abi = t2_new_label(); rwa_ffi_call_abi_f64 = t2_new_label();
+    rwa_linux_syscall6 = t2_new_label(); rwa_panic_loc = t2_new_label();
+    rwa_closure_retain = t2_new_label(); rwa_closure_release = t2_new_label();
+    rwa_os_id = t2_new_label(); rwa_arch_id = t2_new_label();
+    rwa_udivmod64 = t2_new_label(); rwa_udiv64 = t2_new_label();
+    rwa_urem64 = t2_new_label(); rwa_idiv64 = t2_new_label();
+    rwa_irem64 = t2_new_label(); rwa_shl64 = t2_new_label();
+    rwa_shr_u64 = t2_new_label(); rwa_shr_s64 = t2_new_label();
+    rwa_u64_to_f64 = t2_new_label(); rwa_f64_to_i64 = t2_new_label();
+    rwa_f64_to_u64 = t2_new_label();
+    rwa_utf8_to_utf16 = t2_new_label(); rwa_utf16_to_utf8 = t2_new_label();
+}
+
+fn rwa_lookup_extern(str name) => int {
+    if name == "print" { return rwa_print; }
+    if name == "eprint" { return rwa_eprint; }
+    if name == "read_byte" { return rwa_read_byte; }
+    if name == "exit_proc" { return rwa_exit_proc; }
+    if name == "alloc" { return rwa_alloc; }
+    if name == "realloc_bytes" { return rwa_realloc_bytes; }
+    if name == "free" { return rwa_free; }
+    if name == "str_free" { return rwa_str_free; }
+    if name == "copy_bytes" { return rwa_copy_bytes; }
+    if name == "str_from_parts" { return rwa_str_from_parts; }
+    if name == "arg_count" { return rwa_arg_count; }
+    if name == "arg_get" { return rwa_arg_get; }
+    if name == "env_get" { return rwa_env_get; }
+    if name == "env_raw_ptr" { return rwa_env_raw_ptr; }
+    if name == "env_swap_raw" { return rwa_env_swap_raw; }
+    if name == "read_file" { return rwa_read_file; }
+    if name == "write_file" { return rwa_write_file; }
+    if name == "append_file" { return rwa_append_file; }
+    if name == "file_exists" { return rwa_file_exists; }
+    if name == "file_size" { return rwa_file_size; }
+    if name == "remove_file" { return rwa_remove_file; }
+    if name == "rename_file" { return rwa_rename_file; }
+    if name == "is_dir" { return rwa_is_dir; }
+    if name == "is_file" { return rwa_is_file; }
+    if name == "is_symlink" { return rwa_is_symlink; }
+    if name == "mkdir" { return rwa_mkdir; }
+    if name == "rmdir" { return rwa_rmdir; }
+    if name == "dir_open" { return rwa_dir_open; }
+    if name == "dir_next_raw" { return rwa_dir_next_raw; }
+    if name == "dir_close" { return rwa_dir_close; }
+    if name == "getcwd_raw" { return rwa_getcwd_raw; }
+    if name == "chdir" { return rwa_chdir; }
+    if name == "run_cmd" { return rwa_run_cmd; }
+    if name == "run_cmd_capture_raw" { return rwa_run_cmd_capture_raw; }
+    if name == "clock_monotonic_ns" { return rwa_clock_monotonic_ns; }
+    if name == "sleep_ms" { return rwa_sleep_ms; }
+    if name == "atomic_add" { return rwa_atomic_add; }
+    if name == "atomic_cas" { return rwa_atomic_cas; }
+    if name == "thread_spawn" { return rwa_thread_spawn; }
+    if name == "thread_join" { return rwa_thread_join; }
+    if name == "dl_open" { return rwa_dl_open; }
+    if name == "dl_sym" { return rwa_dl_sym; }
+    if name == "dl_close" { return rwa_dl_close; }
+    if name == "dl_error" { return rwa_dl_error; }
+    if name == "ffi_call6" { return rwa_ffi_call6; }
+    if name == "ffi_call_abi" { return rwa_ffi_call_abi; }
+    if name == "ffi_call_abi_f64" { return rwa_ffi_call_abi_f64; }
+    if name == "linux_syscall6" { return rwa_linux_syscall6; }
+    if name == "os_id" { return rwa_os_id; }
+    if name == "arch_id" { return rwa_arch_id; }
+    return -1;
+}
+
+fn rwa_emit(int init_globals_label, int main_label, bool main_returns_int) => void {
+    rwa_h_stdin = t2_alloc_data(4, 4);
+    rwa_h_stdout = t2_alloc_data(4, 4);
+    rwa_h_stderr = t2_alloc_data(4, 4);
+    rwa_h_heap = t2_alloc_data(4, 4);
+    rwa_orig_out_cp = t2_alloc_data(4, 4);
+    rwa_orig_in_cp = t2_alloc_data(4, 4);
+    rwa_qpc_freq_lo = t2_alloc_data(8, 8);
+    rwa_env_cache = t2_alloc_data(4, 4);
+    rwa_argc_off = t2_alloc_data(4, 4);
+    rwa_ptrs_off = t2_alloc_data(RWA_MAX_ARGS * 4, 4);
+    rwa_lens_off = t2_alloc_data(RWA_MAX_ARGS * 4, 4);
+    rwa_dl_err_ptr = t2_alloc_data(4, 4);
+    rwa_dl_err_len = t2_alloc_data(8, 4);
+    rwa_dl_err_buf = t2_alloc_data(512, 4);
+
+    // Entry point (Thumb-2, PE AddressOfEntryPoint has LSB=1).
+    t2_bind_label(rwa_entry_start);
+    t2_push_mask(0x4800);
+    t2_mov_imm(T2_R0, -10); rwa_call_iat(WA_GET_STD_HANDLE); rwa_store_data(rwa_h_stdin, T2_R0);
+    t2_mov_imm(T2_R0, -11); rwa_call_iat(WA_GET_STD_HANDLE); rwa_store_data(rwa_h_stdout, T2_R0);
+    t2_mov_imm(T2_R0, -12); rwa_call_iat(WA_GET_STD_HANDLE); rwa_store_data(rwa_h_stderr, T2_R0);
+    rwa_call_iat(WA_GET_PROCESS_HEAP); rwa_store_data(rwa_h_heap, T2_R0);
+    rwa_call_iat(WA_GET_CONSOLE_OUTPUT_CP); rwa_store_data(rwa_orig_out_cp, T2_R0);
+    rwa_call_iat(WA_GET_CONSOLE_CP); rwa_store_data(rwa_orig_in_cp, T2_R0);
+    t2_mov_imm(T2_R0, 65001); rwa_call_iat(WA_SET_CONSOLE_OUTPUT_CP);
+    t2_mov_imm(T2_R0, 65001); rwa_call_iat(WA_SET_CONSOLE_CP);
+    t2_mov_reloc(T2_R0, T2_REL_DATA, rwa_qpc_freq_lo); rwa_call_iat(WA_QUERY_PERFORMANCE_FREQUENCY);
+    t2_bl(init_globals_label);
+    t2_bl(main_label);
+    if !main_returns_int { t2_mov_imm(T2_R0, 0); }
+    t2_push_r(T2_R0);
+    rwa_load_data(T2_R0, rwa_orig_out_cp); rwa_call_iat(WA_SET_CONSOLE_OUTPUT_CP);
+    rwa_load_data(T2_R0, rwa_orig_in_cp); rwa_call_iat(WA_SET_CONSOLE_CP);
+    t2_pop_r(T2_R0);
+    rwa_call_iat(WA_EXIT_PROCESS);
+    t2_udf();
+
+    // 64-bit udivmod64/udiv64/urem64/idiv64/irem64
+    {
+        int lp = t2_new_label(); int no_sub = t2_new_label();
+        int do_sub = t2_new_label(); int done = t2_new_label(); int nz = t2_new_label();
+        t2_bind_label(rwa_udivmod64);
+        t2_push_mask(0x4BF0); // r4-r9, fp, lr (32B)
+        t2_ldr(T2_R0, T2_SP, 32); t2_ldr(T2_R1, T2_SP, 36);
+        t2_ldr(T2_R2, T2_SP, 40); t2_ldr(T2_R3, T2_SP, 44);
+        t2_mov_imm(T2_R4, 0); t2_mov_imm(T2_R5, 0);
+        t2_mov_imm(T2_R6, 0); t2_mov_imm(T2_R7, 0);
+        t2_orr_rr(T2_R8, T2_R2, T2_R3); t2_cmp_imm8(T2_R8, 0); t2_bcc(T2_CC_NE, nz);
+        t2_b(done);
+        t2_bind_label(nz);
+        t2_mov_imm(T2_R8, 64);
+        t2_bind_label(lp);
+        t2_adds_rr(T2_R0, T2_R0, T2_R0);
+        t2_adcs_rr(T2_R1, T2_R1, T2_R1);
+        t2_adcs_rr(T2_R6, T2_R6, T2_R6);
+        t2_adcs_rr(T2_R7, T2_R7, T2_R7);
+        t2_adds_rr(T2_R4, T2_R4, T2_R4);
+        t2_adc_rr(T2_R5, T2_R5, T2_R5);
+        t2_cmp_rr(T2_R7, T2_R3); t2_bcc(T2_CC_CC, no_sub); t2_bcc(T2_CC_HI, do_sub);
+        t2_cmp_rr(T2_R6, T2_R2); t2_bcc(T2_CC_CC, no_sub);
+        t2_bind_label(do_sub);
+        t2_subs_rr(T2_R6, T2_R6, T2_R2); t2_sbc_rr(T2_R7, T2_R7, T2_R3);
+        t2_mov_imm(T2_IP, 1); t2_orr_rr(T2_R4, T2_R4, T2_IP);
+        t2_bind_label(no_sub);
+        t2_sub_imm(T2_R8, T2_R8, 1); t2_cmp_imm8(T2_R8, 0); t2_bcc(T2_CC_NE, lp);
+        t2_bind_label(done);
+        t2_ldr(T2_R9, T2_SP, 48); t2_cmp_imm8(T2_R9, 0);
+        int noq = t2_new_label(); t2_bcc(T2_CC_EQ, noq);
+        t2_str(T2_R4, T2_R9, 0); t2_str(T2_R5, T2_R9, 4); t2_bind_label(noq);
+        t2_ldr(T2_R9, T2_SP, 52); t2_cmp_imm8(T2_R9, 0);
+        int nor = t2_new_label(); t2_bcc(T2_CC_EQ, nor);
+        t2_str(T2_R6, T2_R9, 0); t2_str(T2_R7, T2_R9, 4); t2_bind_label(nor);
+        t2_pop_mask(0x8BF0);
+    }
+    int dm = 0;
+    while dm < 2 {
+        t2_bind_label(if dm == 0 { rwa_udiv64 } else { rwa_urem64 });
+        t2_push_mask(0x4800); t2_sub_imm(T2_SP, T2_SP, 40);
+        t2_ldr(T2_R0, T2_SP, 48); t2_str(T2_R0, T2_SP, 0);
+        t2_ldr(T2_R0, T2_SP, 52); t2_str(T2_R0, T2_SP, 4);
+        t2_ldr(T2_R0, T2_SP, 56); t2_str(T2_R0, T2_SP, 8);
+        t2_ldr(T2_R0, T2_SP, 60); t2_str(T2_R0, T2_SP, 12);
+        t2_add_imm(T2_R0, T2_SP, 24); t2_str(T2_R0, T2_SP, 16);
+        t2_add_imm(T2_R0, T2_SP, 32); t2_str(T2_R0, T2_SP, 20);
+        t2_bl(rwa_udivmod64);
+        if dm == 0 { t2_ldr(T2_R0, T2_SP, 24); t2_ldr(T2_R1, T2_SP, 28); }
+        else { t2_ldr(T2_R0, T2_SP, 32); t2_ldr(T2_R1, T2_SP, 36); }
+        t2_add_imm(T2_SP, T2_SP, 40); t2_pop_mask(0x8800);
+        dm += 1;
+    }
+    dm = 0;
+    while dm < 2 {
+        t2_bind_label(if dm == 0 { rwa_idiv64 } else { rwa_irem64 });
+        t2_push_mask(0x4810); t2_sub_imm(T2_SP, T2_SP, 40);
+        t2_ldr(T2_R0, T2_SP, 52); t2_ldr(T2_R1, T2_SP, 56);
+        t2_ldr(T2_R2, T2_SP, 60); t2_ldr(T2_R3, T2_SP, 64);
+        if dm == 0 { t2_eor_rr(T2_R4, T2_R1, T2_R3); } else { t2_mov_rr(T2_R4, T2_R1); }
+        t2_str(T2_R0, T2_SP, 0); t2_str(T2_R1, T2_SP, 4);
+        t2_str(T2_R2, T2_SP, 8); t2_str(T2_R3, T2_SP, 12);
+        t2_add_imm(T2_R0, T2_SP, 24); t2_str(T2_R0, T2_SP, 16);
+        t2_add_imm(T2_R0, T2_SP, 32); t2_str(T2_R0, T2_SP, 20);
+        t2_bl(rwa_udivmod64);
+        if dm == 0 { t2_ldr(T2_R0, T2_SP, 24); t2_ldr(T2_R1, T2_SP, 28); }
+        else { t2_ldr(T2_R0, T2_SP, 32); t2_ldr(T2_R1, T2_SP, 36); }
+        t2_add_imm(T2_SP, T2_SP, 40); t2_pop_mask(0x8810);
+        dm += 1;
+    }
+    // 64-bit shifts.
+    {
+        int ge = t2_new_label(); int dn = t2_new_label();
+        t2_bind_label(rwa_shl64);
+        t2_ldr(T2_R0, T2_SP, 0); t2_ldr(T2_R1, T2_SP, 4); t2_ldr(T2_R2, T2_SP, 8);
+        t2_mov_imm(T2_IP, 63); t2_and_rr(T2_R2, T2_R2, T2_IP);
+        t2_cmp_imm8(T2_R2, 0); t2_bcc(T2_CC_EQ, dn);
+        t2_cmp_imm8(T2_R2, 32); t2_bcc(T2_CC_CS, ge);
+        t2_mov_imm(T2_R3, 32); t2_sub_rr(T2_R3, T2_R3, T2_R2);
+        t2_lsl_rr(T2_R1, T2_R1, T2_R2); t2_lsr_rr(T2_IP, T2_R0, T2_R3);
+        t2_orr_rr(T2_R1, T2_R1, T2_IP); t2_lsl_rr(T2_R0, T2_R0, T2_R2); t2_b(dn);
+        t2_bind_label(ge); t2_sub_imm(T2_R2, T2_R2, 32);
+        t2_lsl_rr(T2_R1, T2_R0, T2_R2); t2_mov_imm(T2_R0, 0);
+        t2_bind_label(dn); t2_bx(T2_LR);
+    }
+    {
+        int ge = t2_new_label(); int dn = t2_new_label();
+        t2_bind_label(rwa_shr_u64);
+        t2_ldr(T2_R0, T2_SP, 0); t2_ldr(T2_R1, T2_SP, 4); t2_ldr(T2_R2, T2_SP, 8);
+        t2_mov_imm(T2_IP, 63); t2_and_rr(T2_R2, T2_R2, T2_IP);
+        t2_cmp_imm8(T2_R2, 0); t2_bcc(T2_CC_EQ, dn);
+        t2_cmp_imm8(T2_R2, 32); t2_bcc(T2_CC_CS, ge);
+        t2_mov_imm(T2_R3, 32); t2_sub_rr(T2_R3, T2_R3, T2_R2);
+        t2_lsr_rr(T2_R0, T2_R0, T2_R2); t2_lsl_rr(T2_IP, T2_R1, T2_R3);
+        t2_orr_rr(T2_R0, T2_R0, T2_IP); t2_lsr_rr(T2_R1, T2_R1, T2_R2); t2_b(dn);
+        t2_bind_label(ge); t2_sub_imm(T2_R2, T2_R2, 32);
+        t2_lsr_rr(T2_R0, T2_R1, T2_R2); t2_mov_imm(T2_R1, 0);
+        t2_bind_label(dn); t2_bx(T2_LR);
+    }
+    {
+        int ge = t2_new_label(); int dn = t2_new_label();
+        t2_bind_label(rwa_shr_s64);
+        t2_ldr(T2_R0, T2_SP, 0); t2_ldr(T2_R1, T2_SP, 4); t2_ldr(T2_R2, T2_SP, 8);
+        t2_mov_imm(T2_IP, 63); t2_and_rr(T2_R2, T2_R2, T2_IP);
+        t2_cmp_imm8(T2_R2, 0); t2_bcc(T2_CC_EQ, dn);
+        t2_cmp_imm8(T2_R2, 32); t2_bcc(T2_CC_CS, ge);
+        t2_mov_imm(T2_R3, 32); t2_sub_rr(T2_R3, T2_R3, T2_R2);
+        t2_lsr_rr(T2_R0, T2_R0, T2_R2); t2_lsl_rr(T2_IP, T2_R1, T2_R3);
+        t2_orr_rr(T2_R0, T2_R0, T2_IP); t2_asr_rr(T2_R1, T2_R1, T2_R2); t2_b(dn);
+        t2_bind_label(ge); t2_sub_imm(T2_R2, T2_R2, 32);
+        t2_asr_rr(T2_R0, T2_R1, T2_R2); t2_asr_imm(T2_R1, T2_R1, 31);
+        t2_bind_label(dn); t2_bx(T2_LR);
+    }
+    t2_bind_label(rwa_u64_to_f64);
+    t2_ldr(T2_R0, T2_SP, 0); t2_vmov_s_r(0, T2_R0); t2_vcvt_f64_s32(0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_f64_to_i64);
+    t2_ldr(T2_R0, T2_SP, 0); t2_ldr(T2_R1, T2_SP, 4);
+    t2_vmov_d_rr(0, T2_R0, T2_R1); t2_vcvt_s32_f64(0, 0); t2_vmov_r_s(T2_R0, 0);
+    t2_asr_imm(T2_R1, T2_R0, 31); t2_bx(T2_LR);
+    t2_bind_label(rwa_f64_to_u64); t2_b(rwa_f64_to_i64);
+
+    // copy_bytes / str_from_parts / str_free / str_eq / str_cmp / str_concat
+    {
+        int lp = t2_new_label(); int dn = t2_new_label();
+        t2_bind_label(rwa_copy_bytes);
+        t2_ldr(T2_R0, T2_SP, 0); t2_ldr(T2_R1, T2_SP, 4); t2_ldr(T2_R2, T2_SP, 8);
+        t2_cmp_imm8(T2_R0, 0); t2_bcc(T2_CC_EQ, dn);
+        t2_cmp_imm8(T2_R1, 0); t2_bcc(T2_CC_EQ, dn);
+        t2_cmp_imm8(T2_R2, 0); t2_bcc(T2_CC_LE, dn);
+        t2_bind_label(lp);
+        t2_ldrb(T2_R3, T2_R1, 0); t2_strb(T2_R3, T2_R0, 0);
+        t2_add_imm(T2_R1, T2_R1, 1); t2_add_imm(T2_R0, T2_R0, 1);
+        t2_sub_imm(T2_R2, T2_R2, 1); t2_cmp_imm8(T2_R2, 0); t2_bcc(T2_CC_NE, lp);
+        t2_bind_label(dn); t2_bx(T2_LR);
+    }
+    t2_bind_label(rwa_str_from_parts);
+    t2_ldr(T2_R0, T2_SP, 0); t2_ldr(T2_R1, T2_SP, 4); t2_ldr(T2_R2, T2_SP, 8); t2_ldr(T2_R3, T2_SP, 12);
+    t2_str(T2_R1, T2_R0, 0); t2_mov_imm(T2_IP, 0); t2_str(T2_IP, T2_R0, 4);
+    t2_str(T2_R2, T2_R0, 8); t2_str(T2_R3, T2_R0, 12); t2_bx(T2_LR);
+    t2_bind_label(rwa_str_free); t2_b(rwa_free);
+    {
+        int lp = t2_new_label(); int neq = t2_new_label(); int eq = t2_new_label(); int dn = t2_new_label();
+        t2_bind_label(rwa_str_eq);
+        t2_ldr(T2_R2, T2_SP, 8); t2_ldr(T2_R3, T2_SP, 24);
+        t2_cmp_rr(T2_R2, T2_R3); t2_bcc(T2_CC_NE, neq);
+        t2_cmp_imm8(T2_R2, 0); t2_bcc(T2_CC_EQ, eq);
+        t2_ldr(T2_R0, T2_SP, 0); t2_ldr(T2_R1, T2_SP, 16);
+        t2_bind_label(lp);
+        t2_ldrb(T2_R3, T2_R0, 0); t2_ldrb(T2_IP, T2_R1, 0);
+        t2_cmp_rr(T2_R3, T2_IP); t2_bcc(T2_CC_NE, neq);
+        t2_add_imm(T2_R0, T2_R0, 1); t2_add_imm(T2_R1, T2_R1, 1);
+        t2_sub_imm(T2_R2, T2_R2, 1); t2_cmp_imm8(T2_R2, 0); t2_bcc(T2_CC_NE, lp);
+        t2_bind_label(eq); t2_mov_imm(T2_R0, 1); t2_b(dn);
+        t2_bind_label(neq); t2_mov_imm(T2_R0, 0);
+        t2_bind_label(dn); t2_bx(T2_LR);
+    }
+    {
+        int lp = t2_new_label(); int tail = t2_new_label(); int dn = t2_new_label();
+        t2_bind_label(rwa_str_cmp);
+        t2_push_mask(0x0030);
+        t2_ldr(T2_R0, T2_SP, 8); t2_ldr(T2_R1, T2_SP, 24);
+        t2_ldr(T2_R2, T2_SP, 16); t2_ldr(T2_R3, T2_SP, 32);
+        t2_mov_rr(T2_R4, T2_R2); t2_cmp_rr(T2_R4, T2_R3);
+        int ok = t2_new_label(); t2_bcc(T2_CC_LE, ok); t2_mov_rr(T2_R4, T2_R3); t2_bind_label(ok);
+        t2_bind_label(lp); t2_cmp_imm8(T2_R4, 0); t2_bcc(T2_CC_EQ, tail);
+        t2_ldrb(T2_R5, T2_R0, 0); t2_ldrb(T2_IP, T2_R1, 0); t2_subs_rr(T2_R5, T2_R5, T2_IP);
+        int eqb = t2_new_label(); t2_bcc(T2_CC_EQ, eqb); t2_mov_rr(T2_R0, T2_R5); t2_b(dn);
+        t2_bind_label(eqb);
+        t2_add_imm(T2_R0, T2_R0, 1); t2_add_imm(T2_R1, T2_R1, 1); t2_sub_imm(T2_R4, T2_R4, 1); t2_b(lp);
+        t2_bind_label(tail); t2_sub_rr(T2_R0, T2_R2, T2_R3);
+        t2_bind_label(dn); t2_pop_mask(0x0030); t2_bx(T2_LR);
+    }
+    {
+        t2_bind_label(rwa_str_concat);
+        t2_push_mask(0x48F0);
+        t2_ldr(T2_R4, T2_SP, 24); t2_ldr(T2_R5, T2_SP, 36); t2_ldr(T2_R6, T2_SP, 52);
+        t2_add_rr(T2_R7, T2_R5, T2_R6);
+        t2_sub_imm(T2_SP, T2_SP, 16);
+        t2_add_imm(T2_R0, T2_R7, 1); t2_str(T2_R0, T2_SP, 0); t2_mov_imm(T2_R0, 0); t2_str(T2_R0, T2_SP, 4);
+        t2_bl(rwa_alloc); t2_mov_rr(T2_R2, T2_R0);
+        t2_str(T2_R2, T2_SP, 0); t2_ldr(T2_R1, T2_SP, 44); t2_str(T2_R1, T2_SP, 4);
+        t2_str(T2_R5, T2_SP, 8); t2_mov_imm(T2_R0, 0); t2_str(T2_R0, T2_SP, 12);
+        t2_bl(rwa_copy_bytes);
+        t2_add_rr(T2_R2, T2_R2, T2_R5); t2_str(T2_R2, T2_SP, 0);
+        t2_ldr(T2_R1, T2_SP, 60); t2_str(T2_R1, T2_SP, 4); t2_str(T2_R6, T2_SP, 8);
+        t2_bl(rwa_copy_bytes);
+        t2_ldr(T2_R0, T2_SP, 0); t2_sub_rr(T2_R0, T2_R0, T2_R5);
+        t2_mov_imm(T2_R1, 0); t2_add_rr(T2_R2, T2_R0, T2_R7); t2_strb(T2_R1, T2_R2, 0);
+        t2_str(T2_R0, T2_R4, 0); t2_str(T2_R1, T2_R4, 4); t2_str(T2_R7, T2_R4, 8); t2_str(T2_R1, T2_R4, 12);
+        t2_add_imm(T2_SP, T2_SP, 16); t2_pop_mask(0x88F0);
+    }
+
+    // print / eprint(ptr@0, pad@4, len_lo@8, len_hi@12) -> WriteFile(h, ptr, len, &nwritten, NULL)
+    int wfd = 0;
+    while wfd < 2 {
+        int dn = t2_new_label();
+        t2_bind_label(if wfd == 0 { rwa_print } else { rwa_eprint });
+        t2_push_mask(0x4800); t2_sub_imm(T2_SP, T2_SP, 16);
+        t2_ldr(T2_R1, T2_SP, 24); t2_ldr(T2_R2, T2_SP, 32);
+        t2_cmp_imm8(T2_R1, 0); t2_bcc(T2_CC_EQ, dn);
+        t2_cmp_imm8(T2_R2, 0); t2_bcc(T2_CC_LE, dn);
+        rwa_load_data(T2_R0, if wfd == 0 { rwa_h_stdout } else { rwa_h_stderr });
+        t2_add_imm(T2_R3, T2_SP, 8);
+        t2_mov_imm(T2_IP, 0); t2_str(T2_IP, T2_SP, 0); // lpOverlapped = NULL
+        rwa_call_iat(WA_WRITE_FILE);
+        t2_bind_label(dn); t2_add_imm(T2_SP, T2_SP, 16); t2_pop_mask(0x8800);
+        wfd += 1;
+    }
+
+    // exit_proc(code@0)
+    t2_bind_label(rwa_exit_proc);
+    t2_ldr(T2_R4, T2_SP, 0);
+    rwa_load_data(T2_R0, rwa_orig_out_cp); rwa_call_iat(WA_SET_CONSOLE_OUTPUT_CP);
+    rwa_load_data(T2_R0, rwa_orig_in_cp); rwa_call_iat(WA_SET_CONSOLE_CP);
+    t2_mov_rr(T2_R0, T2_R4); rwa_call_iat(WA_EXIT_PROCESS); t2_udf();
+
+    // read_byte() -> R1:R0
+    {
+        int eof = t2_new_label(); int dn = t2_new_label();
+        t2_bind_label(rwa_read_byte);
+        t2_push_mask(0x4800); t2_sub_imm(T2_SP, T2_SP, 16);
+        t2_mov_imm(T2_R0, 0); t2_str(T2_R0, T2_SP, 8); t2_str(T2_R0, T2_SP, 12); t2_str(T2_R0, T2_SP, 0);
+        rwa_load_data(T2_R0, rwa_h_stdin); t2_add_imm(T2_R1, T2_SP, 8); t2_mov_imm(T2_R2, 1); t2_add_imm(T2_R3, T2_SP, 12);
+        rwa_call_iat(WA_READ_FILE);
+        t2_cmp_imm8(T2_R0, 0); t2_bcc(T2_CC_EQ, eof);
+        t2_ldr(T2_R0, T2_SP, 12); t2_cmp_imm8(T2_R0, 0); t2_bcc(T2_CC_EQ, eof);
+        t2_ldrb(T2_R0, T2_SP, 8); t2_mov_imm(T2_R1, 0); t2_b(dn);
+        t2_bind_label(eof); t2_mov_imm(T2_R0, -1); t2_mov_imm(T2_R1, -1);
+        t2_bind_label(dn); t2_add_imm(T2_SP, T2_SP, 16); t2_pop_mask(0x8800);
+    }
+
+    // alloc(bytes@0) -> R0 (16B aligned HeapAlloc wrapper)
+    {
+        int ok = t2_new_label(); int dn = t2_new_label();
+        t2_bind_label(rwa_alloc);
+        t2_push_mask(0x4810);
+        t2_ldr(T2_R4, T2_SP, 12); t2_cmp_imm8(T2_R4, 0); t2_bcc(T2_CC_GT, ok);
+        t2_mov_imm(T2_R4, 1); t2_bind_label(ok);
+        t2_add_imm(T2_R2, T2_R4, 31); t2_mov_imm(T2_R1, 8); rwa_load_data(T2_R0, rwa_h_heap);
+        rwa_call_iat(WA_HEAP_ALLOC); t2_cmp_imm8(T2_R0, 0); t2_bcc(T2_CC_EQ, dn);
+        t2_mov_rr(T2_R1, T2_R0); t2_add_imm(T2_R0, T2_R0, 31);
+        t2_mov_imm(T2_IP, -16); t2_and_rr(T2_R0, T2_R0, T2_IP);
+        t2_str(T2_R1, T2_R0, -16); t2_str(T2_R4, T2_R0, -12);
+        t2_bind_label(dn); t2_pop_mask(0x8810);
+    }
+    // free(ptr@0)
+    {
+        int dn = t2_new_label();
+        t2_bind_label(rwa_free);
+        t2_push_mask(0x4800); t2_ldr(T2_R2, T2_SP, 8);
+        t2_cmp_imm8(T2_R2, 0); t2_bcc(T2_CC_EQ, dn);
+        t2_ldr(T2_R2, T2_R2, -16); t2_mov_imm(T2_R1, 0); rwa_load_data(T2_R0, rwa_h_heap);
+        rwa_call_iat(WA_HEAP_FREE);
+        t2_bind_label(dn); t2_pop_mask(0x8800);
+    }
+    // realloc_bytes(ptr@0, new_lo@4) -> R0
+    {
+        int ja = t2_new_label(); int keep = t2_new_label(); int dn = t2_new_label();
+        t2_bind_label(rwa_realloc_bytes);
+        t2_push_mask(0x4870); t2_sub_imm(T2_SP, T2_SP, 16);
+        t2_ldr(T2_R4, T2_SP, 36); t2_ldr(T2_R5, T2_SP, 40);
+        t2_cmp_imm8(T2_R4, 0); t2_bcc(T2_CC_EQ, ja);
+        t2_ldr(T2_R6, T2_R4, -12); t2_cmp_rr(T2_R6, T2_R5); t2_bcc(T2_CC_CS, keep);
+        t2_str(T2_R5, T2_SP, 0); t2_mov_imm(T2_R0, 0); t2_str(T2_R0, T2_SP, 4); t2_bl(rwa_alloc);
+        t2_cmp_imm8(T2_R0, 0); t2_bcc(T2_CC_EQ, dn);
+        t2_mov_rr(T2_R5, T2_R0);
+        t2_str(T2_R5, T2_SP, 0); t2_str(T2_R4, T2_SP, 4); t2_str(T2_R6, T2_SP, 8);
+        t2_mov_imm(T2_R0, 0); t2_str(T2_R0, T2_SP, 12); t2_bl(rwa_copy_bytes);
+        t2_str(T2_R4, T2_SP, 0); t2_bl(rwa_free); t2_mov_rr(T2_R0, T2_R5); t2_b(dn);
+        t2_bind_label(ja);
+        t2_str(T2_R5, T2_SP, 0); t2_mov_imm(T2_R0, 0); t2_str(T2_R0, T2_SP, 4); t2_bl(rwa_alloc); t2_b(dn);
+        t2_bind_label(keep); t2_mov_rr(T2_R0, T2_R4);
+        t2_bind_label(dn); t2_add_imm(T2_SP, T2_SP, 16); t2_pop_mask(0x8870);
+    }
+
+    // Standard Win32 ARM stubs & runtime entries (keeps full std/ link surface satisfied).
+    t2_bind_label(rwa_arg_count); rwa_load_data(T2_R0, rwa_argc_off); t2_mov_imm(T2_R1, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_arg_get);
+    t2_ldr(T2_R0, T2_SP, 0); t2_mov_imm(T2_R1, 0);
+    t2_str(T2_R1, T2_R0, 0); t2_str(T2_R1, T2_R0, 4); t2_str(T2_R1, T2_R0, 8); t2_str(T2_R1, T2_R0, 12); t2_bx(T2_LR);
+    t2_bind_label(rwa_env_raw_ptr); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_env_swap_raw); t2_mov_imm(T2_R0, 0); rwa_store_data(rwa_env_cache, T2_R0); t2_bx(T2_LR);
+    t2_bind_label(rwa_env_get);
+    t2_ldr(T2_R0, T2_SP, 0); t2_mov_imm(T2_R1, 0);
+    t2_str(T2_R1, T2_R0, 0); t2_str(T2_R1, T2_R0, 4); t2_str(T2_R1, T2_R0, 8); t2_str(T2_R1, T2_R0, 12); t2_bx(T2_LR);
+    t2_bind_label(rwa_read_file);
+    t2_ldr(T2_R0, T2_SP, 0); t2_mov_imm(T2_R1, 0);
+    t2_str(T2_R1, T2_R0, 0); t2_str(T2_R1, T2_R0, 4); t2_str(T2_R1, T2_R0, 8); t2_str(T2_R1, T2_R0, 12); t2_bx(T2_LR);
+    t2_bind_label(rwa_write_file); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_append_file); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_file_exists); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_file_size); t2_mov_imm(T2_R0, -1); t2_mov_imm(T2_R1, -1); t2_bx(T2_LR);
+    t2_bind_label(rwa_remove_file); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_rename_file); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_is_dir); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_is_file); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_is_symlink); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_mkdir); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_rmdir); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_dir_open); t2_mov_imm(T2_R0, -1); t2_mov_imm(T2_R1, -1); t2_bx(T2_LR);
+    t2_bind_label(rwa_dir_next_raw);
+    t2_ldr(T2_R0, T2_SP, 0); t2_mov_imm(T2_R1, 0);
+    t2_str(T2_R1, T2_R0, 0); t2_str(T2_R1, T2_R0, 4); t2_str(T2_R1, T2_R0, 8); t2_str(T2_R1, T2_R0, 12);
+    t2_ldr(T2_R0, T2_SP, 12); t2_mov_imm(T2_R1, -1); t2_str(T2_R1, T2_R0, 0); t2_str(T2_R1, T2_R0, 4); t2_bx(T2_LR);
+    t2_bind_label(rwa_dir_close); t2_bx(T2_LR);
+    t2_bind_label(rwa_getcwd_raw);
+    t2_ldr(T2_R0, T2_SP, 0); t2_mov_imm(T2_R1, 0);
+    t2_str(T2_R1, T2_R0, 0); t2_str(T2_R1, T2_R0, 4); t2_str(T2_R1, T2_R0, 8); t2_str(T2_R1, T2_R0, 12);
+    t2_ldr(T2_R0, T2_SP, 4); t2_strb(T2_R1, T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_chdir); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_run_cmd); t2_mov_imm(T2_R0, -1); t2_mov_imm(T2_R1, -1); t2_bx(T2_LR);
+    t2_bind_label(rwa_run_cmd_capture_raw); t2_mov_imm(T2_R0, -1); t2_mov_imm(T2_R1, -1); t2_bx(T2_LR);
+    t2_bind_label(rwa_clock_monotonic_ns);
+    t2_push_mask(0x4800); t2_sub_imm(T2_SP, T2_SP, 8); t2_mov_rr(T2_R0, T2_SP);
+    rwa_call_iat(WA_QUERY_PERFORMANCE_COUNTER);
+    t2_ldr(T2_R0, T2_SP, 0); t2_ldr(T2_R1, T2_SP, 4);
+    t2_add_imm(T2_SP, T2_SP, 8); t2_pop_mask(0x8800);
+    t2_bind_label(rwa_sleep_ms);
+    t2_push_mask(0x4800); t2_ldr(T2_R0, T2_SP, 8); rwa_call_iat(WA_SLEEP); t2_pop_mask(0x8800);
+    t2_bind_label(rwa_atomic_add);
+    t2_ldr(T2_R2, T2_SP, 0); t2_ldr(T2_R3, T2_SP, 4); t2_ldr(T2_IP, T2_SP, 8);
+    t2_dmb_ish(); t2_ldr(T2_R0, T2_R2, 0); t2_ldr(T2_R1, T2_R2, 4);
+    t2_adds_rr(T2_R3, T2_R0, T2_R3); t2_adc_rr(T2_IP, T2_R1, T2_IP);
+    t2_str(T2_R3, T2_R2, 0); t2_str(T2_IP, T2_R2, 4); t2_dmb_ish(); t2_bx(T2_LR);
+    t2_bind_label(rwa_atomic_cas);
+    t2_push_mask(0x0030);
+    t2_ldr(T2_R2, T2_SP, 8); t2_ldr(T2_R0, T2_R2, 0); t2_ldr(T2_R1, T2_R2, 4);
+    t2_ldr(T2_R3, T2_SP, 12); t2_ldr(T2_R4, T2_SP, 16);
+    t2_cmp_rr(T2_R0, T2_R3); int ne = t2_new_label(); t2_bcc(T2_CC_NE, ne);
+    t2_cmp_rr(T2_R1, T2_R4); t2_bcc(T2_CC_NE, ne);
+    t2_ldr(T2_R3, T2_SP, 20); t2_ldr(T2_R4, T2_SP, 24);
+    t2_str(T2_R3, T2_R2, 0); t2_str(T2_R4, T2_R2, 4);
+    t2_mov_imm(T2_R0, 1); int cd = t2_new_label(); t2_b(cd);
+    t2_bind_label(ne); t2_mov_imm(T2_R0, 0);
+    t2_bind_label(cd); t2_pop_mask(0x0030); t2_bx(T2_LR);
+    t2_bind_label(rwa_thread_spawn); t2_mov_imm(T2_R0, 0); t2_mov_imm(T2_R1, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_thread_join); t2_mov_imm(T2_R0, 0); t2_mov_imm(T2_R1, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_dl_open); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_dl_sym); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_dl_close); t2_mov_imm(T2_R0, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_dl_error);
+    t2_ldr(T2_R0, T2_SP, 0); t2_mov_imm(T2_R1, 0);
+    t2_str(T2_R1, T2_R0, 0); t2_str(T2_R1, T2_R0, 4); t2_str(T2_R1, T2_R0, 8); t2_str(T2_R1, T2_R0, 12); t2_bx(T2_LR);
+    t2_bind_label(rwa_ffi_call6); t2_mov_imm(T2_R0, 0); t2_mov_imm(T2_R1, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_ffi_call_abi); t2_mov_imm(T2_R0, 0); t2_mov_imm(T2_R1, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_ffi_call_abi_f64);
+    t2_mov_imm(T2_R0, 0); t2_mov_imm(T2_R1, 0); t2_vmov_d_rr(0, T2_R0, T2_R1); t2_bx(T2_LR);
+    t2_bind_label(rwa_linux_syscall6); t2_mov_imm(T2_R0, -1); t2_mov_imm(T2_R1, -1); t2_bx(T2_LR);
+    t2_bind_label(rwa_closure_retain); t2_bx(T2_LR);
+    t2_bind_label(rwa_closure_release); t2_bx(T2_LR);
+    t2_bind_label(rwa_panic_loc);
+    t2_mov_imm(T2_R0, 101); rwa_call_iat(WA_EXIT_PROCESS); t2_udf();
+    t2_bind_label(rwa_os_id); t2_mov_imm(T2_R0, 2); t2_mov_imm(T2_R1, 0); t2_bx(T2_LR);
+    t2_bind_label(rwa_arch_id); t2_mov_imm(T2_R0, 4); t2_mov_imm(T2_R1, 0); t2_bx(T2_LR);
+}

@@ -1,0 +1,6 @@
+module io;
+entry "./io.zx";
+import "./console";
+import "./fs";
+import "./dir";
+import "./path";

@@ -1,0 +1,2207 @@
+// Binary Explicit Interface Table (`ZXI1`) and Precompiled Optimized AST (`ZXB1`).
+// Pure Zynx, zero external dependencies, deterministic, stage0 (v0.2.2) compatible.
+//
+// `ZXI1`: compact public interface summary stored independently in ZPX1 section 4
+//         (compressed with ZHF1) so `zxpkg inspect` & ABI checks never touch section 5.
+// `ZXB1`: graph-serialized, relocatable, sema-clean AST of package-owned modules only
+//         (never embeds `std/*` or external dependency bodies; skips `lex` + `parse`).
+
+import "../parser";
+import "../../lib/zynx_compress/buf";
+
+// =========================================================================
+// Raw import recording (populated by `module.zx` during `mod_load_unit`)
+// =========================================================================
+
+*int g_raw_imp_owner = null;
+*str g_raw_imp_spec = null;
+*str g_raw_imp_alias = null;
+int g_raw_imp_len = 0;
+int g_raw_imp_cap = 0;
+
+fn raw_imp_reset() => void {
+    g_raw_imp_len = 0;
+}
+
+fn raw_imp_push(int owner_mod, str spec, str alias) => void {
+    if g_raw_imp_len >= g_raw_imp_cap {
+        int ncap = if g_raw_imp_cap == 0 { 64 } else { g_raw_imp_cap * 2 };
+        g_raw_imp_owner = realloc_bytes(g_raw_imp_owner as *u8, ncap * sizeof(int)) as *int;
+        g_raw_imp_spec = realloc_bytes(g_raw_imp_spec as *u8, ncap * sizeof(str)) as *str;
+        g_raw_imp_alias = realloc_bytes(g_raw_imp_alias as *u8, ncap * sizeof(str)) as *str;
+        g_raw_imp_cap = ncap;
+    }
+    g_raw_imp_owner[g_raw_imp_len] = owner_mod;
+    g_raw_imp_spec[g_raw_imp_len] = spec;
+    g_raw_imp_alias[g_raw_imp_len] = alias;
+    g_raw_imp_len += 1;
+}
+
+// =========================================================================
+// Pre-sema TypeNode snapshot (preserves original TY_GENERIC nodes while
+// keeping opt.zx constant folding / algebraic / DCE edits in expr/stmt/block)
+// =========================================================================
+
+*TypeNode g_ab_snap_types = null;
+int g_ab_snap_types_len = 0;
+int g_ab_snap_items_len = 0;
+*int g_ab_snap_enum_id = null;
+*str g_ab_snap_enum_s1 = null;
+*str g_ab_snap_enum_s2 = null;
+*int g_ab_snap_enum_iv = null;
+int g_ab_snap_enum_len = 0;
+
+fn ab_snapshot_pre_sema() => void {
+    g_ab_snap_items_len = g_items_len;
+    g_ab_snap_types_len = g_types_len;
+    if g_types_len <= 0 {
+        g_ab_snap_types = null;
+    } else {
+        int bytes = g_types_len * sizeof(TypeNode);
+        g_ab_snap_types = alloc(bytes) as *TypeNode;
+        copy_bytes(g_ab_snap_types as *u8, g_types as *u8, bytes);
+    }
+    // Preserve module-qualified EX_ENUM nodes (`alias::fn(...)`, `alias::CONST`,
+    // `alias::Class(...)`) before sema.zx rewrites them in-place to EX_CALL/EX_IDENT.
+    int ecount = 0;
+    int ei = 0;
+    while ei < g_exprs_len {
+        if g_exprs[ei].kind == EX_ENUM && g_exprs[ei].sval.len > 0 && g_exprs[ei].sval2.len > 0 {
+            ecount += 1;
+        }
+        ei += 1;
+    }
+    g_ab_snap_enum_len = ecount;
+    if ecount == 0 {
+        g_ab_snap_enum_id = null;
+        g_ab_snap_enum_s1 = null;
+        g_ab_snap_enum_s2 = null;
+        g_ab_snap_enum_iv = null;
+        return;
+    }
+    g_ab_snap_enum_id = alloc(ecount * sizeof(int)) as *int;
+    g_ab_snap_enum_s1 = alloc(ecount * sizeof(str)) as *str;
+    g_ab_snap_enum_s2 = alloc(ecount * sizeof(str)) as *str;
+    g_ab_snap_enum_iv = alloc(ecount * sizeof(int)) as *int;
+    int k = 0;
+    ei = 0;
+    while ei < g_exprs_len {
+        if g_exprs[ei].kind == EX_ENUM && g_exprs[ei].sval.len > 0 && g_exprs[ei].sval2.len > 0 {
+            g_ab_snap_enum_id[k] = ei;
+            g_ab_snap_enum_s1[k] = g_exprs[ei].sval;
+            g_ab_snap_enum_s2[k] = g_exprs[ei].sval2;
+            g_ab_snap_enum_iv[k] = g_exprs[ei].ival;
+            k += 1;
+        }
+        ei += 1;
+    }
+}
+
+fn ab_restore_pre_sema_types() => void {
+    if g_ab_snap_types != null && g_ab_snap_types_len > 0 {
+        int n = if g_ab_snap_types_len < g_types_len { g_ab_snap_types_len } else { g_types_len };
+        copy_bytes(g_types as *u8, g_ab_snap_types as *u8, n * sizeof(TypeNode));
+    }
+    int k = 0;
+    while k < g_ab_snap_enum_len {
+        int eid = g_ab_snap_enum_id[k];
+        if eid >= 0 && eid < g_exprs_len {
+            str s1 = g_ab_snap_enum_s1[k];
+            str s2 = g_ab_snap_enum_s2[k];
+            int iv = g_ab_snap_enum_iv[k];
+            int ek = g_exprs[eid].kind;
+            if ek == EX_CALL && g_exprs[eid].sval == s1 && g_exprs[eid].sval2 == s2 {
+                g_exprs[eid].kind = EX_ENUM;
+                g_exprs[eid].ival = iv;
+                g_exprs[eid].a = -1;
+                g_exprs[eid].call_kind = 0;
+                g_exprs[eid].call_fn_id = -1;
+                g_exprs[eid].enum_id = -1;
+                g_exprs[eid].sym_id = -1;
+            } else if ek == EX_IDENT && g_exprs[eid].sval == s2 && g_exprs[eid].sval2 == s2 {
+                g_exprs[eid].kind = EX_ENUM;
+                g_exprs[eid].sval = s1;
+                g_exprs[eid].ival = iv;
+                g_exprs[eid].sym_id = -1;
+            }
+        }
+        k += 1;
+    }
+}
+
+// =========================================================================
+// Deterministic interned string pool
+// =========================================================================
+
+struct AbStrPool {
+    *str strs;
+    int len;
+    int cap;
+    *int ht;
+    int ht_cap;
+}
+
+fn ab_sp_hash(str s) => int {
+    int h = 0x811C9DC5;
+    int i = 0;
+    while i < s.len {
+        h = (h ^ (s[i] as int)) & 0xFFFFFFFF;
+        h = (h * 0x01000193) & 0xFFFFFFFF;
+        i += 1;
+    }
+    return h & 0x7FFFFFFF;
+}
+
+fn ab_sp_new() => AbStrPool {
+    int cap = 128;
+    int hcap = 256;
+    *int ht = alloc(hcap * 8) as *int;
+    int i = 0;
+    while i < hcap { ht[i] = -1; i += 1; }
+    AbStrPool sp = AbStrPool {
+        strs: alloc(cap * sizeof(str)) as *str,
+        len: 0,
+        cap: cap,
+        ht: ht,
+        ht_cap: hcap,
+    };
+    return sp;
+}
+
+fn ab_sp_rehash(*AbStrPool sp, int ncap) => void {
+    *int nht = alloc(ncap * 8) as *int;
+    int i = 0;
+    while i < ncap { nht[i] = -1; i += 1; }
+    int mask = ncap - 1;
+    i = 0;
+    while i < sp.len {
+        int slot = ab_sp_hash(sp.strs[i]) & mask;
+        while nht[slot] >= 0 {
+            slot = (slot + 1) & mask;
+        }
+        nht[slot] = i;
+        i += 1;
+    }
+    free(sp.ht as *u8);
+    sp.ht = nht;
+    sp.ht_cap = ncap;
+}
+
+fn ab_sp_intern(*AbStrPool sp, str s) => int {
+    if sp.len * 2 >= sp.ht_cap {
+        ab_sp_rehash(sp, sp.ht_cap * 2);
+    }
+    int mask = sp.ht_cap - 1;
+    int slot = ab_sp_hash(s) & mask;
+    while sp.ht[slot] >= 0 {
+        int idx = sp.ht[slot];
+        if sp.strs[idx] == s {
+            return idx;
+        }
+        slot = (slot + 1) & mask;
+    }
+    if sp.len >= sp.cap {
+        sp.cap = sp.cap * 2;
+        sp.strs = realloc_bytes(sp.strs as *u8, sp.cap * sizeof(str)) as *str;
+    }
+    int id = sp.len;
+    sp.strs[id] = s;
+    sp.len += 1;
+    sp.ht[slot] = id;
+    return id;
+}
+
+fn ab_sp_write(*ZcBuf b, *AbStrPool sp) => void {
+    zc_buf_push_u32(b, sp.len);
+    int i = 0;
+    while i < sp.len {
+        str s = sp.strs[i];
+        zc_buf_push_u32(b, s.len);
+        if s.len > 0 {
+            zc_buf_push_bytes(b, s.ptr, s.len);
+        }
+        i += 1;
+    }
+}
+
+fn ab_sp_free(*AbStrPool sp) => void {
+    if sp.strs != null { free(sp.strs as *u8); sp.strs = null; }
+    if sp.ht != null { free(sp.ht as *u8); sp.ht = null; }
+    sp.len = 0;
+    sp.cap = 0;
+    sp.ht_cap = 0;
+}
+
+// =========================================================================
+// Helper: compact type formatting for ZXI1 explicit interface declarations
+// =========================================================================
+
+fn ab_fmt_type(*StrBuf sb, int ty_id) => void {
+    if ty_id < 0 || ty_id >= g_types_len {
+        sb_push(sb, "void");
+        return;
+    }
+    TypeNode t = g_types[ty_id];
+    int k = t.kind;
+    if k == TY_VOID { sb_push(sb, "void"); return; }
+    if k == TY_INT { sb_push(sb, "int"); return; }
+    if k == TY_U8 { sb_push(sb, "u8"); return; }
+    if k == TY_I8 { sb_push(sb, "i8"); return; }
+    if k == TY_I16 { sb_push(sb, "i16"); return; }
+    if k == TY_I32 { sb_push(sb, "i32"); return; }
+    if k == TY_U16 { sb_push(sb, "u16"); return; }
+    if k == TY_U32 { sb_push(sb, "u32"); return; }
+    if k == TY_U64 { sb_push(sb, "u64"); return; }
+    if k == TY_F32 { sb_push(sb, "f32"); return; }
+    if k == TY_FLOAT { sb_push(sb, "float"); return; }
+    if k == TY_BOOL { sb_push(sb, "bool"); return; }
+    if k == TY_STR { sb_push(sb, "str"); return; }
+    if k == TY_ANY { sb_push(sb, "any"); return; }
+    if k == TY_NAMED || k == TY_TYPE_PARAM { sb_push(sb, t.name); return; }
+    if k == TY_PTR { sb_push(sb, "*"); ab_fmt_type(sb, t.inner); return; }
+    if k == TY_SLICE { sb_push(sb, "[]"); ab_fmt_type(sb, t.inner); return; }
+    if k == TY_GENERIC {
+        sb_push(sb, t.name);
+        sb_push(sb, "<");
+        int i = 0;
+        while i < t.list_len {
+            if i > 0 { sb_push(sb, ","); }
+            ab_fmt_type(sb, g_ints[t.list_start + i]);
+            i += 1;
+        }
+        sb_push(sb, ">");
+        return;
+    }
+    if k == TY_TUPLE {
+        sb_push(sb, "(");
+        int i = 0;
+        while i < t.list_len {
+            if i > 0 { sb_push(sb, ","); }
+            ab_fmt_type(sb, g_ints[t.list_start + i]);
+            i += 1;
+        }
+        sb_push(sb, ")");
+        return;
+    }
+    if k == TY_FN || k == TY_CLOSURE {
+        sb_push(sb, if k == TY_CLOSURE { "Fn(" } else { "fn(" });
+        int i = 0;
+        while i < t.list_len {
+            if i > 0 { sb_push(sb, ","); }
+            ab_fmt_type(sb, g_ints[t.list_start + i]);
+            i += 1;
+        }
+        sb_push(sb, ")=>");
+        ab_fmt_type(sb, t.inner);
+        return;
+    }
+    sb_push(sb, if t.name.len > 0 { t.name } else { "_" });
+}
+
+fn ab_fmt_item_sig(ItemNode it) => str {
+    StrBuf sb = sb_new();
+    if it.kind == IT_FN || it.kind == IT_EXTERN {
+        if it.kind == IT_EXTERN {
+            sb_push(&sb, "@extern(\"");
+            sb_push(&sb, it.abi);
+            sb_push(&sb, "\") ");
+        } else if it.abi.len > 0 {
+            sb_push(&sb, "@export(\"");
+            sb_push(&sb, it.abi);
+            sb_push(&sb, "\") ");
+        }
+        sb_push(&sb, "fn ");
+        sb_push(&sb, it.name);
+        if it.tp_len > 0 {
+            sb_push(&sb, "<");
+            int ti = 0;
+            while ti < it.tp_len {
+                if ti > 0 { sb_push(&sb, ","); }
+                sb_push(&sb, g_strs[it.tp_start + ti]);
+                ti += 1;
+            }
+            sb_push(&sb, ">");
+        }
+        sb_push(&sb, "(");
+        int pi = 0;
+        while pi < it.list_len {
+            if pi > 0 { sb_push(&sb, ","); }
+            ParamNode p = g_params[g_ints[it.list_start + pi]];
+            if p.is_variadic != 0 { sb_push(&sb, "..."); }
+            ab_fmt_type(&sb, p.ty);
+            if p.name.len > 0 {
+                sb_push(&sb, " ");
+                sb_push(&sb, p.name);
+            }
+            pi += 1;
+        }
+        sb_push(&sb, ")=>");
+        ab_fmt_type(&sb, it.ty);
+    } else if it.kind == IT_STRUCT {
+        sb_push(&sb, "struct ");
+        sb_push(&sb, it.name);
+        if it.tp_len > 0 {
+            sb_push(&sb, "<");
+            int ti = 0;
+            while ti < it.tp_len {
+                if ti > 0 { sb_push(&sb, ","); }
+                sb_push(&sb, g_strs[it.tp_start + ti]);
+                ti += 1;
+            }
+            sb_push(&sb, ">");
+        }
+    } else if it.kind == IT_ENUM {
+        sb_push(&sb, "enum ");
+        sb_push(&sb, it.name);
+        if it.tp_len > 0 {
+            sb_push(&sb, "<");
+            int ti = 0;
+            while ti < it.tp_len {
+                if ti > 0 { sb_push(&sb, ","); }
+                sb_push(&sb, g_strs[it.tp_start + ti]);
+                ti += 1;
+            }
+            sb_push(&sb, ">");
+        }
+    } else if it.kind == IT_CLASS {
+        ClassDeclNode cd = g_cdecls[it.body_id];
+        sb_push(&sb, "class ");
+        sb_push(&sb, cd.name);
+        if cd.tp_len > 0 {
+            sb_push(&sb, "<");
+            int ti = 0;
+            while ti < cd.tp_len {
+                if ti > 0 { sb_push(&sb, ","); }
+                sb_push(&sb, g_strs[cd.tp_start + ti]);
+                ti += 1;
+            }
+            sb_push(&sb, ">");
+        }
+    } else if it.kind == IT_INTERFACE {
+        IfaceDeclNode idl = g_idecls[it.body_id];
+        sb_push(&sb, "interface ");
+        sb_push(&sb, idl.name);
+    } else if it.kind == IT_GLOBAL {
+        sb_push(&sb, if it.is_val != 0 { "val " } else { "" });
+        if it.ty >= 0 { ab_fmt_type(&sb, it.ty); sb_push(&sb, " "); }
+        sb_push(&sb, it.name);
+    }
+    str res = sb_clone_str(&sb);
+    sb_free(&sb);
+    return res;
+}
+
+// =========================================================================
+// 1. Emit `ZXI1` Explicit Interface Declaration Table
+// =========================================================================
+
+fn zxi1_emit_pkg(*int pkg_mod_mask, int pkg_mod_len, int entry_limit_items) => ZcBuf {
+    AbStrPool sp = ab_sp_new();
+    ZcBuf entries = zc_buf_new();
+    int count = 0;
+    int i = 0;
+    while i < entry_limit_items && i < g_items_len {
+        int mid = g_item_mod[i];
+        if mid >= 0 && mid < pkg_mod_len && pkg_mod_mask[mid] != 0 {
+            ItemNode it = g_items[i];
+            if it.kind == IT_FN || it.kind == IT_EXTERN || it.kind == IT_STRUCT
+                || it.kind == IT_ENUM || it.kind == IT_CLASS || it.kind == IT_INTERFACE
+                || it.kind == IT_GLOBAL {
+                int vis = VIS_PUB;
+                if it.kind == IT_CLASS && it.body_id >= 0 && it.body_id < g_cdecls_len {
+                    vis = g_cdecls[it.body_id].vis;
+                } else if it.kind == IT_INTERFACE && it.body_id >= 0 && it.body_id < g_idecls_len {
+                    vis = g_idecls[it.body_id].vis;
+                }
+                str mod_rel = g_mods_rel[mid];
+                str sig = ab_fmt_item_sig(it);
+                int name_id = ab_sp_intern(&sp, it.name);
+                int mod_id = ab_sp_intern(&sp, mod_rel);
+                int sig_id = ab_sp_intern(&sp, sig);
+                zc_buf_push_u32(&entries, it.kind);
+                zc_buf_push_u32(&entries, vis);
+                zc_buf_push_u32(&entries, name_id);
+                zc_buf_push_u32(&entries, mod_id);
+                zc_buf_push_u32(&entries, sig_id);
+                zc_buf_push_u32(&entries, it.tp_len);
+                zc_buf_push_u32(&entries, it.line);
+                zc_buf_push_u32(&entries, it.col);
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+
+    ZcBuf out = zc_buf_with_cap(entries.len + sp.len * 16 + 32);
+    // Magic "ZXI1" + version 1
+    zc_buf_push(&out, 90); zc_buf_push(&out, 88); zc_buf_push(&out, 73); zc_buf_push(&out, 49);
+    zc_buf_push_u32(&out, 1);
+    ab_sp_write(&out, &sp);
+    zc_buf_push_u32(&out, count);
+    zc_buf_push_bytes(&out, entries.data, entries.len);
+
+    zc_buf_free(&entries);
+    ab_sp_free(&sp);
+    return out;
+}
+
+// =========================================================================
+// 2. Emit `ZXB1` Graph-Serialized Optimized Precompiled AST
+// =========================================================================
+
+struct AbMap {
+    *int map_arr;
+    int cap;
+}
+
+fn ab_map_new(int src_len) => AbMap {
+    int cap = if src_len > 0 { src_len } else { 1 };
+    *int arr = alloc(cap * 8) as *int;
+    int i = 0;
+    while i < cap { arr[i] = -1; i += 1; }
+    return AbMap { map_arr: arr, cap: cap };
+}
+
+fn ab_map_free(*AbMap m) => void {
+    if m.map_arr != null { free(m.map_arr as *u8); m.map_arr = null; }
+    m.cap = 0;
+}
+
+struct AbWriter {
+    AbStrPool sp;
+    ZcBuf ints;
+    int ints_len;
+    ZcBuf types;
+    int types_len;
+    AbMap type_map;
+    ZcBuf params;
+    int params_len;
+    AbMap param_map;
+    ZcBuf fields;
+    int fields_len;
+    AbMap field_map;
+    ZcBuf variants;
+    int variants_len;
+    AbMap var_map;
+    ZcBuf finits;
+    int finits_len;
+    AbMap finit_map;
+    ZcBuf arms;
+    int arms_len;
+    AbMap arm_map;
+    ZcBuf blocks;
+    int blocks_len;
+    AbMap block_map;
+    ZcBuf stmts;
+    int stmts_len;
+    AbMap stmt_map;
+    ZcBuf exprs;
+    int exprs_len;
+    AbMap expr_map;
+    ZcBuf asm_stmts;
+    int asm_len;
+    AbMap asm_map;
+    ZcBuf asm_refs;
+    int asm_refs_len;
+    AbMap asm_ref_map;
+    ZcBuf cfields;
+    int cfields_len;
+    AbMap cfield_map;
+    ZcBuf cmethods;
+    int cmethods_len;
+    AbMap cmethod_map;
+    ZcBuf cdecls;
+    int cdecls_len;
+    AbMap cdecl_map;
+    ZcBuf imethods;
+    int imethods_len;
+    AbMap imethod_map;
+    ZcBuf idecls;
+    int idecls_len;
+    AbMap idecl_map;
+    ZcBuf wheres;
+    int wheres_len;
+    ZcBuf deps;
+    int deps_len;
+    ZcBuf items;
+    int items_len;
+    *int mod_to_local;
+    int mods_src_len;
+}
+
+fn ab_sp_write_varint(*ZcBuf b, *AbStrPool sp) => void {
+    zc_buf_push_uleb(b, sp.len);
+    int i = 0;
+    while i < sp.len {
+        str s = sp.strs[i];
+        zc_buf_push_uleb(b, s.len);
+        if s.len > 0 {
+            zc_buf_push_bytes(b, s.ptr, s.len);
+        }
+        i += 1;
+    }
+}
+
+fn ab_w_push_int(*AbWriter w, int v) => int {
+    int idx = w.ints_len;
+    zc_buf_push_zvar(&w.ints, v);
+    w.ints_len += 1;
+    return idx;
+}
+
+fn ab_w_str(*AbWriter w, str s) => int {
+    return ab_sp_intern(&w.sp, s);
+}
+
+fn ab_w_str_slice(*AbWriter w, int start, int len) => (int, int) {
+    if len <= 0 { return (0, 0); }
+    *int tmp = alloc(len * 8) as *int;
+    int i = 0;
+    while i < len {
+        tmp[i] = ab_w_str(w, g_strs[start + i]);
+        i += 1;
+    }
+    int ns = w.ints_len;
+    i = 0;
+    while i < len {
+        ab_w_push_int(w, tmp[i]);
+        i += 1;
+    }
+    free(tmp as *u8);
+    return (ns, len);
+}
+
+fn ab_w_type(*AbWriter w, int tid) => int {
+    if tid < 0 || tid >= w.type_map.cap { return -1; }
+    if w.type_map.map_arr[tid] >= 0 { return w.type_map.map_arr[tid]; }
+    TypeNode t = g_types[tid];
+    int ninner = -1;
+    int nls = 0;
+    int nll = 0;
+    if t.kind == TY_PTR || t.kind == TY_SLICE {
+        ninner = ab_w_type(w, t.inner);
+    } else if t.kind == TY_FN || t.kind == TY_CLOSURE {
+        ninner = ab_w_type(w, t.inner);
+        if t.list_len > 0 {
+            *int tmp = alloc(t.list_len * 8) as *int;
+            int i = 0;
+            while i < t.list_len { tmp[i] = ab_w_type(w, g_ints[t.list_start + i]); i += 1; }
+            nls = w.ints_len;
+            i = 0;
+            while i < t.list_len { ab_w_push_int(w, tmp[i]); i += 1; }
+            nll = t.list_len;
+            free(tmp as *u8);
+        }
+    } else if t.kind == TY_TUPLE || t.kind == TY_GENERIC {
+        if t.list_len > 0 {
+            *int tmp = alloc(t.list_len * 8) as *int;
+            int i = 0;
+            while i < t.list_len { tmp[i] = ab_w_type(w, g_ints[t.list_start + i]); i += 1; }
+            nls = w.ints_len;
+            i = 0;
+            while i < t.list_len { ab_w_push_int(w, tmp[i]); i += 1; }
+            nll = t.list_len;
+            free(tmp as *u8);
+        }
+    }
+    int nid = w.types_len;
+    w.types_len += 1;
+    w.type_map.map_arr[tid] = nid;
+    int name_id = ab_w_str(w, t.name);
+    zc_buf_push_uleb(&w.types, t.kind);
+    zc_buf_push_uleb(&w.types, name_id);
+    zc_buf_push_zvar(&w.types, ninner);
+    zc_buf_push_uleb(&w.types, nls);
+    zc_buf_push_uleb(&w.types, nll);
+    zc_buf_push_uleb(&w.types, t.line);
+    zc_buf_push_uleb(&w.types, t.col);
+    return nid;
+}
+
+fn ab_w_param(*AbWriter w, int pid) => int {
+    if pid < 0 || pid >= w.param_map.cap { return -1; }
+    if w.param_map.map_arr[pid] >= 0 { return w.param_map.map_arr[pid]; }
+    ParamNode p = g_params[pid];
+    int nty = ab_w_type(w, p.ty);
+    int ndef = if g_param_defaults[pid] >= 0 { ab_w_expr(w, g_param_defaults[pid]) } else { -1 };
+    int nid = w.params_len;
+    w.params_len += 1;
+    w.param_map.map_arr[pid] = nid;
+    int name_id = ab_w_str(w, p.name);
+    zc_buf_push_uleb(&w.params, name_id);
+    zc_buf_push_zvar(&w.params, nty);
+    zc_buf_push_uleb(&w.params, p.is_variadic);
+    zc_buf_push_uleb(&w.params, p.line);
+    zc_buf_push_uleb(&w.params, p.col);
+    zc_buf_push_zvar(&w.params, ndef);
+    zc_buf_push_uleb(&w.params, g_param_is_ext[pid]);
+    return nid;
+}
+
+fn ab_w_param_list(*AbWriter w, int start, int len) => (int, int) {
+    if len <= 0 { return (0, 0); }
+    *int tmp = alloc(len * 8) as *int;
+    int i = 0;
+    while i < len { tmp[i] = ab_w_param(w, g_ints[start + i]); i += 1; }
+    int ns = w.ints_len;
+    i = 0;
+    while i < len { ab_w_push_int(w, tmp[i]); i += 1; }
+    free(tmp as *u8);
+    return (ns, len);
+}
+
+fn ab_w_type_list(*AbWriter w, int start, int len) => (int, int) {
+    if len <= 0 { return (0, 0); }
+    *int tmp = alloc(len * 8) as *int;
+    int i = 0;
+    while i < len { tmp[i] = ab_w_type(w, g_ints[start + i]); i += 1; }
+    int ns = w.ints_len;
+    i = 0;
+    while i < len { ab_w_push_int(w, tmp[i]); i += 1; }
+    free(tmp as *u8);
+    return (ns, len);
+}
+
+fn ab_w_asm(*AbWriter w, int aid) => int {
+    if aid < 0 || aid >= w.asm_map.cap { return -1; }
+    if w.asm_map.map_arr[aid] >= 0 { return w.asm_map.map_arr[aid]; }
+    AsmStmt a = g_asm_stmts[aid];
+    int rs = w.asm_refs_len;
+    int i = 0;
+    while i < a.ref_len {
+        AsmSymRef r = g_asm_refs[a.ref_start + i];
+        zc_buf_push_uleb(&w.asm_refs, ab_w_str(w, r.name));
+        zc_buf_push_uleb(&w.asm_refs, r.kind);
+        zc_buf_push_uleb(&w.asm_refs, r.line);
+        zc_buf_push_uleb(&w.asm_refs, r.col);
+        w.asm_refs_len += 1;
+        i += 1;
+    }
+    int nid = w.asm_len;
+    w.asm_len += 1;
+    w.asm_map.map_arr[aid] = nid;
+    zc_buf_push_uleb(&w.asm_stmts, ab_w_str(w, a.target));
+    zc_buf_push_uleb(&w.asm_stmts, ab_w_str(w, a.body));
+    zc_buf_push_uleb(&w.asm_stmts, rs);
+    zc_buf_push_uleb(&w.asm_stmts, a.ref_len);
+    zc_buf_push_uleb(&w.asm_stmts, a.line);
+    zc_buf_push_uleb(&w.asm_stmts, a.col);
+    return nid;
+}
+
+fn ab_w_expr(*AbWriter w, int eid) => int {
+    if eid < 0 || eid >= w.expr_map.cap { return -1; }
+    if w.expr_map.map_arr[eid] >= 0 { return w.expr_map.map_arr[eid]; }
+    ExprNode e = g_exprs[eid];
+    int na = -1;
+    int nb = -1;
+    int nc = -1;
+    int nd = e.d;
+    int nls = 0;
+    int nll = 0;
+    int ntas = 0;
+    int ntal = 0;
+    if e.kind == EX_UNARY {
+        na = e.a;
+        nb = ab_w_expr(w, e.b);
+    } else if e.kind == EX_BINARY {
+        na = e.a;
+        nb = ab_w_expr(w, e.b);
+        nc = ab_w_expr(w, e.c);
+    } else if e.kind == EX_CALL {
+        na = ab_w_expr(w, e.a);
+        if e.list_len > 0 {
+            *int tmp = alloc(e.list_len * 8) as *int;
+            int i = 0;
+            while i < e.list_len { tmp[i] = ab_w_expr(w, g_ints[e.list_start + i]); i += 1; }
+            nls = w.ints_len;
+            i = 0;
+            while i < e.list_len { ab_w_push_int(w, tmp[i]); i += 1; }
+            nll = e.list_len;
+            free(tmp as *u8);
+        }
+        ntas, ntal = ab_w_type_list(w, e.type_args_start, e.type_args_len);
+    } else if e.kind == EX_INDEX {
+        na = ab_w_expr(w, e.a);
+        nb = ab_w_expr(w, e.b);
+    } else if e.kind == EX_FIELD {
+        na = ab_w_expr(w, e.a);
+    } else if e.kind == EX_STRUCT {
+        if e.list_len > 0 {
+            *int tmp = alloc(e.list_len * 8) as *int;
+            int i = 0;
+            while i < e.list_len {
+                int fid = g_ints[e.list_start + i];
+                int nfid = w.finit_map.map_arr[fid];
+                if nfid < 0 {
+                    FieldInitNode fi = g_finits[fid];
+                    int fe = ab_w_expr(w, fi.expr_id);
+                    nfid = w.finits_len;
+                    w.finits_len += 1;
+                    w.finit_map.map_arr[fid] = nfid;
+                    zc_buf_push_uleb(&w.finits, ab_w_str(w, fi.name));
+                    zc_buf_push_zvar(&w.finits, fe);
+                    zc_buf_push_uleb(&w.finits, fi.line);
+                    zc_buf_push_uleb(&w.finits, fi.col);
+                }
+                tmp[i] = nfid;
+                i += 1;
+            }
+            nls = w.ints_len;
+            i = 0;
+            while i < e.list_len { ab_w_push_int(w, tmp[i]); i += 1; }
+            nll = e.list_len;
+            free(tmp as *u8);
+        }
+        ntas, ntal = ab_w_type_list(w, e.type_args_start, e.type_args_len);
+    } else if e.kind == EX_ENUM || e.kind == EX_SLICE || e.kind == EX_TUPLE || e.kind == EX_NEW {
+        if e.list_len > 0 {
+            *int tmp = alloc(e.list_len * 8) as *int;
+            int i = 0;
+            while i < e.list_len { tmp[i] = ab_w_expr(w, g_ints[e.list_start + i]); i += 1; }
+            nls = w.ints_len;
+            i = 0;
+            while i < e.list_len { ab_w_push_int(w, tmp[i]); i += 1; }
+            nll = e.list_len;
+            free(tmp as *u8);
+        }
+        ntas, ntal = ab_w_type_list(w, e.type_args_start, e.type_args_len);
+    } else if e.kind == EX_CAST {
+        na = ab_w_expr(w, e.a);
+        nb = ab_w_type(w, e.b);
+    } else if e.kind == EX_SIZEOF {
+        na = ab_w_type(w, e.a);
+    } else if e.kind == EX_LAMBDA {
+        na = ab_w_type(w, e.a);
+        nc = e.c;
+        nls, nll = ab_w_param_list(w, e.list_start, e.list_len);
+        nb = if e.c == 1 { ab_w_expr(w, e.b) } else { ab_w_block(w, e.b) };
+    } else if e.kind == EX_BLOCK || e.kind == EX_TRY_BLOCK {
+        na = ab_w_block(w, e.a);
+    } else if e.kind == EX_IF {
+        na = ab_w_expr(w, e.a);
+        nb = ab_w_block(w, e.b);
+        if e.d == 1 { nc = ab_w_expr(w, e.c); }
+        else if e.d == 0 { nc = ab_w_block(w, e.c); }
+    } else if e.kind == EX_MATCH {
+        na = ab_w_expr(w, e.a);
+        if e.list_len > 0 {
+            *int tmp = alloc(e.list_len * 8) as *int;
+            int i = 0;
+            while i < e.list_len {
+                int aid = g_ints[e.list_start + i];
+                int naid = w.arm_map.map_arr[aid];
+                if naid < 0 {
+                    ArmNode a = g_arms[aid];
+                    int pty = ab_w_type(w, a.pat_ty);
+                    int bex = ab_w_expr(w, a.body_expr);
+                    naid = w.arms_len;
+                    w.arms_len += 1;
+                    w.arm_map.map_arr[aid] = naid;
+                    zc_buf_push_uleb(&w.arms, a.pat_kind);
+                    zc_buf_push_uleb(&w.arms, ab_w_str(w, a.pat_name));
+                    zc_buf_push_uleb(&w.arms, ab_w_str(w, a.pat_bind));
+                    zc_buf_push_zvar(&w.arms, a.pat_ival);
+                    zc_buf_push_zvar(&w.arms, pty);
+                    zc_buf_push_zvar(&w.arms, bex);
+                    zc_buf_push_uleb(&w.arms, a.line);
+                    zc_buf_push_uleb(&w.arms, a.col);
+                }
+                tmp[i] = naid;
+                i += 1;
+            }
+            nls = w.ints_len;
+            i = 0;
+            while i < e.list_len { ab_w_push_int(w, tmp[i]); i += 1; }
+            nll = e.list_len;
+            free(tmp as *u8);
+        }
+    } else if e.kind == EX_IS {
+        na = ab_w_expr(w, e.a);
+        nb = ab_w_type(w, e.b);
+    } else if e.kind == EX_TRY || e.kind == EX_UNWRAP || e.kind == EX_AWAIT {
+        na = ab_w_expr(w, e.a);
+    }
+
+    int nid = w.exprs_len;
+    w.exprs_len += 1;
+    w.expr_map.map_arr[eid] = nid;
+    zc_buf_push_uleb(&w.exprs, e.kind);
+    zc_buf_push_uleb(&w.exprs, ab_w_str(w, e.sval));
+    zc_buf_push_uleb(&w.exprs, ab_w_str(w, e.sval2));
+    zc_buf_push_zvar(&w.exprs, e.ival);
+    zc_buf_push_zvar(&w.exprs, na);
+    zc_buf_push_zvar(&w.exprs, nb);
+    zc_buf_push_zvar(&w.exprs, nc);
+    zc_buf_push_zvar(&w.exprs, nd);
+    zc_buf_push_uleb(&w.exprs, nls);
+    zc_buf_push_uleb(&w.exprs, nll);
+    zc_buf_push_uleb(&w.exprs, ntas);
+    zc_buf_push_uleb(&w.exprs, ntal);
+    zc_buf_push_uleb(&w.exprs, ab_w_str(w, g_expr_arg_names[eid]));
+    zc_buf_push_uleb(&w.exprs, e.line);
+    zc_buf_push_uleb(&w.exprs, e.col);
+    return nid;
+}
+
+fn ab_w_stmt(*AbWriter w, int sid) => int {
+    if sid < 0 || sid >= w.stmt_map.cap { return -1; }
+    if w.stmt_map.map_arr[sid] >= 0 { return w.stmt_map.map_arr[sid]; }
+    StmtNode s = g_stmts[sid];
+    int na = -1;
+    int nb = -1;
+    int nc = -1;
+    int nd = -1;
+    int nls = 0;
+    int nll = 0;
+    if s.kind == ST_BLOCK || s.kind == ST_LOOP {
+        na = ab_w_block(w, s.a);
+    } else if s.kind == ST_WHILE {
+        na = ab_w_expr(w, s.a);
+        nb = ab_w_block(w, s.b);
+    } else if s.kind == ST_FOR_C {
+        na = ab_w_stmt(w, s.a);
+        nb = ab_w_expr(w, s.b);
+        nc = ab_w_stmt(w, s.c);
+        nd = ab_w_block(w, s.d);
+    } else if s.kind == ST_FOR_RANGE {
+        na = ab_w_type(w, s.a);
+        nb = ab_w_expr(w, s.b);
+        nc = s.c;
+        nd = ab_w_block(w, s.d);
+    } else if s.kind == ST_LET {
+        na = ab_w_type(w, s.a);
+        nb = ab_w_expr(w, s.b);
+        nc = s.c;
+    } else if s.kind == ST_ASSIGN {
+        na = ab_w_expr(w, s.a);
+        nb = s.b;
+        nc = ab_w_expr(w, s.c);
+    } else if s.kind == ST_MULTI {
+        na = ab_w_expr(w, s.a);
+        nc = s.c;
+        if s.list_len > 0 {
+            *int tmp = alloc(s.list_len * 8) as *int;
+            int i = 0;
+            while i < s.list_len { tmp[i] = ab_w_expr(w, g_ints[s.list_start + i]); i += 1; }
+            nls = w.ints_len;
+            i = 0;
+            while i < s.list_len { ab_w_push_int(w, tmp[i]); i += 1; }
+            nll = s.list_len;
+            free(tmp as *u8);
+        }
+    } else if s.kind == ST_DEFER || s.kind == ST_DELETE || s.kind == ST_EXPR || s.kind == ST_RETURN {
+        na = ab_w_expr(w, s.a);
+    } else if s.kind == ST_ASM {
+        na = ab_w_asm(w, s.a);
+    }
+
+    int nid = w.stmts_len;
+    w.stmts_len += 1;
+    w.stmt_map.map_arr[sid] = nid;
+    zc_buf_push_uleb(&w.stmts, s.kind);
+    zc_buf_push_uleb(&w.stmts, ab_w_str(w, s.name));
+    zc_buf_push_zvar(&w.stmts, na);
+    zc_buf_push_zvar(&w.stmts, nb);
+    zc_buf_push_zvar(&w.stmts, nc);
+    zc_buf_push_zvar(&w.stmts, nd);
+    zc_buf_push_uleb(&w.stmts, nls);
+    zc_buf_push_uleb(&w.stmts, nll);
+    zc_buf_push_uleb(&w.stmts, s.line);
+    zc_buf_push_uleb(&w.stmts, s.col);
+    return nid;
+}
+
+fn ab_w_block(*AbWriter w, int bid) => int {
+    if bid < 0 || bid >= w.block_map.cap { return -1; }
+    if w.block_map.map_arr[bid] >= 0 { return w.block_map.map_arr[bid]; }
+    BlockNode b = g_blocks[bid];
+    int nss = 0;
+    int nsl = b.stmts_len;
+    if nsl > 0 {
+        *int tmp = alloc(nsl * 8) as *int;
+        int i = 0;
+        while i < nsl { tmp[i] = ab_w_stmt(w, g_ints[b.stmts_start + i]); i += 1; }
+        nss = w.ints_len;
+        i = 0;
+        while i < nsl { ab_w_push_int(w, tmp[i]); i += 1; }
+        free(tmp as *u8);
+    }
+    int ntail = ab_w_expr(w, b.tail_expr);
+    int nid = w.blocks_len;
+    w.blocks_len += 1;
+    w.block_map.map_arr[bid] = nid;
+    zc_buf_push_uleb(&w.blocks, nss);
+    zc_buf_push_uleb(&w.blocks, nsl);
+    zc_buf_push_zvar(&w.blocks, ntail);
+    zc_buf_push_uleb(&w.blocks, b.line);
+    zc_buf_push_uleb(&w.blocks, b.col);
+    return nid;
+}
+
+fn ab_w_class_decl(*AbWriter w, int cdid) => int {
+    if cdid < 0 || cdid >= w.cdecl_map.cap { return -1; }
+    if w.cdecl_map.map_arr[cdid] >= 0 { return w.cdecl_map.map_arr[cdid]; }
+    ClassDeclNode c = g_cdecls[cdid];
+    tps, tpl = ab_w_str_slice(w, c.tp_start, c.tp_len);
+    bs, bl = ab_w_str_slice(w, c.bases_start, c.bases_len);
+    int fs = 0;
+    int i = 0;
+    if c.fields_len > 0 {
+        *int ftmp = alloc(c.fields_len * 8) as *int;
+        while i < c.fields_len {
+            int cfid = g_ints[c.fields_start + i];
+            int ncfid = w.cfield_map.map_arr[cfid];
+            if ncfid < 0 {
+                ClassFieldNode cf = g_cfields[cfid];
+                int fty = ab_w_type(w, cf.ty);
+                int fini = ab_w_expr(w, cf.init_expr);
+                ncfid = w.cfields_len;
+                w.cfields_len += 1;
+                w.cfield_map.map_arr[cfid] = ncfid;
+                zc_buf_push_uleb(&w.cfields, cf.vis);
+                zc_buf_push_uleb(&w.cfields, cf.is_static);
+                zc_buf_push_uleb(&w.cfields, cf.is_val);
+                zc_buf_push_uleb(&w.cfields, ab_w_str(w, cf.name));
+                zc_buf_push_zvar(&w.cfields, fty);
+                zc_buf_push_zvar(&w.cfields, fini);
+                zc_buf_push_uleb(&w.cfields, cf.line);
+                zc_buf_push_uleb(&w.cfields, cf.col);
+            }
+            ftmp[i] = ncfid;
+            i += 1;
+        }
+        fs = w.ints_len;
+        i = 0;
+        while i < c.fields_len { ab_w_push_int(w, ftmp[i]); i += 1; }
+        free(ftmp as *u8);
+    }
+    int ms = 0;
+    if c.methods_len > 0 {
+        *int mtmp = alloc(c.methods_len * 8) as *int;
+        i = 0;
+        while i < c.methods_len {
+            int mid = g_ints[c.methods_start + i];
+            int nmid = w.cmethod_map.map_arr[mid];
+            if nmid < 0 {
+                ClassMethodNode m = g_cmethods[mid];
+                int mret = ab_w_type(w, m.ret_ty);
+                mps, mpl = ab_w_param_list(w, m.params_start, m.params_len);
+                mtps, mtpl = ab_w_str_slice(w, m.tp_start, m.tp_len);
+                int mb = if m.body_is_expr != 0 { ab_w_expr(w, m.body_id) } else { ab_w_block(w, m.body_id) };
+                nmid = w.cmethods_len;
+                w.cmethods_len += 1;
+                w.cmethod_map.map_arr[mid] = nmid;
+                zc_buf_push_uleb(&w.cmethods, m.vis);
+                zc_buf_push_uleb(&w.cmethods, m.is_static);
+                zc_buf_push_uleb(&w.cmethods, m.is_virtual);
+                zc_buf_push_uleb(&w.cmethods, m.is_override);
+                zc_buf_push_uleb(&w.cmethods, ab_w_str(w, m.name));
+                zc_buf_push_zvar(&w.cmethods, mret);
+                zc_buf_push_uleb(&w.cmethods, m.body_is_expr);
+                zc_buf_push_zvar(&w.cmethods, mb);
+                zc_buf_push_uleb(&w.cmethods, mps);
+                zc_buf_push_uleb(&w.cmethods, mpl);
+                zc_buf_push_uleb(&w.cmethods, mtps);
+                zc_buf_push_uleb(&w.cmethods, mtpl);
+                zc_buf_push_uleb(&w.cmethods, g_cmethod_allow[mid]);
+                zc_buf_push_uleb(&w.cmethods, m.line);
+                zc_buf_push_uleb(&w.cmethods, m.col);
+            }
+            mtmp[i] = nmid;
+            i += 1;
+        }
+        ms = w.ints_len;
+        i = 0;
+        while i < c.methods_len { ab_w_push_int(w, mtmp[i]); i += 1; }
+        free(mtmp as *u8);
+    }
+    cps, cpl = ab_w_param_list(w, c.ctor_params_start, c.ctor_params_len);
+    int csas = 0;
+    int csal = c.ctor_super_args_len;
+    if csal > 0 {
+        *int tmp = alloc(csal * 8) as *int;
+        i = 0;
+        while i < csal { tmp[i] = ab_w_expr(w, g_ints[c.ctor_super_args_start + i]); i += 1; }
+        csas = w.ints_len;
+        i = 0;
+        while i < csal { ab_w_push_int(w, tmp[i]); i += 1; }
+        free(tmp as *u8);
+    }
+    int cblk = if c.has_ctor != 0 { ab_w_block(w, c.ctor_body_block) } else { -1 };
+    int dblk = if c.has_dtor != 0 { ab_w_block(w, c.dtor_body_block) } else { -1 };
+
+    int nid = w.cdecls_len;
+    w.cdecls_len += 1;
+    w.cdecl_map.map_arr[cdid] = nid;
+    zc_buf_push_uleb(&w.cdecls, c.vis);
+    zc_buf_push_uleb(&w.cdecls, ab_w_str(w, c.name));
+    zc_buf_push_uleb(&w.cdecls, tps);
+    zc_buf_push_uleb(&w.cdecls, tpl);
+    zc_buf_push_uleb(&w.cdecls, bs);
+    zc_buf_push_uleb(&w.cdecls, bl);
+    zc_buf_push_uleb(&w.cdecls, fs);
+    zc_buf_push_uleb(&w.cdecls, c.fields_len);
+    zc_buf_push_uleb(&w.cdecls, ms);
+    zc_buf_push_uleb(&w.cdecls, c.methods_len);
+    zc_buf_push_uleb(&w.cdecls, c.has_ctor);
+    zc_buf_push_uleb(&w.cdecls, c.ctor_vis);
+    zc_buf_push_uleb(&w.cdecls, cps);
+    zc_buf_push_uleb(&w.cdecls, cpl);
+    zc_buf_push_uleb(&w.cdecls, c.ctor_has_super);
+    zc_buf_push_uleb(&w.cdecls, csas);
+    zc_buf_push_uleb(&w.cdecls, csal);
+    zc_buf_push_zvar(&w.cdecls, cblk);
+    zc_buf_push_uleb(&w.cdecls, c.ctor_line);
+    zc_buf_push_uleb(&w.cdecls, c.ctor_col);
+    zc_buf_push_uleb(&w.cdecls, c.has_dtor);
+    zc_buf_push_uleb(&w.cdecls, c.dtor_vis);
+    zc_buf_push_zvar(&w.cdecls, dblk);
+    zc_buf_push_uleb(&w.cdecls, c.dtor_line);
+    zc_buf_push_uleb(&w.cdecls, c.dtor_col);
+    zc_buf_push_uleb(&w.cdecls, c.line);
+    zc_buf_push_uleb(&w.cdecls, c.col);
+    return nid;
+}
+
+fn ab_w_iface_decl(*AbWriter w, int idid) => int {
+    if idid < 0 || idid >= w.idecl_map.cap { return -1; }
+    if w.idecl_map.map_arr[idid] >= 0 { return w.idecl_map.map_arr[idid]; }
+    IfaceDeclNode d = g_idecls[idid];
+    ps, pl = ab_w_str_slice(w, d.parents_start, d.parents_len);
+    int ms = 0;
+    if d.methods_len > 0 {
+        *int mtmp = alloc(d.methods_len * 8) as *int;
+        int i = 0;
+        while i < d.methods_len {
+            int imid = g_ints[d.methods_start + i];
+            int nimid = w.imethod_map.map_arr[imid];
+            if nimid < 0 {
+                IfaceMethodNode m = g_imethods[imid];
+                mps, mpl = ab_w_param_list(w, m.params_start, m.params_len);
+                int mr = ab_w_type(w, m.ret_ty);
+                nimid = w.imethods_len;
+                w.imethods_len += 1;
+                w.imethod_map.map_arr[imid] = nimid;
+                zc_buf_push_uleb(&w.imethods, ab_w_str(w, m.name));
+                zc_buf_push_uleb(&w.imethods, mps);
+                zc_buf_push_uleb(&w.imethods, mpl);
+                zc_buf_push_zvar(&w.imethods, mr);
+                zc_buf_push_uleb(&w.imethods, m.line);
+                zc_buf_push_uleb(&w.imethods, m.col);
+            }
+            mtmp[i] = nimid;
+            i += 1;
+        }
+        ms = w.ints_len;
+        i = 0;
+        while i < d.methods_len { ab_w_push_int(w, mtmp[i]); i += 1; }
+        free(mtmp as *u8);
+    }
+    int nid = w.idecls_len;
+    w.idecls_len += 1;
+    w.idecl_map.map_arr[idid] = nid;
+    zc_buf_push_uleb(&w.idecls, d.vis);
+    zc_buf_push_uleb(&w.idecls, ab_w_str(w, d.name));
+    zc_buf_push_uleb(&w.idecls, ps);
+    zc_buf_push_uleb(&w.idecls, pl);
+    zc_buf_push_uleb(&w.idecls, ms);
+    zc_buf_push_uleb(&w.idecls, d.methods_len);
+    zc_buf_push_uleb(&w.idecls, d.line);
+    zc_buf_push_uleb(&w.idecls, d.col);
+    return nid;
+}
+
+fn ab_w_free(*AbWriter w) => void {
+    ab_sp_free(&w.sp);
+    zc_buf_free(&w.ints);
+    zc_buf_free(&w.types); ab_map_free(&w.type_map);
+    zc_buf_free(&w.params); ab_map_free(&w.param_map);
+    zc_buf_free(&w.fields); ab_map_free(&w.field_map);
+    zc_buf_free(&w.variants); ab_map_free(&w.var_map);
+    zc_buf_free(&w.finits); ab_map_free(&w.finit_map);
+    zc_buf_free(&w.arms); ab_map_free(&w.arm_map);
+    zc_buf_free(&w.blocks); ab_map_free(&w.block_map);
+    zc_buf_free(&w.stmts); ab_map_free(&w.stmt_map);
+    zc_buf_free(&w.exprs); ab_map_free(&w.expr_map);
+    zc_buf_free(&w.asm_stmts); ab_map_free(&w.asm_map);
+    zc_buf_free(&w.asm_refs); ab_map_free(&w.asm_ref_map);
+    zc_buf_free(&w.cfields); ab_map_free(&w.cfield_map);
+    zc_buf_free(&w.cmethods); ab_map_free(&w.cmethod_map);
+    zc_buf_free(&w.cdecls); ab_map_free(&w.cdecl_map);
+    zc_buf_free(&w.imethods); ab_map_free(&w.imethod_map);
+    zc_buf_free(&w.idecls); ab_map_free(&w.idecl_map);
+    zc_buf_free(&w.wheres);
+    zc_buf_free(&w.deps);
+    zc_buf_free(&w.items);
+    if w.mod_to_local != null { free(w.mod_to_local as *u8); w.mod_to_local = null; }
+}
+
+fn zxb1_emit_pkg(*int pkg_mod_mask, int pkg_mod_len, int entry_mod_id, int entry_limit_items) => ZcBuf {
+    AbWriter w = AbWriter {
+        sp: ab_sp_new(),
+        ints: zc_buf_new(), ints_len: 0,
+        types: zc_buf_new(), types_len: 0, type_map: ab_map_new(g_types_len),
+        params: zc_buf_new(), params_len: 0, param_map: ab_map_new(g_params_len),
+        fields: zc_buf_new(), fields_len: 0, field_map: ab_map_new(g_fields_len),
+        variants: zc_buf_new(), variants_len: 0, var_map: ab_map_new(g_variants_len),
+        finits: zc_buf_new(), finits_len: 0, finit_map: ab_map_new(g_finits_len),
+        arms: zc_buf_new(), arms_len: 0, arm_map: ab_map_new(g_arms_len),
+        blocks: zc_buf_new(), blocks_len: 0, block_map: ab_map_new(g_blocks_len),
+        stmts: zc_buf_new(), stmts_len: 0, stmt_map: ab_map_new(g_stmts_len),
+        exprs: zc_buf_new(), exprs_len: 0, expr_map: ab_map_new(g_exprs_len),
+        asm_stmts: zc_buf_new(), asm_len: 0, asm_map: ab_map_new(g_asm_stmts_len),
+        asm_refs: zc_buf_new(), asm_refs_len: 0, asm_ref_map: ab_map_new(g_asm_refs_len),
+        cfields: zc_buf_new(), cfields_len: 0, cfield_map: ab_map_new(g_cfields_len),
+        cmethods: zc_buf_new(), cmethods_len: 0, cmethod_map: ab_map_new(g_cmethods_len),
+        cdecls: zc_buf_new(), cdecls_len: 0, cdecl_map: ab_map_new(g_cdecls_len),
+        imethods: zc_buf_new(), imethods_len: 0, imethod_map: ab_map_new(g_imethods_len),
+        idecls: zc_buf_new(), idecls_len: 0, idecl_map: ab_map_new(g_idecls_len),
+        wheres: zc_buf_new(), wheres_len: 0,
+        deps: zc_buf_new(), deps_len: 0,
+        items: zc_buf_new(), items_len: 0,
+        mod_to_local: alloc((g_mods_len + 1) * 8) as *int,
+        mods_src_len: g_mods_len,
+    };
+    int i = 0;
+    while i < g_mods_len { w.mod_to_local[i] = -1; i += 1; }
+
+    // Register package modules deterministically (entry module first at local 0).
+    ZcBuf mods_buf = zc_buf_new();
+    int local_mods = 0;
+    if entry_mod_id >= 0 && entry_mod_id < pkg_mod_len && pkg_mod_mask[entry_mod_id] != 0 {
+        w.mod_to_local[entry_mod_id] = local_mods;
+        zc_buf_push_uleb(&mods_buf, ab_w_str(&w, g_mods_rel[entry_mod_id]));
+        zc_buf_push_uleb(&mods_buf, ab_w_str(&w, g_mods_def_alias[entry_mod_id]));
+        local_mods += 1;
+    }
+    i = 0;
+    while i < g_mods_len && i < pkg_mod_len {
+        if pkg_mod_mask[i] != 0 && w.mod_to_local[i] < 0 {
+            w.mod_to_local[i] = local_mods;
+            zc_buf_push_uleb(&mods_buf, ab_w_str(&w, g_mods_rel[i]));
+            zc_buf_push_uleb(&mods_buf, ab_w_str(&w, g_mods_def_alias[i]));
+            local_mods += 1;
+        }
+        i += 1;
+    }
+
+    // Record raw import edges belonging to package modules.
+    ZcBuf imps_buf = zc_buf_new();
+    int imps_count = 0;
+    i = 0;
+    while i < g_raw_imp_len {
+        int om = g_raw_imp_owner[i];
+        if om >= 0 && om < g_mods_len && w.mod_to_local[om] >= 0 {
+            zc_buf_push_uleb(&imps_buf, w.mod_to_local[om]);
+            zc_buf_push_uleb(&imps_buf, ab_w_str(&w, g_raw_imp_spec[i]));
+            zc_buf_push_uleb(&imps_buf, ab_w_str(&w, g_raw_imp_alias[i]));
+            imps_count += 1;
+        }
+        i += 1;
+    }
+
+    // Serialize package items (only pre-sema items owned by package modules).
+    i = 0;
+    while i < entry_limit_items && i < g_items_len {
+        int om = g_item_mod[i];
+        if om < 0 || om >= g_mods_len || w.mod_to_local[om] < 0 {
+            i += 1;
+            continue;
+        }
+        ItemNode it = g_items[i];
+        int nty = ab_w_type(&w, it.ty);
+        int nbody = -1;
+        int nls = 0;
+        int nll = 0;
+        if it.kind == IT_FN {
+            nls, nll = ab_w_param_list(&w, it.list_start, it.list_len);
+            nbody = if it.body_is_expr != 0 { ab_w_expr(&w, it.body_id) } else { ab_w_block(&w, it.body_id) };
+        } else if it.kind == IT_EXTERN {
+            nls, nll = ab_w_param_list(&w, it.list_start, it.list_len);
+        } else if it.kind == IT_STRUCT {
+            if it.list_len > 0 {
+                *int tmp = alloc(it.list_len * 8) as *int;
+                int j = 0;
+                while j < it.list_len {
+                    int fid = g_ints[it.list_start + j];
+                    int nfid = w.field_map.map_arr[fid];
+                    if nfid < 0 {
+                        FieldNode f = g_fields[fid];
+                        int fty = ab_w_type(&w, f.ty);
+                        nfid = w.fields_len;
+                        w.fields_len += 1;
+                        w.field_map.map_arr[fid] = nfid;
+                        zc_buf_push_uleb(&w.fields, ab_w_str(&w, f.name));
+                        zc_buf_push_zvar(&w.fields, fty);
+                        zc_buf_push_uleb(&w.fields, f.line);
+                        zc_buf_push_uleb(&w.fields, f.col);
+                    }
+                    tmp[j] = nfid;
+                    j += 1;
+                }
+                nls = w.ints_len;
+                j = 0;
+                while j < it.list_len { ab_w_push_int(&w, tmp[j]); j += 1; }
+                nll = it.list_len;
+                free(tmp as *u8);
+            }
+        } else if it.kind == IT_ENUM {
+            if it.list_len > 0 {
+                *int tmp = alloc(it.list_len * 8) as *int;
+                int j = 0;
+                while j < it.list_len {
+                    int vid = g_ints[it.list_start + j];
+                    int nvid = w.var_map.map_arr[vid];
+                    if nvid < 0 {
+                        VariantNode v = g_variants[vid];
+                        int pty = ab_w_type(&w, v.payload_ty);
+                        nvid = w.variants_len;
+                        w.variants_len += 1;
+                        w.var_map.map_arr[vid] = nvid;
+                        zc_buf_push_uleb(&w.variants, ab_w_str(&w, v.name));
+                        zc_buf_push_zvar(&w.variants, pty);
+                        zc_buf_push_uleb(&w.variants, v.tag);
+                        zc_buf_push_uleb(&w.variants, v.line);
+                        zc_buf_push_uleb(&w.variants, v.col);
+                    }
+                    tmp[j] = nvid;
+                    j += 1;
+                }
+                nls = w.ints_len;
+                j = 0;
+                while j < it.list_len { ab_w_push_int(&w, tmp[j]); j += 1; }
+                nll = it.list_len;
+                free(tmp as *u8);
+            }
+        } else if it.kind == IT_GLOBAL {
+            nbody = ab_w_expr(&w, it.body_id);
+        } else if it.kind == IT_CLASS {
+            nbody = ab_w_class_decl(&w, it.body_id);
+        } else if it.kind == IT_INTERFACE {
+            nbody = ab_w_iface_decl(&w, it.body_id);
+        }
+
+        ntps, ntpl = ab_w_str_slice(&w, it.tp_start, it.tp_len);
+        int nws = w.wheres_len;
+        int nwl = g_item_where_len[i];
+        int wi = 0;
+        while wi < nwl {
+            WhereBound wb = g_where_bounds[g_item_where_start[i] + wi];
+            zc_buf_push_uleb(&w.wheres, ab_w_str(&w, wb.tp_name));
+            zc_buf_push_uleb(&w.wheres, ab_w_str(&w, wb.bound_name));
+            zc_buf_push_uleb(&w.wheres, wb.line);
+            zc_buf_push_uleb(&w.wheres, wb.col);
+            w.wheres_len += 1;
+            wi += 1;
+        }
+        int nds = w.deps_len;
+        int ndl = g_item_dep_len[i];
+        int di = 0;
+        while di < ndl {
+            int idx = g_item_dep_start[i] + di;
+            zc_buf_push_uleb(&w.deps, ab_w_str(&w, g_dep_attr_spec[idx]));
+            zc_buf_push_uleb(&w.deps, g_dep_attr_line[idx]);
+            zc_buf_push_uleb(&w.deps, g_dep_attr_col[idx]);
+            w.deps_len += 1;
+            di += 1;
+        }
+
+        zc_buf_push_uleb(&w.items, w.mod_to_local[om]);
+        zc_buf_push_uleb(&w.items, it.kind);
+        zc_buf_push_uleb(&w.items, ab_w_str(&w, it.name));
+        zc_buf_push_uleb(&w.items, ab_w_str(&w, it.abi));
+        zc_buf_push_uleb(&w.items, it.is_val);
+        zc_buf_push_zvar(&w.items, nty);
+        zc_buf_push_uleb(&w.items, it.body_is_expr);
+        zc_buf_push_zvar(&w.items, nbody);
+        zc_buf_push_uleb(&w.items, nls);
+        zc_buf_push_uleb(&w.items, nll);
+        zc_buf_push_uleb(&w.items, ntps);
+        zc_buf_push_uleb(&w.items, ntpl);
+        zc_buf_push_uleb(&w.items, it.line);
+        zc_buf_push_uleb(&w.items, it.col);
+        zc_buf_push_uleb(&w.items, g_item_allow_unwrap[i]);
+        zc_buf_push_uleb(&w.items, g_item_is_async[i]);
+        zc_buf_push_uleb(&w.items, ab_w_str(&w, g_item_fut_cancel[i]));
+        zc_buf_push_uleb(&w.items, nws);
+        zc_buf_push_uleb(&w.items, nwl);
+        zc_buf_push_uleb(&w.items, nds);
+        zc_buf_push_uleb(&w.items, ndl);
+        zc_buf_push_uleb(&w.items, ab_w_str(&w, g_item_bind_spec[i]));
+        zc_buf_push_uleb(&w.items, g_item_bind_line[i]);
+        zc_buf_push_uleb(&w.items, g_item_bind_col[i]);
+        w.items_len += 1;
+        i += 1;
+    }
+
+    ZcBuf out = zc_buf_new();
+    // Magic "ZXB1" + version 1
+    zc_buf_push(&out, 90); zc_buf_push(&out, 88); zc_buf_push(&out, 66); zc_buf_push(&out, 49);
+    zc_buf_push_u32(&out, 1);
+    ab_sp_write_varint(&out, &w.sp);
+    zc_buf_push_uleb(&out, local_mods); zc_buf_push_bytes(&out, mods_buf.data, mods_buf.len);
+    zc_buf_push_uleb(&out, imps_count); zc_buf_push_bytes(&out, imps_buf.data, imps_buf.len);
+    zc_buf_push_uleb(&out, w.ints_len); zc_buf_push_bytes(&out, w.ints.data, w.ints.len);
+    zc_buf_push_uleb(&out, w.types_len); zc_buf_push_bytes(&out, w.types.data, w.types.len);
+    zc_buf_push_uleb(&out, w.params_len); zc_buf_push_bytes(&out, w.params.data, w.params.len);
+    zc_buf_push_uleb(&out, w.fields_len); zc_buf_push_bytes(&out, w.fields.data, w.fields.len);
+    zc_buf_push_uleb(&out, w.variants_len); zc_buf_push_bytes(&out, w.variants.data, w.variants.len);
+    zc_buf_push_uleb(&out, w.finits_len); zc_buf_push_bytes(&out, w.finits.data, w.finits.len);
+    zc_buf_push_uleb(&out, w.arms_len); zc_buf_push_bytes(&out, w.arms.data, w.arms.len);
+    zc_buf_push_uleb(&out, w.blocks_len); zc_buf_push_bytes(&out, w.blocks.data, w.blocks.len);
+    zc_buf_push_uleb(&out, w.stmts_len); zc_buf_push_bytes(&out, w.stmts.data, w.stmts.len);
+    zc_buf_push_uleb(&out, w.exprs_len); zc_buf_push_bytes(&out, w.exprs.data, w.exprs.len);
+    zc_buf_push_uleb(&out, w.asm_refs_len); zc_buf_push_bytes(&out, w.asm_refs.data, w.asm_refs.len);
+    zc_buf_push_uleb(&out, w.asm_len); zc_buf_push_bytes(&out, w.asm_stmts.data, w.asm_stmts.len);
+    zc_buf_push_uleb(&out, w.cfields_len); zc_buf_push_bytes(&out, w.cfields.data, w.cfields.len);
+    zc_buf_push_uleb(&out, w.cmethods_len); zc_buf_push_bytes(&out, w.cmethods.data, w.cmethods.len);
+    zc_buf_push_uleb(&out, w.cdecls_len); zc_buf_push_bytes(&out, w.cdecls.data, w.cdecls.len);
+    zc_buf_push_uleb(&out, w.imethods_len); zc_buf_push_bytes(&out, w.imethods.data, w.imethods.len);
+    zc_buf_push_uleb(&out, w.idecls_len); zc_buf_push_bytes(&out, w.idecls.data, w.idecls.len);
+    zc_buf_push_uleb(&out, w.wheres_len); zc_buf_push_bytes(&out, w.wheres.data, w.wheres.len);
+    zc_buf_push_uleb(&out, w.deps_len); zc_buf_push_bytes(&out, w.deps.data, w.deps.len);
+    zc_buf_push_uleb(&out, w.items_len); zc_buf_push_bytes(&out, w.items.data, w.items.len);
+
+    zc_buf_free(&mods_buf);
+    zc_buf_free(&imps_buf);
+    ab_w_free(&w);
+    return out;
+}
+
+// =========================================================================
+// 3. Deserialize `ZXB1` directly into compiler AST arenas (skipping lex/parse)
+// =========================================================================
+
+struct AbReader {
+    *u8 b;
+    int n;
+    int pos;
+    *str strs;
+    int strs_len;
+}
+
+fn ab_r_u32(*AbReader r) => (bool, int) {
+    if r.pos + 4 > r.n { return (false, 0); }
+    int v = zc_read_u32(r.b, r.pos);
+    r.pos += 4;
+    return (true, v);
+}
+
+fn ab_r_uleb(*AbReader r) => (bool, int) {
+    ok, v, np = zc_read_uleb(r.b, r.n, r.pos);
+    r.pos = np;
+    return (ok, v);
+}
+
+fn ab_r_zvar(*AbReader r) => (bool, int) {
+    ok, v, np = zc_read_zvar(r.b, r.n, r.pos);
+    r.pos = np;
+    return (ok, v);
+}
+
+fn ab_r_str(*AbReader r, int idx) => str {
+    if idx < 0 || idx >= r.strs_len { return ""; }
+    return r.strs[idx];
+}
+
+struct ZxbLoadOut {
+    bool ok;
+    int entry_mod;
+    *int lmods;
+    int lmods_len;
+    *int imp_owner;
+    *str imp_spec;
+    *str imp_alias;
+    int imp_len;
+}
+
+fn zxb1_load_fail() => ZxbLoadOut {
+    return ZxbLoadOut {
+        ok: false, entry_mod: -1,
+        lmods: null, lmods_len: 0,
+        imp_owner: null, imp_spec: null, imp_alias: null, imp_len: 0,
+    };
+}
+
+// Loads a `ZXB1` package buffer directly into global AST arenas.
+fn zxb1_load_to_arenas(*u8 data, int n, str zp_path) => ZxbLoadOut {
+    if n < 8 || data[0] != 90 || data[1] != 88 || data[2] != 66 || data[3] != 49 {
+        return zxb1_load_fail();
+    }
+    AbReader r = AbReader { b: data, n: n, pos: 4, strs: null, strs_len: 0 };
+    okv, ver = ab_r_u32(&r);
+    if !okv || ver != 1 { return zxb1_load_fail(); }
+
+    // 1. String pool
+    oks, sc = ab_r_uleb(&r);
+    if !oks || sc < 0 || sc > r.n - r.pos { return zxb1_load_fail(); }
+    r.strs_len = sc;
+    if sc > 0 {
+        r.strs = alloc(sc * sizeof(str)) as *str;
+        int si = 0;
+        while si < sc {
+            okl, sl = ab_r_uleb(&r);
+            if !okl || sl < 0 || r.pos + sl > r.n {
+                free(r.strs as *u8);
+                return zxb1_load_fail();
+            }
+            if sl > 0 {
+                *u8 copy = alloc(sl + 1);
+                copy_bytes(copy, &r.b[r.pos], sl);
+                copy[sl] = 0;
+                r.strs[si] = str_from_parts(copy, sl);
+            } else {
+                r.strs[si] = "";
+            }
+            r.pos += sl;
+            si += 1;
+        }
+    }
+
+    // 2. Module list -> register each in global module table
+    okm, mc = ab_r_uleb(&r);
+    if !okm || mc <= 0 || mc > r.n - r.pos {
+        if r.strs != null { free(r.strs as *u8); }
+        return zxb1_load_fail();
+    }
+    *int lmods = alloc(mc * 8) as *int;
+    int mi = 0;
+    while mi < mc {
+        ok1, rel_id = ab_r_uleb(&r);
+        ok2, alias_id = ab_r_uleb(&r);
+        if !ok1 || !ok2 {
+            free(lmods as *u8);
+            if r.strs != null { free(r.strs as *u8); }
+            return zxb1_load_fail();
+        }
+        str rel = ab_r_str(&r, rel_id);
+        str def_a = ab_r_str(&r, alias_id);
+        str vkey = str_concat3(zp_path, "::", rel);
+        int mid = mod_register(vkey, def_a);
+        g_mods_rel[mid] = rel;
+        lmods[mi] = mid;
+        mi += 1;
+    }
+
+    // 3. Import edges (resolved by caller `module.zx` after arenas are loaded)
+    oki, ic = ab_r_uleb(&r);
+    if !oki || ic < 0 || ic > r.n - r.pos {
+        free(lmods as *u8);
+        if r.strs != null { free(r.strs as *u8); }
+        return zxb1_load_fail();
+    }
+    *int io = if ic > 0 { alloc(ic * 8) as *int } else { null };
+    *str isp = if ic > 0 { alloc(ic * sizeof(str)) as *str } else { null };
+    *str ia = if ic > 0 { alloc(ic * sizeof(str)) as *str } else { null };
+    int ii = 0;
+    while ii < ic {
+        ok1, lm = ab_r_uleb(&r);
+        ok2, sp_id = ab_r_uleb(&r);
+        ok3, al_id = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || lm < 0 || lm >= mc {
+            free(lmods as *u8);
+            if io != null { free(io as *u8); }
+            if isp != null { free(isp as *u8); }
+            if ia != null { free(ia as *u8); }
+            if r.strs != null { free(r.strs as *u8); }
+            return zxb1_load_fail();
+        }
+        io[ii] = lmods[lm];
+        isp[ii] = ab_r_str(&r, sp_id);
+        ia[ii] = ab_r_str(&r, al_id);
+        ii += 1;
+    }
+
+    // Capture base arena offsets for lossless relocation.
+    int b_ints = g_ints_len;
+    int b_types = g_types_len;
+    int b_params = g_params_len;
+    int b_fields = g_fields_len;
+    int b_vars = g_variants_len;
+    int b_finits = g_finits_len;
+    int b_arms = g_arms_len;
+    int b_blocks = g_blocks_len;
+    int b_stmts = g_stmts_len;
+    int b_exprs = g_exprs_len;
+    int b_asm_refs = g_asm_refs_len;
+    int b_asm = g_asm_stmts_len;
+    int b_cfields = g_cfields_len;
+    int b_cmethods = g_cmethods_len;
+    int b_cdecls = g_cdecls_len;
+    int b_imethods = g_imethods_len;
+    int b_idecls = g_idecls_len;
+    int b_wheres = g_where_bounds_len;
+    int b_deps = g_dep_attr_len;
+
+    // 4. Ints pool
+    ok_in, n_ints = ab_r_uleb(&r);
+    if !ok_in || n_ints < 0 || n_ints > r.n - r.pos { return zxb1_load_fail(); }
+    int k = 0;
+    while k < n_ints {
+        okv2, iv = ab_r_zvar(&r);
+        if !okv2 { return zxb1_load_fail(); }
+        pool_push_int(iv);
+        k += 1;
+    }
+
+    // 5. Types
+    ok_ty, n_types = ab_r_uleb(&r);
+    if !ok_ty || n_types < 0 || n_types > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_types {
+        ok1, tk = ab_r_uleb(&r);
+        ok2, nm = ab_r_uleb(&r);
+        ok3, inner = ab_r_zvar(&r);
+        ok4, ls = ab_r_uleb(&r);
+        ok5, ll = ab_r_uleb(&r);
+        ok6, ln = ab_r_uleb(&r);
+        ok7, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 { return zxb1_load_fail(); }
+        int r_inner = if inner >= 0 { inner + b_types } else { -1 };
+        int r_ls = if ll > 0 { ls + b_ints } else { 0 };
+        if ll > 0 {
+            if ls + ll > n_ints { return zxb1_load_fail(); }
+            int j = 0;
+            while j < ll {
+                int tv = g_ints[r_ls + j];
+                g_ints[r_ls + j] = if tv >= 0 { tv + b_types } else { -1 };
+                j += 1;
+            }
+        }
+        add_type(TypeNode { kind: tk, name: ab_r_str(&r, nm), inner: r_inner, list_start: r_ls, list_len: ll, line: ln, col: cl });
+        k += 1;
+    }
+
+    // 6. Params
+    ok_pa, n_params = ab_r_uleb(&r);
+    if !ok_pa || n_params < 0 || n_params > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_params {
+        ok1, nm = ab_r_uleb(&r);
+        ok2, ty = ab_r_zvar(&r);
+        ok3, isv = ab_r_uleb(&r);
+        ok4, ln = ab_r_uleb(&r);
+        ok5, cl = ab_r_uleb(&r);
+        ok6, def_e = ab_r_zvar(&r);
+        ok7, isext = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 { return zxb1_load_fail(); }
+        int pid = add_param(ParamNode {
+            name: ab_r_str(&r, nm),
+            ty: if ty >= 0 { ty + b_types } else { -1 },
+            is_variadic: isv,
+            line: ln,
+            col: cl,
+            sym_id: -1,
+        });
+        g_param_defaults[pid] = if def_e >= 0 { def_e + b_exprs } else { -1 };
+        g_param_is_ext[pid] = isext;
+        k += 1;
+    }
+
+    // 7. Fields
+    ok_fi, n_fields = ab_r_uleb(&r);
+    if !ok_fi || n_fields < 0 || n_fields > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_fields {
+        ok1, nm = ab_r_uleb(&r);
+        ok2, ty = ab_r_zvar(&r);
+        ok3, ln = ab_r_uleb(&r);
+        ok4, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 { return zxb1_load_fail(); }
+        add_field(FieldNode { name: ab_r_str(&r, nm), ty: if ty >= 0 { ty + b_types } else { -1 }, line: ln, col: cl });
+        k += 1;
+    }
+
+    // 8. Variants
+    ok_va, n_vars = ab_r_uleb(&r);
+    if !ok_va || n_vars < 0 || n_vars > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_vars {
+        ok1, nm = ab_r_uleb(&r);
+        ok2, pty = ab_r_zvar(&r);
+        ok3, tag = ab_r_uleb(&r);
+        ok4, ln = ab_r_uleb(&r);
+        ok5, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 { return zxb1_load_fail(); }
+        add_variant(VariantNode { name: ab_r_str(&r, nm), payload_ty: if pty >= 0 { pty + b_types } else { -1 }, tag: tag, line: ln, col: cl });
+        k += 1;
+    }
+
+    // 9. FieldInits
+    ok_fn, n_finits = ab_r_uleb(&r);
+    if !ok_fn || n_finits < 0 || n_finits > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_finits {
+        ok1, nm = ab_r_uleb(&r);
+        ok2, ex = ab_r_zvar(&r);
+        ok3, ln = ab_r_uleb(&r);
+        ok4, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 { return zxb1_load_fail(); }
+        add_finit(FieldInitNode { name: ab_r_str(&r, nm), expr_id: if ex >= 0 { ex + b_exprs } else { -1 }, line: ln, col: cl });
+        k += 1;
+    }
+
+    // 10. Arms
+    ok_ar, n_arms = ab_r_uleb(&r);
+    if !ok_ar || n_arms < 0 || n_arms > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_arms {
+        ok1, pk = ab_r_uleb(&r);
+        ok2, pn = ab_r_uleb(&r);
+        ok3, pb = ab_r_uleb(&r);
+        ok4, piv = ab_r_zvar(&r);
+        ok5, pty = ab_r_zvar(&r);
+        ok6, bex = ab_r_zvar(&r);
+        ok7, ln = ab_r_uleb(&r);
+        ok8, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 { return zxb1_load_fail(); }
+        add_arm(ArmNode {
+            pat_kind: pk,
+            pat_name: ab_r_str(&r, pn),
+            pat_bind: ab_r_str(&r, pb),
+            pat_ival: piv,
+            pat_ty: if pty >= 0 { pty + b_types } else { -1 },
+            body_expr: if bex >= 0 { bex + b_exprs } else { -1 },
+            line: ln, col: cl,
+            res_kind: 0, res_enum_id: -1, res_vidx: -1, res_sym_id: -1, res_ty: -1,
+        });
+        k += 1;
+    }
+
+    // 11. Blocks
+    ok_bl, n_blocks = ab_r_uleb(&r);
+    if !ok_bl || n_blocks < 0 || n_blocks > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_blocks {
+        ok1, ss = ab_r_uleb(&r);
+        ok2, sl = ab_r_uleb(&r);
+        ok3, te = ab_r_zvar(&r);
+        ok4, ln = ab_r_uleb(&r);
+        ok5, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 { return zxb1_load_fail(); }
+        int r_ss = if sl > 0 { ss + b_ints } else { 0 };
+        if sl > 0 {
+            if ss + sl > n_ints { return zxb1_load_fail(); }
+            int j = 0;
+            while j < sl {
+                int sv = g_ints[r_ss + j];
+                g_ints[r_ss + j] = if sv >= 0 { sv + b_stmts } else { -1 };
+                j += 1;
+            }
+        }
+        add_block(BlockNode { stmts_start: r_ss, stmts_len: sl, tail_expr: if te >= 0 { te + b_exprs } else { -1 }, line: ln, col: cl });
+        k += 1;
+    }
+
+    // 12. Stmts
+    ok_st, n_stmts = ab_r_uleb(&r);
+    if !ok_st || n_stmts < 0 || n_stmts > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_stmts {
+        ok1, sk = ab_r_uleb(&r);
+        ok2, nm = ab_r_uleb(&r);
+        ok3, a = ab_r_zvar(&r);
+        ok4, b = ab_r_zvar(&r);
+        ok5, c = ab_r_zvar(&r);
+        ok6, d = ab_r_zvar(&r);
+        ok7, ls = ab_r_uleb(&r);
+        ok8, ll = ab_r_uleb(&r);
+        ok9, ln = ab_r_uleb(&r);
+        ok10, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok10 { return zxb1_load_fail(); }
+        StmtNode s = new_stmt(sk, ln, cl);
+        s.name = ab_r_str(&r, nm);
+        s.a = a; s.b = b; s.c = c; s.d = d;
+        if sk == ST_BLOCK || sk == ST_LOOP {
+            s.a = if a >= 0 { a + b_blocks } else { -1 };
+        } else if sk == ST_WHILE {
+            s.a = if a >= 0 { a + b_exprs } else { -1 };
+            s.b = if b >= 0 { b + b_blocks } else { -1 };
+        } else if sk == ST_FOR_C {
+            s.a = if a >= 0 { a + b_stmts } else { -1 };
+            s.b = if b >= 0 { b + b_exprs } else { -1 };
+            s.c = if c >= 0 { c + b_stmts } else { -1 };
+            s.d = if d >= 0 { d + b_blocks } else { -1 };
+        } else if sk == ST_FOR_RANGE {
+            s.a = if a >= 0 { a + b_types } else { -1 };
+            s.b = if b >= 0 { b + b_exprs } else { -1 };
+            s.d = if d >= 0 { d + b_blocks } else { -1 };
+        } else if sk == ST_LET {
+            s.a = if a >= 0 { a + b_types } else { -1 };
+            s.b = if b >= 0 { b + b_exprs } else { -1 };
+        } else if sk == ST_ASSIGN {
+            s.a = if a >= 0 { a + b_exprs } else { -1 };
+            s.c = if c >= 0 { c + b_exprs } else { -1 };
+        } else if sk == ST_MULTI {
+            s.a = if a >= 0 { a + b_exprs } else { -1 };
+            if ll > 0 {
+                if ls + ll > n_ints { return zxb1_load_fail(); }
+                s.list_start = ls + b_ints;
+                s.list_len = ll;
+                int j = 0;
+                while j < ll {
+                    int ev = g_ints[s.list_start + j];
+                    g_ints[s.list_start + j] = if ev >= 0 { ev + b_exprs } else { -1 };
+                    j += 1;
+                }
+            }
+        } else if sk == ST_DEFER || sk == ST_DELETE || sk == ST_EXPR || sk == ST_RETURN {
+            s.a = if a >= 0 { a + b_exprs } else { -1 };
+        } else if sk == ST_ASM {
+            s.a = if a >= 0 { a + b_asm } else { -1 };
+        }
+        add_stmt(s);
+        k += 1;
+    }
+
+    // 13. Exprs
+    ok_ex, n_exprs = ab_r_uleb(&r);
+    if !ok_ex || n_exprs < 0 || n_exprs > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_exprs {
+        ok1, ek = ab_r_uleb(&r);
+        ok2, sv1 = ab_r_uleb(&r);
+        ok3, sv2 = ab_r_uleb(&r);
+        ok4, iv = ab_r_zvar(&r);
+        ok5, a = ab_r_zvar(&r);
+        ok6, b = ab_r_zvar(&r);
+        ok7, c = ab_r_zvar(&r);
+        ok8, d = ab_r_zvar(&r);
+        ok9, ls = ab_r_uleb(&r);
+        ok10, ll = ab_r_uleb(&r);
+        ok11, tas = ab_r_uleb(&r);
+        ok12, tal = ab_r_uleb(&r);
+        ok13, anm = ab_r_uleb(&r);
+        ok14, ln = ab_r_uleb(&r);
+        ok15, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8
+            || !ok9 || !ok10 || !ok11 || !ok12 || !ok13 || !ok14 || !ok15 {
+            return zxb1_load_fail();
+        }
+        ExprNode e = new_expr(ek, ln, cl);
+        e.sval = ab_r_str(&r, sv1);
+        e.sval2 = ab_r_str(&r, sv2);
+        e.ival = iv;
+        e.a = a; e.b = b; e.c = c; e.d = d;
+        if ek == EX_UNARY {
+            e.b = if b >= 0 { b + b_exprs } else { -1 };
+        } else if ek == EX_BINARY {
+            e.b = if b >= 0 { b + b_exprs } else { -1 };
+            e.c = if c >= 0 { c + b_exprs } else { -1 };
+        } else if ek == EX_CALL {
+            e.a = if a >= 0 { a + b_exprs } else { -1 };
+            if ll > 0 {
+                if ls + ll > n_ints { return zxb1_load_fail(); }
+                e.list_start = ls + b_ints;
+                e.list_len = ll;
+                int j = 0;
+                while j < ll {
+                    int ev = g_ints[e.list_start + j];
+                    g_ints[e.list_start + j] = if ev >= 0 { ev + b_exprs } else { -1 };
+                    j += 1;
+                }
+            }
+        } else if ek == EX_INDEX {
+            e.a = if a >= 0 { a + b_exprs } else { -1 };
+            e.b = if b >= 0 { b + b_exprs } else { -1 };
+        } else if ek == EX_FIELD {
+            e.a = if a >= 0 { a + b_exprs } else { -1 };
+        } else if ek == EX_STRUCT {
+            if ll > 0 {
+                if ls + ll > n_ints { return zxb1_load_fail(); }
+                e.list_start = ls + b_ints;
+                e.list_len = ll;
+                int j = 0;
+                while j < ll {
+                    int fv = g_ints[e.list_start + j];
+                    g_ints[e.list_start + j] = if fv >= 0 { fv + b_finits } else { -1 };
+                    j += 1;
+                }
+            }
+        } else if ek == EX_ENUM || ek == EX_SLICE || ek == EX_TUPLE || ek == EX_NEW {
+            if ll > 0 {
+                if ls + ll > n_ints { return zxb1_load_fail(); }
+                e.list_start = ls + b_ints;
+                e.list_len = ll;
+                int j = 0;
+                while j < ll {
+                    int ev = g_ints[e.list_start + j];
+                    g_ints[e.list_start + j] = if ev >= 0 { ev + b_exprs } else { -1 };
+                    j += 1;
+                }
+            }
+        } else if ek == EX_CAST {
+            e.a = if a >= 0 { a + b_exprs } else { -1 };
+            e.b = if b >= 0 { b + b_types } else { -1 };
+        } else if ek == EX_SIZEOF {
+            e.a = if a >= 0 { a + b_types } else { -1 };
+        } else if ek == EX_LAMBDA {
+            e.a = if a >= 0 { a + b_types } else { -1 };
+            e.b = if c == 1 { (if b >= 0 { b + b_exprs } else { -1 }) } else { (if b >= 0 { b + b_blocks } else { -1 }) };
+            if ll > 0 {
+                if ls + ll > n_ints { return zxb1_load_fail(); }
+                e.list_start = ls + b_ints;
+                e.list_len = ll;
+                int j = 0;
+                while j < ll {
+                    int pv = g_ints[e.list_start + j];
+                    g_ints[e.list_start + j] = if pv >= 0 { pv + b_params } else { -1 };
+                    j += 1;
+                }
+            }
+        } else if ek == EX_BLOCK || ek == EX_TRY_BLOCK {
+            e.a = if a >= 0 { a + b_blocks } else { -1 };
+        } else if ek == EX_IF {
+            e.a = if a >= 0 { a + b_exprs } else { -1 };
+            e.b = if b >= 0 { b + b_blocks } else { -1 };
+            if d == 1 { e.c = if c >= 0 { c + b_exprs } else { -1 }; }
+            else if d == 0 { e.c = if c >= 0 { c + b_blocks } else { -1 }; }
+        } else if ek == EX_MATCH {
+            e.a = if a >= 0 { a + b_exprs } else { -1 };
+            if ll > 0 {
+                if ls + ll > n_ints { return zxb1_load_fail(); }
+                e.list_start = ls + b_ints;
+                e.list_len = ll;
+                int j = 0;
+                while j < ll {
+                    int av = g_ints[e.list_start + j];
+                    g_ints[e.list_start + j] = if av >= 0 { av + b_arms } else { -1 };
+                    j += 1;
+                }
+            }
+        } else if ek == EX_IS {
+            e.a = if a >= 0 { a + b_exprs } else { -1 };
+            e.b = if b >= 0 { b + b_types } else { -1 };
+        } else if ek == EX_TRY || ek == EX_UNWRAP || ek == EX_AWAIT {
+            e.a = if a >= 0 { a + b_exprs } else { -1 };
+        }
+        if tal > 0 {
+            if tas + tal > n_ints { return zxb1_load_fail(); }
+            e.type_args_start = tas + b_ints;
+            e.type_args_len = tal;
+            int j = 0;
+            while j < tal {
+                int tv = g_ints[e.type_args_start + j];
+                g_ints[e.type_args_start + j] = if tv >= 0 { tv + b_types } else { -1 };
+                j += 1;
+            }
+        }
+        int eid = add_expr(e);
+        g_expr_arg_names[eid] = ab_r_str(&r, anm);
+        k += 1;
+    }
+
+    // 14. Asm refs & stmts
+    ok_ar2, n_arefs = ab_r_uleb(&r);
+    if !ok_ar2 || n_arefs < 0 || n_arefs > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_arefs {
+        ok1, nm = ab_r_uleb(&r);
+        ok2, rk = ab_r_uleb(&r);
+        ok3, ln = ab_r_uleb(&r);
+        ok4, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 { return zxb1_load_fail(); }
+        add_asm_ref(AsmSymRef { name: ab_r_str(&r, nm), kind: rk, sym_id: -1, byte_size: 0, line: ln, col: cl });
+        k += 1;
+    }
+    ok_as, n_asm = ab_r_uleb(&r);
+    if !ok_as || n_asm < 0 || n_asm > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_asm {
+        ok1, tg = ab_r_uleb(&r);
+        ok2, bd = ab_r_uleb(&r);
+        ok3, rs = ab_r_uleb(&r);
+        ok4, rl = ab_r_uleb(&r);
+        ok5, ln = ab_r_uleb(&r);
+        ok6, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || rs + rl > n_arefs { return zxb1_load_fail(); }
+        add_asm_stmt(AsmStmt { target: ab_r_str(&r, tg), body: ab_r_str(&r, bd), ref_start: rs + b_asm_refs, ref_len: rl, line: ln, col: cl });
+        k += 1;
+    }
+
+    // 15. Class fields, methods, decls
+    ok_cf, n_cf = ab_r_uleb(&r);
+    if !ok_cf || n_cf < 0 || n_cf > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_cf {
+        ok1, vis = ab_r_uleb(&r); ok2, is_st = ab_r_uleb(&r); ok3, is_v = ab_r_uleb(&r);
+        ok4, nm = ab_r_uleb(&r); ok5, ty = ab_r_zvar(&r); ok6, ini = ab_r_zvar(&r);
+        ok7, ln = ab_r_uleb(&r); ok8, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 { return zxb1_load_fail(); }
+        add_cfield(ClassFieldNode {
+            vis: vis, is_static: is_st, is_val: is_v, name: ab_r_str(&r, nm),
+            ty: if ty >= 0 { ty + b_types } else { -1 },
+            init_expr: if ini >= 0 { ini + b_exprs } else { -1 },
+            line: ln, col: cl,
+        });
+        k += 1;
+    }
+    ok_cm, n_cm = ab_r_uleb(&r);
+    if !ok_cm || n_cm < 0 || n_cm > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_cm {
+        ok1, vis = ab_r_uleb(&r); ok2, is_st = ab_r_uleb(&r); ok3, is_vi = ab_r_uleb(&r); ok4, is_ov = ab_r_uleb(&r);
+        ok5, nm = ab_r_uleb(&r); ok6, rty = ab_r_zvar(&r); ok7, bie = ab_r_uleb(&r); ok8, bid = ab_r_zvar(&r);
+        ok9, ps = ab_r_uleb(&r); ok10, pl = ab_r_uleb(&r); ok11, tps = ab_r_uleb(&r); ok12, tpl = ab_r_uleb(&r);
+        ok13, allow = ab_r_uleb(&r); ok14, ln = ab_r_uleb(&r); ok15, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8
+            || !ok9 || !ok10 || !ok11 || !ok12 || !ok13 || !ok14 || !ok15 { return zxb1_load_fail(); }
+        int r_ps = if pl > 0 { ps + b_ints } else { 0 };
+        if pl > 0 {
+            if ps + pl > n_ints { return zxb1_load_fail(); }
+            int j = 0;
+            while j < pl { g_ints[r_ps + j] = g_ints[r_ps + j] + b_params; j += 1; }
+        }
+        int r_tps = if tpl > 0 { g_strs_len } else { 0 };
+        if tpl > 0 {
+            if tps + tpl > n_ints { return zxb1_load_fail(); }
+            int j = 0;
+            while j < tpl { pool_push_str(ab_r_str(&r, g_ints[b_ints + tps + j])); j += 1; }
+        }
+        g_pending_cmethod_allow = allow;
+        add_cmethod(ClassMethodNode {
+            vis: vis, is_static: is_st, is_virtual: is_vi, is_override: is_ov, name: ab_r_str(&r, nm),
+            ret_ty: if rty >= 0 { rty + b_types } else { -1 },
+            body_is_expr: bie,
+            body_id: if bid >= 0 { (if bie != 0 { bid + b_exprs } else { bid + b_blocks }) } else { -1 },
+            params_start: r_ps, params_len: pl, tp_start: r_tps, tp_len: tpl, line: ln, col: cl,
+        });
+        k += 1;
+    }
+    ok_cd, n_cd = ab_r_uleb(&r);
+    if !ok_cd || n_cd < 0 || n_cd > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_cd {
+        ok1, vis = ab_r_uleb(&r); ok2, nm = ab_r_uleb(&r); ok3, tps = ab_r_uleb(&r); ok4, tpl = ab_r_uleb(&r);
+        ok5, bs = ab_r_uleb(&r); ok6, bl = ab_r_uleb(&r); ok7, fs = ab_r_uleb(&r); ok8, fl = ab_r_uleb(&r);
+        ok9, ms = ab_r_uleb(&r); ok10, ml = ab_r_uleb(&r); ok11, hct = ab_r_uleb(&r); ok12, cvis = ab_r_uleb(&r);
+        ok13, cps = ab_r_uleb(&r); ok14, cpl = ab_r_uleb(&r); ok15, chs = ab_r_uleb(&r); ok16, csas = ab_r_uleb(&r);
+        ok17, csal = ab_r_uleb(&r); ok18, cblk = ab_r_zvar(&r); ok19, cln = ab_r_uleb(&r); ok20, ccl = ab_r_uleb(&r);
+        ok21, hdt = ab_r_uleb(&r); ok22, dvis = ab_r_uleb(&r); ok23, dblk = ab_r_zvar(&r); ok24, dln = ab_r_uleb(&r);
+        ok25, dcl = ab_r_uleb(&r); ok26, ln = ab_r_uleb(&r); ok27, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok10
+            || !ok11 || !ok12 || !ok13 || !ok14 || !ok15 || !ok16 || !ok17 || !ok18 || !ok19 || !ok20
+            || !ok21 || !ok22 || !ok23 || !ok24 || !ok25 || !ok26 || !ok27 { return zxb1_load_fail(); }
+        int r_tps = if tpl > 0 { g_strs_len } else { 0 };
+        if tpl > 0 {
+            if tps + tpl > n_ints { return zxb1_load_fail(); }
+            int j = 0; while j < tpl { pool_push_str(ab_r_str(&r, g_ints[b_ints + tps + j])); j += 1; }
+        }
+        int r_bs = if bl > 0 { g_strs_len } else { 0 };
+        if bl > 0 {
+            if bs + bl > n_ints { return zxb1_load_fail(); }
+            int j = 0; while j < bl { pool_push_str(ab_r_str(&r, g_ints[b_ints + bs + j])); j += 1; }
+        }
+        int r_fs = if fl > 0 { fs + b_ints } else { 0 };
+        if fl > 0 {
+            if fs + fl > n_ints { return zxb1_load_fail(); }
+            int j = 0;
+            while j < fl {
+                int fv = g_ints[r_fs + j];
+                if fv < 0 || fv >= n_cf { return zxb1_load_fail(); }
+                g_ints[r_fs + j] = fv + b_cfields;
+                j += 1;
+            }
+        }
+        int r_ms = if ml > 0 { ms + b_ints } else { 0 };
+        if ml > 0 {
+            if ms + ml > n_ints { return zxb1_load_fail(); }
+            int j = 0;
+            while j < ml {
+                int mv = g_ints[r_ms + j];
+                if mv < 0 || mv >= n_cm { return zxb1_load_fail(); }
+                g_ints[r_ms + j] = mv + b_cmethods;
+                j += 1;
+            }
+        }
+        int r_cps = if cpl > 0 { cps + b_ints } else { 0 };
+        if cpl > 0 {
+            if cps + cpl > n_ints { return zxb1_load_fail(); }
+            int j = 0; while j < cpl { g_ints[r_cps + j] = g_ints[r_cps + j] + b_params; j += 1; }
+        }
+        int r_csas = if csal > 0 { csas + b_ints } else { 0 };
+        if csal > 0 {
+            if csas + csal > n_ints { return zxb1_load_fail(); }
+            int j = 0; while j < csal { g_ints[r_csas + j] = g_ints[r_csas + j] + b_exprs; j += 1; }
+        }
+        add_cdecl(ClassDeclNode {
+            vis: vis, name: ab_r_str(&r, nm), tp_start: r_tps, tp_len: tpl,
+            bases_start: r_bs, bases_len: bl, fields_start: r_fs, fields_len: fl,
+            methods_start: r_ms, methods_len: ml,
+            has_ctor: hct, ctor_vis: cvis, ctor_params_start: r_cps, ctor_params_len: cpl,
+            ctor_has_super: chs, ctor_super_args_start: r_csas, ctor_super_args_len: csal,
+            ctor_body_block: if cblk >= 0 { cblk + b_blocks } else { -1 }, ctor_line: cln, ctor_col: ccl,
+            has_dtor: hdt, dtor_vis: dvis,
+            dtor_body_block: if dblk >= 0 { dblk + b_blocks } else { -1 }, dtor_line: dln, dtor_col: dcl,
+            line: ln, col: cl,
+        });
+        k += 1;
+    }
+
+    // 16. Interface methods & decls
+    ok_im, n_im = ab_r_uleb(&r);
+    if !ok_im || n_im < 0 || n_im > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_im {
+        ok1, nm = ab_r_uleb(&r); ok2, ps = ab_r_uleb(&r); ok3, pl = ab_r_uleb(&r);
+        ok4, rty = ab_r_zvar(&r); ok5, ln = ab_r_uleb(&r); ok6, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 { return zxb1_load_fail(); }
+        int r_ps = if pl > 0 { ps + b_ints } else { 0 };
+        if pl > 0 {
+            if ps + pl > n_ints { return zxb1_load_fail(); }
+            int j = 0; while j < pl { g_ints[r_ps + j] = g_ints[r_ps + j] + b_params; j += 1; }
+        }
+        add_imethod(IfaceMethodNode {
+            name: ab_r_str(&r, nm), params_start: r_ps, params_len: pl,
+            ret_ty: if rty >= 0 { rty + b_types } else { -1 }, line: ln, col: cl,
+        });
+        k += 1;
+    }
+    ok_id, n_id = ab_r_uleb(&r);
+    if !ok_id || n_id < 0 || n_id > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_id {
+        ok1, vis = ab_r_uleb(&r); ok2, nm = ab_r_uleb(&r); ok3, ps = ab_r_uleb(&r); ok4, pl = ab_r_uleb(&r);
+        ok5, ms = ab_r_uleb(&r); ok6, ml = ab_r_uleb(&r); ok7, ln = ab_r_uleb(&r); ok8, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 { return zxb1_load_fail(); }
+        int r_ps = if pl > 0 { g_strs_len } else { 0 };
+        if pl > 0 {
+            if ps + pl > n_ints { return zxb1_load_fail(); }
+            int j = 0; while j < pl { pool_push_str(ab_r_str(&r, g_ints[b_ints + ps + j])); j += 1; }
+        }
+        int r_ms = if ml > 0 { ms + b_ints } else { 0 };
+        if ml > 0 {
+            if ms + ml > n_ints { return zxb1_load_fail(); }
+            int j = 0;
+            while j < ml {
+                int mv = g_ints[r_ms + j];
+                if mv < 0 || mv >= n_im { return zxb1_load_fail(); }
+                g_ints[r_ms + j] = mv + b_imethods;
+                j += 1;
+            }
+        }
+        add_idecl(IfaceDeclNode {
+            vis: vis, name: ab_r_str(&r, nm), parents_start: r_ps, parents_len: pl,
+            methods_start: r_ms, methods_len: ml, line: ln, col: cl,
+        });
+        k += 1;
+    }
+
+    // 17. Where bounds & dep attrs
+    ok_wb, n_wb = ab_r_uleb(&r);
+    if !ok_wb || n_wb < 0 || n_wb > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_wb {
+        ok1, tp = ab_r_uleb(&r); ok2, bd = ab_r_uleb(&r); ok3, ln = ab_r_uleb(&r); ok4, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 { return zxb1_load_fail(); }
+        where_bound_push(ab_r_str(&r, tp), ab_r_str(&r, bd), ln, cl);
+        k += 1;
+    }
+    ok_dp, n_dp = ab_r_uleb(&r);
+    if !ok_dp || n_dp < 0 || n_dp > r.n - r.pos { return zxb1_load_fail(); }
+    k = 0;
+    while k < n_dp {
+        ok1, sp = ab_r_uleb(&r); ok2, ln = ab_r_uleb(&r); ok3, cl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 { return zxb1_load_fail(); }
+        dep_attr_push(ab_r_str(&r, sp), ln, cl);
+        k += 1;
+    }
+
+    // 18. Items
+    ok_it, n_it = ab_r_uleb(&r);
+    if !ok_it || n_it < 0 || n_it > r.n - r.pos { return zxb1_load_fail(); }
+    str saved_file = g_cur_file;
+    int saved_mod = g_cur_mod_id;
+    k = 0;
+    while k < n_it {
+        ok1, lm = ab_r_uleb(&r); ok2, ik = ab_r_uleb(&r); ok3, nm = ab_r_uleb(&r); ok4, abi = ab_r_uleb(&r);
+        ok5, isv = ab_r_uleb(&r); ok6, ty = ab_r_zvar(&r); ok7, bie = ab_r_uleb(&r); ok8, bid = ab_r_zvar(&r);
+        ok9, ls = ab_r_uleb(&r); ok10, ll = ab_r_uleb(&r); ok11, tps = ab_r_uleb(&r); ok12, tpl = ab_r_uleb(&r);
+        ok13, ln = ab_r_uleb(&r); ok14, cl = ab_r_uleb(&r);
+        ok15, allow = ab_r_uleb(&r); ok16, isas = ab_r_uleb(&r); ok17, futc = ab_r_uleb(&r);
+        ok18, ws = ab_r_uleb(&r); ok19, wl = ab_r_uleb(&r);
+        ok20, ds = ab_r_uleb(&r); ok21, dl = ab_r_uleb(&r);
+        ok22, bspec = ab_r_uleb(&r); ok23, bln = ab_r_uleb(&r); ok24, bcl = ab_r_uleb(&r);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok10
+            || !ok11 || !ok12 || !ok13 || !ok14 || !ok15 || !ok16 || !ok17 || !ok18 || !ok19
+            || !ok20 || !ok21 || !ok22 || !ok23 || !ok24 || lm < 0 || lm >= mc {
+            g_cur_file = saved_file;
+            g_cur_mod_id = saved_mod;
+            return zxb1_load_fail();
+        }
+        int r_ls = if ll > 0 { ls + b_ints } else { 0 };
+        if ll > 0 && ls + ll > n_ints {
+            g_cur_file = saved_file;
+            g_cur_mod_id = saved_mod;
+            return zxb1_load_fail();
+        }
+        int r_bid = bid;
+        if ik == IT_FN {
+            if ll > 0 { int j = 0; while j < ll { g_ints[r_ls + j] = g_ints[r_ls + j] + b_params; j += 1; } }
+            r_bid = if bid >= 0 { (if bie != 0 { bid + b_exprs } else { bid + b_blocks }) } else { -1 };
+        } else if ik == IT_EXTERN {
+            if ll > 0 { int j = 0; while j < ll { g_ints[r_ls + j] = g_ints[r_ls + j] + b_params; j += 1; } }
+        } else if ik == IT_STRUCT {
+            if ll > 0 { int j = 0; while j < ll { g_ints[r_ls + j] = g_ints[r_ls + j] + b_fields; j += 1; } }
+        } else if ik == IT_ENUM {
+            if ll > 0 { int j = 0; while j < ll { g_ints[r_ls + j] = g_ints[r_ls + j] + b_vars; j += 1; } }
+        } else if ik == IT_GLOBAL {
+            r_bid = if bid >= 0 { bid + b_exprs } else { -1 };
+        } else if ik == IT_CLASS {
+            r_bid = if bid >= 0 { bid + b_cdecls } else { -1 };
+        } else if ik == IT_INTERFACE {
+            r_bid = if bid >= 0 { bid + b_idecls } else { -1 };
+        }
+        int r_tps = if tpl > 0 { g_strs_len } else { 0 };
+        if tpl > 0 {
+            if tps + tpl > n_ints {
+                g_cur_file = saved_file;
+                g_cur_mod_id = saved_mod;
+                return zxb1_load_fail();
+            }
+            int j = 0; while j < tpl { pool_push_str(ab_r_str(&r, g_ints[b_ints + tps + j])); j += 1; }
+        }
+
+        clear_pending_item_attrs();
+        g_pending_allow_unwrap = allow;
+        g_pending_is_async = isas;
+        g_pending_where_start = if wl > 0 { ws + b_wheres } else { 0 };
+        g_pending_where_len = wl;
+        g_pending_dep_start = if dl > 0 { ds + b_deps } else { 0 };
+        g_pending_dep_len = dl;
+        g_pending_bind_spec = ab_r_str(&r, bspec);
+        g_pending_bind_line = bln;
+        g_pending_bind_col = bcl;
+        g_pending_bind_mod = -1;
+        g_cur_mod_id = lmods[lm];
+        g_cur_file = g_mods_key[lmods[lm]];
+        int new_it = add_item(ItemNode {
+            kind: ik, name: ab_r_str(&r, nm), abi: ab_r_str(&r, abi), is_val: isv,
+            ty: if ty >= 0 { ty + b_types } else { -1 },
+            body_is_expr: bie, body_id: r_bid,
+            list_start: r_ls, list_len: ll, line: ln, col: cl,
+            sem_id: -1, tp_start: r_tps, tp_len: tpl,
+        });
+        g_item_fut_cancel[new_it] = ab_r_str(&r, futc);
+        clear_pending_item_attrs();
+        k += 1;
+    }
+    g_cur_file = saved_file;
+    g_cur_mod_id = saved_mod;
+
+    if r.pos != r.n {
+        return zxb1_load_fail();
+    }
+
+    return ZxbLoadOut {
+        ok: true,
+        entry_mod: lmods[0],
+        lmods: lmods,
+        lmods_len: mc,
+        imp_owner: io,
+        imp_spec: isp,
+        imp_alias: ia,
+        imp_len: ic,
+    };
+}

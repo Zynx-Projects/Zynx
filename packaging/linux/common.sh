@@ -34,13 +34,42 @@ to_pkg_version() {
     fi
 }
 
-verify_elf64_x64() {
+resolve_linux_arch() {
+    local requested="${1:-}"
+    if [ -z "$requested" ]; then
+        requested="$(uname -m)"
+    fi
+    case "$requested" in
+        x86_64|amd64) printf '%s' "x86_64" ;;
+        aarch64|arm64) printf '%s' "aarch64" ;;
+        *)
+            echo "error: unsupported Linux architecture '$requested' (expected x86_64/amd64 or aarch64/arm64)" >&2
+            exit 2
+            ;;
+    esac
+}
+
+verify_elf64_arch() {
     local path="$1"
+    local arch="${2:-x86_64}"
     local header
     header="$(od -An -tx1 -N5 "$path" | tr -d ' \n')"
     if [ "$header" != "7f454c4602" ]; then
         echo "error: expected ELF64 binary at $path (got header '$header')" >&2
         exit 1
+    fi
+    local mach_hex
+    mach_hex="$(od -An -tx1 -j18 -N2 "$path" | tr -d ' \n')"
+    if [ "$arch" = "aarch64" ]; then
+        if [ "$mach_hex" != "b700" ]; then
+            echo "error: expected EM_AARCH64 ELF64 binary at $path (got e_machine LE '$mach_hex')" >&2
+            exit 1
+        fi
+    else
+        if [ "$mach_hex" != "3e00" ]; then
+            echo "error: expected EM_X86_64 ELF64 binary at $path (got e_machine LE '$mach_hex')" >&2
+            exit 1
+        fi
     fi
 }
 
@@ -48,13 +77,14 @@ verify_linux_inputs() {
     local repo_root="$1"
     local bin_dir="$2"
     local std_dir="$3"
+    local arch="${4:-x86_64}"
     local t f
     for t in "${ZYNX_TOOLS[@]}"; do
         if [ ! -f "$bin_dir/$t" ]; then
             echo "error: missing tool binary: $bin_dir/$t" >&2
             exit 1
         fi
-        verify_elf64_x64 "$bin_dir/$t"
+        verify_elf64_arch "$bin_dir/$t" "$arch"
     done
     if [ ! -f "$std_dir/std.zm" ]; then
         echo "error: missing std/std.zm in $std_dir" >&2
@@ -87,8 +117,28 @@ EOF
         chmod 0755 "$root/usr/bin/$t"
     done
 
-    for f in "$std_dir"/*.zx "$std_dir/std.zm"; do
-        install -m 0644 "$f" "$root/usr/lib/zynx/std/$(basename "$f")"
+    install -m 0644 "$std_dir/std.zm" "$root/usr/lib/zynx/std/std.zm"
+    if [ -d "$REPO_ROOT/web" ]; then
+        mkdir -p "$root/usr/lib/zynx/web/playground"
+        install -m 0644 "$REPO_ROOT/web/zynx-host.mjs" "$root/usr/lib/zynx/web/zynx-host.mjs"
+        install -m 0644 "$REPO_ROOT/web/zynx-run.mjs" "$root/usr/lib/zynx/web/zynx-run.mjs"
+        for wf in index.html playground.mjs build-assets.mjs; do
+            if [ -f "$REPO_ROOT/web/playground/$wf" ]; then
+                install -m 0644 "$REPO_ROOT/web/playground/$wf" "$root/usr/lib/zynx/web/playground/$wf"
+            fi
+        done
+    fi
+    for sub in "$std_dir"/*/; do
+        [ -d "$sub" ] || continue
+        sub_name="$(basename "$sub")"
+        mkdir -p "$root/usr/lib/zynx/std/$sub_name"
+        for f in "$sub"/*.zx; do
+            [ -f "$f" ] || continue
+            install -m 0644 "$f" "$root/usr/lib/zynx/std/$sub_name/$(basename "$f")"
+        done
+        if [ -f "$sub/mod.zm" ]; then
+            install -m 0644 "$sub/mod.zm" "$root/usr/lib/zynx/std/$sub_name/mod.zm"
+        fi
     done
 
     install -m 0644 "$repo_root/bootstrap/bootstrap.lock" "$root/usr/share/doc/zynx/bootstrap.lock"

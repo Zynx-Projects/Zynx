@@ -1,6 +1,6 @@
-import "std/io";
-import "std/os";
-import "std/mem";
+import "std/io/io";
+import "std/sys/os";
+import "std/core/mem";
 
 fn main() => int {
     println(env_or("ZYNX_DIFF_MISSING_ENV", "fallback"));
@@ -8,8 +8,8 @@ fn main() => int {
 
     int os = os_id();
     int arch = arch_id();
-    bool host_ok = (os == OS_LINUX && arch == ARCH_X64)
-        || (os == OS_WINDOWS && arch == ARCH_X64)
+    bool host_ok = (os == OS_LINUX && (arch == ARCH_X64 || arch == ARCH_ARM64 || arch == ARCH_X86 || arch == ARCH_ARM))
+        || (os == OS_WINDOWS && (arch == ARCH_X64 || arch == ARCH_X86 || arch == ARCH_ARM))
         || (os == OS_MACOS && arch == ARCH_ARM64);
     if host_ok {
         println("host-ok");

@@ -1,5 +1,5 @@
-import "std/console";
-import "std/mem";
+import "std/io/console";
+import "std/core/mem";
 
 // Regression test: class constructors and destructors whose body ends with a
 // void `if` expression (stored as `tail_expr`) must execute that tail branch.

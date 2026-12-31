@@ -1,4 +1,4 @@
-import "std/math" as std;
+import "std/math/math" as std;
 
 fn main() => int {
     return 0;

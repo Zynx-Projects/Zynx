@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Zynx 浏览器 Playground</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1115;
+      --panel: #171a21;
+      --border: #2a2f3a;
+      --text: #e6e9ef;
+      --muted: #98a2b3;
+      --accent: #4f9cf9;
+      --accent-hover: #6cb0ff;
+      --ok: #3fb950;
+      --err: #f85149;
+      --danger-bg: #3b1d20;
+      --danger-border: #6e2d33;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    body.embed {
+      height: 100vh;
+      min-height: 0;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    body.embed header {
+      padding: 7px 10px;
+      gap: 6px;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+    }
+    body.embed header h1 {
+      font-size: 13px;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    body.embed .embed-hide {
+      display: none;
+    }
+    select, button {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #1f2430;
+      color: var(--text);
+      padding: 5px 10px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #09111f;
+      font-weight: 600;
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    button.danger {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: #ffb4b4;
+    }
+    button.danger:hover:not(:disabled) {
+      background: #4d2226;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 12px;
+      padding: 12px;
+      min-height: 0;
+    }
+    body.embed main {
+      gap: 8px;
+      padding: 8px;
+    }
+    .pane {
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      min-height: 440px;
+    }
+    body.embed .pane {
+      min-height: 0;
+    }
+    .pane-title {
+      padding: 7px 12px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    textarea {
+      flex: 1;
+      width: 100%;
+      border: 0;
+      resize: none;
+      padding: 12px;
+      background: #0d1016;
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.55;
+      outline: none;
+      tab-size: 4;
+    }
+    details.stdin-box {
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+    }
+    details.stdin-box summary {
+      padding: 5px 12px;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    details.stdin-box textarea {
+      flex: none;
+      height: 76px;
+      border-top: 1px solid var(--border);
+      padding: 8px 12px;
+    }
+    pre {
+      margin: 0;
+      padding: 12px;
+      flex: 1;
+      overflow: auto;
+      background: #0d1016;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .status-ok { color: var(--ok); }
+    .status-err { color: var(--err); }
+    @media (max-width: 860px) {
+      main { grid-template-columns: 1fr; }
+      body.embed { height: auto; min-height: 100vh; }
+      body.embed .pane { min-height: 220px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Zynx 浏览器 Playground</h1>
+    <div class="controls">
+      <select id="optLevel" title="优化等级">
+        <option value="-O0">-O0</option>
+        <option value="-O1">-O1</option>
+        <option value="-O2" selected>-O2</option>
+        <option value="-O3">-O3</option>
+      </select>
+      <select id="timeoutSel" title="运行超时（强制终止 Worker）">
+        <option value="5">超时 5s</option>
+        <option value="10" selected>超时 10s</option>
+        <option value="30">超时 30s</option>
+        <option value="0">不限</option>
+      </select>
+      <select id="preset" class="embed-hide" title="示例预设">
+        <option value="hello">示例：Hello</option>
+        <option value="fib">示例：斐波那契</option>
+        <option value="struct">示例：结构体与切片</option>
+        <option value="diag">示例：新报错诊断</option>
+        <option value="panic">示例：越界陷阱（101）</option>
+      </select>
+      <button id="shareBtn" class="embed-hide" title="生成并复制 #code= 分享链接">分享</button>
+      <button id="stopBtn" class="danger" disabled title="终止当前 Worker">停止</button>
+      <button id="runBtn" class="primary" title="编译并运行 (Ctrl+Enter)">运行</button>
+    </div>
+  </header>
+  <main>
+    <section class="pane">
+      <div class="pane-title">
+        <span>main.zx</span>
+        <span id="compilerStatus">未加载（点击运行后按需加载）</span>
+      </div>
+      <textarea id="source" spellcheck="false"></textarea>
+      <details id="stdinWrap" class="stdin-box">
+        <summary>stdin 输入</summary>
+        <textarea id="stdin" spellcheck="false" placeholder="可选：传给程序的标准输入"></textarea>
+      </details>
+    </section>
+    <section class="pane">
+      <div class="pane-title">
+        <span>运行输出</span>
+        <span id="runMeta"></span>
+      </div>
+      <pre id="output"></pre>
+    </section>
+  </main>
+  <script type="module" src="./playground.mjs"></script>
+</body>
+</html>

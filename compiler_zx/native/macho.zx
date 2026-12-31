@@ -102,16 +102,17 @@ fn xm_import_name(int idx) => str {
     if idx == 29 { return "_posix_spawn_file_actions_addclose"; }
     if idx == 30 { return "_posix_spawn_file_actions_destroy"; }
     if idx == 31 { return "_clock_gettime_nsec_np"; }
-    if idx == 32 { return "_usleep"; }
+    if idx == 32 { return "_nanosleep"; }
     if idx == 33 { return "_pthread_create"; }
     if idx == 34 { return "_pthread_join"; }
     if idx == 35 { return "_dlopen"; }
     if idx == 36 { return "_dlsym"; }
     if idx == 37 { return "_dlclose"; }
-    return "_dlerror";
+    if idx == 38 { return "_dlerror"; }
+    return "__NSGetEnviron";
 }
 
-fn xm_build_chained_fixups(int imp_count, int data_seg_off, int data_pages, int seg_count) => XByteBuf {
+fn xm_build_chained_fixups(int imp_count, *int imp_orig_idx, int data_seg_off, int data_pages, int seg_count) => XByteBuf {
     int starts_offset = 32;
     int seg_starts_rel = 24;
     int seg_starts_size = x_align_up(22 + data_pages * 2, 8);
@@ -121,11 +122,11 @@ fn xm_build_chained_fixups(int imp_count, int data_seg_off, int data_pages, int 
 
     XByteBuf syms = xb_new();
     xb_push(&syms, 0);
-    *int sym_offs = alloc(imp_count * 8) as *int;
+    *int sym_offs = alloc((if imp_count > 0 { imp_count } else { 1 }) * 8) as *int;
     int i = 0;
     while i < imp_count {
         sym_offs[i] = syms.len;
-        xb_append_cstr(&syms, xm_import_name(i));
+        xb_append_cstr(&syms, xm_import_name(imp_orig_idx[i]));
         i += 1;
     }
 
@@ -197,7 +198,32 @@ fn xmacho_emit(int unused_opt) => XByteBuf {
     int rodata_vaddr = XMO_TEXT_VMADDR + rodata_file_off;
     int text_seg_size = x_align_up(rodata_file_off + rodata.len, XMO_PAGE_SIZE);
 
-    int imp_count = 39;
+    // Prune unused libSystem imports to only those referenced by AREL_GOT relocs.
+    int total_imps = 40;
+    *int imp_remap = alloc(total_imps * 8) as *int;
+    *int imp_orig_idx = alloc(total_imps * 8) as *int;
+    int mi = 0;
+    while mi < total_imps { imp_remap[mi] = -1; mi += 1; }
+    int ri0 = 0;
+    while ri0 < aa_relocs_len {
+        if aa_relocs[ri0 + 1] == AREL_GOT {
+            int g = aa_relocs[ri0 + 2];
+            if g >= 0 && g < total_imps && imp_remap[g] < 0 {
+                imp_remap[g] = 0;
+            }
+        }
+        ri0 += 4;
+    }
+    int imp_count = 0;
+    mi = 0;
+    while mi < total_imps {
+        if imp_remap[mi] == 0 {
+            imp_remap[mi] = imp_count;
+            imp_orig_idx[imp_count] = mi;
+            imp_count += 1;
+        }
+        mi += 1;
+    }
     int data_seg_file_off = text_seg_size;
     int data_seg_vaddr = XMO_TEXT_VMADDR + data_seg_file_off;
     int got_size = x_align_up(imp_count * 8, 8);
@@ -223,7 +249,8 @@ fn xmacho_emit(int unused_opt) => XByteBuf {
         } else if tkind == AREL_DATA {
             target_vaddr = data_sec_vaddr + toff;
         } else {
-            target_vaddr = data_seg_vaddr + toff * 8;
+            int gidx = if toff >= 0 && toff < total_imps && imp_remap[toff] >= 0 { imp_remap[toff] } else { 0 };
+            target_vaddr = data_seg_vaddr + gidx * 8;
         }
 
         int b0 = code.data[roff] as int;
@@ -305,7 +332,9 @@ fn xmacho_emit(int unused_opt) => XByteBuf {
     }
 
     int seg_count = if g_dwarf_enabled { 5 } else { 4 };
-    XByteBuf fixups = xm_build_chained_fixups(imp_count, data_seg_file_off, data_pages, seg_count);
+    XByteBuf fixups = xm_build_chained_fixups(imp_count, imp_orig_idx, data_seg_file_off, data_pages, seg_count);
+    free(imp_remap as *u8);
+    free(imp_orig_idx as *u8);
 
     int linkedit_file_off = dwarf_seg_file_off + dwarf_seg_size;
     int linkedit_vaddr = XMO_TEXT_VMADDR + linkedit_file_off;
@@ -318,7 +347,7 @@ fn xmacho_emit(int unused_opt) => XByteBuf {
 
     int codesig_file_off = x_align_up(linkedit_after_syms, 16);
     int code_limit = codesig_file_off;
-    int n_code_slots = (code_limit + XMO_CS_PAGE_SIZE - 1) / XMO_CS_PAGE_SIZE;
+    int n_code_slots = code_limit / XMO_CS_PAGE_SIZE + (if code_limit % XMO_CS_PAGE_SIZE != 0 { 1 } else { 0 });
     int ident_len = 5; // "zynx\0"
     int cd_header_size = 88;
     int superblob_header = 20;
@@ -452,6 +481,7 @@ fn xmacho_emit(int unused_opt) => XByteBuf {
     if rodata.len > 0 {
         copy_bytes(&out.data[rodata_file_off], rodata.data, rodata.len);
     }
+    aa_apply_data_inits(out.data, data_seg_file_off + data_sec_off, data_sec_size);
     // Emit chained bind slots in __DATA,__got (bit63=1, next=2 if non-last, ordinal=i).
     int i = 0;
     while i < imp_count {
@@ -512,7 +542,11 @@ fn xmacho_emit(int unused_opt) => XByteBuf {
         if pe > code_limit {
             pe = code_limit;
         }
-        xsha256_slice(out.data, ps, pe - ps, out.data, hashes_pos + slot * 32);
+        if pe - ps == 4096 {
+            xsha256_page4k(out.data, ps, out.data, hashes_pos + slot * 32);
+        } else {
+            xsha256_slice(out.data, ps, pe - ps, out.data, hashes_pos + slot * 32);
+        }
         slot += 1;
     }
 

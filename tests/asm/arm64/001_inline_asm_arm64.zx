@@ -1,4 +1,4 @@
-import "std/console";
+import "std/io/console";
 
 fn sum_to(int n) => int {
     int out = 0;

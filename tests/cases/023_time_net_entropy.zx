@@ -1,12 +1,12 @@
-import "std/console";
-import "std/entropy";
-import "std/mem";
-import "std/net";
-import "std/os";
-import "std/result";
-import "std/sync";
-import "std/thread";
-import "std/time";
+import "std/io/console";
+import "std/math/entropy";
+import "std/core/mem";
+import "std/net/net";
+import "std/sys/os";
+import "std/core/result";
+import "std/sync/sync";
+import "std/sync/thread";
+import "std/time/time";
 
 struct NetTestCfg {
     int port;
@@ -50,7 +50,7 @@ fn tcpPollServer(*u8 arg) => void {
 }
 
 fn main() => int {
-    // std/entropy
+    // std/math/entropy
     if entropyBackendName().len == 0 { return 1; }
     *u8 ebuf = allocZeroed<u8>(16);
     if !result_is_ok(entropyBytes(sliceFromParts<u8>(ebuf, 16))) { free(ebuf); return 2; }
@@ -64,7 +64,7 @@ fn main() => int {
     free(ebuf);
     if !anyNz || !allZero { return 3; }
 
-    // std/time
+    // std/time/time
     int m1 = monotonicNs();
     int m2 = monotonicNs();
     int sec = wallClockUnixSec();
@@ -79,7 +79,7 @@ fn main() => int {
     str_free(sEpoch); str_free(sLeap); str_free(sPre);
     if !timeOk { return 5; }
 
-    // std/net: parseIpv4 + Layer-2 Ethernet header/MAC helpers
+    // std/net/net: parseIpv4 + Layer-2 Ethernet header/MAC helpers
     match parseIpv4("127.0.0.1") {
         Ok(ip) => { if ip.a != 127 || ip.b != 0 || ip.c != 0 || ip.d != 1 { return 6; } },
         Err(e) => { return 6; },
@@ -107,7 +107,7 @@ fn main() => int {
         if !result_is_ok(ifaceIndex(loName)) { return 12; }
     }
 
-    // std/net: UDP loopback C/S with recvFrom + timeout
+    // std/net/net: UDP loopback C/S with recvFrom + timeout
     UdpSocket uSrv = UdpSocket();
     UdpSocket uCli = UdpSocket();
     if !result_is_ok(uSrv.bind(127, 0, 0, 1, 49181)) { return 13; }
@@ -122,7 +122,7 @@ fn main() => int {
     free(ubuf);
     if !udpOk { return 17; }
 
-    // std/net: TCP loopback with pollOne + tcpConnectTimeout + non-blocking toggle
+    // std/net/net: TCP loopback with pollOne + tcpConnectTimeout + non-blocking toggle
     NetTestCfg cfg = NetTestCfg { port: 49210, ready: 0, ok: 0 };
     Thread t = spawn_thread(tcpPollServer, (&cfg) as *u8);
     int spins = 0;

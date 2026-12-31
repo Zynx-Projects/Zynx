@@ -1,4 +1,4 @@
-import "std/result";
+import "std/core/result";
 
 fn ok_val() => Result<int, str> => Result::Ok(1);
 

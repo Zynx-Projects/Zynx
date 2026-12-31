@@ -1,4 +1,4 @@
-import "std/console";
+import "std/io/console";
 
 val u8 G_CH = 'Z';
 val int G_MIN = -9223372036854775808;

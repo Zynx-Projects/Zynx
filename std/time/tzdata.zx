@@ -1,0 +1,238 @@
+//! Zynx Standard Library: Hand-Maintained IANA Timezone Rule Table (`import "std/time/tzdata";`).
+//! Pure-Zynx human-readable database of modern IANA timezone offsets, DST rules, and
+//! canonical aliases (zero generator scripts, zero external runtime dependencies).
+//!
+//! To add or adjust a timezone rule, edit `tzCanonicalAlias` / `tzLookupRule` directly.
+//! For full historical pre-1970 transitions, `std/time/time::loadTimeZone` automatically
+//! prefers OS `/usr/share/zoneinfo/` TZif v2/v3 files when present on disk.
+
+/// Declarative rule describing one IANA timezone's standard offset and annual DST rule.
+///
+/// `dstRuleKind`:
+/// - `0`: no DST (fixed `stdOffsetSec` year-round).
+/// - `1`: Northern-hemisphere DST (`startUtc <= unixSec < endUtc`).
+/// - `2`: Southern-hemisphere DST spanning year-end (`unixSec < endUtc || unixSec >= startUtc`).
+///
+/// `startNth` / `endNth`: `1..4` = nth weekday of month, `5` = last weekday of month.
+/// `startDow` / `endDow`: `0` = Sunday .. `6` = Saturday.
+/// `startIsUtc` / `endIsUtc`: `1` if transition hour is UTC (EU), `0` if local wall time (US/AU/NZ).
+pub struct TzRuleSpec {
+    str name;
+    int stdOffsetSec;
+    str stdAbbr;
+    int dstOffsetSec;
+    str dstAbbr;
+    int dstRuleKind;
+    int startMonth;
+    int startNth;
+    int startDow;
+    int startHour;
+    int startIsUtc;
+    int endMonth;
+    int endNth;
+    int endDow;
+    int endHour;
+    int endIsUtc;
+}
+
+fn tzFixed(str name, int offsetSec, str abbr) => TzRuleSpec {
+    return TzRuleSpec {
+        name: name, stdOffsetSec: offsetSec, stdAbbr: abbr,
+        dstOffsetSec: offsetSec, dstAbbr: abbr, dstRuleKind: 0,
+        startMonth: 0, startNth: 0, startDow: 0, startHour: 0, startIsUtc: 0,
+        endMonth: 0, endNth: 0, endDow: 0, endHour: 0, endIsUtc: 0,
+    };
+}
+
+fn tzUsDst(str name, int stdOff, str stdAb, int dstOff, str dstAb) => TzRuleSpec {
+    return TzRuleSpec {
+        name: name, stdOffsetSec: stdOff, stdAbbr: stdAb,
+        dstOffsetSec: dstOff, dstAbbr: dstAb, dstRuleKind: 1,
+        startMonth: 3, startNth: 2, startDow: 0, startHour: 2, startIsUtc: 0,
+        endMonth: 11, endNth: 1, endDow: 0, endHour: 2, endIsUtc: 0,
+    };
+}
+
+fn tzEuDst(str name, int stdOff, str stdAb, int dstOff, str dstAb) => TzRuleSpec {
+    return TzRuleSpec {
+        name: name, stdOffsetSec: stdOff, stdAbbr: stdAb,
+        dstOffsetSec: dstOff, dstAbbr: dstAb, dstRuleKind: 1,
+        startMonth: 3, startNth: 5, startDow: 0, startHour: 1, startIsUtc: 1,
+        endMonth: 10, endNth: 5, endDow: 0, endHour: 1, endIsUtc: 1,
+    };
+}
+
+/// Resolves common IANA legacy links and shorthand aliases to canonical names.
+pub fn tzCanonicalAlias(str name) => str {
+    if name == "Z" || name == "Etc/UTC" || name == "Etc/Zulu" || name == "Etc/UCT" || name == "UCT" { return "UTC"; }
+    if name == "Etc/GMT" || name == "Etc/GMT+0" || name == "Etc/GMT-0" || name == "Etc/GMT0" || name == "GMT0" { return "GMT"; }
+    if name == "US/Eastern" { return "America/New_York"; }
+    if name == "US/Central" { return "America/Chicago"; }
+    if name == "US/Mountain" { return "America/Denver"; }
+    if name == "US/Pacific" { return "America/Los_Angeles"; }
+    if name == "US/Alaska" { return "America/Anchorage"; }
+    if name == "US/Hawaii" { return "Pacific/Honolulu"; }
+    if name == "US/Arizona" { return "America/Phoenix"; }
+    if name == "Asia/Beijing" || name == "Asia/Chongqing" || name == "Asia/Harbin" || name == "PRC" { return "Asia/Shanghai"; }
+    if name == "Asia/Calcutta" { return "Asia/Kolkata"; }
+    if name == "Asia/Saigon" { return "Asia/Ho_Chi_Minh"; }
+    if name == "Asia/Katmandu" { return "Asia/Kathmandu"; }
+    if name == "Asia/Rangoon" { return "Asia/Yangon"; }
+    if name == "Europe/Kiev" { return "Europe/Kyiv"; }
+    if name == "Australia/ACT" || name == "Australia/Canberra" { return "Australia/Sydney"; }
+    if name == "Japan" { return "Asia/Tokyo"; }
+    if name == "ROK" { return "Asia/Seoul"; }
+    if name == "GB" { return "Europe/London"; }
+    if name == "NZ" { return "Pacific/Auckland"; }
+    return name;
+}
+
+/// Looks up a built-in IANA rule spec by name. Returns `(true, spec)` if found.
+pub fn tzLookupRule(str rawName) => (bool, TzRuleSpec) {
+    str name = tzCanonicalAlias(rawName);
+    // UTC & GMT
+    if name == "UTC" { return (true, tzFixed("UTC", 0, "UTC")); }
+    if name == "GMT" { return (true, tzFixed("GMT", 0, "GMT")); }
+    // Americas
+    if name == "America/New_York" { return (true, tzUsDst("America/New_York", -18000, "EST", -14400, "EDT")); }
+    if name == "America/Toronto" { return (true, tzUsDst("America/Toronto", -18000, "EST", -14400, "EDT")); }
+    if name == "America/Detroit" { return (true, tzUsDst("America/Detroit", -18000, "EST", -14400, "EDT")); }
+    if name == "America/Chicago" { return (true, tzUsDst("America/Chicago", -21600, "CST", -18000, "CDT")); }
+    if name == "America/Winnipeg" { return (true, tzUsDst("America/Winnipeg", -21600, "CST", -18000, "CDT")); }
+    if name == "America/Denver" { return (true, tzUsDst("America/Denver", -25200, "MST", -21600, "MDT")); }
+    if name == "America/Edmonton" { return (true, tzUsDst("America/Edmonton", -25200, "MST", -21600, "MDT")); }
+    if name == "America/Phoenix" { return (true, tzFixed("America/Phoenix", -25200, "MST")); }
+    if name == "America/Los_Angeles" { return (true, tzUsDst("America/Los_Angeles", -28800, "PST", -25200, "PDT")); }
+    if name == "America/Vancouver" { return (true, tzUsDst("America/Vancouver", -28800, "PST", -25200, "PDT")); }
+    if name == "America/Anchorage" { return (true, tzUsDst("America/Anchorage", -32400, "AKST", -28800, "AKDT")); }
+    if name == "Pacific/Honolulu" { return (true, tzFixed("Pacific/Honolulu", -36000, "HST")); }
+    if name == "America/Mexico_City" { return (true, tzFixed("America/Mexico_City", -21600, "CST")); }
+    if name == "America/Bogota" { return (true, tzFixed("America/Bogota", -18000, "-05")); }
+    if name == "America/Lima" { return (true, tzFixed("America/Lima", -18000, "-05")); }
+    if name == "America/Sao_Paulo" { return (true, tzFixed("America/Sao_Paulo", -10800, "-03")); }
+    if name == "America/Argentina/Buenos_Aires" { return (true, tzFixed("America/Argentina/Buenos_Aires", -10800, "-03")); }
+    // Europe
+    if name == "Europe/London" { return (true, tzEuDst("Europe/London", 0, "GMT", 3600, "BST")); }
+    if name == "Europe/Dublin" { return (true, tzEuDst("Europe/Dublin", 0, "GMT", 3600, "IST")); }
+    if name == "Europe/Lisbon" { return (true, tzEuDst("Europe/Lisbon", 0, "WET", 3600, "WEST")); }
+    if name == "Europe/Paris" { return (true, tzEuDst("Europe/Paris", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Berlin" { return (true, tzEuDst("Europe/Berlin", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Amsterdam" { return (true, tzEuDst("Europe/Amsterdam", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Brussels" { return (true, tzEuDst("Europe/Brussels", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Zurich" { return (true, tzEuDst("Europe/Zurich", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Madrid" { return (true, tzEuDst("Europe/Madrid", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Rome" { return (true, tzEuDst("Europe/Rome", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Vienna" { return (true, tzEuDst("Europe/Vienna", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Warsaw" { return (true, tzEuDst("Europe/Warsaw", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Prague" { return (true, tzEuDst("Europe/Prague", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Budapest" { return (true, tzEuDst("Europe/Budapest", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Stockholm" { return (true, tzEuDst("Europe/Stockholm", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Oslo" { return (true, tzEuDst("Europe/Oslo", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Copenhagen" { return (true, tzEuDst("Europe/Copenhagen", 3600, "CET", 7200, "CEST")); }
+    if name == "Europe/Helsinki" { return (true, tzEuDst("Europe/Helsinki", 7200, "EET", 10800, "EEST")); }
+    if name == "Europe/Athens" { return (true, tzEuDst("Europe/Athens", 7200, "EET", 10800, "EEST")); }
+    if name == "Europe/Bucharest" { return (true, tzEuDst("Europe/Bucharest", 7200, "EET", 10800, "EEST")); }
+    if name == "Europe/Kyiv" { return (true, tzEuDst("Europe/Kyiv", 7200, "EET", 10800, "EEST")); }
+    if name == "Europe/Moscow" { return (true, tzFixed("Europe/Moscow", 10800, "MSK")); }
+    if name == "Europe/Istanbul" { return (true, tzFixed("Europe/Istanbul", 10800, "+03")); }
+    // Asia
+    if name == "Asia/Shanghai" { return (true, tzFixed("Asia/Shanghai", 28800, "CST")); }
+    if name == "Asia/Hong_Kong" { return (true, tzFixed("Asia/Hong_Kong", 28800, "HKT")); }
+    if name == "Asia/Taipei" { return (true, tzFixed("Asia/Taipei", 28800, "CST")); }
+    if name == "Asia/Macau" { return (true, tzFixed("Asia/Macau", 28800, "CST")); }
+    if name == "Asia/Singapore" { return (true, tzFixed("Asia/Singapore", 28800, "+08")); }
+    if name == "Asia/Kuala_Lumpur" { return (true, tzFixed("Asia/Kuala_Lumpur", 28800, "+08")); }
+    if name == "Asia/Manila" { return (true, tzFixed("Asia/Manila", 28800, "PST")); }
+    if name == "Asia/Tokyo" { return (true, tzFixed("Asia/Tokyo", 32400, "JST")); }
+    if name == "Asia/Seoul" { return (true, tzFixed("Asia/Seoul", 32400, "KST")); }
+    if name == "Asia/Bangkok" { return (true, tzFixed("Asia/Bangkok", 25200, "+07")); }
+    if name == "Asia/Ho_Chi_Minh" { return (true, tzFixed("Asia/Ho_Chi_Minh", 25200, "+07")); }
+    if name == "Asia/Jakarta" { return (true, tzFixed("Asia/Jakarta", 25200, "WIB")); }
+    if name == "Asia/Yangon" { return (true, tzFixed("Asia/Yangon", 23400, "+0630")); }
+    if name == "Asia/Dhaka" { return (true, tzFixed("Asia/Dhaka", 21600, "+06")); }
+    if name == "Asia/Kathmandu" { return (true, tzFixed("Asia/Kathmandu", 20700, "+0545")); }
+    if name == "Asia/Kolkata" { return (true, tzFixed("Asia/Kolkata", 19800, "IST")); }
+    if name == "Asia/Karachi" { return (true, tzFixed("Asia/Karachi", 18000, "PKT")); }
+    if name == "Asia/Dubai" { return (true, tzFixed("Asia/Dubai", 14400, "+04")); }
+    if name == "Asia/Riyadh" { return (true, tzFixed("Asia/Riyadh", 10800, "+03")); }
+    if name == "Asia/Jerusalem" {
+        return (true, TzRuleSpec {
+            name: "Asia/Jerusalem", stdOffsetSec: 7200, stdAbbr: "IST",
+            dstOffsetSec: 10800, dstAbbr: "IDT", dstRuleKind: 1,
+            startMonth: 3, startNth: 5, startDow: 5, startHour: 2, startIsUtc: 0,
+            endMonth: 10, endNth: 5, endDow: 0, endHour: 2, endIsUtc: 0,
+        });
+    }
+    // Oceania (Southern Hemisphere)
+    if name == "Australia/Sydney" {
+        return (true, TzRuleSpec {
+            name: "Australia/Sydney", stdOffsetSec: 36000, stdAbbr: "AEST",
+            dstOffsetSec: 39600, dstAbbr: "AEDT", dstRuleKind: 2,
+            startMonth: 10, startNth: 1, startDow: 0, startHour: 2, startIsUtc: 0,
+            endMonth: 4, endNth: 1, endDow: 0, endHour: 3, endIsUtc: 0,
+        });
+    }
+    if name == "Australia/Melbourne" {
+        return (true, TzRuleSpec {
+            name: "Australia/Melbourne", stdOffsetSec: 36000, stdAbbr: "AEST",
+            dstOffsetSec: 39600, dstAbbr: "AEDT", dstRuleKind: 2,
+            startMonth: 10, startNth: 1, startDow: 0, startHour: 2, startIsUtc: 0,
+            endMonth: 4, endNth: 1, endDow: 0, endHour: 3, endIsUtc: 0,
+        });
+    }
+    if name == "Australia/Adelaide" {
+        return (true, TzRuleSpec {
+            name: "Australia/Adelaide", stdOffsetSec: 34200, stdAbbr: "ACST",
+            dstOffsetSec: 37800, dstAbbr: "ACDT", dstRuleKind: 2,
+            startMonth: 10, startNth: 1, startDow: 0, startHour: 2, startIsUtc: 0,
+            endMonth: 4, endNth: 1, endDow: 0, endHour: 3, endIsUtc: 0,
+        });
+    }
+    if name == "Australia/Brisbane" { return (true, tzFixed("Australia/Brisbane", 36000, "AEST")); }
+    if name == "Australia/Perth" { return (true, tzFixed("Australia/Perth", 28800, "AWST")); }
+    if name == "Pacific/Auckland" {
+        return (true, TzRuleSpec {
+            name: "Pacific/Auckland", stdOffsetSec: 43200, stdAbbr: "NZST",
+            dstOffsetSec: 46800, dstAbbr: "NZDT", dstRuleKind: 2,
+            startMonth: 9, startNth: 5, startDow: 0, startHour: 2, startIsUtc: 0,
+            endMonth: 4, endNth: 1, endDow: 0, endHour: 3, endIsUtc: 0,
+        });
+    }
+    // Africa
+    if name == "Africa/Johannesburg" { return (true, tzFixed("Africa/Johannesburg", 7200, "SAST")); }
+    if name == "Africa/Lagos" { return (true, tzFixed("Africa/Lagos", 3600, "WAT")); }
+    if name == "Africa/Nairobi" { return (true, tzFixed("Africa/Nairobi", 10800, "EAT")); }
+    if name == "Africa/Cairo" {
+        return (true, TzRuleSpec {
+            name: "Africa/Cairo", stdOffsetSec: 7200, stdAbbr: "EET",
+            dstOffsetSec: 10800, dstAbbr: "EEST", dstRuleKind: 1,
+            startMonth: 4, startNth: 5, startDow: 5, startHour: 0, startIsUtc: 0,
+            endMonth: 10, endNth: 5, endDow: 4, endHour: 24, endIsUtc: 0,
+        });
+    }
+    // Handle POSIX-inverted Etc/GMT+N / Etc/GMT-N programmatically.
+    if name.len >= 9 && name[0] == 69 && name[1] == 116 && name[2] == 99 && name[3] == 47
+    && name[4] == 71 && name[5] == 77 && name[6] == 84 {
+        u8 sign = name[7];
+        if sign == 43 || sign == 45 {
+            int hrs = 0;
+            bool ok = true;
+            int i = 8;
+            while i < name.len {
+                u8 ch = name[i];
+                if ch < 48 || ch > 57 { ok = false; break; }
+                hrs = hrs * 10 + ((ch - 48) as int);
+                i += 1;
+            }
+            if ok && ((sign == 43 && hrs >= 0 && hrs <= 12) || (sign == 45 && hrs >= 0 && hrs <= 14)) {
+                // POSIX sign convention: Etc/GMT+5 means UTC-5.
+                int off = if sign == 43 { 0 - hrs * 3600 } else { hrs * 3600 };
+                return (true, tzFixed(name, off, name));
+            }
+        }
+    }
+    return (false, tzFixed("", 0, ""));
+}
+
+/// Returns the number of canonical built-in timezone entries (excluding `Etc/GMT±N` synthetics).
+pub fn tzBuiltInCount() => int => 57;

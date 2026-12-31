@@ -1,0 +1,61 @@
+import "std/io/console";
+import "std/sys/os";
+
+// Regression test for wasm32 reachability pruning across -O0/-O1/-O2/-O3:
+// 1) Local `int os = os_id();` must still prune dead native primitives at -O1.
+// 2) Folded `EX_BLOCK` / `ST_BLOCK` / `else if` early returns must terminate
+//    reachability and emission at -O2/-O3 so dead `run_cmd` calls never trigger E0401.
+
+fn check_local_os_prune() => int {
+    int os = os_id();
+    if os == OS_WASM || os == OS_WASI {
+        return 1;
+    }
+    if os == OS_WINDOWS || os == OS_LINUX || os == OS_MACOS {
+        return 1;
+    }
+    return run_cmd("echo unreachable");
+}
+
+fn check_direct_return_prune() => int {
+    if os_id() == OS_WASM || os_id() == OS_WASI {
+        return 2;
+    }
+    if os_id() == OS_WINDOWS || os_id() == OS_LINUX || os_id() == OS_MACOS {
+        return 2;
+    }
+    return run_cmd("echo unreachable");
+}
+
+fn check_elseif_return_prune() => int {
+    if os_id() == OS_LINUX && os_id() == OS_MACOS {
+        return 99;
+    } else if os_id() == OS_WASM || os_id() == OS_WASI {
+        return 3;
+    } else if os_id() == OS_WINDOWS || os_id() == OS_LINUX || os_id() == OS_MACOS {
+        return 3;
+    }
+    return run_cmd("echo unreachable");
+}
+
+fn check_block_return_prune() => int {
+    {
+        if os_id() == OS_WASM || os_id() == OS_WASI {
+            return 4;
+        }
+        if os_id() == OS_WINDOWS || os_id() == OS_LINUX || os_id() == OS_MACOS {
+            return 4;
+        }
+    }
+    return run_cmd("echo unreachable");
+}
+
+fn main() => int {
+    int total = check_local_os_prune()
+        + check_direct_return_prune()
+        + check_elseif_return_prune()
+        + check_block_return_prune();
+    if total != 10 { return 1; }
+    println("ok");
+    return 0;
+}

@@ -1,89 +1,89 @@
-# ADR: ZIR (Zynx Intermediate Representation) & Optimizer Pipeline
+# 架构决策记录：ZIR（Zynx 中间表示）与优化管线
 
-- **Status**: Opt-in Prototype Implemented on x86-64 and ARM64 (`compiler_zx/zir.zx`, `--zir`, `--emit=zir`; shipped in Zynx `v0.6.0`)
-- **Implemented Scope**: Flat-pool block-parameter SSA lowering for scalar functions (`TY_INT`/`TY_BOOL`/`TY_FLOAT`/`TY_VOID`), IR verifier, intra-block `mem2reg` forwarding, constant folding (preserving exit-101 traps; floats never folded to preserve NaN/`-0.0`/rounding), algebraic simplification, copy prop, dead-store/DCE, unreachable-block pruning, target-aware LSRA (Win64 6 regs / SysV 4 regs / ARM64 9 regs `X19..X27`), and ABI v1 x86-64 + ARM64 emission (`sumLoop` compiles with `spills=0`; all 35 `tests/cases/*.zx` `.out` tests pass under `--zir -O2`; `037_zir_float` and `014_reg_loop_opt` verified across Windows/Linux/macOS-ARM64 binary format checks).
-- **Remaining Work**: Aggregate/address-taken SSA lowering, LICM/dominance-based bounds-check elimination, register-pair aggregate ABI, native ARM64/Linux runtime validation on CI runners, and v0.8 SIMD vectorization.
-- **Target Version**: v0.7 (ZIR + SSA + linear-scan RA) / v0.8 (optional SIMD vectorization)
-- **Context**: Zynx v0.6 plan item #11
+- **状态**：可选原型已在 x86-64 与 ARM64 实现（`compiler_zx/zir.zx`，`--zir`、`--emit=zir`，已适配目标原生内部 ABI v2）
+- **已实现范围**：面向标量函数（`TY_INT`/`TY_BOOL`/`TY_FLOAT`/`TY_VOID`）的扁平池块参数 SSA 降级、IR 校验器、块内内存到寄存器转发（`mem2reg`）、常量折叠（保留退出码 `101` 陷阱；不折叠浮点以保留 `NaN`/`-0.0`/舍入语义）、代数化简、拷贝传播、死存储/死代码消除、不可达块裁剪、`O(N log N)` 归并排序线性扫描寄存器分配（Win64 6 个寄存器 / SysV 4 个寄存器 / ARM64 10 个通用寄存器 `X19..X28` + 浮点寄存器池 `D8..D15`）、嵌套调用参数暂存修复（`tmp_args`），以及目标原生内部 ABI v2 的 x86-64 + ARM64 代码生成（macOS ARM64 上 `tests/cases/*.zx` 全部 `47/47` 个 `.out` 用例在 `--zir -O2` 下差分一致；静态 x64 `ELF64`/`PE32+` 产物通过 `verify_binfmt.py` 校验）。
+- **待完成工作**：聚合体/取地址 SSA 降级、循环不变量外提与基于支配关系的边界检查消除、寄存器对聚合体 ABI、Windows/Linux x86-64 原生运行时执行验证，以及超出 NEON AXPY/matmul 内核的更广泛 SIMD 向量化。
+- **目标版本**：v0.7（ZIR + SSA + 线性扫描寄存器分配）/ v0.8（可选 SIMD 向量化）
+- **背景**：Zynx v0.6 计划第 11 项
 
-## 1. Problem Statement
+## 1. 问题陈述
 
-Through v0.6, `compiler_zx` lowers AST nodes directly to target machine code in two separate backends (`compiler_zx/native/codegen_x64.zx` and `compiler_zx/native/codegen_arm64.zx`):
+在 v0.6 之前，`compiler_zx` 在两个独立后端（`compiler_zx/native/codegen_x64.zx` 与 `compiler_zx/native/codegen_arm64.zx`）中直接将 AST 节点降级为目标机器码：
 
-- **No shared IR or SSA form**: optimizations such as constant folding, copy propagation, LICM, dead-code elimination, and inlining would have to be duplicated across both backends.
-- **Stack-slot default lowering**: general expressions spill intermediates to frame slots; only call-free, branch-free scalar `while` loops receive register promotion via `xg_try_emit_reg_loop` (x86-64) and `ag_try_emit_reg_loop` (ARM64).
-- **No SIMD / vectorization**: dense numeric loops (such as `Matrix::mulInto`) execute scalar IEEE-754 instructions.
-- **ABI lowering**: structs and multi-field aggregates pass and return through memory slots and hidden `sret` pointers rather than register pairs.
+- **缺少共享 IR 与 SSA 形态**：常量折叠、拷贝传播、循环不变量外提、死代码消除与内联等优化不得不在两端重复实现。
+- **默认栈槽降级**：一般表达式将中间值溢出至栈槽；仅无调用、无分支的标量 `while` 循环经 `xg_try_emit_reg_loop`（x86-64）和 `ag_try_emit_reg_loop`（ARM64）获得寄存器提升。
+- **无 SIMD / 向量化**：稠密数值循环（如 `Matrix::mulInto`）仅执行标量 IEEE-754 指令。
+- **ABI 降级局限**：结构体与多字段聚合体通过内存槽与隐藏 `sret` 指针传递和返回，尚未利用寄存器对。
 
-At the same time, Zynx's core constraint remains unchanged: **pure Zynx, zero LLVM/GCC/Rust/Python dependencies, deterministic self-hosted builds, and fast compile times**.
+同时，Zynx 的核心约束保持不变：**纯 Zynx、零 LLVM/GCC/Rust/Python 依赖、确定性自举构建以及快速编译**。
 
-## 2. Decision
+## 2. 决策
 
-Introduce a compact, flat-array, target-independent **Zynx IR (`ZIR`)** layer between `sema.zx` and the native backends, built incrementally without abandoning the existing direct-lowering fast path until parity is proven.
+在 `sema.zx` 与原生后端之间引入紧凑、扁平数组存储、目标无关的 **Zynx IR（`ZIR`）** 层，并在完全验证等价性之前保留既有直降快速路径：
 
 ```text
-AST + Sema tables
+AST 与语义表
       │
       ▼
-  zir_lower.zx   ──►  ZIR (CFG of basic blocks, typed virtual registers, SSA phi/block params)
+  zir_lower.zx   ──►  ZIR（基本块控制流图、带类型虚拟寄存器、块参数 SSA）
       │
       ▼
-   zir_opt.zx    ──►  Deterministic pass pipeline (gated by --opt=0|1|2, off under -g)
+   zir_opt.zx    ──►  确定性优化管线（由 --opt=0|1|2 控制，-g 时关闭）
       │
       ▼
-   zir_lsra.zx   ──►  Whole-function linear-scan register allocation (target reg class tables)
+   zir_lsra.zx   ──►  全函数线性扫描寄存器分配（目标寄存器类表）
       │
-      ├──► codegen_x64.zx   (Win64 / SysV ABI emitter)
-      └──► codegen_arm64.zx (AAPCS64 / Apple Silicon ABI emitter)
+      ├──► codegen_x64.zx   （Win64 / SysV ABI 代码生成器）
+      └──► codegen_arm64.zx （AAPCS64 / Apple Silicon ABI 代码生成器）
 ```
 
-## 3. ZIR Representation
+## 3. ZIR 表示
 
-To stay Stage0-friendly, cache-local, and zero-allocation-churn (matching `ast.zx` / `sema.zx` design):
+为保持 `stage0` 友好、缓存局部性良好且零分配抖动（与 `ast.zx` / `sema.zx` 设计一致）：
 
-- **Block-parameter SSA** (Cranelift/MLIR style) instead of classic `phi` nodes: each basic block declares typed parameters (`bb_params`), and branch/jump terminators pass explicit arguments. This avoids edge-splitting headaches during destruction and keeps verification trivial.
-- **Flat pool storage**:
-  - `g_zir_fns` (`fn_id`, `entry_bb`, `bb_start/len`, `vreg_start/len`, `sig_id`)
-  - `g_zir_bbs` (`param_start/len`, `inst_start/len`, `term_kind`, `succ0/1`, `arg_start/len`)
-  - `g_zir_insts` (`op`, `ty_kind`, `dst_vreg`, `a`, `b`, `aux`)
-- **Core value types**: `I8`, `I16`, `I32`, `I64`, `F32`, `F64`, `PTR`, `AGG(layout_id)`. High-level language constructs (`dropInPlace`, closure `env_ptr` RC retain/release, `try` propagation, slice fat pointers) are explicitly lowered before optimization so passes never violate RAII drop ordering.
-- **Determinism guarantee**: all block IDs, vreg IDs, and pass traversal orders are dense sequential integers; no hash-map iteration order ever influences instruction emission.
+- **块参数 SSA**（Cranelift/MLIR 风格），而非传统 `phi` 节点：每个基本块声明带类型参数（`bb_params`），跳转终止指令显式传入实参。这样可避免析构时拆边的麻烦，也使校验更加简单。
+- **扁平池存储**：
+  - `g_zir_fns`（`fn_id`、`entry_bb`、`bb_start/len`、`vreg_start/len`、`sig_id`）
+  - `g_zir_bbs`（`param_start/len`、`inst_start/len`、`term_kind`、`succ0/1`、`arg_start/len`）
+  - `g_zir_insts`（`op`、`ty_kind`、`dst_vreg`、`a`、`b`、`aux`）
+- **核心值类型**：`I8`、`I16`、`I32`、`I64`、`F32`、`F64`、`PTR`、`AGG(layout_id)`。高层语言构造（`dropInPlace`、闭包 `env_ptr` 引用计数增减、`try` 传播、切片胖指针）在优化前显式降级，确保优化过程绝不破坏 RAII 析构顺序。
+- **确定性保证**：所有块编号、虚拟寄存器编号与遍历顺序均为紧凑递增整数；禁止任何哈希表遍历顺序影响指令生成。
 
-## 4. Optimization Pass Pipeline (`--opt=0|1|2`)
+## 4. 优化 Pass 管线（`--opt=0|1|2`）
 
-- **`--opt=0` (and `-g` debug mode)**: lowering + trivial stack-slot RA only; exact source-line mapping preserved for DWARF v4 (`zxdb`).
-- **`--opt=1` (default release/normal build)**:
-  1. `mem2reg` (promote non-address-taken scalar locals to block-parameter SSA).
-  2. Constant folding & algebraic simplification (strictly preserving signed overflow / IEEE-754 NaN and `-0.0` semantics).
-  3. Local copy propagation & dead-instruction / unreachable-block elimination.
-  4. Whole-function Linear Scan Register Allocation (LSRA) with spill-weight heuristics biased toward loop depth.
-- **`--opt=2` (opt-in)**:
-  1. Loop-Invariant Code Motion (LICM) for pure, non-trapping ops.
-  2. Small-function inlining (non-recursive, callee size below fixed instruction budget, respecting `@allow(...)` and DWARF inline markers).
-  3. Bounds-check / redundant-load elimination under proven dominance.
+- **`--opt=0`（以及 `-g` 调试模式）**：仅执行降级与朴素栈槽分配，完整保留源代码行号映射以供 DWARF v4（`zxdb`）使用。
+- **`--opt=1`（默认发布/常规优化）**：
+  1. `mem2reg`（将未取地址的标量局部变量提升至块参数 SSA）。
+  2. 常量折叠与代数化简（严格保留有符号溢出与 IEEE-754 `NaN`/`-0.0` 语义）。
+  3. 局部拷贝传播、死指令与不可达块消除。
+  4. 结合循环深度溢出权重的全函数线性扫描寄存器分配。
+- **`--opt=2`（按需启用）**：
+  1. 针对纯净无陷阱操作的循环不变量外提。
+  2. 小函数内联（非递归、被调用函数指令数低于固定预算，并遵循 `@allow(...)` 与 DWARF 内联标记）。
+  3. 在已证明支配关系的前提下消除边界检查与冗余加载。
 
-## 5. Target Register Classes & ABI Improvements
+## 5. 目标寄存器类与 ABI 改进
 
-- **x86-64**: caller-saved scratch + callee-saved allocatable pools respecting Win64 (`RBX, RDI, RSI, R12..R15, XMM6..XMM15`) vs SysV (`RBX, R12..R15`).
-- **ARM64**: allocatable callee-saved `X19..X28` and `D8..D15`, preserving `X16/X17` for veneer/offset synthesis, `X29/X30` for frame/link registers, and 16-byte `SP` alignment.
-- **Aggregate ABI follow-up**: once `ZIR` tracks `AGG(layout_id)` sizes, lower 2-word structs (such as `str`, `[]T`, `Fn`, small tuples/Results) directly into register pairs (`RAX:RDX` / `X0:X1`) behind a versioned ABI check.
+- **x86-64**：调用方保存暂存寄存器加上遵循 Win64（`RBX, RDI, RSI, R12..R15, XMM6..XMM15`）或 SysV（`RBX, R12..R15`）约定的被调用方保存可分配池。
+- **ARM64**：可分配被调用方保存寄存器 `X19..X28` 与 `D8..D15`，保留 `X16/X17` 用于跳板/偏移合成、`X29/X30` 用于帧指针/链接寄存器，并保持 `SP` 16 字节对齐。
+- **聚合体 ABI 后续演进**：待 `ZIR` 完整追踪 `AGG(layout_id)` 大小后，在版本化 ABI 开关下将双字结构体（如 `str`、`[]T`、`Fn`、小元组/结果类型）直接通过寄存器对（`RAX:RDX` / `X0:X1`）传递和返回。
 
-## 6. Optional SSE2 / AVX2 / NEON Vectorization (v0.8)
+## 6. 可选 SSE2 / AVX2 / NEON 向量化（v0.8）
 
-Vectorization is explicitly deferred past v0.7 and **must remain sound**:
+向量化明确延后至 v0.7 之后，且**必须保证语义正确**：
 
-- Requires **explicit no-alias proof** (disjoint base pointers proven by loop guard check, or an explicit opt-in language/attribute contract) before emitting packed loads/stores.
-- Targets baseline `SSE2` (always present on x86-64) and `NEON` (always present on ARM64) first; `AVX2` dispatch requires runtime CPUID detection with a scalar/SSE2 fallback to keep binaries portable.
-- Runtime floating-point reassociation (`-ffast-math`-style) is **never** enabled by default.
+- 在生成打包加载/存储指令之前，必须具备**显式无别名证明**（由循环守卫证明基指针不重叠，或由显式可选语言/属性契约声明）。
+- 优先面向基线 `SSE2`（x86-64 恒支持）与 `NEON`（ARM64 恒支持）；`AVX2` 分派必须配合运行时 CPUID 检测并提供标量/`SSE2` 回退，以保持二进制可移植性。
+- **绝不**默认启用浮点重结合（类 `-ffast-math`）优化。
 
-## 7. Verification & Migration Strategy
+## 7. 验证与迁移策略
 
-1. **Differential testing**: compile the entire `zxtest` corpus under both legacy direct lowering and ZIR (`--opt=0/1/2`) and require byte-identical stdout/stderr/exit codes.
-2. **IR verifier**: assert SSA dominance, block-param arity/types, and balanced `dropInPlace` edges after every pass.
-3. **Bootstrap fixed point**: maintain `stage2 == stage3` SHA-256 identity at every milestone; keep `ZIR` strictly opt-in until `stage2` compiles itself cleanly through ZIR.
-4. **Interim v0.6 step**: extend `mini-LSRA` loop promotion to ARM64 (`ag_try_emit_reg_loop` using `X19..X23` and `D8..D15`) so both architectures share comparable scalar hot-loop behavior before ZIR lands.
+1. **差分测试**：同时在传统直降与 ZIR（`--opt=0/1/2`）下编译整个 `zxtest` 用例集，要求标准输出、标准错误与退出码逐字节一致。
+2. **IR 校验器**：在每个优化 Pass 后断言 SSA 支配关系、块参数个数/类型以及 `dropInPlace` 边配平。
+3. **自举固定点**：在每个里程碑维持 `stage2 == stage3` SHA-256 一致；在 `stage2` 能经 ZIR 干净完成自举之前，`ZIR` 保持可选启用。
+4. **v0.6 过渡措施**：将 `mini-LSRA` 循环提升扩展至 ARM64（`ag_try_emit_reg_loop` 使用 `X19..X23` 及后续扩展的 `X19..X28`、`D8..D15`），使两套架构在 ZIR 全面落地前即具备相近的标量热循环性能。
 
-## 8. Consequences
+## 8. 影响与权衡
 
-- **Positive**: single place for scalar optimizations, whole-function RA on both x86-64 and ARM64, clean path to SIMD and register-pair struct returns, zero external dependencies.
-- **Negative**: adds ~3–4k LOC to `compiler_zx/` and requires Stage0-compatible coding discipline until the next seed cut.
+- **收益**：标量优化集中维护，x86-64 与 ARM64 共享全函数寄存器分配，为 SIMD 与寄存器对返回奠定基础，且零外部依赖。
+- **代价**：向 `compiler_zx/` 新增约 3,000–4,000 行代码，且在下一次 `stage0` 轮换前须持续遵循 `stage0` 兼容写法纪律。

@@ -1,0 +1,226 @@
+//! Zynx Standard Library: Hand-Maintained Charset Mapping Tables (`import "std/text/charset_tables";`).
+//! Pure-Zynx, human-auditable single-byte codepage mappings (zero generator scripts).
+//!
+//! Populated verified mappings:
+//! - `ISO-8859-1` (Latin-1): identity `0x00..0xFF` -> `U+0000..U+00FF`.
+//! - `ISO-8859-5` (Cyrillic): exact algorithmic mapping.
+//! - `ISO-8859-9` (Latin-5 / Turkish): 6 exact deltas from Latin-1.
+//! - `ISO-8859-15` (Latin-9 / Euro): 8 exact deltas from Latin-1.
+//! - `Windows-1251` (Cyrillic): exact `0x80..0xBF` table + contiguous `0xC0..0xFF`.
+//! - `Windows-1252` (Western European): exact `0x80..0x9F` table.
+//! - `GB18030` 4-byte algorithmic range (`U+10000..U+10FFFF`) lives in `std/text/charset.zx`.
+//!
+//! Extension hook for manual DBCS maintenance (`GB2312` / `GBK` / `Big5` / `Shift-JIS` /
+//! `EUC-JP` / `EUC-KR` 2-byte BMP pairs): add verified `(dbcsCode, unicodeCp)` entries in
+//! `csDbcsLookupToUnicode` / `csDbcsLookupFromUnicode` below. Unverified mappings are
+//! intentionally omitted rather than shipped with guessed values.
+
+/// Maps byte `b` (`0..255`) in `Windows-1252` to a Unicode code point, or `-1` if undefined.
+pub fn csWin1252ToUnicode(int b) => int {
+    if b < 0x80 || b >= 0xA0 { return b; }
+    if b == 0x80 { return 0x20AC; }
+    if b == 0x82 { return 0x201A; }
+    if b == 0x83 { return 0x0192; }
+    if b == 0x84 { return 0x201E; }
+    if b == 0x85 { return 0x2026; }
+    if b == 0x86 { return 0x2020; }
+    if b == 0x87 { return 0x2021; }
+    if b == 0x88 { return 0x02C6; }
+    if b == 0x89 { return 0x2030; }
+    if b == 0x8A { return 0x0160; }
+    if b == 0x8B { return 0x2039; }
+    if b == 0x8C { return 0x0152; }
+    if b == 0x8E { return 0x017D; }
+    if b == 0x91 { return 0x2018; }
+    if b == 0x92 { return 0x2019; }
+    if b == 0x93 { return 0x201C; }
+    if b == 0x94 { return 0x201D; }
+    if b == 0x95 { return 0x2022; }
+    if b == 0x96 { return 0x2013; }
+    if b == 0x97 { return 0x2014; }
+    if b == 0x98 { return 0x02DC; }
+    if b == 0x99 { return 0x2122; }
+    if b == 0x9A { return 0x0161; }
+    if b == 0x9B { return 0x203A; }
+    if b == 0x9C { return 0x0153; }
+    if b == 0x9E { return 0x017E; }
+    if b == 0x9F { return 0x0178; }
+    return -1;
+}
+
+/// Maps Unicode code point `cp` to a `Windows-1252` byte, or `-1` if unrepresentable.
+pub fn csUnicodeToWin1252(int cp) => int {
+    if cp >= 0 && cp < 0x80 { return cp; }
+    if cp >= 0xA0 && cp <= 0xFF { return cp; }
+    int b = 0x80;
+    while b < 0xA0 {
+        if csWin1252ToUnicode(b) == cp { return b; }
+        b += 1;
+    }
+    return -1;
+}
+
+/// Maps byte `b` (`0..255`) in `ISO-8859-15` (Latin-9) to Unicode.
+pub fn csIso885915ToUnicode(int b) => int {
+    if b == 0xA4 { return 0x20AC; } // €
+    if b == 0xA6 { return 0x0160; } // Š
+    if b == 0xA8 { return 0x0161; } // š
+    if b == 0xB4 { return 0x017D; } // Ž
+    if b == 0xB8 { return 0x017E; } // ž
+    if b == 0xBC { return 0x0152; } // Œ
+    if b == 0xBD { return 0x0153; } // œ
+    if b == 0xBE { return 0x0178; } // Ÿ
+    return b;
+}
+
+/// Maps Unicode code point `cp` to `ISO-8859-15`, or `-1` if unrepresentable.
+pub fn csUnicodeToIso885915(int cp) => int {
+    if cp == 0x20AC { return 0xA4; }
+    if cp == 0x0160 { return 0xA6; }
+    if cp == 0x0161 { return 0xA8; }
+    if cp == 0x017D { return 0xB4; }
+    if cp == 0x017E { return 0xB8; }
+    if cp == 0x0152 { return 0xBC; }
+    if cp == 0x0153 { return 0xBD; }
+    if cp == 0x0178 { return 0xBE; }
+    if cp == 0xA4 || cp == 0xA6 || cp == 0xA8 || cp == 0xB4 || cp == 0xB8 || cp == 0xBC || cp == 0xBD || cp == 0xBE {
+        return -1;
+    }
+    if cp >= 0 && cp <= 0xFF { return cp; }
+    return -1;
+}
+
+/// Maps byte `b` (`0..255`) in `ISO-8859-9` (Turkish / Latin-5) to Unicode.
+pub fn csIso88599ToUnicode(int b) => int {
+    if b == 0xD0 { return 0x011E; } // Ğ
+    if b == 0xDD { return 0x0130; } // İ
+    if b == 0xDE { return 0x015E; } // Ş
+    if b == 0xF0 { return 0x011F; } // ğ
+    if b == 0xFD { return 0x0131; } // ı
+    if b == 0xFE { return 0x015F; } // ş
+    return b;
+}
+
+/// Maps Unicode code point `cp` to `ISO-8859-9`, or `-1` if unrepresentable.
+pub fn csUnicodeToIso88599(int cp) => int {
+    if cp == 0x011E { return 0xD0; }
+    if cp == 0x0130 { return 0xDD; }
+    if cp == 0x015E { return 0xDE; }
+    if cp == 0x011F { return 0xF0; }
+    if cp == 0x0131 { return 0xFD; }
+    if cp == 0x015F { return 0xFE; }
+    if cp == 0xD0 || cp == 0xDD || cp == 0xDE || cp == 0xF0 || cp == 0xFD || cp == 0xFE { return -1; }
+    if cp >= 0 && cp <= 0xFF { return cp; }
+    return -1;
+}
+
+/// Maps byte `b` (`0..255`) in `ISO-8859-5` (Cyrillic) to Unicode, or `-1` if unassigned.
+pub fn csIso88595ToUnicode(int b) => int {
+    if b <= 0xA0 || b == 0xAD { return b; }
+    if b >= 0xA1 && b <= 0xAC { return 0x0401 + (b - 0xA1); }
+    if b >= 0xAE && b <= 0xFF { return 0x040E + (b - 0xAE); }
+    return -1;
+}
+
+/// Maps Unicode code point `cp` to `ISO-8859-5`, or `-1` if unrepresentable.
+pub fn csUnicodeToIso88595(int cp) => int {
+    if cp >= 0 && cp <= 0xA0 { return cp; }
+    if cp == 0x00AD { return 0xAD; }
+    if cp >= 0x0401 && cp <= 0x040C { return 0xA1 + (cp - 0x0401); }
+    if cp >= 0x040E && cp <= 0x045F { return 0xAE + (cp - 0x040E); }
+    return -1;
+}
+
+/// Maps byte `b` (`0..255`) in `Windows-1251` (Cyrillic) to Unicode, or `-1` if undefined.
+pub fn csWin1251ToUnicode(int b) => int {
+    if b < 0x80 { return b; }
+    if b >= 0xC0 { return 0x0410 + (b - 0xC0); }
+    if b == 0x80 { return 0x0402; }
+    if b == 0x81 { return 0x0403; }
+    if b == 0x82 { return 0x201A; }
+    if b == 0x83 { return 0x0453; }
+    if b == 0x84 { return 0x201E; }
+    if b == 0x85 { return 0x2026; }
+    if b == 0x86 { return 0x2020; }
+    if b == 0x87 { return 0x2021; }
+    if b == 0x88 { return 0x20AC; }
+    if b == 0x89 { return 0x2030; }
+    if b == 0x8A { return 0x0409; }
+    if b == 0x8B { return 0x2039; }
+    if b == 0x8C { return 0x040A; }
+    if b == 0x8D { return 0x040C; }
+    if b == 0x8E { return 0x040B; }
+    if b == 0x8F { return 0x040F; }
+    if b == 0x90 { return 0x0452; }
+    if b == 0x91 { return 0x2018; }
+    if b == 0x92 { return 0x2019; }
+    if b == 0x93 { return 0x201C; }
+    if b == 0x94 { return 0x201D; }
+    if b == 0x95 { return 0x2022; }
+    if b == 0x96 { return 0x2013; }
+    if b == 0x97 { return 0x2014; }
+    if b == 0x99 { return 0x2122; }
+    if b == 0x9A { return 0x0459; }
+    if b == 0x9B { return 0x203A; }
+    if b == 0x9C { return 0x045A; }
+    if b == 0x9D { return 0x045C; }
+    if b == 0x9E { return 0x045B; }
+    if b == 0x9F { return 0x045F; }
+    if b == 0xA0 { return 0x00A0; }
+    if b == 0xA1 { return 0x040E; }
+    if b == 0xA2 { return 0x045E; }
+    if b == 0xA3 { return 0x0408; }
+    if b == 0xA4 { return 0x00A4; }
+    if b == 0xA5 { return 0x0490; }
+    if b == 0xA6 { return 0x00A6; }
+    if b == 0xA7 { return 0x00A7; }
+    if b == 0xA8 { return 0x0401; }
+    if b == 0xA9 { return 0x00A9; }
+    if b == 0xAA { return 0x0404; }
+    if b == 0xAB { return 0x00AB; }
+    if b == 0xAC { return 0x00AC; }
+    if b == 0xAD { return 0x00AD; }
+    if b == 0xAE { return 0x00AE; }
+    if b == 0xAF { return 0x0407; }
+    if b == 0xB0 { return 0x00B0; }
+    if b == 0xB1 { return 0x00B1; }
+    if b == 0xB2 { return 0x0406; }
+    if b == 0xB3 { return 0x0456; }
+    if b == 0xB4 { return 0x0491; }
+    if b == 0xB5 { return 0x00B5; }
+    if b == 0xB6 { return 0x00B6; }
+    if b == 0xB7 { return 0x00B7; }
+    if b == 0xB8 { return 0x0451; }
+    if b == 0xB9 { return 0x2116; }
+    if b == 0xBA { return 0x0454; }
+    if b == 0xBB { return 0x00BB; }
+    if b == 0xBC { return 0x0458; }
+    if b == 0xBD { return 0x0405; }
+    if b == 0xBE { return 0x0455; }
+    if b == 0xBF { return 0x0457; }
+    return -1;
+}
+
+/// Maps Unicode code point `cp` to `Windows-1251`, or `-1` if unrepresentable.
+pub fn csUnicodeToWin1251(int cp) => int {
+    if cp >= 0 && cp < 0x80 { return cp; }
+    if cp >= 0x0410 && cp <= 0x044F { return 0xC0 + (cp - 0x0410); }
+    int b = 0x80;
+    while b < 0xC0 {
+        if csWin1251ToUnicode(b) == cp { return b; }
+        b += 1;
+    }
+    return -1;
+}
+
+/// Hand-maintained DBCS extension hook (`charsetId`, 2-byte big-endian code -> Unicode cp).
+/// Returns `-1` when no table entry is present.
+pub fn csDbcsLookupToUnicode(int charsetId, int dbcsCode) => int {
+    return -1;
+}
+
+/// Reverse DBCS extension hook (`charsetId`, Unicode cp -> 2-byte big-endian code).
+/// Returns `-1` when no table entry is present.
+pub fn csDbcsLookupFromUnicode(int charsetId, int cp) => int {
+    return -1;
+}

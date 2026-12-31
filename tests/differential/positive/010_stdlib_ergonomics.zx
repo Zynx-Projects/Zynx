@@ -1,10 +1,10 @@
-import "std/console";
-import "std/option";
-import "std/result";
-import "std/string";
-import "std/vec";
-import "std/collections";
-import "std/path";
+import "std/io/console";
+import "std/core/option";
+import "std/core/result";
+import "std/text/string";
+import "std/collections/vec";
+import "std/collections/collections";
+import "std/io/path";
 
 fn safe_div(int a, int b) => Result<int, str> {
     if b == 0 {

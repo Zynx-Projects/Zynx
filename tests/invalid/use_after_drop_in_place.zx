@@ -1,0 +1,11 @@
+import "std/core/mem";
+class Res {
+    pub int x;
+    pub Res(int x) { this.x = x; }
+    ~Res() {}
+}
+fn main() => int {
+    Res a = Res(1);
+    dropInPlace<Res>(&a);
+    return a.x;
+}

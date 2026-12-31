@@ -1,0 +1,5 @@
+import "std/core" as {};
+
+fn main() => int {
+    return 0;
+}

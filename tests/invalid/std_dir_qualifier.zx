@@ -1,4 +1,4 @@
-import "std/math";
+import "std/math/math";
 
 fn main() => int {
     float x = std::floor(1.5);

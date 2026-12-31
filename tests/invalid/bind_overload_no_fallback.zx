@@ -1,6 +1,6 @@
 fn absInt(str s) => int => s.len;
 
-@bind("std/math")
+@bind("std/math/math")
 fn callWrongSig() => int => absInt("hi");
 
 fn main() => int => callWrongSig();

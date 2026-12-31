@@ -6,6 +6,49 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
+> **Release summary**: Consolidates `0.7.0-alpha.1` and `0.7.0-alpha.2` plus all WASM32, 32-bit, overflow-safety, diagnostic UX, library-mode, DWARF, and formatter improvements into the formal **`v0.7.0`** release.
+
+### Added
+- **Diagnostic UX overhaul (`compiler_zx/{diag,explain,sema,parser,module,async_lower,main}.zx`, `tools/*/main.zx`)**:
+  - Added source snippets (`| line` + caret `^`, tab expansion, long-line windowing), multi-location related `note:` snippets (up to 10 code lines per diagnostic), relative `/` path normalization, diagnostic deduplication, summary line (`error: aborting due to N errors`), `--diag=short`, and default 1-line `help:` fixes on errors.
+  - Added `zynxc explain <code>` covering all `E0xxx`, `W0xxx`, and `EUxxx` codes.
+  - Enriched messages with expected/found types (`sema_ty_display`), expected/found arg counts, missing enum match variants, `did you mean` for `E0200` and `--target`, `found '<tok>'` in parser errors, friendly `->` return-type hint, and `TY_ERROR` cascade suppression.
+  - Grouped `zynxc --help` / `build --help` / `run --help`, echoed invalid targets with all 10 supported names, and unified tool error prefixes to `<tool>: error: <msg>`.
+  - Added `.msg` golden assertion support in `tools/zxtest/main.zx` and golden tests for `004_type_mismatch`, `enum_not_exhaustive`, `ambiguous_type`, `use_after_move_branch`, and `arrow_return_hint`.
+- **WebAssembly backends (`wasm32-browser` & `wasm32-wasi`), self-hosted `zynxc.wasm`, and Playground** (`compiler_zx/native/{wasm_enc,runtime_wasm,codegen_wasm}.zx`, `std/sys/wasm_rt.zx`, `web/`, `tools/zxtest/main.zx`, `docs/adr-wasm.md`): pure-Zynx `.wasm` binary generation (zero external toolchain) supporting shadow-stack ABI, boxed captures, variadic `any` auto-boxing, thunk coercion for `call_indirect`, `TypeInfo` / `EX_IS` runtime type checks, vtable indexing, `super(...)` constructor chaining, `Result` `main` `_start`, drop flags/dtor plans/drop glue, WASI FS/env and `env_get` caching, `zxtest --wasm` (incl. `052_overflow_regressions`, `053_wasm_opt_target_prune`, `054_wasm_vtable_and_result_main`), zero-dependency Web Worker `web/playground/` (Stop/Timeout, cached `WebAssembly.Module`, `#code=` sharing & `?embed=1`), and verified self-hosted `zynxc.wasm` fixed point (`gen2 == gen3`).
+- **Pure 32-bit host backends (`windows-x86`, `linux-x86`, `linux-arm`, `windows-arm`)** (`compiler_zx/native/{x86_asm,runtime_x86,runtime_linux_x86,runtime_windows_x86,codegen_x86}.zx`, `compiler_zx/native/{arm32_asm,runtime_arm32,runtime_linux_arm,codegen_arm32}.zx`, `compiler_zx/native/{thumb2_asm,runtime_windows_arm,codegen_thumb2}.zx`, `compiler_zx/native/{binfmt,dwarf,mod.zm}`, `compiler_zx/main.zx`, `lib/zynx_binfmt/{reader,verify}.zx`, `std/diag/dbg.zx`, `tools/zxdb/cli_run.zx`, `docs/adr-32bit.md`):
+  - `g_ptr_size = 4` data model keeping `int`/`i64`/`u64`/`float`/`f64` 64-bit and preserving `str`(16B)/`[]T`(24B)/`any`(24B) field offsets.
+  - **`windows-x86` (PE32 `0x014C`)**: live-verified on WOW64 with `gen1 == gen2 == gen3` self-host fixed point, all 7 tools compiled, 49 passing runtime tests, Win32 `CONTEXT` + `zxdb run --break main` live breakpoint debugging, pipe-capturing `run_cmd_capture_raw`, and `16 MiB` reserve / `8 MiB` commit PE32 stack sizing.
+  - **`linux-x86` (static ELF32 `EM_386`)**: live-verified on Debian 13 `x86_64` `CONFIG_IA32_EMULATION=y` with `clone`/`futex` threads, slab spinlock, `dir` handles, `run_cmd_capture_raw`, `fchmod`, OOP/RTTI, `try`/`defer`, `INT_MIN` trap, self-host fixed point, and `zxtest --opt --binfmt-verify` (`214/0`).
+  - **`linux-arm` (static ELF32 `EM_ARM` EABI5 hard-float)** & **`windows-arm` (Thumb-2 PE32 `0x01C4`, `IMAGE_REL_BASED_THUMB_MOV32`, LSB=1 entry)**: all 7 tools built, `zxtest --verify-binfmt` and `-g` DWARF v4 verified structurally (pending native ARMv7 host / QEMU runtime execution).
+- **32-bit bootstrap detection & `v0.7.0` anchor docs** (`scripts/bootstrap_selfhosted.{sh,ps1}`, `bootstrap/README.md`): detects `i386`/`i686`/`armv7l` and 32-bit PowerShell hosts and documents the `v0.7.0` 32-bit stage0 anchor procedure.
+- **Overflow-safe math & repo-wide overflow fixes** (`std/math/math.zx`, `tests/cases/{051_checked_math,052_overflow_regressions}.*`): added `checkedAdd`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`/`Abs` returning `Option<int>` plus exact signed `divCeil`/`divFloor`.
+- **Rust + C dual `import` syntax, `mod.zm` directory re-exports & opt-out `std::core` prelude** (`compiler_zx/{ast,parser,module,sema,main}.zx`, `std/*/mod.zm`, `tests/cases/050_import_ergonomics.*`): `import std::{...};`, `import "std/core";`, `import "std/core" as { ... };`, and `--no-prelude` / `ZYNX_NO_PRELUDE=1`.
+- **Target-native Internal ABI v2 & ARM64 optimizations** (`compiler_zx/native/*`, `docs/adr-abi-v2.md`, `docs/performance.md`): register-passing ABI v2 across all four 64-bit targets, split OS runtimes, ARM64 `ART_CAT_*` stub pruning, Linux ARM64 vDSO `DT_GNU_HASH`, NEON `2d` AXPY and `4x8` matmul (`--fp-contract=off|fast`), `--page-size 4096|16384|65536`, `--target-cpu`, and `--target-feature`.
+- **Native code-size & reproducibility improvements**: all-zero PE32+ `.data` as BSS, `xin_gc_rodata()`, `os_id()`/`arch_id()` folding in `-O2` (preserving target pruning across `-O1..-O3`), dropping unreferenced `@export("c")` in executables, and `--reproducible`.
+- **8-section `ZPX1` precompiled packages (`ZXB1` + `ZXI1` + `ZHF1` + `ZXC1` + `ZPE1`) & 3-scope `zxpkg`**: package-level optimization (default `-O2`), varint `ZXB1` AST (skipping `lex`/`parse`), `ZXI1` interface table (`zxpkg inspect`), Canonical Huffman `ZHF1`, triple SHA-256 + `RS-GF256` 1%–10% recovery (`--recovery`, `zxpkg repair`, `--auto-repair`), optional `--with-source` `ZXA1`, Project/User/Global scopes (`install`/`uninstall`/`--all`), and `--no-system-pkgs` / `ZYNX_NO_SYSTEM_PKGS=1`.
+- **Multiline raw strings & Unicode escapes**: `r"..."`/`r#"..."#` (up to 255 `#`) and `\uXXXX`/`\u{H...}`.
+- **Expanded categorized `std/` (Scheme A2, 38 modules)**: organized into 10 categories (`core`, `collections`, `text`, `io`, `sys`, `net`, `sync`, `time`, `math`, `diag`) with `W0108` legacy alias compatibility; added `std/collections/sort`, `std/sys/sys`, IPv4/IPv6/CIDR/MAC in `std/net/net`, `Duration`/TZif/`TimeZone`/ISO tokens in `std/time/{time,tzdata}`, linear-time Thompson NFA `std/text/regex`, `std/text/charset`, and `std/text/i18n`.
+- **Resource safety & CLI ergonomics**: `E0252` use-after-move with runtime `drop_flag`, `E0253` return-local-addr, `E0254` escaping bare `this`, `async` cancellation drop tracking, and `zynxc run -- <args>` forwarding.
+
+### Changed
+- **Breaking (`ZPX1` package format)**: replaced legacy dual-plaintext `.zp` layout with 8-section `ZPX1` (`ZPE1` footer). Legacy `.zp` packages fail with `E0108` and must be repacked with `zxpkg pack`.
+- **PE32+/COFF timestamp default**: defaults to current Unix wall-clock timestamp; pass `--reproducible` to zero it for byte-identical reproducible builds.
+
+### Fixed
+- **Library-mode prelude pruning & self-contained `panic_loc` (`2f2fdb6`)**: pruned unused implicit prelude and transitive deps in `--emit=obj` / `--lib=static|dynamic` across `-O0..-O3`, and emitted self-contained `panic_loc` trap/exit-101 stubs on x64 and ARM64.
+- **DWARF function-header line entries (`2f2fdb6`)**: recorded entry-offset line entries on x64, ARM64 (incl. ZIR), and Thumb-2.
+- **`zxfmt` spacing fixes (`2f2fdb6`)**: fixed `} else`, `Option<*T>`, `*(expr)`, `-(expr)`, `*[]T`, `fn(...)`, and nested generic `>>` formatting.
+- **`ZXB1` `EX_ENUM` alias preservation (`f1475bc`)**: snapshotted and restored module-qualified `EX_ENUM` nodes (`alias::fn(...)`, `alias::CONST`, `alias::Class(...)`) before `ZXB1` emission so precompiled packages like `zx-crypto` never degenerate into self-recursive calls.
+- **WASM vtable/super/Result `main`/target-pruning & `E0401` attribution (`4971134`, `8eb4c8a`, `f1475bc`)**: fixed `g_ints[c.vtable_start + vi]`, `super(...)` constructor chaining, `Result` `main` `_start`, `-O1..-O3` target pruning, `E0401` module attribution, and RFC 5737 `192.0.2.0/24` doc CIDR in `std/net/net.zx`.
+- **Cross-module semantic error file attribution**: synced `diag_set_mod` with `g_cur_mod` and restored `g_cur_mod` in `resolve_iface_by_id`.
+- **32-bit OS struct layouts & Thumb-2 `rwa_udivmod64` carry**: aligned `WSAPOLLFD`, `PROCESSENTRY32W`, `SYSTEM_INFO`, 32-bit `timespec`, `Elf32_auxv_t`, and ARM32/ARM64 `epoll_event`; fixed `t2_adcs_rr`.
+- **Win64/Linux x64 runtime & packaging fixes**: restored Win64 runtime epilogues, ABI v2 `dir_open`, stack frames, `str_concat_rt`, 16-byte Linux x64 heap alignment, and `mod.zm` staging across packaging scripts.
+
+## [0.6.0] - 2026-12-27
+
 ## [0.6.0] - 2026-12-27
 
 ### Added

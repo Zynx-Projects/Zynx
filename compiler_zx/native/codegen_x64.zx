@@ -1,9 +1,10 @@
 import "./inline_asm_x64";
-import "./runtime_x64";
+import "./runtime_linux_x64";
+import "./runtime_windows_x64";
 import "../zir";
 
 // =========================================================================
-// Section 7g: Native backend - code generator (uniform stack-slot model)
+// Section 7g: Native backend - x86-64 code generator (Internal ABI v2, mini-LSRA, ZIR)
 // =========================================================================
 
 // Compile-time frame state for the function currently being emitted.
@@ -20,6 +21,7 @@ int xg_cur_fn = -1;
 int xg_ret_label = -1;
 int xg_ret_slot = 0;
 int xg_sret = 0;
+int xg_sret_slot = 0;
 int xg_env_off = 0;
 int xg_try_end_lbl = -1;
 int xg_try_dst = 0;
@@ -71,26 +73,350 @@ fn xg_set_panic_file(int fn_id) => void {
 // Reason IDs: 0=oob, 1=divzero, 2=overflow, 3=unwrap_null, 4=unwrap_none.
 // Never returns (exits 101 without running `defer` or destructors).
 fn xg_emit_panic(int reason_id, int line) => void {
+    xg_lib_panic_used = 1;
     xin_mov_ri64(XR11, -16);
     xin_and_rr(XRSP, XR11);
-    xin_add_ri32(XRSP, -32);
-    xin_mov_ri64(XRAX, reason_id);
-    xin_mov_mr64(XRSP, 0, XRAX);
-    if xg_cur_panic_file_len > 0 {
-        xin_lea_rip_reloc(XRAX, XREL_RODATA, xg_cur_panic_file_roff);
-    } else {
-        xin_mov_ri64(XRAX, 0);
+    if xg_cur_target == XTARGET_WINDOWS {
+        xin_add_ri32(XRSP, -32);
     }
-    xin_mov_mr64(XRSP, 8, XRAX);
-    xin_mov_ri64(XRAX, xg_cur_panic_file_len);
-    xin_mov_mr64(XRSP, 16, XRAX);
-    xin_mov_ri64(XRAX, line);
-    xin_mov_mr64(XRSP, 24, XRAX);
+    int r0 = xrt_gp_reg(xg_cur_target, 0);
+    int r1 = xrt_gp_reg(xg_cur_target, 1);
+    int r2 = xrt_gp_reg(xg_cur_target, 2);
+    int r3 = xrt_gp_reg(xg_cur_target, 3);
+    xin_mov_ri64(r0, reason_id);
+    if xg_cur_panic_file_len > 0 {
+        xin_lea_rip_reloc(r1, XREL_RODATA, xg_cur_panic_file_roff);
+    } else {
+        xin_mov_ri64(r1, 0);
+    }
+    xin_mov_ri64(r2, xg_cur_panic_file_len);
+    xin_mov_ri64(r3, line);
     xin_call_label(xrt_panic_loc);
+}
+
+fn xg_abi_is_fp(int ty) => bool {
+    if ty < 0 { return false; }
+    int k = g_types[ty].kind;
+    return k == TY_FLOAT || k == TY_F32;
+}
+
+fn xg_abi_is_gp(int ty) => bool {
+    if ty < 0 { return true; }
+    if xg_abi_is_fp(ty) { return false; }
+    return xg_ty_size(ty) <= 8;
+}
+
+// Stages call arguments under target-native Internal ABI v2 (x86-64):
+//   - linux-x64   (SysV AMD64): GP RDI,RSI,RDX,RCX,R8,R9 (6), FP XMM0..XMM7 (8), sret=RDI (consumes GP #0), shadow=0.
+//   - windows-x64 (Win64):      positional RCX/XMM0..R9/XMM3 (4), sret=RCX (consumes pos #0), shadow=32B.
+// Aggregates (>8B) go inline on stack at [rsp + stk] (do not consume register slots).
+fn xg_abi_call_args(*IntBuf slots, *IntBuf stys, bool has_sret, int sret_slot) => void {
+    int target = xg_cur_target;
+    bool is_win = target == XTARGET_WINDOWS;
+    int sh = xrt_shadow(target);
+    int n = slots.len;
+
+    int gp = if has_sret { 1 } else { 0 };
+    int fp = 0;
+    int pos = if has_sret { 1 } else { 0 };
+    int stk = sh;
+    int k = 0;
+    while k < n {
+        int aty = stys.data[k];
+        if xg_abi_is_fp(aty) {
+            if is_win {
+                if pos < 4 { pos += 1; } else { stk += 8; }
+            } else {
+                if fp < 8 { fp += 1; } else { stk += 8; }
+            }
+        } else if xg_abi_is_gp(aty) {
+            if is_win {
+                if pos < 4 { pos += 1; } else { stk += 8; }
+            } else {
+                if gp < 6 { gp += 1; } else { stk += 8; }
+            }
+        } else {
+            stk += xl_arg_slot(aty);
+        }
+        k += 1;
+    }
+    if stk > xg_out_args {
+        xg_out_args = stk;
+    }
+
+    // Pass 1: stack arguments (aggregates and register overflow)
+    gp = if has_sret { 1 } else { 0 };
+    fp = 0;
+    pos = if has_sret { 1 } else { 0 };
+    stk = sh;
+    k = 0;
+    while k < n {
+        int aty = stys.data[k];
+        int sl = slots.data[k];
+        if xg_abi_is_fp(aty) {
+            bool in_reg = if is_win { pos < 4 } else { fp < 8 };
+            if in_reg {
+                if is_win { pos += 1; } else { fp += 1; }
+            } else {
+                if g_types[aty].kind == TY_F32 {
+                    xin_movss_rm(XXMM0, XRBP, sl);
+                    xin_movss_mr(XRSP, stk, XXMM0);
+                } else {
+                    xin_movsd_rm(XXMM0, XRBP, sl);
+                    xin_movsd_mr(XRSP, stk, XXMM0);
+                }
+                stk += 8;
+            }
+        } else if xg_abi_is_gp(aty) {
+            bool in_reg = if is_win { pos < 4 } else { gp < 6 };
+            if in_reg {
+                if is_win { pos += 1; } else { gp += 1; }
+            } else {
+                xg_load(XRAX, sl, aty);
+                xin_mov_mr64(XRSP, stk, XRAX);
+                stk += 8;
+            }
+        } else {
+            int asz = xg_ty_size(aty);
+            xin_lea(XRDI, XRSP, stk);
+            xin_lea(XRSI, XRBP, sl);
+            xin_mov_ri64(XRCX, asz);
+            xin_rep_movsb();
+            stk += xl_arg_slot(aty);
+        }
+        k += 1;
+    }
+
+    // Pass 2: sret in r0 (RDI on Linux, RCX on Windows)
+    if has_sret {
+        xin_lea(xrt_gp_reg(target, 0), XRBP, sret_slot);
+    }
+
+    // Pass 3: FP register args
+    gp = if has_sret { 1 } else { 0 };
+    fp = 0;
+    pos = if has_sret { 1 } else { 0 };
+    k = 0;
+    while k < n {
+        int aty = stys.data[k];
+        if xg_abi_is_fp(aty) {
+            int xreg = if is_win { pos } else { fp };
+            bool in_reg = if is_win { pos < 4 } else { fp < 8 };
+            if in_reg {
+                if g_types[aty].kind == TY_F32 {
+                    xin_movss_rm(xreg, XRBP, slots.data[k]);
+                } else {
+                    xin_movsd_rm(xreg, XRBP, slots.data[k]);
+                }
+                if is_win { pos += 1; } else { fp += 1; }
+            }
+        } else if xg_abi_is_gp(aty) {
+            if is_win {
+                if pos < 4 { pos += 1; }
+            } else {
+                if gp < 6 { gp += 1; }
+            }
+        }
+        k += 1;
+    }
+
+    // Pass 4: GP register args
+    gp = if has_sret { 1 } else { 0 };
+    pos = if has_sret { 1 } else { 0 };
+    k = 0;
+    while k < n {
+        int aty = stys.data[k];
+        if xg_abi_is_fp(aty) {
+            if is_win && pos < 4 { pos += 1; }
+        } else if xg_abi_is_gp(aty) {
+            int gidx = if is_win { pos } else { gp };
+            bool in_reg = if is_win { pos < 4 } else { gp < 6 };
+            if in_reg {
+                xg_load(xrt_gp_reg(target, gidx), slots.data[k], aty);
+                if is_win { pos += 1; } else { gp += 1; }
+            }
+        }
+        k += 1;
+    }
+}
+
+fn xg_abi_ret_store(int dst, int rty) => void {
+    if dst == 0 || rty < 0 { return; }
+    int rk = g_types[rty].kind;
+    if rk == TY_VOID || rk == TY_NEVER || xl_is_aggregate(rty) { return; }
+    if rk == TY_FLOAT {
+        xin_movsd_mr(XRBP, dst, XXMM0);
+        return;
+    }
+    if rk == TY_F32 {
+        xin_movss_mr(XRBP, dst, XXMM0);
+        return;
+    }
+    xg_store_reg(dst, XRAX, rty);
+}
+
+// 2-pass parameter capture under target-native Internal ABI v2 (x86-64).
+// Saves all incoming register params to stack slots before any leaf-reg loads (XR8/XR9 overlap!)
+// or boxed-cell xrt_alloc() calls. Trailing closure env_ptr matches ARM64 ABI v2 compatibility.
+fn xg_emit_param_prologue(FnInfo f, bool allow_leaf) => void {
+    int target = xg_cur_target;
+    bool is_win = target == XTARGET_WINDOWS;
+    int sh = xrt_shadow(target);
+    int n = f.params_len;
+    bool need_psave = false;
+    int k = 0;
+    while k < n {
+        int sym = g_params[g_ints[f.params_start + k]].sym_id;
+        if g_syms[sym].is_boxed == 1 || (allow_leaf && xg_leaf_reg(sym) >= 0) {
+            need_psave = true;
+        }
+        k += 1;
+    }
+    *int psave = null;
+    if need_psave {
+        psave = alloc(n * 8) as *int;
+    }
+
+    // Pass 1a: capture all incoming register params (and trailing env_ptr if in register)
+    int gp = if xg_sret == 1 { 1 } else { 0 };
+    int fp = 0;
+    int pos = if xg_sret == 1 { 1 } else { 0 };
+    k = 0;
+    while k < n {
+        int pid = g_ints[f.params_start + k];
+        int pty = g_params[pid].ty;
+        int sym = g_params[pid].sym_id;
+        int lr = if allow_leaf { xg_leaf_reg(sym) } else { -1 };
+        if xg_abi_is_fp(pty) {
+            bool in_reg = if is_win { pos < 4 } else { fp < 8 };
+            if in_reg {
+                int xreg = if is_win { pos } else { fp };
+                int dst_sl = if g_syms[sym].is_boxed == 1 { xg_slot(8, 8) } else { xg_sym_slot(sym) };
+                if g_syms[sym].is_boxed == 1 { psave[k] = dst_sl; }
+                if g_types[pty].kind == TY_F32 {
+                    xin_movss_mr(XRBP, dst_sl, xreg);
+                } else {
+                    xin_movsd_mr(XRBP, dst_sl, xreg);
+                }
+                if is_win { pos += 1; } else { fp += 1; }
+            }
+        } else if xg_abi_is_gp(pty) {
+            bool in_reg = if is_win { pos < 4 } else { gp < 6 };
+            if in_reg {
+                int gidx = if is_win { pos } else { gp };
+                int greg = xrt_gp_reg(target, gidx);
+                if g_syms[sym].is_boxed == 1 || lr >= 0 {
+                    int ts = xg_slot(8, 8);
+                    psave[k] = ts;
+                    xg_store(ts, greg, pty);
+                } else {
+                    xg_store(xg_sym_slot(sym), greg, pty);
+                }
+                if is_win { pos += 1; } else { gp += 1; }
+            }
+        }
+        k += 1;
+    }
+    if f.cap_len > 0 {
+        bool env_in_reg = if is_win { pos < 4 } else { gp < 6 };
+        if env_in_reg {
+            xg_env_off = xg_slot(8, 8);
+            xin_mov_mr64(XRBP, xg_env_off, xrt_gp_reg(target, if is_win { pos } else { gp }));
+        }
+    }
+
+    // Pass 1b: capture stack args (aggregates and register overflow)
+    gp = if xg_sret == 1 { 1 } else { 0 };
+    fp = 0;
+    pos = if xg_sret == 1 { 1 } else { 0 };
+    int stk = 16 + sh;
+    k = 0;
+    while k < n {
+        int pid = g_ints[f.params_start + k];
+        int pty = g_params[pid].ty;
+        int sym = g_params[pid].sym_id;
+        int lr = if allow_leaf { xg_leaf_reg(sym) } else { -1 };
+        int sz = xg_ty_size(pty);
+        if xg_abi_is_fp(pty) {
+            bool in_reg = if is_win { pos < 4 } else { fp < 8 };
+            if in_reg {
+                if is_win { pos += 1; } else { fp += 1; }
+            } else {
+                if g_syms[sym].is_boxed == 1 {
+                    psave[k] = stk;
+                } else {
+                    int slot = xg_sym_slot(sym);
+                    if g_types[pty].kind == TY_F32 {
+                        xin_movss_rm(XXMM0, XRBP, stk);
+                        xin_movss_mr(XRBP, slot, XXMM0);
+                    } else {
+                        xin_movsd_rm(XXMM0, XRBP, stk);
+                        xin_movsd_mr(XRBP, slot, XXMM0);
+                    }
+                }
+                stk += 8;
+            }
+        } else if xg_abi_is_gp(pty) {
+            bool in_reg = if is_win { pos < 4 } else { gp < 6 };
+            if in_reg {
+                if is_win { pos += 1; } else { gp += 1; }
+            } else {
+                if g_syms[sym].is_boxed == 1 || lr >= 0 {
+                    psave[k] = stk;
+                } else {
+                    xg_load(XRAX, stk, pty);
+                    xg_store(xg_sym_slot(sym), XRAX, pty);
+                }
+                stk += 8;
+            }
+        } else {
+            if g_syms[sym].is_boxed == 1 {
+                psave[k] = stk;
+            } else {
+                xg_copy_slot(xg_sym_slot(sym), stk, sz);
+            }
+            stk += xl_arg_slot(pty);
+        }
+        k += 1;
+    }
+    if f.cap_len > 0 {
+        bool env_in_reg = if is_win { pos < 4 } else { gp < 6 };
+        if !env_in_reg {
+            xg_env_off = stk;
+        }
+    }
+
+    // Pass 2: allocate boxed param cells, load leaf registers, set drop flags
+    k = 0;
+    while k < n {
+        int pid = g_ints[f.params_start + k];
+        int pty = g_params[pid].ty;
+        int sym = g_params[pid].sym_id;
+        int lr = if allow_leaf { xg_leaf_reg(sym) } else { -1 };
+        if lr >= 0 {
+            xg_load(lr, psave[k], pty);
+        } else if g_syms[sym].is_boxed == 1 {
+            int slot = xg_sym_slot(sym);
+            int sz = xg_ty_size(pty);
+            xg_alloc_boxed_cell(sym);
+            xin_mov_rm64(XRDI, XRBP, slot);
+            xin_add_ri32(XRDI, 8);
+            xin_lea(XRSI, XRBP, psave[k]);
+            xin_mov_ri64(XRCX, sz);
+            xin_rep_movsb();
+        }
+        if xg_sym_has_dflag(sym) { xg_set_drop_flag(sym, 1); }
+        k += 1;
+    }
+    if need_psave {
+        free(psave as *u8);
+    }
 }
 
 // Per-symbol frame offsets (0 = not yet allocated in the current function).
 *int xg_sym_off = null;
+*int xg_sym_dflag = null;
+int xg_sym_dflag_cap = 0;
 
 // FnId -> code label.
 *int xg_fn_label = null;
@@ -114,6 +440,7 @@ fn xg_fn_ptr_label(int fn_id) => int {
 
 bool g_lib_mode = false;
 bool g_allow_ext_c = false;
+int xg_lib_panic_used = 0;
 
 *str g_obj_exp_name = null;
 *int g_obj_exp_off = null;
@@ -239,6 +566,7 @@ fn xg_reset_frame() => void {
         asi += 1;
     }
     xg_cur_fn = -1;
+    xg_sret_slot = 0;
     xg_env_off = 0;
     xg_try_end_lbl = -1;
     xg_try_dst = 0;
@@ -246,7 +574,11 @@ fn xg_reset_frame() => void {
     if xg_sym_off != null {
         int di = 0;
         while di < xg_sym_dirty_len {
-            xg_sym_off[xg_sym_dirty[di]] = 0;
+            int dsym = xg_sym_dirty[di];
+            xg_sym_off[dsym] = 0;
+            if xg_sym_dflag != null && dsym < xg_sym_dflag_cap {
+                xg_sym_dflag[dsym] = 0;
+            }
             di += 1;
         }
     }
@@ -344,11 +676,11 @@ fn xg_find_cap_off(int sym) => int {
 
 fn xg_alloc_bytes(int bytes) => void {
     int sz = if bytes < 1 { 1 } else { bytes };
-    if 8 > xg_out_args {
-        xg_out_args = 8;
+    int sh = xrt_shadow(xg_cur_target);
+    if sh > xg_out_args {
+        xg_out_args = sh;
     }
-    xin_mov_ri64(XRAX, sz);
-    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_ri64(xrt_gp_reg(xg_cur_target, 0), sz);
     xin_call_label(xrt_alloc);
 }
 
@@ -857,6 +1189,8 @@ fn xg_expr(int e_id, int dst) => void {
     }
     if e.kind == EX_IDENT {
         xg_ident(e, dst);
+        int msym = sema_expr_move_sym(e_id);
+        if msym >= 0 { xg_set_drop_flag(msym, 0); }
         return;
     }
     if e.kind == EX_UNARY {
@@ -868,6 +1202,8 @@ fn xg_expr(int e_id, int dst) => void {
         return;
     }
     if e.kind == EX_CALL {
+        int msym = sema_expr_move_sym(e_id);
+        if msym >= 0 { xg_set_drop_flag(msym, 0); }
         xg_call_expr(e, dst);
         return;
     }
@@ -978,10 +1314,10 @@ fn xg_expr(int e_id, int dst) => void {
                     xin_mov_ri64(XRCX, csz);
                     xin_rep_movsb();
                     if g_syms[csym].ty >= 0 && g_types[g_syms[csym].ty].kind == TY_CLOSURE {
-                        if 8 > xg_out_args { xg_out_args = 8; }
+                        int sh = xrt_shadow(xg_cur_target);
+                        if sh > xg_out_args { xg_out_args = sh; }
                         xin_mov_rm64(XRCX, XRBP, env_slot);
-                        xin_mov_rm64(XRAX, XRCX, coff + 8);
-                        xin_mov_mr64(XRSP, 0, XRAX);
+                        xin_mov_rm64(xrt_gp_reg(xg_cur_target, 0), XRCX, coff + 8);
                         xin_call_label(xrt_closure_retain);
                     }
                 }
@@ -1135,33 +1471,7 @@ fn xg_expr(int e_id, int dst) => void {
                 ib_push(&stys, st_ty);
                 k += 1;
             }
-            int arg_bytes = 0;
-            IntBuf offs = ib_new();
-            k = 0;
-            while k < slots.len {
-                ib_push(&offs, arg_bytes);
-                arg_bytes = arg_bytes + xl_arg_slot(stys.data[k]);
-                k += 1;
-            }
-            if arg_bytes > xg_out_args { xg_out_args = arg_bytes; }
-            k = 0;
-            while k < slots.len {
-                int aty = stys.data[k];
-                int off = offs.data[k];
-                int sl = slots.data[k];
-                int asz = xg_ty_size(aty);
-                if asz <= 8 {
-                    xg_load(XRAX, sl, aty);
-                    xin_mov_mr64(XRSP, off, XRAX);
-                } else {
-                    xin_lea(XRDI, XRSP, off);
-                    xin_lea(XRSI, XRBP, sl);
-                    xin_mov_ri64(XRCX, asz);
-                    xin_rep_movsb();
-                }
-                k += 1;
-            }
-            ib_free(&offs);
+            xg_abi_call_args(&slots, &stys, false, 0);
             ib_free(&slots);
             ib_free(&stys);
             xin_call_label(xg_fn_label[e.call_fn_id]);
@@ -1343,42 +1653,57 @@ fn xg_binary(ExprNode e, int dst) => void {
         int b = xg_tmp(rty);
         xg_expr(e.b, a);
         xg_expr(e.c, b);
-        xin_mov_rm64(XRAX, XRBP, b + 8);
-        xin_push(XRAX);
-        xin_mov_rm64(XRAX, XRBP, b);
-        xin_push(XRAX);
-        xin_mov_rm64(XRAX, XRBP, a + 8);
-        xin_push(XRAX);
-        xin_mov_rm64(XRAX, XRBP, a);
-        xin_push(XRAX);
-        xin_lea(XRAX, XRBP, dst);
-        xin_push(XRAX);
+        int sh = xrt_shadow(xg_cur_target);
+        if xg_cur_target == XTARGET_WINDOWS {
+            if 40 > xg_out_args { xg_out_args = 40; }
+            xin_mov_rm64(XRAX, XRBP, b + 8);
+            xin_mov_mr64(XRSP, 32, XRAX);
+            xin_lea(XRCX, XRBP, dst);
+            xin_mov_rm64(XRDX, XRBP, a);
+            xin_mov_rm64(XR8, XRBP, a + 8);
+            xin_mov_rm64(XR9, XRBP, b);
+        } else {
+            xin_lea(XRDI, XRBP, dst);
+            xin_mov_rm64(XRSI, XRBP, a);
+            xin_mov_rm64(XRDX, XRBP, a + 8);
+            xin_mov_rm64(XRCX, XRBP, b);
+            xin_mov_rm64(XR8, XRBP, b + 8);
+        }
         xin_call_label(xrt_str_concat_rt);
-        xin_add_ri32(XRSP, 40);
         return;
     }
 
-    // String equality.
-    if (op == TK_EQEQ || op == TK_NOTEQ) && lk == TY_STR {
+    // String equality and lexicographical ordering.
+    if (op == TK_EQEQ || op == TK_NOTEQ || op == TK_LT || op == TK_LTEQ || op == TK_GT || op == TK_GTEQ) && lk == TY_STR {
         int a = xg_tmp(lty);
         int b = xg_tmp(rty);
         xg_expr(e.b, a);
         xg_expr(e.c, b);
-        if 32 > xg_out_args {
-            xg_out_args = 32;
+        int sh = xrt_shadow(xg_cur_target);
+        if sh + 32 > xg_out_args {
+            xg_out_args = sh + 32;
         }
         xin_mov_rm64(XRAX, XRBP, a);
-        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_mr64(XRSP, sh, XRAX);
         xin_mov_rm64(XRAX, XRBP, a + 8);
-        xin_mov_mr64(XRSP, 8, XRAX);
+        xin_mov_mr64(XRSP, sh + 8, XRAX);
         xin_mov_rm64(XRAX, XRBP, b);
-        xin_mov_mr64(XRSP, 16, XRAX);
+        xin_mov_mr64(XRSP, sh + 16, XRAX);
         xin_mov_rm64(XRAX, XRBP, b + 8);
-        xin_mov_mr64(XRSP, 24, XRAX);
-        xin_call_label(xrt_str_eq);
-        if op == TK_NOTEQ {
+        xin_mov_mr64(XRSP, sh + 24, XRAX);
+        if op == TK_EQEQ || op == TK_NOTEQ {
+            xin_call_label(xrt_str_eq);
+            if op == TK_NOTEQ {
+                xin_cmp_ri32(XRAX, 0);
+                xin_setcc_rax(XCC_E);
+            }
+        } else {
+            xin_call_label(xrt_str_cmp);
             xin_cmp_ri32(XRAX, 0);
-            xin_setcc_rax(XCC_E);
+            if op == TK_LT { xin_setcc_rax(XCC_L); }
+            else if op == TK_LTEQ { xin_setcc_rax(XCC_LE); }
+            else if op == TK_GT { xin_setcc_rax(XCC_G); }
+            else { xin_setcc_rax(XCC_GE); }
         }
         xg_store_reg(dst, XRAX, e.ty);
         return;
@@ -1585,15 +1910,11 @@ fn xg_stage_call_args(ExprNode e, *IntBuf out_slots, *IntBuf out_tys, bool perma
                 xg_box_sym_to_any(sym, sty, arr + k * 24);
                 k += 1;
             }
-            if 24 > xg_out_args {
-                xg_out_args = 24;
-            }
-            xin_lea(XRAX, XRBP, arr);
-            xin_mov_mr64(XRSP, 0, XRAX);
-            xin_mov_ri64(XRAX, 24);
-            xin_mov_mr64(XRSP, 8, XRAX);
-            xin_mov_ri64(XRAX, pp.args_len);
-            xin_mov_mr64(XRSP, 16, XRAX);
+            int sh = xrt_shadow(xg_cur_target);
+            if sh > xg_out_args { xg_out_args = sh; }
+            xin_lea(xrt_gp_reg(xg_cur_target, 0), XRBP, arr);
+            xin_mov_ri64(xrt_gp_reg(xg_cur_target, 1), 24);
+            xin_mov_ri64(xrt_gp_reg(xg_cur_target, 2), pp.args_len);
             xin_call_label(xrt_slice_dup);
             xin_mov_mr64(XRBP, slice_slot, XRAX);
             xin_mov_ri64(XRAX, pp.args_len);
@@ -1668,15 +1989,11 @@ fn xg_stage_call_args(ExprNode e, *IntBuf out_slots, *IntBuf out_tys, bool perma
                 xg_copy_slot(arr + vi * esz, tmp, esz);
                 vi += 1;
             }
-            if 24 > xg_out_args {
-                xg_out_args = 24;
-            }
-            xin_lea(XRAX, XRBP, arr);
-            xin_mov_mr64(XRSP, 0, XRAX);
-            xin_mov_ri64(XRAX, esz);
-            xin_mov_mr64(XRSP, 8, XRAX);
-            xin_mov_ri64(XRAX, vcnt);
-            xin_mov_mr64(XRSP, 16, XRAX);
+            int sh = xrt_shadow(xg_cur_target);
+            if sh > xg_out_args { xg_out_args = sh; }
+            xin_lea(xrt_gp_reg(xg_cur_target, 0), XRBP, arr);
+            xin_mov_ri64(xrt_gp_reg(xg_cur_target, 1), esz);
+            xin_mov_ri64(xrt_gp_reg(xg_cur_target, 2), vcnt);
             xin_call_label(xrt_slice_dup);
             xin_mov_mr64(XRBP, slice_slot, XRAX);
             xin_mov_ri64(XRAX, vcnt);
@@ -1711,29 +2028,36 @@ fn xg_expr_is_owned_closure_rvalue(int e_id) => bool {
 }
 
 fn xg_closure_retain_slot(int slot) => void {
-    if 8 > xg_out_args { xg_out_args = 8; }
-    xin_mov_rm64(XRAX, XRBP, slot + 8);
-    xin_mov_mr64(XRSP, 0, XRAX);
+    int sh = xrt_shadow(xg_cur_target);
+    if sh > xg_out_args { xg_out_args = sh; }
+    xin_mov_rm64(xrt_gp_reg(xg_cur_target, 0), XRBP, slot + 8);
     xin_call_label(xrt_closure_retain);
 }
 
 fn xg_closure_release_slot(int slot) => void {
-    if 8 > xg_out_args { xg_out_args = 8; }
-    xin_mov_rm64(XRAX, XRBP, slot + 8);
-    xin_mov_mr64(XRSP, 0, XRAX);
+    int sh = xrt_shadow(xg_cur_target);
+    if sh > xg_out_args { xg_out_args = sh; }
+    xin_mov_rm64(xrt_gp_reg(xg_cur_target, 0), XRBP, slot + 8);
     xin_call_label(xrt_closure_release);
 }
 
 fn xg_closure_release_addr(int addr_slot) => void {
-    if 8 > xg_out_args { xg_out_args = 8; }
+    int sh = xrt_shadow(xg_cur_target);
+    if sh > xg_out_args { xg_out_args = sh; }
     xin_mov_rm64(XRAX, XRBP, addr_slot);
-    xin_mov_rm64(XRAX, XRAX, 8);
-    xin_mov_mr64(XRSP, 0, XRAX);
+    xin_mov_rm64(xrt_gp_reg(xg_cur_target, 0), XRAX, 8);
     xin_call_label(xrt_closure_release);
 }
 
 fn xg_call_expr(ExprNode e, int dst) => void {
     if e.call_kind == 7 {
+        return;
+    }
+    if e.call_kind == 8 {
+        int zty = e.ty;
+        if dst != 0 && zty >= 0 && g_types[zty].kind != TY_VOID && g_types[zty].kind != TY_NEVER {
+            xg_zero_slot(dst, xg_ty_size(zty));
+        }
         return;
     }
     int rty = e.ty;
@@ -1759,33 +2083,7 @@ fn xg_call_expr(ExprNode e, int dst) => void {
             ib_push(&slots, this_slot);
             ib_push(&stys, make_prim_ty(TY_INT, 0, 0));
             xg_stage_call_args(e, &slots, &stys, false);
-            int arg_bytes = 0;
-            IntBuf offs = ib_new();
-            int k = 0;
-            while k < slots.len {
-                ib_push(&offs, arg_bytes);
-                arg_bytes = arg_bytes + xl_arg_slot(stys.data[k]);
-                k += 1;
-            }
-            if arg_bytes > xg_out_args { xg_out_args = arg_bytes; }
-            k = 0;
-            while k < slots.len {
-                int aty = stys.data[k];
-                int off = offs.data[k];
-                int sl = slots.data[k];
-                int asz = xg_ty_size(aty);
-                if asz <= 8 {
-                    xg_load(XRAX, sl, aty);
-                    xin_mov_mr64(XRSP, off, XRAX);
-                } else {
-                    xin_lea(XRDI, XRSP, off);
-                    xin_lea(XRSI, XRBP, sl);
-                    xin_mov_ri64(XRCX, asz);
-                    xin_rep_movsb();
-                }
-                k += 1;
-            }
-            ib_free(&offs);
+            xg_abi_call_args(&slots, &stys, false, 0);
             ib_free(&slots);
             ib_free(&stys);
             xin_call_label(xg_fn_label[e.call_fn_id]);
@@ -1810,38 +2108,8 @@ fn xg_call_expr(ExprNode e, int dst) => void {
         ib_push(&slots, this_slot);
         ib_push(&stys, make_prim_ty(TY_INT, 0, 0));
         xg_stage_call_args(e, &slots, &stys, false);
-        int arg_bytes = sret;
-        IntBuf offs = ib_new();
-        int k = 0;
-        while k < slots.len {
-            ib_push(&offs, arg_bytes);
-            arg_bytes = arg_bytes + xl_arg_slot(stys.data[k]);
-            k += 1;
-        }
-        if arg_bytes > xg_out_args { xg_out_args = arg_bytes; }
-        if aggregate {
-            if dst == 0 { dst = xg_tmp(rty); }
-            xin_lea(XRAX, XRBP, dst);
-            xin_mov_mr64(XRSP, 0, XRAX);
-        }
-        k = 0;
-        while k < slots.len {
-            int aty = stys.data[k];
-            int off = offs.data[k];
-            int sl = slots.data[k];
-            int asz = xg_ty_size(aty);
-            if asz <= 8 {
-                xg_load(XRAX, sl, aty);
-                xin_mov_mr64(XRSP, off, XRAX);
-            } else {
-                xin_lea(XRDI, XRSP, off);
-                xin_lea(XRSI, XRBP, sl);
-                xin_mov_ri64(XRCX, asz);
-                xin_rep_movsb();
-            }
-            k += 1;
-        }
-        ib_free(&offs);
+        if aggregate && dst == 0 { dst = xg_tmp(rty); }
+        xg_abi_call_args(&slots, &stys, aggregate, dst);
         ib_free(&slots);
         ib_free(&stys);
         if e.enum_id != 0 {
@@ -1852,9 +2120,7 @@ fn xg_call_expr(ExprNode e, int dst) => void {
         } else {
             xin_call_label(xg_fn_label[e.call_fn_id]);
         }
-        if rty >= 0 && g_types[rty].kind != TY_VOID && g_types[rty].kind != TY_NEVER {
-            if !aggregate { xg_store_reg(dst, XRAX, rty); }
-        }
+        xg_abi_ret_store(dst, rty);
         return;
     }
 
@@ -1867,46 +2133,14 @@ fn xg_call_expr(ExprNode e, int dst) => void {
         ib_push(&slots, fat_slot);
         ib_push(&stys, make_prim_ty(TY_INT, 0, 0));
         xg_stage_call_args(e, &slots, &stys, false);
-        int arg_bytes = sret;
-        IntBuf offs = ib_new();
-        int k = 0;
-        while k < slots.len {
-            ib_push(&offs, arg_bytes);
-            arg_bytes = arg_bytes + xl_arg_slot(stys.data[k]);
-            k += 1;
-        }
-        if arg_bytes > xg_out_args { xg_out_args = arg_bytes; }
-        if aggregate {
-            if dst == 0 { dst = xg_tmp(rty); }
-            xin_lea(XRAX, XRBP, dst);
-            xin_mov_mr64(XRSP, 0, XRAX);
-        }
-        k = 0;
-        while k < slots.len {
-            int aty = stys.data[k];
-            int off = offs.data[k];
-            int sl = slots.data[k];
-            int asz = xg_ty_size(aty);
-            if asz <= 8 {
-                xg_load(XRAX, sl, aty);
-                xin_mov_mr64(XRSP, off, XRAX);
-            } else {
-                xin_lea(XRDI, XRSP, off);
-                xin_lea(XRSI, XRBP, sl);
-                xin_mov_ri64(XRCX, asz);
-                xin_rep_movsb();
-            }
-            k += 1;
-        }
-        ib_free(&offs);
+        if aggregate && dst == 0 { dst = xg_tmp(rty); }
+        xg_abi_call_args(&slots, &stys, aggregate, dst);
         ib_free(&slots);
         ib_free(&stys);
         xin_mov_rm64(XR11, XRBP, fat_slot + 8);
         xin_mov_rm64(XR11, XR11, e.enum_vidx * 8);
         xin_call_reg(XR11);
-        if rty >= 0 && g_types[rty].kind != TY_VOID && g_types[rty].kind != TY_NEVER {
-            if !aggregate { xg_store_reg(dst, XRAX, rty); }
-        }
+        xg_abi_ret_store(dst, rty);
         return;
     }
 
@@ -1928,44 +2162,10 @@ fn xg_call_expr(ExprNode e, int dst) => void {
         ib_push(&stys, make_prim_ty(TY_INT, 0, 0));
     }
 
-    int n = slots.len;
-    int arg_bytes = sret;
-    IntBuf offs = ib_new();
-    int k = 0;
-    while k < n {
-        ib_push(&offs, arg_bytes);
-        arg_bytes = arg_bytes + xl_arg_slot(stys.data[k]);
-        k += 1;
+    if aggregate && dst == 0 {
+        dst = xg_tmp(rty);
     }
-    if arg_bytes > xg_out_args {
-        xg_out_args = arg_bytes;
-    }
-
-    if aggregate {
-        if dst == 0 {
-            dst = xg_tmp(rty);
-        }
-        xin_lea(XRAX, XRBP, dst);
-        xin_mov_mr64(XRSP, 0, XRAX);
-    }
-    k = 0;
-    while k < n {
-        int aty = stys.data[k];
-        int off = offs.data[k];
-        int slot = slots.data[k];
-        int sz = xg_ty_size(aty);
-        if sz <= 8 {
-            xg_load(XRAX, slot, aty);
-            xin_mov_mr64(XRSP, off, XRAX);
-        } else {
-            xin_lea(XRDI, XRSP, off);
-            xin_lea(XRSI, XRBP, slot);
-            xin_mov_ri64(XRCX, sz);
-            xin_rep_movsb();
-        }
-        k += 1;
-    }
-    ib_free(&offs);
+    xg_abi_call_args(&slots, &stys, aggregate, dst);
     int rel_n = slots.len;
     bool rel_callee = e.call_kind == 3 && xg_expr_is_owned_closure_rvalue(e.a);
     int rel_off_base = if e.call_kind == 3 { 1 } else { 0 };
@@ -1987,11 +2187,7 @@ fn xg_call_expr(ExprNode e, int dst) => void {
         xin_call_label(lbl);
     }
 
-    if rty >= 0 && g_types[rty].kind != TY_VOID && g_types[rty].kind != TY_NEVER {
-        if !aggregate {
-            xg_store_reg(dst, XRAX, rty);
-        }
-    }
+    xg_abi_ret_store(dst, rty);
 
     if rel_callee {
         xg_closure_release_slot(callee_slot);
@@ -2371,44 +2567,12 @@ fn xg_enum_lit(ExprNode e, int dst) => void {
             ib_push(&stys, st_ty);
             k += 1;
         }
-        int arg_bytes = sret;
-        IntBuf offs = ib_new();
-        k = 0;
-        while k < slots.len {
-            ib_push(&offs, arg_bytes);
-            arg_bytes = arg_bytes + xl_arg_slot(stys.data[k]);
-            k += 1;
-        }
-        if arg_bytes > xg_out_args { xg_out_args = arg_bytes; }
-        if aggregate {
-            if dst == 0 { dst = xg_tmp(rty); }
-            xin_lea(XRAX, XRBP, dst);
-            xin_mov_mr64(XRSP, 0, XRAX);
-        }
-        k = 0;
-        while k < slots.len {
-            int aty = stys.data[k];
-            int off = offs.data[k];
-            int sl = slots.data[k];
-            int asz = xg_ty_size(aty);
-            if asz <= 8 {
-                xg_load(XRAX, sl, aty);
-                xin_mov_mr64(XRSP, off, XRAX);
-            } else {
-                xin_lea(XRDI, XRSP, off);
-                xin_lea(XRSI, XRBP, sl);
-                xin_mov_ri64(XRCX, asz);
-                xin_rep_movsb();
-            }
-            k += 1;
-        }
-        ib_free(&offs);
+        if aggregate && dst == 0 { dst = xg_tmp(rty); }
+        xg_abi_call_args(&slots, &stys, aggregate, dst);
         ib_free(&slots);
         ib_free(&stys);
         xin_call_label(xg_fn_label[fn_id]);
-        if rty >= 0 && g_types[rty].kind != TY_VOID && g_types[rty].kind != TY_NEVER {
-            if !aggregate { xg_store_reg(dst, XRAX, rty); }
-        }
+        xg_abi_ret_store(dst, rty);
         return;
     }
     int ty = e.ty;
@@ -2452,15 +2616,11 @@ fn xg_slice_lit(ExprNode e, int dst) => void {
         xg_copy_slot(arr + k * esz, tmp, esz);
         k += 1;
     }
-    if 24 > xg_out_args {
-        xg_out_args = 24;
-    }
-    xin_lea(XRAX, XRBP, arr);
-    xin_mov_mr64(XRSP, 0, XRAX);
-    xin_mov_ri64(XRAX, esz);
-    xin_mov_mr64(XRSP, 8, XRAX);
-    xin_mov_ri64(XRAX, n);
-    xin_mov_mr64(XRSP, 16, XRAX);
+    int sh = xrt_shadow(xg_cur_target);
+    if sh > xg_out_args { xg_out_args = sh; }
+    xin_lea(xrt_gp_reg(xg_cur_target, 0), XRBP, arr);
+    xin_mov_ri64(xrt_gp_reg(xg_cur_target, 1), esz);
+    xin_mov_ri64(xrt_gp_reg(xg_cur_target, 2), n);
     xin_call_label(xrt_slice_dup);
     xin_mov_mr64(XRBP, slot, XRAX);
     xin_mov_ri64(XRAX, n);
@@ -2627,36 +2787,17 @@ fn xg_call_defer(int def_stmt) => void {
         arg_start = base + 1;
     }
     int n = xg_defer_count[def_stmt];
-    int arg_bytes = 0;
-    IntBuf offs = ib_new();
+    IntBuf slots = ib_new();
+    IntBuf stys = ib_new();
     int k = 0;
     while k < n {
-        int aty = xg_defer_tys[arg_start + k];
-        ib_push(&offs, arg_bytes);
-        arg_bytes = arg_bytes + xl_arg_slot(aty);
+        ib_push(&slots, xg_defer_slots[arg_start + k]);
+        ib_push(&stys, xg_defer_tys[arg_start + k]);
         k += 1;
     }
-    if arg_bytes > xg_out_args {
-        xg_out_args = arg_bytes;
-    }
-    k = 0;
-    while k < n {
-        int aty = xg_defer_tys[arg_start + k];
-        int off = offs.data[k];
-        int slot = xg_defer_slots[arg_start + k];
-        int sz = xg_ty_size(aty);
-        if sz <= 8 {
-            xg_load(XRAX, slot, aty);
-            xin_mov_mr64(XRSP, off, XRAX);
-        } else {
-            xin_lea(XRDI, XRSP, off);
-            xin_lea(XRSI, XRBP, slot);
-            xin_mov_ri64(XRCX, sz);
-            xin_rep_movsb();
-        }
-        k += 1;
-    }
-    ib_free(&offs);
+    xg_abi_call_args(&slots, &stys, false, 0);
+    ib_free(&slots);
+    ib_free(&stys);
     if ce.call_kind == 2 || ce.call_kind == 3 {
         xin_mov_rm64(XR11, XRBP, fn_slot);
         xin_call_reg(XR11);
@@ -2679,17 +2820,29 @@ fn xg_defer_plan(int kind, int ida, int idb) => void {
                     int entry = g_ints[dp.list_start + k];
                     if entry < 0 {
                         DtorCleanup dc = g_dtor_cleanups[-(entry + 1)];
+                        int lbl_skip = -1;
+                        if xg_sym_has_dflag(dc.sym_id) {
+                            lbl_skip = xin_new_label();
+                            xin_mov_rm64(XRAX, XRBP, xg_sym_dflag[dc.sym_id]);
+                            xin_test_rr(XRAX, XRAX);
+                            xin_jcc(XCC_E, lbl_skip);
+                            xin_mov_ri64(XRAX, 0);
+                            xin_mov_mr64(XRBP, xg_sym_dflag[dc.sym_id], XRAX);
+                        }
                         if dc.dtor_fn == -2 {
-                            if 8 > xg_out_args { xg_out_args = 8; }
+                            int sh = xrt_shadow(xg_cur_target);
+                            if sh > xg_out_args { xg_out_args = sh; }
                             xg_load_sym_addr(XRAX, dc.sym_id);
-                            xin_mov_rm64(XRAX, XRAX, 8);
-                            xin_mov_mr64(XRSP, 0, XRAX);
+                            xin_mov_rm64(xrt_gp_reg(xg_cur_target, 0), XRAX, 8);
                             xin_call_label(xrt_closure_release);
                         } else {
-                            if 8 > xg_out_args { xg_out_args = 8; }
-                            xg_load_sym_addr(XRAX, dc.sym_id);
-                            xin_mov_mr64(XRSP, 0, XRAX);
+                            int sh = xrt_shadow(xg_cur_target);
+                            if sh > xg_out_args { xg_out_args = sh; }
+                            xg_load_sym_addr(xrt_gp_reg(xg_cur_target, 0), dc.sym_id);
                             xin_call_label(xg_fn_label[dc.dtor_fn]);
+                        }
+                        if lbl_skip >= 0 {
+                            xin_bind_label(lbl_skip);
                         }
                     } else {
                         xg_call_defer(entry);
@@ -2928,18 +3081,19 @@ fn xg_match_expr(int e_id, int dst) => void {
         } else if arm.res_kind == 3 {
             int lnext = xin_new_label();
             if stk == TY_STR {
-                if 32 > xg_out_args {
-                    xg_out_args = 32;
+                int sh = xrt_shadow(xg_cur_target);
+                if sh + 32 > xg_out_args {
+                    xg_out_args = sh + 32;
                 }
                 xin_mov_rm64(XRAX, XRBP, sslot);
-                xin_mov_mr64(XRSP, 0, XRAX);
+                xin_mov_mr64(XRSP, sh, XRAX);
                 xin_mov_rm64(XRAX, XRBP, sslot + 8);
-                xin_mov_mr64(XRSP, 8, XRAX);
+                xin_mov_mr64(XRSP, sh + 8, XRAX);
                 int roff = xin_add_rodata_raw(arm.pat_name);
                 xin_lea_rip_reloc(XRAX, XREL_RODATA, roff);
-                xin_mov_mr64(XRSP, 16, XRAX);
+                xin_mov_mr64(XRSP, sh + 16, XRAX);
                 xin_mov_ri64(XRAX, arm.pat_name.len);
-                xin_mov_mr64(XRSP, 24, XRAX);
+                xin_mov_mr64(XRSP, sh + 24, XRAX);
                 xin_call_label(xrt_str_eq);
                 xin_cmp_ri32(XRAX, 0);
                 xin_jcc(XCC_E, lnext);
@@ -4235,6 +4389,7 @@ fn xg_stmt(int s_id) => void {
         if sty >= 0 && g_types[sty].kind == TY_CLOSURE && !xg_expr_is_owned_closure_rvalue(s.b) {
             xg_closure_retain_slot(slot);
         }
+        xg_set_drop_flag(sym, 1);
         return;
     }
     if s.kind == ST_ASSIGN {
@@ -4267,6 +4422,7 @@ fn xg_stmt(int s_id) => void {
             if sty >= 0 && g_types[sty].kind == TY_CLOSURE && !xg_expr_is_owned_closure_rvalue(s.c) {
                 xg_closure_retain_slot(slot);
             }
+            xg_set_drop_flag(sym, 1);
             return;
         }
         int tty = g_exprs[s.a].ty;
@@ -4308,6 +4464,15 @@ fn xg_stmt(int s_id) => void {
             }
             int lslot = xg_sym_slot(g_exprs[s.a].sym_id);
             if s.b == TK_EQ {
+                int lsym = g_exprs[s.a].sym_id;
+                if xg_sym_has_dflag(lsym) {
+                    int vtmp = xg_tmp(tty);
+                    xg_expr_typed(s.c, tty, vtmp);
+                    xg_drop_sym_if_flag(lsym);
+                    xg_copy_slot(lslot, vtmp, xg_ty_size(tty));
+                    xg_set_drop_flag(lsym, 1);
+                    return;
+                }
                 if tty >= 0 && g_types[tty].kind == TY_CLOSURE {
                     int vtmp = xg_tmp(tty);
                     xg_expr_typed(s.c, tty, vtmp);
@@ -4339,14 +4504,23 @@ fn xg_stmt(int s_id) => void {
         if s.b == TK_EQ {
             int vval = xg_tmp(tty);
             xg_expr_typed(s.c, tty, vval);
+            bool lhs_dflag = g_exprs[s.a].kind == EX_IDENT && xg_sym_has_dflag(g_exprs[s.a].sym_id);
+            if lhs_dflag {
+                xg_drop_sym_if_flag(g_exprs[s.a].sym_id);
+            }
             if tty >= 0 && g_types[tty].kind == TY_CLOSURE {
                 if !xg_expr_is_owned_closure_rvalue(s.c) {
                     xg_closure_retain_slot(vval);
                 }
-                xg_closure_release_addr(addr);
+                if !lhs_dflag {
+                    xg_closure_release_addr(addr);
+                }
             }
             xin_mov_rm64(XRDI, XRBP, addr);
             xg_copy_to_addr(XRDI, vval, xg_ty_size(tty));
+            if lhs_dflag {
+                xg_set_drop_flag(g_exprs[s.a].sym_id, 1);
+            }
             return;
         }
         int vval = xg_tmp(rty);
@@ -4434,27 +4608,26 @@ fn xg_stmt(int s_id) => void {
         int pslot = xg_tmp_raw(8, 8);
         xg_expr(s.a, pslot);
         int lbl_done = xin_new_label();
-        xin_mov_rm64(XRAX, XRBP, pslot);
-        xin_cmp_ri32(XRAX, 0);
+        int sh = xrt_shadow(xg_cur_target);
+        if sh > xg_out_args { xg_out_args = sh; }
+        int r0 = xrt_gp_reg(xg_cur_target, 0);
+        xin_mov_rm64(r0, XRBP, pslot);
+        xin_cmp_ri32(r0, 0);
         xin_jcc(XCC_E, lbl_done);
-        if 8 > xg_out_args { xg_out_args = 8; }
         if s.range_mode != 0 {
             int lbl_nodtor = xin_new_label();
-            xin_mov_rm64(XR11, XRAX, 0);
+            xin_mov_rm64(XR11, r0, 0);
             xin_cmp_ri32(XR11, 0);
             xin_jcc(XCC_E, lbl_nodtor);
             xin_mov_rm64(XR11, XR11, 8);
             xin_cmp_ri32(XR11, 0);
             xin_jcc(XCC_E, lbl_nodtor);
-            xin_mov_mr64(XRSP, 0, XRAX);
             xin_call_reg(XR11);
             xin_bind_label(lbl_nodtor);
         } else if s.range_elem_ty >= 0 {
-            xin_mov_mr64(XRSP, 0, XRAX);
             xin_call_label(xg_fn_label[s.range_elem_ty]);
         }
-        xin_mov_rm64(XRAX, XRBP, pslot);
-        xin_mov_mr64(XRSP, 0, XRAX);
+        xin_mov_rm64(r0, XRBP, pslot);
         xin_call_label(xrt_free);
         xin_bind_label(lbl_done);
         return;
@@ -4531,17 +4704,9 @@ fn xg_stmt(int s_id) => void {
 }
 
 fn zir_x64_preg(int p, int target) => int {
-    if target == XTARGET_LINUX {
-        if p == 0 { return XRBX; }
-        if p == 1 { return XR12; }
-        if p == 2 { return XR13; }
-        return XR14;
-    }
     if p == 0 { return XRBX; }
-    if p == 1 { return XRDI; }
-    if p == 2 { return XRSI; }
-    if p == 3 { return XR12; }
-    if p == 4 { return XR13; }
+    if p == 1 { return XR12; }
+    if p == 2 { return XR13; }
     return XR14;
 }
 
@@ -4606,12 +4771,14 @@ fn zir_try_emit_x64(int fn_id, int target) => bool {
         bi += 1;
     }
 
+    bool is_win = target == XTARGET_WINDOWS;
+    int sh = xrt_shadow(target);
     int save_count = zf.num_pregs_used;
     int save_bytes = save_count * 8;
     int slot_base = 0 - save_bytes;
     int spill_base = slot_base - zf.slot_count * 8;
     int local_bytes = save_bytes + zf.slot_count * 8 + zf.num_spills * 8;
-    int out_bytes = max_call_args * 8;
+    int out_bytes = sh + max_call_args * 8;
     int frame = x_align_up(local_bytes + out_bytes, 16);
 
     *int bb_lbls = alloc(zf.bb_len * 8) as *int;
@@ -4635,17 +4802,47 @@ fn zir_try_emit_x64(int fn_id, int target) => bool {
         si += 1;
     }
 
-    // Load ABI v1 incoming parameters into entry block parameter vregs.
+    // Load target-native Internal ABI v2 incoming parameters into entry block parameter vregs.
     ZirBb entry_bb = g_zir_bbs[zf.entry_bb];
+    int egp = 0;
+    int efp = 0;
+    int epos = 0;
+    int estk = 16 + sh;
     int pi = 0;
     while pi < entry_bb.param_len {
         int pv = g_zir_bb_params[entry_bb.param_start + pi];
-        int p_off = 16 + pi * 8;
-        xin_mov_rm64(XRAX, XRBP, p_off);
-        if g_zir_vregs[pv].ty == ZTY_BOOL {
-            xin_movzx_rr8(XRAX, XRAX);
+        int pty = g_zir_vregs[pv].ty;
+        if pty == ZTY_F64 {
+            bool in_reg = if is_win { epos < 4 } else { efp < 8 };
+            if in_reg {
+                xin_movq_r_xmm(XRAX, if is_win { epos } else { efp });
+                zir_x64_store_vreg(pv, XRAX, spill_base);
+                if is_win { epos += 1; } else { efp += 1; }
+            } else {
+                xin_mov_rm64(XRAX, XRBP, estk);
+                zir_x64_store_vreg(pv, XRAX, spill_base);
+                estk += 8;
+            }
+        } else {
+            bool in_reg = if is_win { epos < 4 } else { egp < 6 };
+            if in_reg {
+                int greg = xrt_gp_reg(target, if is_win { epos } else { egp });
+                if pty == ZTY_BOOL {
+                    xin_movzx_rr8(XRAX, greg);
+                    zir_x64_store_vreg(pv, XRAX, spill_base);
+                } else {
+                    zir_x64_store_vreg(pv, greg, spill_base);
+                }
+                if is_win { epos += 1; } else { egp += 1; }
+            } else {
+                xin_mov_rm64(XRAX, XRBP, estk);
+                if pty == ZTY_BOOL {
+                    xin_movzx_rr8(XRAX, XRAX);
+                }
+                zir_x64_store_vreg(pv, XRAX, spill_base);
+                estk += 8;
+            }
         }
-        zir_x64_store_vreg(pv, XRAX, spill_base);
         pi += 1;
     }
 
@@ -4813,15 +5010,62 @@ fn zir_try_emit_x64(int fn_id, int target) => bool {
                 xin_movzx_rr8(XRAX, XRAX);
                 zir_x64_store_vreg(ins.dst, XRAX, spill_base);
             } else if op == ZOP_CALL {
+                // Pass 1: stack overflow args
+                int cgp = 0;
+                int cfp = 0;
+                int cpos = 0;
+                int cstk = sh;
                 int ai = 0;
                 while ai < ins.aux {
-                    zir_x64_load_vreg(XRAX, g_zir_args[ins.b + ai], spill_base);
-                    xin_mov_mr64(XRSP, ai * 8, XRAX);
+                    int av = g_zir_args[ins.b + ai];
+                    bool is_fp = g_zir_vregs[av].ty == ZTY_F64;
+                    bool in_reg = if is_win { cpos < 4 } else if is_fp { cfp < 8 } else { cgp < 6 };
+                    if in_reg {
+                        if is_win { cpos += 1; } else if is_fp { cfp += 1; } else { cgp += 1; }
+                    } else {
+                        zir_x64_load_vreg(XRAX, av, spill_base);
+                        xin_mov_mr64(XRSP, cstk, XRAX);
+                        cstk += 8;
+                    }
+                    ai += 1;
+                }
+                // Pass 2: FP register args
+                cgp = 0; cfp = 0; cpos = 0; ai = 0;
+                while ai < ins.aux {
+                    int av = g_zir_args[ins.b + ai];
+                    bool is_fp = g_zir_vregs[av].ty == ZTY_F64;
+                    if is_fp {
+                        if (if is_win { cpos < 4 } else { cfp < 8 }) {
+                            zir_x64_load_vreg(XRAX, av, spill_base);
+                            xin_movq_xmm_r(if is_win { cpos } else { cfp }, XRAX);
+                            if is_win { cpos += 1; } else { cfp += 1; }
+                        }
+                    } else if is_win && cpos < 4 {
+                        cpos += 1;
+                    } else if !is_win && cgp < 6 {
+                        cgp += 1;
+                    }
+                    ai += 1;
+                }
+                // Pass 3: GP register args (always load via XRAX then target reg; note XRAX is never an arg reg)
+                cgp = 0; cpos = 0; ai = 0;
+                while ai < ins.aux {
+                    int av = g_zir_args[ins.b + ai];
+                    bool is_fp = g_zir_vregs[av].ty == ZTY_F64;
+                    if is_fp {
+                        if is_win && cpos < 4 { cpos += 1; }
+                    } else if (if is_win { cpos < 4 } else { cgp < 6 }) {
+                        int greg = xrt_gp_reg(target, if is_win { cpos } else { cgp });
+                        zir_x64_load_vreg(greg, av, spill_base);
+                        if is_win { cpos += 1; } else { cgp += 1; }
+                    }
                     ai += 1;
                 }
                 xin_call_label(xg_fn_label[ins.a]);
                 if ins.dst >= 0 {
-                    if g_zir_vregs[ins.dst].ty == ZTY_BOOL {
+                    if g_zir_vregs[ins.dst].ty == ZTY_F64 {
+                        xin_movq_r_xmm(XRAX, XXMM0);
+                    } else if g_zir_vregs[ins.dst].ty == ZTY_BOOL {
                         xin_movzx_rr8(XRAX, XRAX);
                     }
                     zir_x64_store_vreg(ins.dst, XRAX, spill_base);
@@ -4832,6 +5076,9 @@ fn zir_try_emit_x64(int fn_id, int target) => bool {
         if bb.term_kind == ZTERM_RET {
             if bb.term_val >= 0 {
                 zir_x64_load_vreg(XRAX, bb.term_val, spill_base);
+                if g_zir_vregs[bb.term_val].ty == ZTY_F64 {
+                    xin_movq_xmm_r(XXMM0, XRAX);
+                }
             }
             xin_jmp(ret_lbl);
         } else if bb.term_kind == ZTERM_BR {
@@ -4923,6 +5170,9 @@ fn xg_emit_fn(int fn_id) => void {
             fpath = g_item_files[biid];
         }
         xg_cur_file_idx = dw_intern_file(fpath);
+        if dbg_fn_line > 0 {
+            dw_add_line(xa_code_len, xg_cur_file_idx, dbg_fn_line, 1);
+        }
     }
 
     xin_bind_label(xg_fn_label[fn_id]);
@@ -4930,6 +5180,10 @@ fn xg_emit_fn(int fn_id) => void {
     xin_mov_rr(XRBP, XRSP);
     xg_frame_patch = xin_sub_ri32_patchable(XRSP, 0);
 
+    if xg_sret == 1 {
+        xg_sret_slot = xg_slot(8, 8);
+        xin_mov_mr64(XRBP, xg_sret_slot, xrt_gp_reg(xg_cur_target, 0));
+    }
     xg_leaf_try_init(f, body_is_expr, body_id);
     int lsi = 0;
     while lsi < xg_leaf_len {
@@ -4939,46 +5193,8 @@ fn xg_emit_fn(int fn_id) => void {
         lsi += 1;
     }
 
-    int off = 16;
-    if xg_sret == 1 {
-        off = 24;
-    }
+    xg_emit_param_prologue(f, true);
     int k = 0;
-    while k < f.params_len {
-        int pid = g_ints[f.params_start + k];
-        int pty = g_params[pid].ty;
-        int sym = g_params[pid].sym_id;
-        int lr = xg_leaf_reg(sym);
-        if lr >= 0 {
-            xg_load(lr, off, pty);
-            off = off + xl_arg_slot(pty);
-            k += 1;
-            continue;
-        }
-        int slot = xg_sym_slot(sym);
-        int sz = xg_ty_size(pty);
-        if g_syms[sym].is_boxed == 1 {
-            xg_alloc_boxed_cell(sym);
-            xin_mov_rm64(XRDI, XRBP, slot);
-            xin_add_ri32(XRDI, 8);
-            xin_lea(XRSI, XRBP, off);
-            xin_mov_ri64(XRCX, sz);
-            xin_rep_movsb();
-        } else if sz > 8 {
-            xin_lea(XRDI, XRBP, slot);
-            xin_lea(XRSI, XRBP, off);
-            xin_mov_ri64(XRCX, sz);
-            xin_rep_movsb();
-        } else {
-            xg_load(XRAX, off, pty);
-            xg_store(slot, XRAX, pty);
-        }
-        off = off + xl_arg_slot(pty);
-        k += 1;
-    }
-    if f.cap_len > 0 {
-        xg_env_off = off;
-    }
 
     if g_dwarf_enabled {
         dw_add_line(xa_code_len, xg_cur_file_idx, dbg_fn_line, 1);
@@ -5013,9 +5229,13 @@ fn xg_emit_fn(int fn_id) => void {
     xin_bind_label(xg_ret_label);
     if rk != TY_VOID && rk != TY_NEVER {
         if xg_sret == 1 {
-            xin_mov_rm64(XRDI, XRBP, 16);
+            xin_mov_rm64(XRDI, XRBP, xg_sret_slot);
             xg_copy_to_addr(XRDI, xg_ret_slot, xg_ty_size(rty));
-            xin_mov_rm64(XRAX, XRBP, 16);
+            xin_mov_rm64(XRAX, XRBP, xg_sret_slot);
+        } else if rk == TY_FLOAT {
+            xin_movsd_rm(XXMM0, XRBP, xg_ret_slot);
+        } else if rk == TY_F32 {
+            xin_movss_rm(XXMM0, XRBP, xg_ret_slot);
         } else {
             xg_load(XRAX, xg_ret_slot, rty);
         }
@@ -5114,30 +5334,8 @@ fn xg_emit_class_ctor(int fn_id) => void {
     xin_mov_rr(XRBP, XRSP);
     xg_frame_patch = xin_sub_ri32_patchable(XRSP, 0);
 
-    int off = 16;
+    xg_emit_param_prologue(f, false);
     int k = 0;
-    while k < f.params_len {
-        int pid = g_ints[f.params_start + k];
-        int sym = g_params[pid].sym_id;
-        int pty = g_params[pid].ty;
-        int slot = xg_sym_slot(sym);
-        int sz = xg_ty_size(pty);
-        if g_syms[sym].is_boxed == 1 {
-            xg_alloc_boxed_cell(sym);
-            xin_mov_rm64(XRDI, XRBP, slot);
-            xin_add_ri32(XRDI, 8);
-            xin_lea(XRSI, XRBP, off);
-            xin_mov_ri64(XRCX, sz);
-            xin_rep_movsb();
-        } else if sz > 8 {
-            xg_copy_slot(slot, off, sz);
-        } else {
-            xg_load(XRAX, off, pty);
-            xg_store(slot, XRAX, pty);
-        }
-        off = off + xl_arg_slot(pty);
-        k += 1;
-    }
 
     int this_sym = g_params[g_ints[f.params_start]].sym_id;
     int this_slot = xg_sym_slot(this_sym);
@@ -5161,33 +5359,7 @@ fn xg_emit_class_ctor(int fn_id) => void {
                 k += 1;
             }
         }
-        int arg_bytes = 0;
-        IntBuf offs = ib_new();
-        k = 0;
-        while k < slots.len {
-            ib_push(&offs, arg_bytes);
-            arg_bytes = arg_bytes + xl_arg_slot(stys.data[k]);
-            k += 1;
-        }
-        if arg_bytes > xg_out_args { xg_out_args = arg_bytes; }
-        k = 0;
-        while k < slots.len {
-            int aty = stys.data[k];
-            int aoff = offs.data[k];
-            int sl = slots.data[k];
-            int asz = xg_ty_size(aty);
-            if asz <= 8 {
-                xg_load(XRAX, sl, aty);
-                xin_mov_mr64(XRSP, aoff, XRAX);
-            } else {
-                xin_lea(XRDI, XRSP, aoff);
-                xin_lea(XRSI, XRBP, sl);
-                xin_mov_ri64(XRCX, asz);
-                xin_rep_movsb();
-            }
-            k += 1;
-        }
-        ib_free(&offs);
+        xg_abi_call_args(&slots, &stys, false, 0);
         ib_free(&slots);
         ib_free(&stys);
         xin_call_label(xg_fn_label[bc.ctor_fn]);
@@ -5257,11 +5429,12 @@ fn xg_emit_drop_at_ptr(int ty_id, int ptr_slot, int depth) => void {
     if ty_id < 0 || depth > 16 { return; }
     if !ty_needs_drop(ty_id) { return; }
     TypeNode t = g_types[ty_id];
-    if 8 > xg_out_args { xg_out_args = 8; }
+    int sh = xrt_shadow(xg_cur_target);
+    int r0 = xrt_gp_reg(xg_cur_target, 0);
+    if sh > xg_out_args { xg_out_args = sh; }
     if t.kind == TY_CLOSURE {
         xin_mov_rm64(XRAX, XRBP, ptr_slot);
-        xin_mov_rm64(XRCX, XRAX, 8);
-        xin_mov_mr64(XRSP, 0, XRCX);
+        xin_mov_rm64(r0, XRAX, 8);
         xin_call_label(xrt_closure_release);
         xin_mov_rm64(XRAX, XRBP, ptr_slot);
         xin_mov_ri64(XRCX, 0);
@@ -5273,8 +5446,7 @@ fn xg_emit_drop_at_ptr(int ty_id, int ptr_slot, int depth) => void {
         if cid < 0 || cid >= g_classes_len { return; }
         ClassInfo c = g_classes[cid];
         if c.dtor_fn >= 0 {
-            xin_mov_rm64(XRAX, XRBP, ptr_slot);
-            xin_mov_mr64(XRSP, 0, XRAX);
+            xin_mov_rm64(r0, XRBP, ptr_slot);
             xin_call_label(xg_fn_label[c.dtor_fn]);
             return;
         }
@@ -5296,6 +5468,12 @@ fn xg_emit_drop_at_ptr(int ty_id, int ptr_slot, int depth) => void {
     if t.kind == TY_STRUCT {
         int it = t.inner;
         if it < 0 || it >= g_items_len { return; }
+        int cfn = sema_future_cancel_fn(it);
+        if cfn >= 0 {
+            xin_mov_rm64(r0, XRBP, ptr_slot);
+            xin_call_label(xg_fn_label[cfn]);
+            return;
+        }
         int fi = g_items[it].list_len - 1;
         while fi >= 0 {
             int fid = g_ints[g_items[it].list_start + fi];
@@ -5366,8 +5544,7 @@ fn xg_emit_closure_drop(int lfid) => void {
     xin_push(XRBP);
     xin_mov_rr(XRBP, XRSP);
     int fp = xin_sub_ri32_patchable(XRSP, 0);
-    xin_mov_rm64(XRAX, XRBP, 16);
-    xin_mov_mr64(XRBP, env_slot, XRAX);
+    xin_mov_mr64(XRBP, env_slot, xrt_gp_reg(xg_cur_target, 0));
     int cap_len = g_fns[lfid].cap_len;
     int ci = cap_len - 1;
     while ci >= 0 {
@@ -5399,10 +5576,10 @@ fn xg_emit_drop_glue(int fn_id) => void {
     xin_push(XRBP);
     xin_mov_rr(XRBP, XRSP);
     int fp = xin_sub_ri32_patchable(XRSP, 0);
-    xin_mov_rm64(XRAX, XRBP, 16);
-    xin_test_rr(XRAX, XRAX);
+    int r0 = xrt_gp_reg(xg_cur_target, 0);
+    xin_test_rr(r0, r0);
     xin_jcc(XCC_E, lbl_done);
-    xin_mov_mr64(XRBP, ptr_slot, XRAX);
+    xin_mov_mr64(XRBP, ptr_slot, r0);
     xg_emit_drop_at_ptr(ty_id, ptr_slot, 0);
     xin_bind_label(lbl_done);
     int total = x_align_up(xg_perm + xg_scratch_max + xg_out_args, 16);
@@ -5443,8 +5620,7 @@ fn xg_emit_class_dtor(int fn_id) => void {
     xg_frame_patch = xin_sub_ri32_patchable(XRSP, 0);
 
     int this_slot = xg_sym_slot(this_sym);
-    xin_mov_rm64(XRAX, XRBP, 16);
-    xin_mov_mr64(XRBP, this_slot, XRAX);
+    xin_mov_mr64(XRBP, this_slot, xrt_gp_reg(xg_cur_target, 0));
 
     if decl.has_dtor != 0 && decl.dtor_body_block >= 0 {
         BlockNode blk = g_blocks[decl.dtor_body_block];
@@ -5486,9 +5662,9 @@ fn xg_emit_class_dtor(int fn_id) => void {
             xin_mov_mr64(XRDI, 0, XRAX);
         }
         if g_classes[c.base_class].dtor_fn >= 0 {
-            if 8 > xg_out_args { xg_out_args = 8; }
-            xin_mov_rm64(XRAX, XRBP, this_slot);
-            xin_mov_mr64(XRSP, 0, XRAX);
+            int sh = xrt_shadow(xg_cur_target);
+            if sh > xg_out_args { xg_out_args = sh; }
+            xin_mov_rm64(xrt_gp_reg(xg_cur_target, 0), XRBP, this_slot);
             xin_call_label(xg_fn_label[g_classes[c.base_class].dtor_fn]);
         }
     }
@@ -5618,6 +5794,33 @@ fn xg_emit_init_globals(int label) => void {
     xin_ret();
 }
 
+fn xg_sym_has_dflag(int sym) => bool {
+    if sym < 0 || xg_sym_dflag == null || sym >= xg_sym_dflag_cap { return false; }
+    return xg_sym_dflag[sym] != 0;
+}
+
+fn xg_set_drop_flag(int sym, int val_in) => void {
+    if !xg_sym_has_dflag(sym) { return; }
+    xin_mov_ri64(XRAX, val_in);
+    xin_mov_mr64(XRBP, xg_sym_dflag[sym], XRAX);
+}
+
+fn xg_drop_sym_if_flag(int sym) => void {
+    if !xg_sym_has_dflag(sym) { return; }
+    int fslot = xg_sym_dflag[sym];
+    int lbl_skip = xin_new_label();
+    xin_mov_rm64(XRAX, XRBP, fslot);
+    xin_test_rr(XRAX, XRAX);
+    xin_jcc(XCC_E, lbl_skip);
+    xin_mov_ri64(XRAX, 0);
+    xin_mov_mr64(XRBP, fslot, XRAX);
+    int pslot = xg_tmp_raw(8, 8);
+    xg_load_sym_addr(XRAX, sym);
+    xin_mov_mr64(XRBP, pslot, XRAX);
+    xg_emit_drop_at_ptr(g_syms[sym].ty, pslot, 0);
+    xin_bind_label(lbl_skip);
+}
+
 fn xg_prepass_sym(int sym) => void {
     if sym < 0 {
         return;
@@ -5631,6 +5834,18 @@ fn xg_prepass_sym(int sym) => void {
     }
     if xg_sym_off[sym] != 0 {
         return;
+    }
+    if g_sym_moved_any != null && sym < g_sym_cstr_cap && g_sym_moved_any[sym] != 0 && si.is_boxed == 0 {
+        if sym >= xg_sym_dflag_cap {
+            int ocap = xg_sym_dflag_cap;
+            int ncap = if ocap == 0 { 256 } else { ocap * 2 };
+            while sym >= ncap { ncap = ncap * 2; }
+            xg_sym_dflag = realloc_bytes(xg_sym_dflag as *u8, ncap * 8) as *int;
+            int zi = ocap;
+            while zi < ncap { xg_sym_dflag[zi] = 0; zi += 1; }
+            xg_sym_dflag_cap = ncap;
+        }
+        xg_sym_dflag[sym] = xg_slot(8, 8);
     }
     if si.is_boxed == 1 {
         xg_sym_off[sym] = xg_slot(8, 8);
@@ -5849,55 +6064,43 @@ fn xg_alloc_table(int count) => *int {
 
 fn xg_emit_extern_c_stub(int fn_id, int target) => void {
     FnInfo f = g_fns[fn_id];
+    bool is_win = target == XTARGET_WINDOWS;
+    int sh = xrt_shadow(target);
     xin_bind_label(xg_fn_label[fn_id]);
     xin_push(XRBP);
     xin_mov_rr(XRBP, XRSP);
-    int off = 16;
-    if target == XTARGET_WINDOWS {
-        xin_add_ri32(XRSP, -32);
-        int k = 0;
-        while k < f.params_len {
-            int pty = g_params[g_ints[f.params_start + k]].ty;
-            if k < 4 {
-                int ireg = if k == 0 { XRCX } else if k == 1 { XRDX } else if k == 2 { XR8 } else { XR9 };
-                if g_types[pty].kind == TY_FLOAT {
-                    xin_mov_rm64(XRAX, XRBP, off);
-                    xin_movq_xmm_r(k, XRAX);
-                } else {
-                    xin_mov_rm64(ireg, XRBP, off);
-                }
-            }
-            off = off + xl_arg_slot(pty);
-            k += 1;
+    // Internal ABI v2 matches SysV AMD64 on Linux and Win64 on Windows identically
+    // for register args, sret, and returns. Only shadow space / overflow stack args need adjustment.
+    int gp = 0;
+    int fp = 0;
+    int pos = 0;
+    int ovf = 0;
+    int k = 0;
+    while k < f.params_len {
+        int pty = g_params[g_ints[f.params_start + k]].ty;
+        if xg_abi_is_fp(pty) {
+            if is_win { if pos < 4 { pos += 1; } else { ovf += 8; } }
+            else { if fp < 8 { fp += 1; } else { ovf += 8; } }
+        } else {
+            if is_win { if pos < 4 { pos += 1; } else { ovf += 8; } }
+            else { if gp < 6 { gp += 1; } else { ovf += 8; } }
         }
-    } else {
-        int int_i = 0;
-        int fp_i = 0;
-        int k = 0;
-        while k < f.params_len {
-            int pty = g_params[g_ints[f.params_start + k]].ty;
-            if g_types[pty].kind == TY_FLOAT {
-                if fp_i < 8 {
-                    xin_mov_rm64(XRAX, XRBP, off);
-                    xin_movq_xmm_r(fp_i, XRAX);
-                    fp_i += 1;
-                }
-            } else if int_i < 6 {
-                int ireg = if int_i == 0 { XRDI } else if int_i == 1 { XRSI } else if int_i == 2 { XRDX } else if int_i == 3 { XRCX } else if int_i == 4 { XR8 } else { XR9 };
-                xin_mov_rm64(ireg, XRBP, off);
-                int_i += 1;
-            }
-            off = off + xl_arg_slot(pty);
-            k += 1;
+        k += 1;
+    }
+    int sbytes = x_align_up(sh + ovf, 16);
+    if sbytes > 0 {
+        xin_add_ri32(XRSP, -sbytes);
+        int oi = 0;
+        while oi < ovf {
+            xin_mov_rm64(XRAX, XRBP, 16 + sh + oi);
+            xin_mov_mr64(XRSP, sh + oi, XRAX);
+            oi += 8;
         }
     }
     xin_emit(0xE8);
     int patch_off = xa_code_len;
     xin_emit_u32(0);
     obj_add_extern_call(f.name, patch_off);
-    if f.ret_ty >= 0 && g_types[f.ret_ty].kind == TY_FLOAT {
-        xin_movq_r_xmm(XRAX, XXMM0);
-    }
     xin_mov_rr(XRSP, XRBP);
     xin_pop(XRBP);
     xin_ret();
@@ -5944,70 +6147,36 @@ fn xg_emit_export_c_wrapper(int fn_id, int target) => void {
     } else {
         xin_add_ri32(XRSP, -8); // 40 + 8 = 48 (16B aligned)
     }
-    int total_arg_bytes = 0;
-    int ak = 0;
-    while ak < f.params_len {
-        total_arg_bytes = total_arg_bytes + xl_arg_slot(g_params[g_ints[f.params_start + ak]].ty);
-        ak += 1;
-    }
-    int sbytes = x_align_up(total_arg_bytes, 16);
-    if sbytes < 16 { sbytes = 16; }
-    xin_add_ri32(XRSP, -sbytes);
-    int off = 0;
-    if target == XTARGET_WINDOWS {
-        int k = 0;
-        while k < f.params_len {
-            int pty = g_params[g_ints[f.params_start + k]].ty;
-            if k < 4 {
-                int ireg = if k == 0 { XRCX } else if k == 1 { XRDX } else if k == 2 { XR8 } else { XR9 };
-                if g_types[pty].kind == TY_FLOAT {
-                    xin_movq_r_xmm(XRAX, k);
-                    xin_mov_mr64(XRSP, off, XRAX);
-                } else {
-                    xin_mov_mr64(XRSP, off, ireg);
-                }
-            } else {
-                // Win64 caller stack args start at [rbp + 16 + 32 + (k - 4) * 8] = [rbp + 16 + k * 8].
-                xin_mov_rm64(XRAX, XRBP, 16 + k * 8);
-                xin_mov_mr64(XRSP, off, XRAX);
-            }
-            off = off + xl_arg_slot(pty);
-            k += 1;
+    // Internal ABI v2 matches SysV AMD64 / Win64 directly for register args, sret, and returns.
+    bool is_win = target == XTARGET_WINDOWS;
+    int sh = xrt_shadow(target);
+    int gp = 0;
+    int fp = 0;
+    int pos = 0;
+    int ovf = 0;
+    int k = 0;
+    while k < f.params_len {
+        int pty = g_params[g_ints[f.params_start + k]].ty;
+        if xg_abi_is_fp(pty) {
+            if is_win { if pos < 4 { pos += 1; } else { ovf += 8; } }
+            else { if fp < 8 { fp += 1; } else { ovf += 8; } }
+        } else {
+            if is_win { if pos < 4 { pos += 1; } else { ovf += 8; } }
+            else { if gp < 6 { gp += 1; } else { ovf += 8; } }
         }
-    } else {
-        int int_i = 0;
-        int fp_i = 0;
-        int stk_i = 0;
-        int k = 0;
-        while k < f.params_len {
-            int pty = g_params[g_ints[f.params_start + k]].ty;
-            if g_types[pty].kind == TY_FLOAT {
-                if fp_i < 8 {
-                    xin_movq_r_xmm(XRAX, fp_i);
-                    xin_mov_mr64(XRSP, off, XRAX);
-                    fp_i += 1;
-                } else {
-                    xin_mov_rm64(XRAX, XRBP, 16 + stk_i * 8);
-                    xin_mov_mr64(XRSP, off, XRAX);
-                    stk_i += 1;
-                }
-            } else if int_i < 6 {
-                int ireg = if int_i == 0 { XRDI } else if int_i == 1 { XRSI } else if int_i == 2 { XRDX } else if int_i == 3 { XRCX } else if int_i == 4 { XR8 } else { XR9 };
-                xin_mov_mr64(XRSP, off, ireg);
-                int_i += 1;
-            } else {
-                xin_mov_rm64(XRAX, XRBP, 16 + stk_i * 8);
-                xin_mov_mr64(XRSP, off, XRAX);
-                stk_i += 1;
-            }
-            off = off + xl_arg_slot(pty);
-            k += 1;
+        k += 1;
+    }
+    int sbytes = x_align_up(sh + ovf, 16);
+    if sbytes > 0 {
+        xin_add_ri32(XRSP, -sbytes);
+        int oi = 0;
+        while oi < ovf {
+            xin_mov_rm64(XRAX, XRBP, 16 + sh + oi);
+            xin_mov_mr64(XRSP, sh + oi, XRAX);
+            oi += 8;
         }
     }
     xin_call_label(xg_fn_label[fn_id]);
-    if f.ret_ty >= 0 && g_types[f.ret_ty].kind == TY_FLOAT {
-        xin_movq_xmm_r(XXMM0, XRAX);
-    }
     if target == XTARGET_WINDOWS {
         int rx = 6;
         while rx <= 15 {
@@ -6036,6 +6205,7 @@ fn xg_compile(int target) => bool {
     obj_reset_syms();
     xg_failed = 0;
     xg_asm_err = 0;
+    xg_lib_panic_used = 0;
     xg_sym_off = xg_alloc_table(g_syms_len);
     xg_fn_label = xg_alloc_table(g_fns_len);
     xg_export_c_label = xg_alloc_table(g_fns_len);
@@ -6142,12 +6312,17 @@ fn xg_compile(int target) => bool {
         bool main_is_result = g_types[main_rty].kind == TY_ENUM;
         bool main_returns_int = g_types[main_rty].kind == TY_INT || main_is_result;
         int call_main_lbl = if main_is_result { xin_new_label() } else { main_lbl };
-        xrt_emit(target, init_lbl, call_main_lbl, main_returns_int);
+        if target == XTARGET_LINUX {
+            xlrt_emit(init_lbl, call_main_lbl, main_returns_int);
+        } else {
+            xwrt_emit(init_lbl, call_main_lbl, main_returns_int);
+        }
         xg_emit_init_globals(init_lbl);
         if main_is_result {
+            int sh = xrt_shadow(target);
             int ret_item = g_types[main_rty].inner;
             int rsz = xg_ty_size(main_rty);
-            int frame = x_align_up(rsz + 32, 16);
+            int frame = x_align_up(sh + rsz + 32, 16);
             int lbl_err = xin_new_label();
             int lbl_done = xin_new_label();
             str emsg = "error: main returned Err\n";
@@ -6156,22 +6331,19 @@ fn xg_compile(int target) => bool {
             xin_push(XRBP);
             xin_mov_rr(XRBP, XRSP);
             xin_sub_ri32_patchable(XRSP, frame);
-            xin_mov_rr(XRAX, XRSP);
-            xin_add_ri32(XRAX, 16);
-            xin_mov_mr64(XRSP, 0, XRAX);
+            xin_lea(xrt_gp_reg(target, 0), XRSP, sh + 16);
             xin_call_label(main_lbl);
-            xin_movsxd_rm32(XRAX, XRSP, 16);
+            xin_movsxd_rm32(XRAX, XRSP, sh + 16);
             xin_cmp_ri32(XRAX, 0);
             xin_jcc(XCC_NE, lbl_err);
-            xin_mov_rm64(XRAX, XRSP, 16 + xl_enum_payload_offset(ret_item));
+            xin_mov_rm64(XRAX, XRSP, sh + 16 + xl_enum_payload_offset(ret_item));
             xin_jmp(lbl_done);
             xin_bind_label(lbl_err);
-            xin_mov_ri64(XRAX, emsg.len);
-            xin_push(XRAX);
             xin_lea_rip_reloc(XRAX, XREL_RODATA, eoff);
-            xin_push(XRAX);
+            xin_mov_mr64(XRSP, sh, XRAX);
+            xin_mov_ri64(XRAX, emsg.len);
+            xin_mov_mr64(XRSP, sh + 8, XRAX);
             xin_call_label(xrt_eprint);
-            xin_add_ri32(XRSP, 16);
             xin_mov_ri64(XRAX, 1);
             xin_bind_label(lbl_done);
             xin_mov_rr(XRSP, XRBP);
@@ -6233,10 +6405,21 @@ fn xg_compile(int target) => bool {
 
     i = 0;
     while i < g_fns_len {
-        if g_fns[i].kind == FN_NORMAL && g_fns[i].abi == "c" {
+        if g_fns[i].kind == FN_NORMAL && g_fns[i].abi == "c" && (g_fn_live_len == 0 || i >= g_fn_live_len || g_fn_live[i] != 0) {
             xg_emit_export_c_wrapper(i, target);
         }
         i += 1;
+    }
+
+    if g_lib_mode && xg_lib_panic_used != 0 {
+        xin_bind_label(xrt_panic_loc);
+        if target == XTARGET_LINUX {
+            xin_mov_ri64(XRDI, 101);
+            xin_mov_ri64(XRAX, 231);
+            xin_syscall();
+        }
+        xin_emit(15);
+        xin_emit(11);
     }
 
     xin_finalize_labels();

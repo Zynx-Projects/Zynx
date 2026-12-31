@@ -2,10 +2,10 @@
 // Consumes standard ELF64 / PE32+ (DWARF-in-PE) / Mach-O 64 + DWARF v4 via
 // `lib/zynx_binfmt`. Completely decoupled from `compiler_zx/` internals.
 
-import "std/console";
-import "std/fs";
-import "std/mem";
-import "std/os";
+import "std/io/console";
+import "std/io/fs";
+import "std/core/mem";
+import "std/sys/os";
 import "../../lib/zynx_binfmt/dwarf_reader";
 import "./dap";
 import "./cli_run";
@@ -70,7 +70,7 @@ fn parse_hex_or_dec(str s) => (bool, int) {
 }
 
 fn print_usage() => void {
-    print("zxdb 0.6.0 - Zynx Debugger\n\n");
+    print("zxdb 0.7.0 - Zynx Debugger\n\n");
     print("Usage:\n");
     print("  zxdb inspect <binary>               Inspect headers, DWARF types, functions, frames & lines\n");
     print("  zxdb symbols <binary>               List function symbols and address ranges\n");
@@ -85,7 +85,7 @@ fn cmd_inspect(str path) => int {
     str bytes = str_from_parts(null, 0);
     ok_rd, bytes = try_read_file(path);
     if !ok_rd {
-        eprint("zxdb: failed to read '");
+        eprint("zxdb: error: failed to read '");
         eprint(path);
         eprint("'\n");
         return 3;
@@ -100,7 +100,7 @@ fn cmd_inspect(str path) => int {
     };
     ok_bf, img = bf_parse(bytes);
     if !ok_bf {
-        eprint("zxdb: unrecognized or corrupt executable format: ");
+        eprint("zxdb: error: unrecognized or corrupt binary: ");
         eprint(path);
         eprint("\n");
         str_free(bytes);
@@ -248,7 +248,7 @@ fn cmd_symbols(str path) => int {
     str bytes = str_from_parts(null, 0);
     ok_rd, bytes = try_read_file(path);
     if !ok_rd {
-        eprint("zxdb: failed to read '");
+        eprint("zxdb: error: failed to read '");
         eprint(path);
         eprint("'\n");
         return 3;
@@ -263,7 +263,7 @@ fn cmd_symbols(str path) => int {
     };
     ok_bf, img = bf_parse(bytes);
     if !ok_bf {
-        eprint("zxdb: unrecognized executable format\n");
+        eprint("zxdb: error: unrecognized binary format\n");
         str_free(bytes);
         return 1;
     }
@@ -306,7 +306,7 @@ fn cmd_addr2line(str path, str addr_str) => int {
     int addr = 0;
     ok_addr, addr = parse_hex_or_dec(addr_str);
     if !ok_addr {
-        eprint("zxdb: invalid address '");
+        eprint("zxdb: error: invalid address '");
         eprint(addr_str);
         eprint("'\n");
         return 2;
@@ -316,7 +316,7 @@ fn cmd_addr2line(str path, str addr_str) => int {
     str bytes = str_from_parts(null, 0);
     ok_rd, bytes = try_read_file(path);
     if !ok_rd {
-        eprint("zxdb: failed to read '");
+        eprint("zxdb: error: failed to read '");
         eprint(path);
         eprint("'\n");
         return 3;
@@ -331,7 +331,7 @@ fn cmd_addr2line(str path, str addr_str) => int {
     };
     ok_bf, img = bf_parse(bytes);
     if !ok_bf {
-        eprint("zxdb: unrecognized executable format\n");
+        eprint("zxdb: error: unrecognized binary format\n");
         str_free(bytes);
         return 1;
     }
@@ -383,33 +383,33 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxdb 0.6.0\n");
+        print("zxdb 0.7.0\n");
         return 0;
     }
     if cmd == "inspect" {
         if argc != 3 {
-            eprint("zxdb: 'inspect' expects <binary>\n");
+            eprint("zxdb: error: 'inspect' expects <binary>\n");
             return 2;
         }
         return cmd_inspect(arg_get(2));
     }
     if cmd == "symbols" {
         if argc != 3 {
-            eprint("zxdb: 'symbols' expects <binary>\n");
+            eprint("zxdb: error: 'symbols' expects <binary>\n");
             return 2;
         }
         return cmd_symbols(arg_get(2));
     }
     if cmd == "addr2line" {
         if argc != 4 {
-            eprint("zxdb: 'addr2line' expects <binary> <hex_addr>\n");
+            eprint("zxdb: error: 'addr2line' expects <binary> <hex_addr>\n");
             return 2;
         }
         return cmd_addr2line(arg_get(2), arg_get(3));
     }
     if cmd == "run" {
         if argc < 3 {
-            eprint("zxdb: 'run' expects <binary> [--break <sym>]\n");
+            eprint("zxdb: error: 'run' expects <binary> [--break <sym>]\n");
             return 2;
         }
         str bp = "";
@@ -427,9 +427,8 @@ fn main() => int {
     if cmd == "dap" {
         return cmd_dap();
     }
-    eprint("zxdb: unknown command '");
+    eprint("zxdb: error: unknown command '");
     eprint(cmd);
-    eprint("'\n");
-    print_usage();
+    eprint("'\n  help: run 'zxdb --help'\n");
     return 2;
 }

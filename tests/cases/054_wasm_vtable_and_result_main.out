@@ -1,0 +1,4 @@
+Buddy: woof
+is Dog: true
+is Animal: true
+null is Dog: false

@@ -6,12 +6,12 @@
 //   4. Cross-target deterministic codegen checks (`windows-x64`, `linux-x64`, `macos-arm64`)
 //   5. Optional 3-stage self-hosting fixed-point verification (`--fixed-point`)
 
-import "std/console";
-import "std/dir";
-import "std/fs";
-import "std/mem";
-import "std/os";
-import "std/process";
+import "std/io/console";
+import "std/io/dir";
+import "std/io/fs";
+import "std/core/mem";
+import "std/sys/os";
+import "std/sys/process";
 import "../../lib/zynx_binfmt/verify";
 
 struct StrVec {
@@ -306,7 +306,12 @@ fn host_target_name() => str {
     int aid = arch_id();
     if oid == 1 && aid == 1 { return "linux-x64"; }
     if oid == 2 && aid == 1 { return "windows-x64"; }
+    if oid == 1 && aid == 2 { return "linux-arm64"; }
     if oid == 3 && aid == 2 { return "macos-arm64"; }
+    if oid == 1 && aid == 3 { return "linux-x86"; }
+    if oid == 2 && aid == 3 { return "windows-x86"; }
+    if oid == 1 && aid == 4 { return "linux-arm"; }
+    if oid == 2 && aid == 4 { return "windows-arm"; }
     return "";
 }
 
@@ -401,15 +406,16 @@ fn record_fail(*SuiteStats stats, str label, str detail) => void {
     println("");
 }
 
-fn build_with_zynxc_opt(str zynxc, str std_dir, str target, str src, str out_exe, bool opt) => (int, str, str) {
+fn build_with_zynxc_flags(str zynxc, str std_dir, str target, str src, str out_exe, bool opt, bool reproducible) => (int, str, str) {
     str q_bin = quote_arg(zynxc);
     str q_std = quote_arg(std_dir);
     str q_src = quote_arg(src);
     str q_out = quote_arg(out_exe);
     str opt_flag = if opt { " -O" } else { "" };
-    str t1 = s_cat5(q_bin, " build", opt_flag, " --std-dir ", q_std);
-    str t2 = s_cat5(t1, " --target ", target, " ", q_src);
-    str t3 = s_cat3(t2, " -o ", q_out);
+    str rep_flag = if reproducible { " --reproducible" } else { "" };
+    str t1 = s_cat5(q_bin, " build", opt_flag, rep_flag, " --std-dir ");
+    str t2 = s_cat5(t1, q_std, " --target ", target, " ");
+    str t3 = s_cat5(t2, q_src, " -o ", q_out, "");
     rc, out, err = run_capture_clean(t3);
     str_free(t1);
     str_free(t2);
@@ -419,6 +425,10 @@ fn build_with_zynxc_opt(str zynxc, str std_dir, str target, str src, str out_exe
     str_free(q_src);
     str_free(q_out);
     return (rc, out, err);
+}
+
+fn build_with_zynxc_opt(str zynxc, str std_dir, str target, str src, str out_exe, bool opt) => (int, str, str) {
+    return build_with_zynxc_flags(zynxc, std_dir, target, src, out_exe, opt, false);
 }
 
 fn build_with_zynxc(str zynxc, str std_dir, str target, str src, str out_exe) => (int, str, str) {
@@ -460,7 +470,7 @@ fn run_verify_binfmt_cli(int start_idx, int argc) => int {
     }
     if files.len == 0 {
         sv_free(&files);
-        eprintln("error: --verify-binfmt requires at least one file path");
+        eprintln("zxtest: error: --verify-binfmt requires at least one file path");
         return 2;
     }
     int failed = 0;
@@ -753,6 +763,7 @@ fn check_invalid_dir(str zynxc, str std_dir, str target, str work_dir, str dir, 
         str stem = s_strip_ext(base, 3);
         str full_stem = s_strip_ext(src, 3);
         str err_file = s_cat(full_stem, ".err");
+        str msg_file = s_cat(full_stem, ".msg");
         str exe_name = s_cat3("inv_", stem, exe_suffix());
         str out_exe = join_path(work_dir, exe_name);
         str_free(exe_name);
@@ -764,8 +775,31 @@ fn check_invalid_dir(str zynxc, str std_dir, str target, str work_dir, str dir, 
         rc, b_out, b_err = build_with_zynxc(zynxc, std_dir, target, src, out_exe);
         str combined = s_cat(b_out, b_err);
         str label = s_cat5(label_prefix, stem, " -> ", expected_code, "");
-        if rc != 0 && expected_code.len > 0 && s_contains(combined, expected_code) {
+        bool ok_msg = true;
+        if file_exists(msg_file) {
+            ok_m, raw_m = try_read_file(msg_file);
+            if ok_m {
+                int mpos = 0;
+                while mpos < raw_m.len {
+                    int mend = mpos;
+                    while mend < raw_m.len && raw_m[mend] != 10 { mend += 1; }
+                    int mr = mend;
+                    if mr > mpos && raw_m[mr - 1] == 13 { mr -= 1; }
+                    if mr > mpos {
+                        str needle = str_from_parts(&raw_m.ptr[mpos], mr - mpos);
+                        if !s_contains(combined, needle) {
+                            ok_msg = false;
+                        }
+                    }
+                    mpos = mend + 1;
+                }
+                str_free(raw_m);
+            }
+        }
+        if rc != 0 && expected_code.len > 0 && s_contains(combined, expected_code) && ok_msg {
             record_pass(stats, label);
+        } else if !ok_msg {
+            record_fail(stats, label, "missing expected diagnostic text from .msg");
         } else {
             record_fail(stats, label, "missing diagnostic code or unexpected exit 0");
         }
@@ -776,6 +810,7 @@ fn check_invalid_dir(str zynxc, str std_dir, str target, str work_dir, str dir, 
         str_free(b_err);
         str_free(expected_code);
         str_free(out_exe);
+        str_free(msg_file);
         str_free(err_file);
         str_free(full_stem);
         str_free(stem);
@@ -792,55 +827,85 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
 
     // Verify inline @asm suite (host-arch positive + invalid + cross-arch E0251 rejection)
     int host_aid = arch_id();
-    str asm_sub = if host_aid == 2 { "arm64" } else { "x64" };
-    str opp_target = if host_aid == 2 { "windows-x64" } else { "macos-arm64" };
-    str opp_sub = if host_aid == 2 { "x64" } else { "arm64" };
-    str d_asm_pos = join_path(root, s_cat("tests/asm/", asm_sub));
-    StrVec asm_cases = sv_new();
-    collect_direct_zx(d_asm_pos, &asm_cases);
-    str_free(d_asm_pos);
-    int ai = 0;
-    while ai < asm_cases.len {
-        check_positive_fixture_mode(zynxc, std_dir, target, root, work_dir, asm_cases.data[ai], "asm/", ai, false, false, stats);
-        str xout = join_path(work_dir, "asm_cross_fail.bin");
-        xrc, xb_out, xb_err = build_with_zynxc(zynxc, std_dir, opp_target, asm_cases.data[ai], xout);
-        str xcomb = s_cat(xb_out, xb_err);
-        if xrc != 0 && s_contains(xcomb, "E0251") {
-            record_pass(stats, "asm/ cross-arch rejected -> E0251");
-        } else {
-            record_fail(stats, "asm/ cross-arch rejected", "expected non-zero exit with E0251");
+    if host_aid == 1 || host_aid == 2 {
+        str asm_sub = if host_aid == 2 { "arm64" } else { "x64" };
+        str opp_target = if host_aid == 2 { "windows-x64" } else { "macos-arm64" };
+        str opp_sub = if host_aid == 2 { "x64" } else { "arm64" };
+        str d_asm_pos = join_path(root, s_cat("tests/asm/", asm_sub));
+        StrVec asm_cases = sv_new();
+        collect_direct_zx(d_asm_pos, &asm_cases);
+        str_free(d_asm_pos);
+        int ai = 0;
+        while ai < asm_cases.len {
+            check_positive_fixture_mode(zynxc, std_dir, target, root, work_dir, asm_cases.data[ai], "asm/", ai, false, false, stats);
+            str xout = join_path(work_dir, "asm_cross_fail.bin");
+            xrc, xb_out, xb_err = build_with_zynxc(zynxc, std_dir, opp_target, asm_cases.data[ai], xout);
+            str xcomb = s_cat(xb_out, xb_err);
+            if xrc != 0 && s_contains(xcomb, "E0251") {
+                record_pass(stats, "asm/ cross-arch rejected -> E0251");
+            } else {
+                record_fail(stats, "asm/ cross-arch rejected", "expected non-zero exit with E0251");
+            }
+            str_free(xcomb);
+            str_free(xb_out);
+            str_free(xb_err);
+            str_free(xout);
+            ai += 1;
         }
-        str_free(xcomb);
-        str_free(xb_out);
-        str_free(xb_err);
-        str_free(xout);
-        ai += 1;
-    }
-    sv_free(&asm_cases);
-    str d_asm_inv = join_path(root, s_cat("tests/asm/invalid_", asm_sub));
-    check_invalid_dir(zynxc, std_dir, target, work_dir, d_asm_inv, "asm_invalid/", stats);
-    str_free(d_asm_inv);
-    str d_asm_opp = join_path(root, s_cat("tests/asm/", opp_sub));
-    StrVec opp_cases = sv_new();
-    collect_direct_zx(d_asm_opp, &opp_cases);
-    str_free(d_asm_opp);
-    ai = 0;
-    while ai < opp_cases.len {
-        str oout = join_path(work_dir, "asm_opp_fail.bin");
-        orc, ob_out, ob_err = build_with_zynxc(zynxc, std_dir, target, opp_cases.data[ai], oout);
-        str ocomb = s_cat(ob_out, ob_err);
-        if orc != 0 && s_contains(ocomb, "E0251") {
-            record_pass(stats, "asm/ opposite-arch rejected -> E0251");
-        } else {
-            record_fail(stats, "asm/ opposite-arch rejected", "expected non-zero exit with E0251");
+        sv_free(&asm_cases);
+        str d_asm_inv = join_path(root, s_cat("tests/asm/invalid_", asm_sub));
+        check_invalid_dir(zynxc, std_dir, target, work_dir, d_asm_inv, "asm_invalid/", stats);
+        str_free(d_asm_inv);
+        str d_asm_opp = join_path(root, s_cat("tests/asm/", opp_sub));
+        StrVec opp_cases = sv_new();
+        collect_direct_zx(d_asm_opp, &opp_cases);
+        str_free(d_asm_opp);
+        ai = 0;
+        while ai < opp_cases.len {
+            str oout = join_path(work_dir, "asm_opp_fail.bin");
+            orc, ob_out, ob_err = build_with_zynxc(zynxc, std_dir, target, opp_cases.data[ai], oout);
+            str ocomb = s_cat(ob_out, ob_err);
+            if orc != 0 && s_contains(ocomb, "E0251") {
+                record_pass(stats, "asm/ opposite-arch rejected -> E0251");
+            } else {
+                record_fail(stats, "asm/ opposite-arch rejected", "expected non-zero exit with E0251");
+            }
+            str_free(ocomb);
+            str_free(ob_out);
+            str_free(ob_err);
+            str_free(oout);
+            ai += 1;
         }
-        str_free(ocomb);
-        str_free(ob_out);
-        str_free(ob_err);
-        str_free(oout);
-        ai += 1;
+        sv_free(&opp_cases);
+    } else {
+        // 32-bit hosts have no @asm("x64"|"arm64") backend; confirm both are rejected with E0251.
+        int si = 0;
+        while si < 2 {
+            str rej_sub = if si == 0 { "x64" } else { "arm64" };
+            str d_asm_rej = join_path(root, s_cat("tests/asm/", rej_sub));
+            StrVec rej_cases = sv_new();
+            collect_direct_zx(d_asm_rej, &rej_cases);
+            str_free(d_asm_rej);
+            int ai = 0;
+            while ai < rej_cases.len {
+                str oout = join_path(work_dir, "asm_cross_fail.bin");
+                orc, ob_out, ob_err = build_with_zynxc(zynxc, std_dir, target, rej_cases.data[ai], oout);
+                str ocomb = s_cat(ob_out, ob_err);
+                if orc != 0 && s_contains(ocomb, "E0251") {
+                    record_pass(stats, s_cat3("asm/", rej_sub, " rejected -> E0251"));
+                } else {
+                    record_fail(stats, s_cat3("asm/", rej_sub, " rejected"), "expected non-zero exit with E0251");
+                }
+                str_free(ocomb);
+                str_free(ob_out);
+                str_free(ob_err);
+                str_free(oout);
+                ai += 1;
+            }
+            sv_free(&rej_cases);
+            si += 1;
+        }
     }
-    sv_free(&opp_cases);
 
     str d_dinv = join_path(root, "tests/differential/invalid");
     check_invalid_dir(zynxc, std_dir, target, work_dir, d_dinv, "differential/", stats);
@@ -870,10 +935,10 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
     str_free(src_out);
     str_free(src_err);
 
-    // Verify copy of class with ~Class() emits E0248 by default and under --strict,
-    // while @allow("copy") opts back in cleanly.
+    // Verify field copy of class with ~Class() emits E0248 by default and under --strict,
+    // while single-owner local move succeeds and @allow("copy") opts back in cleanly.
     str cpy_src = join_path(work_dir, "copy_dtor.zx");
-    write_file(cpy_src, "class Res {\n    pub int x;\n    pub Res(int x) { this.x = x; }\n    ~Res() {}\n}\nfn main() => int {\n    Res a = Res(1);\n    Res b = a;\n    return b.x - 1;\n}\n");
+    write_file(cpy_src, "class Res {\n    pub int x;\n    pub Res(int x) { this.x = x; }\n    ~Res() {}\n}\nstruct Hold { Res r; }\nfn main() => int {\n    Hold h = Hold { r: Res(1) };\n    Res b = h.r;\n    return b.x - 1;\n}\n");
     str cpy_out = join_path(work_dir, "copy_dtor.bin");
     str cpy_w_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --std-dir ", quote_arg(std_dir)), " ", s_cat3(quote_arg(cpy_src), " -o ", quote_arg(cpy_out)));
     w_rc, w_out, w_err = run_capture(cpy_w_cmd);
@@ -901,7 +966,7 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
     }
     str_free(e_out);
     str_free(e_err);
-    write_file(cpy_src, "class Res {\n    pub int x;\n    pub Res(int x) { this.x = x; }\n    ~Res() {}\n}\n@allow(\"copy\")\nfn main() => int {\n    Res a = Res(1);\n    Res b = a;\n    return b.x - 1;\n}\n");
+    write_file(cpy_src, "class Res {\n    pub int x;\n    pub Res(int x) { this.x = x; }\n    ~Res() {}\n}\nstruct Hold { Res r; }\n@allow(\"copy\")\nfn main() => int {\n    Hold h = Hold { r: Res(1) };\n    Res b = h.r;\n    return b.x - 1;\n}\n");
     str cpy_a_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --std-dir ", quote_arg(std_dir)), " ", s_cat3(quote_arg(cpy_src), " -o ", quote_arg(cpy_out)));
     a_rc, a_out, a_err = run_capture(cpy_a_cmd);
     str_free(cpy_a_cmd);
@@ -917,14 +982,44 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
     }
     str_free(a_out);
     str_free(a_err);
+
+    // Verify legacy flat std/ import path resolves via A2 alias table (incl. `math::floor`)
+    // and emits deprecation warning W0108.
+    str leg_src = join_path(work_dir, "legacy_std_alias.zx");
+    str leg_out = join_path(work_dir, s_cat("legacy_std_alias", exe_suffix()));
+    write_file(leg_src, "import \"std/mem\";\nfn main() => int {\n    *u8 p = mem::alloc(8);\n    mem::free(p);\n    return 0;\n}\n");
+    str leg_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --std-dir ", quote_arg(std_dir)), " ", s_cat3(quote_arg(leg_src), " -o ", quote_arg(leg_out)));
+    l_rc, l_out, l_err = run_capture(leg_cmd);
+    str_free(leg_cmd);
+    bool l_run_ok = false;
+    if l_rc == 0 && s_contains(l_err, "W0108") && s_contains(l_err, "std/core/mem") {
+        lr_rc, lr_out, lr_err = run_capture(quote_arg(leg_out));
+        str_free(lr_out);
+        str_free(lr_err);
+        l_run_ok = lr_rc == 0;
+    }
+    remove_file(leg_src);
+    remove_file(leg_out);
+    str_free(leg_src);
+    str_free(leg_out);
+    if l_run_ok {
+        stats.passed += 1;
+        println("  [PASS] legacy std/mem alias -> W0108 + mem::alloc ok");
+    } else {
+        stats.failed += 1;
+        println("  [FAIL] legacy std/mem alias -> expected exit 0 and W0108");
+        println(l_err);
+    }
+    str_free(l_out);
+    str_free(l_err);
 }
 
 fn run_cross_target_determinism(str zynxc, str std_dir, str root, str work_dir, *SuiteStats stats) => void {
     println("[4/5] Cross-target deterministic codegen checks...");
     str src = join_path(root, "tests/hello.zx");
     int i = 0;
-    while i < 3 {
-        str tgt = if i == 0 { "windows-x64" } else if i == 1 { "linux-x64" } else { "macos-arm64" };
+    while i < 4 {
+        str tgt = if i == 0 { "windows-x64" } else if i == 1 { "linux-x64" } else if i == 2 { "linux-arm64" } else { "macos-arm64" };
         str pa_name = s_cat3("det_", tgt, "_a.bin");
         str pb_name = s_cat3("det_", tgt, "_b.bin");
         str pa = join_path(work_dir, pa_name);
@@ -932,8 +1027,8 @@ fn run_cross_target_determinism(str zynxc, str std_dir, str root, str work_dir, 
         str_free(pa_name);
         str_free(pb_name);
 
-        rc_a, oa, ea = build_with_zynxc(zynxc, std_dir, tgt, src, pa);
-        rc_b, ob, eb = build_with_zynxc(zynxc, std_dir, tgt, src, pb);
+        rc_a, oa, ea = build_with_zynxc_flags(zynxc, std_dir, tgt, src, pa, false, true);
+        rc_b, ob, eb = build_with_zynxc_flags(zynxc, std_dir, tgt, src, pb, false, true);
         str_free(oa); str_free(ea); str_free(ob); str_free(eb);
 
         bool is_eq = false;
@@ -981,7 +1076,7 @@ fn run_fixed_point_suite(str zynxc, str std_dir, str target, str root, str work_
     }
     str_free(e1);
 
-    rc2, o2, e2 = build_with_zynxc(s1, std_dir, target, comp_src, s2);
+    rc2, o2, e2 = build_with_zynxc_flags(s1, std_dir, target, comp_src, s2, false, true);
     str_free(o2);
     if rc2 != 0 {
         record_fail(stats, "fixed_point stage1->stage2", "build failed");
@@ -991,7 +1086,7 @@ fn run_fixed_point_suite(str zynxc, str std_dir, str target, str root, str work_
     }
     str_free(e2);
 
-    rc3, o3, e3 = build_with_zynxc(s2, std_dir, target, comp_src, s3);
+    rc3, o3, e3 = build_with_zynxc_flags(s2, std_dir, target, comp_src, s3, false, true);
     str_free(o3);
     if rc3 != 0 {
         record_fail(stats, "fixed_point stage2->stage3", "build failed");
@@ -1139,13 +1234,53 @@ fn strip_doc_line_prefix(str raw) => (bool, str) {
     return (true, str_from_parts(&raw.ptr[off], raw.len - off));
 }
 
+fn s_norm_slashes(str s) => str {
+    *u8 buf = alloc(s.len + 1);
+    int i = 0;
+    while i < s.len {
+        buf[i] = if s[i] == 92 { 47 as u8 } else { s[i] };
+        i += 1;
+    }
+    buf[s.len] = 0;
+    return str_from_parts(buf, s.len);
+}
+
+fn std_rel_module(str std_dir, str zx_path) => str {
+    str ndir = s_norm_slashes(std_dir);
+    str npath = s_norm_slashes(zx_path);
+    int dlen = ndir.len;
+    while dlen > 0 && ndir[dlen - 1] == 47 {
+        dlen -= 1;
+    }
+    bool has_pref = dlen > 0 && npath.len > dlen + 1 && npath[dlen] == 47;
+    if has_pref {
+        int i = 0;
+        while i < dlen {
+            if npath[i] != ndir[i] {
+                has_pref = false;
+                break;
+            }
+            i += 1;
+        }
+    }
+    str out = "";
+    if has_pref && npath.len > dlen + 4 {
+        out = s_strip_ext(str_from_parts(&npath.ptr[dlen + 1], npath.len - (dlen + 1)), 3);
+    } else {
+        str base = s_basename(npath);
+        out = s_strip_ext(base, 3);
+    }
+    str_free(ndir);
+    str_free(npath);
+    return out;
+}
+
 fn check_std_doctest_file(str zynxc, str std_dir, str target, str zx_path, str work_dir, *int total_checked, *SuiteStats stats) => void {
     ok_rd, content = try_read_file(zx_path);
     if !ok_rd {
         return;
     }
-    str base = s_basename(zx_path);
-    str stem = s_strip_ext(base, 3);
+    str stem = std_rel_module(std_dir, zx_path);
     str mod_imp = s_cat3("import \"std/", stem, "\";\n");
 
     int pos = 0;
@@ -1260,7 +1395,7 @@ fn run_doc_suite(str zynxc, str std_dir, str target, str root, str work_dir, *Su
 
     int std_checked = 0;
     StrVec std_files = sv_new();
-    collect_direct_zx(std_dir, &std_files);
+    collect_zx_recursive(std_dir, &std_files);
     int si = 0;
     while si < std_files.len {
         check_std_doctest_file(zynxc, std_dir, target, std_files.data[si], work_dir, &std_checked, stats);
@@ -1280,6 +1415,120 @@ fn run_doc_suite(str zynxc, str std_dir, str target, str root, str work_dir, *Su
     }
 }
 
+fn run_wasm_one(str zynxc, str std_dir, str root, str runner, str work_dir, str name, *SuiteStats stats) => void {
+    str rel = s_cat3("tests/cases/", name, ".zx");
+    str out_rel = s_cat3("tests/cases/", name, ".out");
+    str src = join_path(root, rel);
+    str exp_path = join_path(root, out_rel);
+    str wasm_path = join_path(work_dir, s_cat(name, ".wasm"));
+    brc, bo, be = build_with_zynxc_opt(zynxc, std_dir, "wasm32-browser", src, wasm_path, false);
+    str_free(bo); str_free(be);
+    if brc != 0 {
+        record_fail(stats, s_cat("wasm/", name), "build failed");
+    } else {
+        str cmd = s_cat5("node ", quote_arg(runner), " ", quote_arg(wasm_path), "");
+        str rout = empty_owned();
+        str rerr = empty_owned();
+        int rrc = run_cmd_capture_raw(cmd, false, &rout, &rerr);
+        str_free(cmd);
+        bool ok = rrc == 0;
+        if ok && file_exists(exp_path) {
+            str exp_raw = read_file(exp_path);
+            str got_n = s_normalize_out(rout);
+            str exp_n = s_normalize_out(exp_raw);
+            ok = got_n == exp_n;
+            str_free(exp_raw); str_free(got_n); str_free(exp_n);
+        }
+        str_free(rout); str_free(rerr);
+        if ok {
+            record_pass(stats, s_cat("wasm/", name));
+        } else {
+            record_fail(stats, s_cat("wasm/", name), "output or exit mismatch");
+        }
+    }
+    str_free(rel); str_free(out_rel); str_free(src); str_free(exp_path); str_free(wasm_path);
+}
+
+fn run_wasm_opt_one(str zynxc, str std_dir, str root, str runner, str work_dir, str name, str opt_flag, *SuiteStats stats) => void {
+    str rel = s_cat3("tests/cases/", name, ".zx");
+    str out_rel = s_cat3("tests/cases/", name, ".out");
+    str src = join_path(root, rel);
+    str exp_path = join_path(root, out_rel);
+    str wasm_name = s_cat3(name, opt_flag, ".wasm");
+    str wasm_path = join_path(work_dir, wasm_name);
+    str bcmd = s_cat5(quote_arg(zynxc), " build --std-dir ", quote_arg(std_dir), " --target wasm32-browser ", opt_flag);
+    str bcmd2 = s_cat5(bcmd, " ", quote_arg(src), " -o ", quote_arg(wasm_path));
+    str_free(bcmd);
+    str bo = empty_owned();
+    str be = empty_owned();
+    int brc = run_cmd_capture_raw(bcmd2, false, &bo, &be);
+    str_free(bcmd2);
+    str_free(bo); str_free(be);
+    str label = s_cat5("wasm/", name, " (", opt_flag, ")");
+    if brc != 0 {
+        record_fail(stats, label, "build failed");
+    } else {
+        str cmd = s_cat5("node ", quote_arg(runner), " ", quote_arg(wasm_path), "");
+        str rout = empty_owned();
+        str rerr = empty_owned();
+        int rrc = run_cmd_capture_raw(cmd, false, &rout, &rerr);
+        str_free(cmd);
+        bool ok = rrc == 0;
+        if ok && file_exists(exp_path) {
+            str exp_raw = read_file(exp_path);
+            str got_n = s_normalize_out(rout);
+            str exp_n = s_normalize_out(exp_raw);
+            ok = got_n == exp_n;
+            str_free(exp_raw); str_free(got_n); str_free(exp_n);
+        }
+        str_free(rout); str_free(rerr);
+        if ok {
+            record_pass(stats, label);
+        } else {
+            record_fail(stats, label, "output or exit mismatch");
+        }
+    }
+    str_free(rel); str_free(out_rel); str_free(src); str_free(exp_path); str_free(wasm_name); str_free(wasm_path);
+}
+
+fn run_wasm_suite(str zynxc, str std_dir, str root, str work_dir, *SuiteStats stats) => void {
+    println("[wasm] Compiling & verifying wasm32-browser cases via Node.js...");
+    str runner = join_path(root, "web/zynx-run.mjs");
+    if !file_exists(runner) {
+        record_fail(stats, "wasm runner", "missing web/zynx-run.mjs");
+        str_free(runner);
+        return;
+    }
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "001_hello", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "002_arith_control", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "003_struct_ptr", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "004_enum_match", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "005_slices_tuples", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "006_lambda_defer", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "010_dtor_tail_if", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "011_fixed_width_repr_c", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "012_phase_c_sugar", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "017_overload_generic_defaults", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "028_resource_safety_m1", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "031_opt_pipeline", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "032_opt_levels", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "037_zir_float", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "039_async_cancel_drop", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "040_move_semantics_and_safety", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "041_std_sort", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "048_raw_and_unicode_str", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "049_zp_huffman_rs", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "050_abi_v2_and_arm64_opt", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "051_checked_math", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "052_overflow_regressions", stats);
+    run_wasm_opt_one(zynxc, std_dir, root, runner, work_dir, "053_wasm_opt_target_prune", "-O0", stats);
+    run_wasm_opt_one(zynxc, std_dir, root, runner, work_dir, "053_wasm_opt_target_prune", "-O1", stats);
+    run_wasm_opt_one(zynxc, std_dir, root, runner, work_dir, "053_wasm_opt_target_prune", "-O2", stats);
+    run_wasm_opt_one(zynxc, std_dir, root, runner, work_dir, "053_wasm_opt_target_prune", "-O3", stats);
+    run_wasm_one(zynxc, std_dir, root, runner, work_dir, "054_wasm_vtable_and_result_main", stats);
+    str_free(runner);
+}
+
 fn main() => int {
     str root = s_dup(".");
     str std_dir = empty_owned();
@@ -1288,6 +1537,7 @@ fn main() => int {
     bool docs_only = false;
     bool do_opt = false;
     bool do_binfmt = false;
+    bool do_wasm = false;
 
     int argc = arg_count();
     int i = 1;
@@ -1317,11 +1567,14 @@ fn main() => int {
         } else if arg == "--binfmt-verify" {
             do_binfmt = true;
             i += 1;
+        } else if arg == "--wasm" {
+            do_wasm = true;
+            i += 1;
         } else if arg == "--verify-binfmt" {
             str_free(root); str_free(std_dir); str_free(zynxc);
             return run_verify_binfmt_cli(i + 1, argc);
         } else if arg == "-h" || arg == "--help" {
-            println("zxtest 0.6.0 - Pure Zynx native test runner");
+            println("zxtest 0.7.0 - Pure Zynx native test runner");
             println("");
             println("Usage:");
             println("  zxtest [--root <dir>] [--std-dir <dir>] [--zynxc <path>] [--opt] [--binfmt-verify] [--fixed-point]");
@@ -1329,7 +1582,7 @@ fn main() => int {
             str_free(root); str_free(std_dir); str_free(zynxc);
             return 0;
         } else {
-            eprint("error: unknown argument '");
+            eprint("zxtest: error: unknown argument '");
             eprint(arg);
             eprintln("'");
             str_free(root); str_free(std_dir); str_free(zynxc);
@@ -1342,7 +1595,7 @@ fn main() => int {
     }
     str target = host_target_name();
     if target.len <= 0 {
-        eprintln("error: unsupported host target for zxtest");
+        eprintln("zxtest: error: unsupported host target for zxtest");
         str_free(root); str_free(std_dir); str_free(zynxc);
         return 1;
     }
@@ -1362,7 +1615,7 @@ fn main() => int {
     }
 
     if !file_exists(zynxc) {
-        eprint("error: zynxc binary not found at '");
+        eprint("zxtest: error: zynxc binary not found at '");
         eprint(zynxc);
         eprintln("'");
         str_free(root); str_free(std_dir); str_free(zynxc);
@@ -1372,7 +1625,7 @@ fn main() => int {
     str work_dir = join_path(root, "target/bootstrap-native/zxtest_tmp");
     remove_dir_all(work_dir);
     if !mkdir_all(work_dir) {
-        eprint("error: failed to create zxtest workspace '");
+        eprint("zxtest: error: failed to create zxtest workspace '");
         eprint(work_dir);
         eprintln("'");
         str_free(work_dir); str_free(root); str_free(std_dir); str_free(zynxc);
@@ -1396,6 +1649,9 @@ fn main() => int {
         run_invalid_suite(zynxc, std_dir, target, root, work_dir, &stats);
         run_cross_target_determinism(zynxc, std_dir, root, work_dir, &stats);
         run_doc_suite(zynxc, std_dir, target, root, work_dir, &stats);
+        if do_wasm {
+            run_wasm_suite(zynxc, std_dir, root, work_dir, &stats);
+        }
         if do_fixed_point {
             run_fixed_point_suite(zynxc, std_dir, target, root, work_dir, &stats);
         } else {

@@ -1,8 +1,8 @@
 // Parser showcase for Zynx v0.1.
 // This file is syntax-only until Tasks 3-4 add Sema and C codegen.
 
-import "std/console";
-import "std/mem";
+import "std/io/console";
+import "std/core/mem";
 
 struct Node {
     int value;

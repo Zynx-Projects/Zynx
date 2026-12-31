@@ -1,0 +1,77 @@
+import "std/io/console";
+import "std/core/mem";
+import "std/net/net";
+import "std/core/option";
+import "std/core/result";
+
+fn main() => int {
+    // IPv4 parse/format/classify/u32
+    Ipv4Addr v4 = match parseIpv4("192.168.1.42") { Ok(v) => v, Err(_) => { return 1; }, };
+    str v4s = formatIpv4(v4);
+    bool v4Ok = v4s == "192.168.1.42" && ipv4IsPrivate(v4) && !ipv4IsLoopback(v4) && ipv4Eq(v4, ipv4FromU32(ipv4ToU32(v4)));
+    str_free(v4s);
+    if !v4Ok { return 2; }
+
+    Ipv4Addr lo4 = match parseIpv4("127.0.0.1") { Ok(v) => v, Err(_) => { return 3; }, };
+    if !ipv4IsLoopback(lo4) || ipv4IsPrivate(lo4) { return 4; }
+
+    // IPv4 CIDR
+    Ipv4Cidr c4 = match parseIpv4Cidr("192.168.1.10/24") { Ok(v) => v, Err(_) => { return 5; }, };
+    Ipv4Addr inside4 = match parseIpv4("192.168.1.200") { Ok(v) => v, Err(_) => { return 6; }, };
+    Ipv4Addr outside4 = match parseIpv4("192.168.2.1") { Ok(v) => v, Err(_) => { return 7; }, };
+    str net4s = formatIpv4(ipv4CidrNetwork(c4));
+    str bcast4s = formatIpv4(ipv4CidrBroadcast(c4));
+    bool c4Ok = ipv4CidrContains(c4, inside4) && !ipv4CidrContains(c4, outside4) && net4s == "192.168.1.0" && bcast4s == "192.168.1.255";
+    str_free(net4s);
+    str_free(bcast4s);
+    if !c4Ok { return 8; }
+
+    // IPv6 parse/format (RFC 5952 + IPv4-mapped + classify + invalid rejection)
+    Ipv6Addr v6a = match parseIpv6("2001:0db8:0000:0000:0000:0000:0000:0001") { Ok(v) => v, Err(_) => { return 9; }, };
+    str v6as = formatIpv6(v6a);
+    bool v6aOk = v6as == "2001:db8::1";
+    str_free(v6as);
+    if !v6aOk { return 10; }
+
+    Ipv6Addr v6lo = match parseIpv6("::1") { Ok(v) => v, Err(_) => { return 11; }, };
+    if !ipv6IsLoopback(v6lo) || ipv6IsUnspecified(v6lo) { return 12; }
+
+    Ipv6Addr v6m = match parseIpv6("::ffff:192.0.2.1") { Ok(v) => v, Err(_) => { return 13; }, };
+    str v6ms = formatIpv6(v6m);
+    bool v6mOk = v6ms == "::ffff:192.0.2.1" && isSome(ipv6ToIpv4Mapped(v6m));
+    str_free(v6ms);
+    if !v6mOk { return 14; }
+
+    bool badV6 = match parseIpv6("2001::db8::1") { Ok(_) => false, Err(_) => true, };
+    if !badV6 { return 15; }
+
+    // IPv6 CIDR
+    Ipv6Cidr c6 = match parseIpv6Cidr("2001:db8::/32") { Ok(v) => v, Err(_) => { return 16; }, };
+    Ipv6Addr out6 = match parseIpv6("2001:db9::1") { Ok(v) => v, Err(_) => { return 17; }, };
+    if !ipv6CidrContains(c6, v6a) || ipv6CidrContains(c6, out6) { return 18; }
+
+    // SocketAddr (IPv4 & IPv6)
+    SocketAddr sa4 = match parseSocketAddr("127.0.0.1:8080") { Ok(v) => v, Err(_) => { return 19; }, };
+    str sa4s = formatSocketAddr(sa4);
+    SocketAddr sa6 = match parseSocketAddr("[::1]:443") { Ok(v) => v, Err(_) => { return 20; }, };
+    str sa6s = formatSocketAddr(sa6);
+    bool saOk = sa4s == "127.0.0.1:8080" && sa6s == "[::1]:443";
+    str_free(sa4s);
+    str_free(sa6s);
+    if !saOk { return 21; }
+
+    // MAC formatting & classification
+    MacAddr mac = match parseMac("02:1A:2B:3C:4D:5E") { Ok(v) => v, Err(_) => { return 22; }, };
+    str mLow = formatMacColon(mac);
+    str mUp = formatMac(mac, true, 45);
+    bool mOk = mLow == "02:1a:2b:3c:4d:5e" && mUp == "02-1A-2B-3C-4D-5E" && macIsUnicast(mac) && macIsLocalAdmin(mac) && macOui(mac) == 0x021A2B;
+    str_free(mLow);
+    str_free(mUp);
+    if !mOk { return 23; }
+
+    MacAddr bmac = match parseMac("ff:ff:ff:ff:ff:ff") { Ok(v) => v, Err(_) => { return 24; }, };
+    if !macIsBroadcast(bmac) || !macIsMulticast(bmac) { return 25; }
+
+    println("net_addr=OK");
+    return 0;
+}

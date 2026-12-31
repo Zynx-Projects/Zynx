@@ -2,14 +2,18 @@
 // Role: low-level local `.zp` lib pack/import/verify/list tool (no network features).
 // Retains `init`, `build`, and `lock` helpers for local incremental builds and legacy lockfiles.
 
-import "std/console";
-import "std/dir";
-import "std/fs";
-import "std/json";
-import "std/mem";
-import "std/os";
-import "std/process";
+import "std/io/console";
+import "std/io/dir";
+import "std/io/fs";
+import "std/text/json";
+import "std/core/mem";
+import "std/sys/os";
+import "std/sys/process";
 import "../../compiler_zx/native/sha256";
+import "../../lib/zynx_compress/buf";
+import "../../lib/zynx_compress/huffman";
+import "../../lib/zynx_compress/rs";
+import "../../lib/zynx_pkg/paths";
 
 // =========================================================================
 // Deterministic SHA-256 & byte/string helpers
@@ -368,7 +372,7 @@ fn pkg_build_zxa1(*ArchiveList entries) => str {
 }
 
 fn pkg_emit_zpx1(str pkg_name, str source_lf, str bundle_zxa1) => str {
-    str comp_ver = "zynxc-0.6.0";
+    str comp_ver = "zynxc-0.7.0";
     // interface_sha256 = sha256(abi_version || target_id=0 || source)
     StrBuf iface_in = sb_new();
     pkg_push_u32(&iface_in, 1);
@@ -787,6 +791,55 @@ fn pkg_update_zynx_zm_dep(str zm_path, str name, str version) => bool {
     return ok_w;
 }
 
+fn pkg_remove_zynx_zm_dep(str zm_path, str name) => bool {
+    str old_text = "";
+    bool has_old = false;
+    has_old, old_text = try_read_file(zm_path);
+    if !has_old { return true; }
+    StrBuf out = sb_new();
+    bool in_deps = false;
+    int pos = 0;
+    while pos < old_text.len {
+        int s0 = pos;
+        while pos < old_text.len && old_text[pos] != 10 { pos += 1; }
+        int s1 = pos;
+        if pos < old_text.len { pos += 1; }
+        str raw_line = pkg_slice(old_text, s0, s1);
+        str trim_line = pkg_trim(raw_line);
+        if trim_line.len > 0 && trim_line[0] == 91 {
+            in_deps = trim_line == "[dependencies]";
+            sb_push(&out, raw_line);
+            sb_push_byte(&out, 10);
+            continue;
+        }
+        if in_deps {
+            ok, k, v = pkg_parse_kv(trim_line);
+            if ok && k == name {
+                continue;
+            }
+        }
+        sb_push(&out, raw_line);
+        sb_push_byte(&out, 10);
+    }
+    str_free(old_text);
+    bool ok_w = write_file(zm_path, sb_as_str(&out));
+    sb_free(&out);
+    return ok_w;
+}
+
+fn pkg_scope_root(int scope, str dir) => str {
+    if scope == PKG_SCOPE_USER { return pkg_user_dir(); }
+    if scope == PKG_SCOPE_GLOBAL { return pkg_global_dir(); }
+    return if dir.len > 0 { dir } else { "." };
+}
+
+fn pkg_parse_scope_name(str s) => int {
+    if s == "project" { return PKG_SCOPE_PROJECT; }
+    if s == "user" { return PKG_SCOPE_USER; }
+    if s == "global" { return PKG_SCOPE_GLOBAL; }
+    return -1;
+}
+
 fn pkg_verify_checksums_dir(str pkg_dir) => (bool, str) {
     str cs_path = pkg_join(pkg_dir, "CHECKSUMS");
     bool ok_cs = false;
@@ -1031,16 +1084,25 @@ fn pkg_resolve_dep_hash_target(str root, str raw_dir) => str {
 // =========================================================================
 
 fn print_usage() => void {
-    print("zxpkg 0.6.0 - Offline local .zp library package tool (lib-only; no network features)\n\n");
+    print("zxpkg 0.7.0 - Offline local .zp library package tool (lib-only; no network features)\n\n");
     print("Usage:\n");
-    print("  zxpkg pack [<entry.zx>] [--dir <dir>] [-o <out.zp>] [--zynxc <bin>] [--std-dir <dir>] [--lock <file>]\n");
-    print("  zxpkg import <file.zp> [--dir <dir>] [--sha256 <hex>]\n");
-    print("  zxpkg verify [--dir <dir>] [--lock <file>]                   Verify TOML or legacy zynx.lock integrity\n");
-    print("  zxpkg list [--dir <dir>] [--lock <file>]                     List imported local library packages\n");
+    print("  zxpkg pack [<entry.zx>] [--dir <dir>] [-o <out.zp>] [-L <dir>...] [-O0|-O1|-O2|-O3] [--with-source] [--recovery <1..10>] [--zynxc <bin>] [--std-dir <dir>] [--lock <file>]\n");
+    print("  zxpkg install <file.zp> [--project|--user|--global|--scope <s>] [--dir <dir>] [--sha256 <hex>] [--auto-repair]\n");
+    print("  zxpkg import <file.zp> [--project|--user|--global|--scope <s>] [--dir <dir>] [--sha256 <hex>] [--auto-repair]\n");
+    print("  zxpkg uninstall <name> [--project|--user|--global|--scope <s>] [--dir <dir>]\n");
+    print("  zxpkg inspect <file.zp>                                      Inspect ZPX1 metadata, recovery info & ZXI1 public API\n");
+    print("  zxpkg repair <damaged.zp> [-o <out.zp>]                      Repair damaged ZPX1 using RS-GF256 recovery record\n");
+    print("  zxpkg verify [--project|--user|--global|--all|--scope <s>] [--dir <dir>] [--lock <file>]\n");
+    print("  zxpkg list [--project|--user|--global|--all|--scope <s>] [--dir <dir>] [--lock <file>]\n");
     print("  zxpkg init <name> [--dir <dir>]                              Scaffold zynx.pkg.json + src/main.zx\n");
     print("  zxpkg build [--dir <dir>] [--zynxc <bin>] [--std-dir <dir>]  Incremental cached build + lock update\n");
     print("  zxpkg lock [--dir <dir>] [--lock <file>]                     Update legacy dep SHA-256 lock entries\n");
-    print("  zxpkg --help | --version\n");
+    print("  zxpkg --help | --version\n\n");
+    print("Scopes & env overrides:\n");
+    print("  project  <dir>/deps/<name>/ + zynx.zm + zynx.lock (default)\n");
+    print("  user     ZYNX_USER_PKG_DIR | <ZYNX_HOME>/packages | OS user data dir\n");
+    print("  global   ZYNX_GLOBAL_PKG_DIR | OS global dir (%ProgramData%/Zynx/packages, /usr/local/lib/zynx/packages)\n");
+    print("  (set ZYNX_NO_SYSTEM_PKGS=1 to disable user/global lookup in zynxc)\n");
 }
 
 fn cmd_init(str name, str dir) => int {
@@ -1057,7 +1119,7 @@ fn cmd_init(str name, str dir) => int {
 
     str manifest_path = pkg_join(root, "zynx.pkg.json");
     if !write_file(manifest_path, jb_as_str(&m)) {
-        eprint("zxpkg: failed to write zynx.pkg.json\n");
+        eprint("zxpkg: error: failed to write zynx.pkg.json\n");
         jb_free(&m);
         return 3;
     }
@@ -1065,7 +1127,7 @@ fn cmd_init(str name, str dir) => int {
 
     str main_path = pkg_join(root, "src/main.zx");
     if !file_exists(main_path) {
-        write_file(main_path, "import \"std/console\";\n\nfn main() => int {\n    printf(\"hello from zxpkg\\n\");\n    return 0;\n}\n");
+        write_file(main_path, "import \"std/io/console\";\n\nfn main() => int {\n    printf(\"hello from zxpkg\\n\");\n    return 0;\n}\n");
     }
     print("zxpkg: initialized package '");
     print(name);
@@ -1082,7 +1144,7 @@ fn cmd_build(str dir, str zynxc, str std_dir, str target) => int {
     str mtext = "";
     ok_m, mtext = try_read_file(manifest_path);
     if !ok_m {
-        eprint("zxpkg: missing zynx.pkg.json in ");
+        eprint("zxpkg: error: missing zynx.pkg.json in ");
         eprint(root);
         eprint("\n");
         return 3;
@@ -1102,7 +1164,7 @@ fn cmd_build(str dir, str zynxc, str std_dir, str target) => int {
     str src_bytes = "";
     ok_src, src_bytes = try_read_file(entry_path);
     if !ok_src {
-        eprint("zxpkg: failed to read entry file ");
+        eprint("zxpkg: error: failed to read entry file ");
         eprint(entry_path);
         eprint("\n");
         return 3;
@@ -1154,7 +1216,7 @@ fn cmd_build(str dir, str zynxc, str std_dir, str target) => int {
     rc, sout, serr = run_capture(jb_as_str(&cmd));
     jb_free(&cmd);
     if rc != 0 {
-        eprint("zxpkg: build failed:\n");
+        eprint("zxpkg: error: build failed:\n");
         eprint(serr);
         return 1;
     }
@@ -1185,159 +1247,371 @@ fn cmd_build(str dir, str zynxc, str std_dir, str target) => int {
     return 0;
 }
 
-fn cmd_pack(str entry, str dir, str out_zp, str zynxc, str std_dir, str lock_path) => int {
-    ArchiveList files = al_new();
+// =========================================================================
+// 8-section ZPX1 inspector, validator, and RS-GF256 repair helpers
+// =========================================================================
+
+struct Zpx1Info {
+    bool ok;
+    str err;
+    int target_id;
+    int flags;
+    int codec;
+    str pkg_name;
+    str pkg_ver;
+    str comp_ver;
+    int ext_count;
+    int tail_ext_count;
+    int iface_raw_len;
+    int iface_comp_len;
+    int data_raw_len;
+    int data_comp_len;
+    int check_off;
+    int tail_ext_off;
+    int foff;
+    int rec_pct;
+    int rs_k;
+    int rs_p;
+    int num_stripes;
+    int parity_off;
+    int parity_len;
+    int int_hash_off;
+    int iface_hash_off;
+    int raw_hash_off;
+    int iface_off;
+    int data_off;
+}
+
+fn zpx1_fail(str msg) => Zpx1Info {
+    return Zpx1Info {
+        ok: false, err: msg, target_id: 0, flags: 0, codec: 0,
+        pkg_name: "", pkg_ver: "", comp_ver: "",
+        ext_count: 0, tail_ext_count: 0,
+        iface_raw_len: 0, iface_comp_len: 0, data_raw_len: 0, data_comp_len: 0,
+        check_off: 0, tail_ext_off: 0, foff: 0,
+        rec_pct: 0, rs_k: 0, rs_p: 0, num_stripes: 0, parity_off: 0, parity_len: 0,
+        int_hash_off: 0, iface_hash_off: 0, raw_hash_off: 0, iface_off: 0, data_off: 0,
+    };
+}
+
+fn zpx1_bytes_eq32(*u8 a, *u8 b, int boff) => bool {
+    int i = 0;
+    while i < 32 { if a[i] != b[boff + i] { return false; } i += 1; }
+    return true;
+}
+
+fn zpx1_hex32(*u8 p) => str {
+    str digits = "0123456789abcdef";
+    *u8 out = alloc(64);
+    int i = 0;
+    while i < 32 {
+        int bv = p[i] as int;
+        out[i * 2] = digits[(bv >> 4) & 15];
+        out[i * 2 + 1] = digits[bv & 15];
+        i += 1;
+    }
+    return str_from_parts(out, 64);
+}
+
+fn zpx1_parse_header_and_footer(*u8 b, int blen) => Zpx1Info {
+    if blen < 40 { return zpx1_fail("invalid or legacy .zp package (repack with 'zxpkg pack')"); }
+    int foff = blen - 28;
+    if b[foff + 24] != 90 || b[foff + 25] != 80 || b[foff + 26] != 69 || b[foff + 27] != 49 {
+        return zpx1_fail("invalid or legacy .zp package: missing ZPE1 footer (repack with 'zxpkg pack')");
+    }
+    int check_off = zc_read_u64(b, foff);
+    int tail_ext_off = zc_read_u64(b, foff + 8);
+    int total_size = zc_read_u64(b, foff + 16);
+    if total_size != blen || check_off < 12 || check_off > tail_ext_off || tail_ext_off > foff {
+        return zpx1_fail("invalid .zp footer offsets or truncated file");
+    }
+    if check_off + 128 > tail_ext_off {
+        return zpx1_fail("truncated ZXC1 checksum section");
+    }
+    if b[check_off] != 90 || b[check_off + 1] != 88 || b[check_off + 2] != 67 || b[check_off + 3] != 49 {
+        return zpx1_fail("bad ZXC1 checksum magic");
+    }
+    int stored_crc = zc_read_u32(b, check_off + 124);
+    int actual_crc = crc32_ieee(&b[check_off], 124);
+    if stored_crc != actual_crc {
+        return zpx1_fail("ZXC1 header CRC-32 mismatch");
+    }
+    int hash_algo = zc_read_u32(b, check_off + 4);
+    int fec_algo = zc_read_u32(b, check_off + 104);
+    int rec_pct = b[check_off + 108] as int;
+    int rs_k = b[check_off + 109] as int;
+    int rs_p = b[check_off + 110] as int;
+    int num_stripes = zc_read_u32(b, check_off + 112);
+    int protected_len = zc_read_u32(b, check_off + 116);
+    int parity_len = zc_read_u32(b, check_off + 120);
+    int parity_off = check_off + 128;
+    if hash_algo != 1 || fec_algo != 1 || rec_pct < 1 || rec_pct > 10 || rs_k != 200 || rs_p != rec_pct * 2
+        || protected_len != check_off || parity_len != num_stripes * rs_p || parity_off + parity_len != tail_ext_off {
+        return zpx1_fail("malformed ZXC1 recovery metadata");
+    }
+    Zpx1Info info = zpx1_fail("");
+    info.ok = true;
+    info.check_off = check_off;
+    info.tail_ext_off = tail_ext_off;
+    info.foff = foff;
+    info.rec_pct = rec_pct;
+    info.rs_k = rs_k;
+    info.rs_p = rs_p;
+    info.num_stripes = num_stripes;
+    info.parity_off = parity_off;
+    info.parity_len = parity_len;
+    info.int_hash_off = check_off + 8;
+    info.iface_hash_off = check_off + 40;
+    info.raw_hash_off = check_off + 72;
+
+    if b[0] != 90 || b[1] != 80 || b[2] != 88 || b[3] != 49 {
+        info.ok = false; info.err = "bad ZPX1 magic (may be corrupted; try 'zxpkg repair')"; return info;
+    }
+    int pos = 4;
+    if pos + 16 > check_off { info.ok = false; info.err = "truncated meta header"; return info; }
+    int abi = zc_read_u32(b, pos); pos += 4;
+    if abi != 1 { info.ok = false; info.err = "unsupported ABI version"; return info; }
+    info.target_id = zc_read_u32(b, pos); pos += 4;
+    info.flags = zc_read_u32(b, pos); pos += 4;
+    info.codec = zc_read_u32(b, pos); pos += 4;
+    if info.codec != 0 && info.codec != 1 { info.ok = false; info.err = "unsupported codec"; return info; }
+
+    int pl = zc_read_u32(b, pos); pos += 4;
+    if pl < 0 || pos + pl + 4 > check_off { info.ok = false; info.err = "truncated pkg_name"; return info; }
+    info.pkg_name = str_from_parts(&b[pos], pl); pos += pl;
+
+    int vl = zc_read_u32(b, pos); pos += 4;
+    if vl < 0 || pos + vl + 4 > check_off { info.ok = false; info.err = "truncated pkg_ver"; return info; }
+    info.pkg_ver = str_from_parts(&b[pos], vl); pos += vl;
+
+    int cl = zc_read_u32(b, pos); pos += 4;
+    if cl < 0 || pos + cl + 16 > check_off { info.ok = false; info.err = "truncated comp_ver"; return info; }
+    info.comp_ver = str_from_parts(&b[pos], cl); pos += cl;
+
+    info.iface_raw_len = zc_read_u32(b, pos); pos += 4;
+    info.iface_comp_len = zc_read_u32(b, pos); pos += 4;
+    info.data_raw_len = zc_read_u32(b, pos); pos += 4;
+    info.data_comp_len = zc_read_u32(b, pos); pos += 4;
+
+    if pos + 4 > check_off { info.ok = false; info.err = "truncated header ext TLV"; return info; }
+    info.ext_count = zc_read_u32(b, pos); pos += 4;
+    int ei = 0;
+    while ei < info.ext_count {
+        if pos + 8 > check_off { info.ok = false; info.err = "truncated header ext entry"; return info; }
+        int tag = zc_read_u32(b, pos);
+        int elen = zc_read_u32(b, pos + 4);
+        pos += 8;
+        if elen < 0 || pos + elen > check_off { info.ok = false; info.err = "header ext overflow"; return info; }
+        if (tag & 0x80000000) != 0 { info.ok = false; info.err = "unknown critical header extension"; return info; }
+        pos += elen;
+        ei += 1;
+    }
+    info.iface_off = pos;
+    info.data_off = pos + info.iface_comp_len;
+    if info.data_off + info.data_comp_len != check_off {
+        info.ok = false; info.err = "section lengths mismatch check_off"; return info;
+    }
+    if tail_ext_off + 4 > foff { info.ok = false; info.err = "truncated trailer ext TLV"; return info; }
+    info.tail_ext_count = zc_read_u32(b, tail_ext_off);
+    return info;
+}
+
+fn zpx1_try_repair_bytes(*u8 buf, int blen) => (bool, int, str) {
+    if blen < 40 { return (false, 0, "E0108: file too small or legacy .zp format"); }
+    int foff = blen - 28;
+    if buf[foff + 24] != 90 || buf[foff + 25] != 80 || buf[foff + 26] != 69 || buf[foff + 27] != 49 {
+        return (false, 0, "E0108: missing ZPE1 footer");
+    }
+    int check_off = zc_read_u64(buf, foff);
+    int tail_ext_off = zc_read_u64(buf, foff + 8);
+    int total_size = zc_read_u64(buf, foff + 16);
+    if total_size != blen || check_off < 12 || tail_ext_off > foff || check_off > tail_ext_off || tail_ext_off - check_off < 128 {
+        return (false, 0, "E0108: corrupted ZPE1 footer");
+    }
+    if buf[check_off] != 90 || buf[check_off + 1] != 88 || buf[check_off + 2] != 67 || buf[check_off + 3] != 49 {
+        return (false, 0, "E0108: corrupted ZXC1 magic");
+    }
+    if zc_read_u32(buf, check_off + 124) != crc32_ieee(&buf[check_off], 124) {
+        return (false, 0, "E0108: ZXC1 header CRC-32 mismatch (recovery metadata damaged)");
+    }
+    int rec_pct = buf[check_off + 108] as int;
+    int rs_k = buf[check_off + 109] as int;
+    int rs_p = buf[check_off + 110] as int;
+    int num_stripes = zc_read_u32(buf, check_off + 112);
+    int protected_len = zc_read_u32(buf, check_off + 116);
+    int parity_len = zc_read_u32(buf, check_off + 120);
+    int parity_off = check_off + 128;
+    if rec_pct < 1 || rec_pct > 10 || rs_k != 200 || rs_p != rec_pct * 2
+        || protected_len != check_off || parity_len != num_stripes * rs_p || parity_off + parity_len != tail_ext_off {
+        return (false, 0, "E0108: invalid ZXC1 recovery parameters");
+    }
+
+    *u8 dig = alloc(32);
+    xsha256_slice(buf, 0, check_off, dig, 0);
+    bool intact = zpx1_bytes_eq32(dig, buf, check_off + 8);
+    if intact {
+        free(dig);
+        return (true, 0, "");
+    }
+    ok_r, nfix = rs_repair_interleaved(buf, check_off, &buf[parity_off], num_stripes, rs_p);
+    if !ok_r {
+        free(dig);
+        return (false, 0, "E0108: corruption exceeds RS-GF256 recovery capacity");
+    }
+    xsha256_slice(buf, 0, check_off, dig, 0);
+    bool ok_after = zpx1_bytes_eq32(dig, buf, check_off + 8);
+    free(dig);
+    if !ok_after {
+        return (false, 0, "E0108: repaired bytes failed integrity SHA-256 verification");
+    }
+    return (true, nfix, "");
+}
+
+fn zpx1_extract_zxa1_chunk(*u8 data_raw, int data_len, *ArchiveList out_entries) => (bool, bool, str) {
+    bool has_zxa1 = false;
+    int pos = 0;
+    while pos < data_len {
+        if pos + 8 > data_len { return (false, false, "truncated chunk header in data section"); }
+        int ctag = zc_read_u32(data_raw, pos);
+        int clen = zc_read_u32(data_raw, pos + 4);
+        pos += 8;
+        if clen < 0 || pos + clen > data_len { return (false, false, "truncated chunk payload in data section"); }
+        if ctag == 2 {
+            has_zxa1 = true;
+            *u8 p = &data_raw[pos];
+            if clen < 12 || p[0] != 90 || p[1] != 88 || p[2] != 65 || p[3] != 49 {
+                return (false, false, "invalid ZXA1 archive chunk");
+            }
+            int apos = 4;
+            int aver = zc_read_u32(p, apos); apos += 4;
+            int count = zc_read_u32(p, apos); apos += 4;
+            if aver != 1 || count < 0 || count > 4096 { return (false, false, "unsupported ZXA1 chunk"); }
+            int ei = 0;
+            while ei < count {
+                if apos + 4 > clen { return (false, false, "truncated ZXA1 entry"); }
+                int rlen = zc_read_u32(p, apos); apos += 4;
+                if rlen <= 0 || apos + rlen + 12 > clen { return (false, false, "truncated ZXA1 entry header"); }
+                str rel = str_from_parts(&p[apos], rlen); apos += rlen;
+                int mode = zc_read_u32(p, apos); apos += 4;
+                apos += 4; // mtime
+                int elen = zc_read_u32(p, apos); apos += 4;
+                if elen < 0 || apos + elen > clen { return (false, false, "truncated ZXA1 entry body"); }
+                if !pkg_is_safe_rel_path(rel) { return (false, false, "unsafe path traversal entry in ZXA1"); }
+                if (mode & 0xF000) == 0xA000 { return (false, false, "symlink entry forbidden in ZXA1"); }
+                al_push(out_entries, rel, str_from_parts(&p[apos], elen), mode);
+                apos += elen;
+                ei += 1;
+            }
+        }
+        pos += clen;
+    }
+    return (true, has_zxa1, "");
+}
+
+fn cmd_pack(str entry, str dir, str out_zp, str zynxc, str std_dir, str lock_path, str lib_dir_args, int opt_lvl, bool with_src, int rec_pct) => int {
     str pkg_name = "";
     str pkg_ver = "0.1.0";
-    str primary_src = "";
-    str manifest_text = "";
-    str export_rel = "src/lib.zx";
+    str pkg_root = ".";
+    str eff_entry = entry;
 
-    if entry.len > 0 {
-        if !file_exists(entry) {
-            eprint("zxpkg: missing entry file '");
-            eprint(entry);
-            eprint("'\n");
+    if eff_entry.len > 0 {
+        if !file_exists(eff_entry) {
+            eprint("zxpkg: error: missing entry file '"); eprint(eff_entry); eprint("'\n");
             return 3;
         }
-        // Validate entry (including implicit `std/*` imports) via zynxc --lib=zp if available.
-        str tmp_zp = pkg_concat(if out_zp.len > 0 { out_zp } else { entry }, ".check.zp");
-        JsonBuf cmd = jb_new();
-        jb_raw(&cmd, if zynxc.len > 0 { zynxc } else { "zynxc" });
-        jb_raw(&cmd, " build --lib=zp");
-        if std_dir.len > 0 {
-            jb_raw(&cmd, " --std-dir ");
-            jb_raw(&cmd, std_dir);
-        }
-        jb_raw(&cmd, " ");
-        jb_raw(&cmd, entry);
-        jb_raw(&cmd, " -o ");
-        jb_raw(&cmd, tmp_zp);
-        int rc = -1;
-        str sout = "";
-        str serr = "";
-        rc, sout, serr = run_capture(jb_as_str(&cmd));
-        jb_free(&cmd);
-        remove_file(tmp_zp);
-        if rc != 0 {
-            eprint("zxpkg: pack validation failed:\n");
-            eprint(serr);
-            return 1;
-        }
-        ok_r, raw_src = try_read_file(entry);
-        if !ok_r {
-            eprint("zxpkg: failed to read entry file\n");
-            return 3;
-        }
-        primary_src = pkg_normalize_lf(raw_src);
-        str bname = pkg_basename(entry);
+        pkg_root = pkg_dirname(eff_entry);
+        str bname = pkg_basename(eff_entry);
         pkg_name = pkg_stem(bname);
         if !pkg_is_safe_name(pkg_name) { pkg_name = "pkg"; }
-        export_rel = pkg_concat("src/", bname);
-        al_push(&files, export_rel, primary_src, 420);
     } else {
-        str root = if dir.len > 0 { dir } else { "." };
-        str mf_path = pkg_join(root, "manifest.zm");
+        pkg_root = if dir.len > 0 { dir } else { "." };
+        str mf_path = pkg_join(pkg_root, "manifest.zm");
         bool has_mf = false;
         str mf_raw = "";
         has_mf, mf_raw = try_read_file(mf_path);
+        str exp0 = "";
         if has_mf {
-            manifest_text = pkg_normalize_lf(mf_raw);
-            m_name, m_ver, m_kind = pkg_parse_manifest_meta(manifest_text);
+            str mf_lf = pkg_normalize_lf(mf_raw);
+            m_name, m_ver, m_kind = pkg_parse_manifest_meta(mf_lf);
             if m_name.len > 0 { pkg_name = m_name; }
             if m_ver.len > 0 { pkg_ver = m_ver; }
             if m_kind.len > 0 && m_kind != "lib" {
-                eprint("zxpkg: only kind = \"lib\" is supported in this version\n");
+                eprint("zxpkg: error: only kind = \"lib\" is supported in this version\n");
                 return 1;
             }
+            exp0 = pkg_parse_manifest_first_export(mf_lf);
         }
         if pkg_name.len == 0 {
-            pkg_name = pkg_basename(root);
+            pkg_name = pkg_basename(pkg_root);
             if !pkg_is_safe_name(pkg_name) { pkg_name = "pkg"; }
         }
-        if !pkg_collect_pack_files(root, "", &files) {
-            eprint("zxpkg: failed to scan directory '");
-            eprint(root);
-            eprint("'\n");
-            al_free(&files);
-            return 3;
-        }
-        al_sort(&files);
-        if files.len > 0 {
-            str exp0 = if manifest_text.len > 0 { pkg_parse_manifest_first_export(manifest_text) } else { "" };
-            bool picked = false;
-            if exp0.len > 0 {
-                int fi = 0;
-                while fi < files.len {
-                    if files.data[fi].rel == exp0 {
-                        export_rel = files.data[fi].rel;
-                        primary_src = files.data[fi].content;
-                        picked = true;
-                        break;
-                    }
-                    fi += 1;
-                }
+        if exp0.len > 0 && file_exists(pkg_join(pkg_root, exp0)) {
+            eff_entry = pkg_join(pkg_root, exp0);
+        } else if file_exists(pkg_join(pkg_root, "src/lib.zx")) {
+            eff_entry = pkg_join(pkg_root, "src/lib.zx");
+        } else {
+            ArchiveList tmp_files = al_new();
+            pkg_collect_pack_files(pkg_root, "", &tmp_files);
+            al_sort(&tmp_files);
+            if tmp_files.len == 0 {
+                eprint("zxpkg: error: no .zx source files found in '"); eprint(pkg_root); eprint("'\n");
+                al_free(&tmp_files);
+                return 3;
             }
-            if !picked {
-                int fi = 0;
-                while fi < files.len {
-                    if files.data[fi].rel == "src/lib.zx" {
-                        export_rel = files.data[fi].rel;
-                        primary_src = files.data[fi].content;
-                        picked = true;
-                        break;
-                    }
-                    fi += 1;
-                }
-            }
-            if !picked {
-                export_rel = files.data[0].rel;
-                primary_src = files.data[0].content;
-            }
+            eff_entry = pkg_join(pkg_root, tmp_files.data[0].rel);
+            al_free(&tmp_files);
         }
     }
 
-    if manifest_text.len == 0 {
-        StrBuf mf = sb_new();
-        sb_push(&mf, "name = \""); sb_push(&mf, pkg_name); sb_push(&mf, "\"\n");
-        sb_push(&mf, "version = \""); sb_push(&mf, pkg_ver); sb_push(&mf, "\"\n");
-        sb_push(&mf, "kind = \"lib\"\n");
-        sb_push(&mf, "exports = [\""); sb_push(&mf, export_rel); sb_push(&mf, "\"]\n\n[dependencies]\n");
-        manifest_text = sb_as_str(&mf);
-    }
-    al_push(&files, "manifest.zm", manifest_text, 420);
-    al_sort(&files);
-
-    // Build deterministic CHECKSUMS over all entries except CHECKSUMS itself.
-    StrBuf cs = sb_new();
-    int ci = 0;
-    while ci < files.len {
-        str h = pkg_hash_hex(files.data[ci].content);
-        sb_push(&cs, h);
-        sb_push(&cs, "  ");
-        sb_push(&cs, files.data[ci].rel);
-        sb_push_byte(&cs, 10);
-        str_free(h);
-        ci += 1;
-    }
-    al_push(&files, "CHECKSUMS", sb_as_str(&cs), 420);
-
-    str bundle = pkg_build_zxa1(&files);
-    str zpx = pkg_emit_zpx1(pkg_name, primary_src, bundle);
     str dest = if out_zp.len > 0 {
         out_zp
     } else {
         pkg_concat(pkg_name, pkg_concat("-", pkg_concat(pkg_ver, ".zp")))
     };
-    if !write_file(dest, zpx) {
-        eprint("zxpkg: failed to write package '");
-        eprint(dest);
-        eprint("'\n");
-        al_free(&files);
+
+    JsonBuf cmd = jb_new();
+    jb_raw(&cmd, if zynxc.len > 0 { zynxc } else { "zynxc" });
+    jb_raw(&cmd, " build --lib=zp");
+    if opt_lvl == 0 { jb_raw(&cmd, " -O0"); }
+    else if opt_lvl == 1 { jb_raw(&cmd, " -O1"); }
+    else if opt_lvl == 3 { jb_raw(&cmd, " -O3"); }
+    else { jb_raw(&cmd, " -O2"); }
+    if with_src { jb_raw(&cmd, " --with-source"); }
+    jb_raw(&cmd, " --recovery ");
+    StrBuf rb = sb_new(); sb_push_int(&rb, rec_pct); jb_raw(&cmd, sb_as_str(&rb)); sb_free(&rb);
+    jb_raw(&cmd, " --pkg-name "); jb_raw(&cmd, pkg_name);
+    jb_raw(&cmd, " --pkg-version "); jb_raw(&cmd, pkg_ver);
+    jb_raw(&cmd, " --pkg-root "); jb_raw(&cmd, pkg_root);
+    if std_dir.len > 0 {
+        jb_raw(&cmd, " --std-dir ");
+        jb_raw(&cmd, std_dir);
+    }
+    if lib_dir_args.len > 0 {
+        jb_raw(&cmd, lib_dir_args);
+    }
+    jb_raw(&cmd, " ");
+    jb_raw(&cmd, eff_entry);
+    jb_raw(&cmd, " -o ");
+    jb_raw(&cmd, dest);
+
+    int rc = -1;
+    str sout = "";
+    str serr = "";
+    rc, sout, serr = run_capture(jb_as_str(&cmd));
+    jb_free(&cmd);
+    if rc != 0 {
+        eprint("zxpkg: error: pack failed:\n");
+        eprint(serr);
+        return 1;
+    }
+
+    ok_rd, zpx = try_read_file(dest);
+    if !ok_rd {
+        eprint("zxpkg: error: failed to read packed output '"); eprint(dest); eprint("'\n");
         return 3;
     }
     str digest = pkg_hash_hex(zpx);
-    al_free(&files);
+    str_free(zpx);
 
     if lock_path.len > 0 {
         JsonBuf lf = jb_new();
@@ -1358,70 +1632,101 @@ fn cmd_pack(str entry, str dir, str out_zp, str zynxc, str std_dir, str lock_pat
     return 0;
 }
 
-fn cmd_import(str zp_path, str dir, str expected_sha) => int {
-    str root = if dir.len > 0 { dir } else { "." };
-    // 1. Read-only preflight
+fn cmd_install_scoped(str zp_path, int scope, str dir, str expected_sha, bool auto_repair) => int {
+    bool is_proj = scope == PKG_SCOPE_PROJECT;
+    str slabel = pkg_scope_label(scope);
+    str root = pkg_scope_root(scope, dir);
+    if root.len == 0 {
+        eprint("zxpkg: error: failed to resolve "); eprint(slabel); eprint(" package directory\n");
+        return 3;
+    }
     bool ok_rd = false;
     str raw = "";
     ok_rd, raw = try_read_file(zp_path);
     if !ok_rd {
-        eprint("zxpkg: failed to read package '");
-        eprint(zp_path);
-        eprint("'\n");
+        eprint("zxpkg: error: failed to read package '"); eprint(zp_path); eprint("'\n");
         return 3;
     }
-    str actual_sha = pkg_hash_hex(raw);
+    *u8 work = alloc(raw.len + 1);
+    if raw.len > 0 { copy_bytes(work, raw.ptr, raw.len); }
+    int wlen = raw.len;
 
-    // 2. Security & archive validation
-    ArchiveList entries = al_new();
-    ok_b, zname, zerr = pkg_read_zpx1_bundle(raw, &entries);
-    if !ok_b {
-        eprint("zxpkg: import rejected: ");
-        eprint(zerr);
-        eprint("\n");
-        al_free(&entries);
-        str_free(raw);
-        return 1;
-    }
-
-    str mf_text = "";
-    str cs_text = "";
-    int ei = 0;
-    while ei < entries.len {
-        if entries.data[ei].rel == "manifest.zm" {
-            mf_text = entries.data[ei].content;
-        } else if entries.data[ei].rel == "CHECKSUMS" {
-            cs_text = entries.data[ei].content;
+    if auto_repair {
+        ok_rep, nfix, rerr = zpx1_try_repair_bytes(work, wlen);
+        if !ok_rep {
+            free(work); str_free(raw);
+            eprint("zxpkg: error: import rejected: "); eprint(rerr); eprint("\n");
+            return 1;
         }
-        ei += 1;
+        if nfix > 0 {
+            eprint("zxpkg: auto-repaired ");
+            StrBuf nb = sb_new(); sb_push_int(&nb, nfix); eprint(sb_as_str(&nb)); sb_free(&nb);
+            eprint(" corrupted byte(s) via RS-GF256 recovery record\n");
+        }
     }
-    if mf_text.len == 0 {
-        eprint("zxpkg: import rejected: missing manifest.zm\n");
-        al_free(&entries);
+
+    Zpx1Info info = zpx1_parse_header_and_footer(work, wlen);
+    if !info.ok {
+        free(work); str_free(raw);
+        eprint("zxpkg: error: import rejected: "); eprint(info.err); eprint("\n");
         return 1;
     }
-    m_name, m_ver, m_kind = pkg_parse_manifest_meta(mf_text);
-    if m_name.len == 0 { m_name = zname; }
-    if m_ver.len == 0 { m_ver = "0.1.0"; }
-    if m_kind != "lib" {
-        eprint("zxpkg: import rejected: only kind = \"lib\" packages are supported\n");
-        al_free(&entries);
-        return 1;
-    }
-    if !pkg_is_safe_name(m_name) || !pkg_is_safe_name(m_ver) {
-        eprint("zxpkg: import rejected: unsafe package name or version\n");
-        al_free(&entries);
+    *u8 dig = alloc(32);
+    xsha256_slice(work, 0, info.check_off, dig, 0);
+    bool int_ok = zpx1_bytes_eq32(dig, work, info.int_hash_off);
+    if !int_ok {
+        free(dig); free(work); str_free(raw);
+        eprint("zxpkg: error: import rejected: integrity SHA-256 mismatch (try 'zxpkg repair' or '--auto-repair')\n");
         return 1;
     }
 
+    str actual_sha = pkg_hash_bytes_hex(work, wlen);
     if expected_sha.len > 0 && actual_sha != expected_sha {
-        eprint("zxpkg: import rejected: SHA-256 mismatch against --sha256\n");
-        al_free(&entries);
+        free(dig); free(work); str_free(raw);
+        eprint("zxpkg: error: import rejected: SHA-256 mismatch against --sha256\n");
         return 1;
     }
 
-    // Check existing lockfile record for same (name, version).
-    str lpath = pkg_join(root, "zynx.lock");
+    str m_name = if info.pkg_name.len > 0 { info.pkg_name } else { "pkg" };
+    str m_ver = if info.pkg_ver.len > 0 { info.pkg_ver } else { "0.1.0" };
+    if !pkg_is_safe_name(m_name) || !pkg_is_safe_name(m_ver) {
+        free(dig); free(work); str_free(raw);
+        eprint("zxpkg: error: import rejected: unsafe package name or version\n");
+        return 1;
+    }
+
+    // Decompress & verify Section 4 (ZXI1) and Section 5 (data).
+    ok_id, iraw, ierr = zhf_decompress(&work[info.iface_off], info.iface_comp_len, info.iface_raw_len);
+    if !ok_id {
+        free(dig); free(work); str_free(raw);
+        eprint("zxpkg: error: import rejected: "); eprint(ierr); eprint("\n");
+        return 1;
+    }
+    xsha256_slice(iraw.data, 0, iraw.len, dig, 0);
+    bool ih_ok = zpx1_bytes_eq32(dig, work, info.iface_hash_off);
+    zc_buf_free(&iraw);
+    if !ih_ok {
+        free(dig); free(work); str_free(raw);
+        eprint("zxpkg: error: import rejected: interface SHA-256 mismatch\n");
+        return 1;
+    }
+    ok_dd, draw, derr = zhf_decompress(&work[info.data_off], info.data_comp_len, info.data_raw_len);
+    if !ok_dd {
+        free(dig); free(work); str_free(raw);
+        eprint("zxpkg: error: import rejected: "); eprint(derr); eprint("\n");
+        return 1;
+    }
+    xsha256_slice(draw.data, 0, draw.len, dig, 0);
+    bool rh_ok = zpx1_bytes_eq32(dig, work, info.raw_hash_off);
+    free(dig);
+    if !rh_ok {
+        zc_buf_free(&draw); free(work); str_free(raw);
+        eprint("zxpkg: error: import rejected: raw data SHA-256 mismatch\n");
+        return 1;
+    }
+
+    // Check existing lockfile / registry record.
+    str lpath = if is_proj { pkg_join(root, "zynx.lock") } else { pkg_join(root, "registry.lock") };
     LockPkgList locked_pkgs = lpl_new();
     bool has_lock = false;
     str old_lock = "";
@@ -1432,9 +1737,10 @@ fn cmd_import(str zp_path, str dir, str expected_sha) => int {
         while li < locked_pkgs.len {
             if locked_pkgs.data[li].name == m_name && locked_pkgs.data[li].version == m_ver {
                 if locked_pkgs.data[li].sha256.len == 64 && locked_pkgs.data[li].sha256 != actual_sha {
-                    eprint("zxpkg: import rejected: SHA-256 mismatch against existing zynx.lock record\n");
-                    lpl_free(&locked_pkgs);
-                    al_free(&entries);
+                    zc_buf_free(&draw); lpl_free(&locked_pkgs); free(work); str_free(raw);
+                    eprint("zxpkg: error: import rejected: SHA-256 mismatch against existing ");
+                    eprint(if is_proj { "zynx.lock" } else { "registry.lock" });
+                    eprint(" record\n");
                     return 1;
                 }
             }
@@ -1442,9 +1748,23 @@ fn cmd_import(str zp_path, str dir, str expected_sha) => int {
         }
     }
 
-    // 3. Extract into temp directory under deps/
-    str deps_dir = pkg_join(root, "deps");
+    ArchiveList entries = al_new();
+    ok_zx, has_zxa1, zxerr = zpx1_extract_zxa1_chunk(draw.data, draw.len, &entries);
+    if !ok_zx {
+        al_free(&entries); zc_buf_free(&draw); lpl_free(&locked_pkgs); free(work); str_free(raw);
+        eprint("zxpkg: error: import rejected: "); eprint(zxerr); eprint("\n");
+        return 1;
+    }
+
+    str deps_dir = if is_proj { pkg_join(root, "deps") } else { root };
     mkdir_all(deps_dir);
+    if !is_dir(deps_dir) {
+        al_free(&entries); zc_buf_free(&draw); lpl_free(&locked_pkgs); free(work); str_free(raw);
+        eprint("zxpkg: error: cannot create "); eprint(slabel); eprint(" package dir '"); eprint(deps_dir); eprint("'");
+        if scope == PKG_SCOPE_GLOBAL { eprint(" (try running as Administrator/sudo, or use '--user')"); }
+        eprint("\n");
+        return 3;
+    }
     str sha8 = pkg_slice(actual_sha, 0, 8);
     str tmp_dir = pkg_join(deps_dir, pkg_concat(".tmp-", pkg_concat(m_name, pkg_concat("-", sha8))));
     str final_dir = pkg_join(deps_dir, m_name);
@@ -1452,55 +1772,63 @@ fn cmd_import(str zp_path, str dir, str expected_sha) => int {
     pkg_rm_rf(tmp_dir);
     mkdir_all(tmp_dir);
 
-    ei = 0;
-    while ei < entries.len {
-        str target = pkg_join(tmp_dir, entries.data[ei].rel);
-        mkdir_all(pkg_dirname(target));
-        if !write_file(target, entries.data[ei].content) {
-            eprint("zxpkg: import failed: could not write extracted file\n");
-            pkg_rm_rf(tmp_dir);
-            lpl_free(&locked_pkgs);
-            al_free(&entries);
-            return 3;
+    if has_zxa1 {
+        // Decision 3B: extract ZXA1 source archive in project, user, and global scopes alike.
+        int ei = 0;
+        while ei < entries.len {
+            str target = pkg_join(tmp_dir, entries.data[ei].rel);
+            mkdir_all(pkg_dirname(target));
+            if !write_file(target, entries.data[ei].content) {
+                eprint("zxpkg: error: install failed: could not write extracted file to '"); eprint(tmp_dir); eprint("'");
+                if scope == PKG_SCOPE_GLOBAL { eprint(" (try running as Administrator/sudo, or use '--user')"); }
+                eprint("\n");
+                pkg_rm_rf(tmp_dir); al_free(&entries); zc_buf_free(&draw); lpl_free(&locked_pkgs); free(work); str_free(raw);
+                return 3;
+            }
+            ei += 1;
         }
-        ei += 1;
-    }
-    al_free(&entries);
-
-    if cs_text.len > 0 {
+        al_free(&entries);
         ok_cs, cs_err = pkg_verify_checksums_dir(tmp_dir);
         if !ok_cs {
-            eprint("zxpkg: import rejected: ");
-            eprint(cs_err);
-            eprint("\n");
-            pkg_rm_rf(tmp_dir);
-            lpl_free(&locked_pkgs);
+            eprint("zxpkg: error: import rejected: "); eprint(cs_err); eprint("\n");
+            pkg_rm_rf(tmp_dir); zc_buf_free(&draw); lpl_free(&locked_pkgs); free(work); str_free(raw);
             return 1;
         }
+    } else {
+        al_free(&entries);
+        // Pure precompiled ZXB1 package: store only `<name>.zp` (NO plaintext `.zx` on disk!).
+        str dst_zp = pkg_join(tmp_dir, pkg_concat(m_name, ".zp"));
+        if !write_file(dst_zp, str_from_parts(work, wlen)) {
+            eprint("zxpkg: error: install failed: could not write .zp file to '"); eprint(tmp_dir); eprint("'");
+            if scope == PKG_SCOPE_GLOBAL { eprint(" (try running as Administrator/sudo, or use '--user')"); }
+            eprint("\n");
+            pkg_rm_rf(tmp_dir); zc_buf_free(&draw); lpl_free(&locked_pkgs); free(work); str_free(raw);
+            return 3;
+        }
     }
+    zc_buf_free(&draw);
 
-    // 4. Atomic replace deps/<name>/
     bool had_prev = is_dir(final_dir);
     if had_prev {
         pkg_rm_rf(bak_dir);
         if !rename_file(final_dir, bak_dir) {
-            eprint("zxpkg: import failed: could not stage previous package backup\n");
-            pkg_rm_rf(tmp_dir);
-            lpl_free(&locked_pkgs);
+            pkg_rm_rf(tmp_dir); lpl_free(&locked_pkgs); free(work); str_free(raw);
+            eprint("zxpkg: error: install failed: could not stage previous package backup\n");
             return 3;
         }
     }
     if !rename_file(tmp_dir, final_dir) {
         if had_prev { rename_file(bak_dir, final_dir); }
-        pkg_rm_rf(tmp_dir);
-        eprint("zxpkg: import failed: atomic rename failed\n");
-        lpl_free(&locked_pkgs);
+        pkg_rm_rf(tmp_dir); lpl_free(&locked_pkgs); free(work); str_free(raw);
+        eprint("zxpkg: error: install failed: atomic rename failed\n");
         return 3;
     }
 
-    // 5. Update zynx.zm and ZYNXLOCK2 (TOML); rollback on error
-    str zm_path = pkg_join(root, "zynx.zm");
-    bool ok_zm = pkg_update_zynx_zm_dep(zm_path, m_name, m_ver);
+    str rel_entry = if is_proj { pkg_concat("deps/", m_name) } else { m_name };
+    bool ok_zm = true;
+    if is_proj {
+        ok_zm = pkg_update_zynx_zm_dep(pkg_join(root, "zynx.zm"), m_name, m_ver);
+    }
     bool updated = false;
     int pi = 0;
     while pi < locked_pkgs.len {
@@ -1509,7 +1837,7 @@ fn cmd_import(str zp_path, str dir, str expected_sha) => int {
             locked_pkgs.data[pi].kind = "lib";
             locked_pkgs.data[pi].source = "local";
             locked_pkgs.data[pi].sha256 = actual_sha;
-            locked_pkgs.data[pi].path = pkg_concat("deps/", m_name);
+            locked_pkgs.data[pi].path = rel_entry;
             updated = true;
             break;
         }
@@ -1517,52 +1845,239 @@ fn cmd_import(str zp_path, str dir, str expected_sha) => int {
     }
     if !updated {
         lpl_push(&locked_pkgs, LockPkg {
-            name: m_name,
-            version: m_ver,
-            kind: "lib",
-            source: "local",
-            sha256: actual_sha,
-            path: pkg_concat("deps/", m_name),
+            name: m_name, version: m_ver, kind: "lib", source: "local",
+            sha256: actual_sha, path: rel_entry,
         });
     }
     bool ok_lk = ok_zm && pkg_write_toml_lock(lpath, &locked_pkgs);
     lpl_free(&locked_pkgs);
     if has_lock { str_free(old_lock); }
+    free(work);
     str_free(raw);
     if !ok_lk {
         pkg_rm_rf(final_dir);
         if had_prev { rename_file(bak_dir, final_dir); }
-        eprint("zxpkg: import failed: could not update zynx.zm / zynx.lock (rolled back)\n");
+        eprint("zxpkg: error: install failed: could not update lockfile (rolled back)\n");
         return 3;
     }
-    if had_prev {
-        pkg_rm_rf(bak_dir);
+    if had_prev { pkg_rm_rf(bak_dir); }
+    if is_proj {
+        print("zxpkg: imported ");
+        print(m_name); print(" "); print(m_ver);
+        print(" -> deps/"); print(m_name);
+    } else {
+        print("zxpkg: installed ");
+        print(m_name); print(" "); print(m_ver);
+        print(" ["); print(slabel); print("] -> "); print(final_dir);
     }
-    print("zxpkg: imported ");
-    print(m_name);
-    print(" ");
-    print(m_ver);
-    print(" -> deps/");
-    print(m_name);
+    if !has_zxa1 { print(" (precompiled ZXB1 only, no plaintext source)"); }
+    else { print(" (with extracted ZXA1 source)"); }
+    print(" (sha256 "); print(actual_sha); print(")\n");
+    return 0;
+}
+
+fn cmd_uninstall(str name, int scope, str dir) => int {
+    if !pkg_is_safe_name(name) {
+        eprint("zxpkg: error: invalid package name '"); eprint(name); eprint("'\n");
+        return 2;
+    }
+    bool is_proj = scope == PKG_SCOPE_PROJECT;
+    str slabel = pkg_scope_label(scope);
+    str root = pkg_scope_root(scope, dir);
+    if root.len == 0 {
+        eprint("zxpkg: error: failed to resolve "); eprint(slabel); eprint(" package directory\n");
+        return 3;
+    }
+    str lpath = if is_proj { pkg_join(root, "zynx.lock") } else { pkg_join(root, "registry.lock") };
+    str final_dir = if is_proj { pkg_join(pkg_join(root, "deps"), name) } else { pkg_join(root, name) };
+
+    LockPkgList locked_pkgs = lpl_new();
+    bool has_lock = false;
+    str old_lock = "";
+    has_lock, old_lock = try_read_file(lpath);
+    bool found_lock = false;
+    LockPkgList kept = lpl_new();
+    if has_lock && pkg_is_toml_lock(old_lock) {
+        pkg_parse_toml_lock(old_lock, &locked_pkgs);
+        int i = 0;
+        while i < locked_pkgs.len {
+            if locked_pkgs.data[i].name == name { found_lock = true; }
+            else { lpl_push(&kept, locked_pkgs.data[i]); }
+            i += 1;
+        }
+    }
+    bool had_dir = is_dir(final_dir);
+    if !had_dir && !found_lock {
+        lpl_free(&locked_pkgs); lpl_free(&kept);
+        if has_lock { str_free(old_lock); }
+        eprint("zxpkg: error: package '"); eprint(name); eprint("' not installed in ["); eprint(slabel); eprint("]\n");
+        return 1;
+    }
+    if had_dir {
+        pkg_rm_rf(final_dir);
+        if is_dir(final_dir) {
+            lpl_free(&locked_pkgs); lpl_free(&kept);
+            if has_lock { str_free(old_lock); }
+            eprint("zxpkg: error: failed to remove '"); eprint(final_dir); eprint("'");
+            if scope == PKG_SCOPE_GLOBAL { eprint(" (try running as Administrator/sudo)"); }
+            eprint("\n");
+            return 3;
+        }
+    }
+    bool ok_lk = true;
+    if has_lock && pkg_is_toml_lock(old_lock) {
+        ok_lk = pkg_write_toml_lock(lpath, &kept);
+    }
+    bool ok_zm = true;
+    if is_proj {
+        ok_zm = pkg_remove_zynx_zm_dep(pkg_join(root, "zynx.zm"), name);
+    }
+    lpl_free(&locked_pkgs);
+    lpl_free(&kept);
+    if has_lock { str_free(old_lock); }
+    if !ok_lk || !ok_zm {
+        eprint("zxpkg: error: failed to update manifest/lockfile while uninstalling '"); eprint(name); eprint("'\n");
+        return 3;
+    }
+    print("zxpkg: uninstalled "); print(name); print(" ["); print(slabel); print("]\n");
+    return 0;
+}
+
+fn cmd_inspect(str zp_path) => int {
+    ok_r, raw = try_read_file(zp_path);
+    if !ok_r {
+        eprint("zxpkg: error: failed to read '"); eprint(zp_path); eprint("'\n");
+        return 3;
+    }
+    Zpx1Info info = zpx1_parse_header_and_footer(raw.ptr, raw.len);
+    if !info.ok {
+        eprint("zxpkg: error: inspect failed: "); eprint(info.err); eprint("\n");
+        str_free(raw);
+        return 1;
+    }
+    int opt_lvl = (info.flags >> 2) & 3;
+    print("format       : ZPX1 (ABI v1, 8-section, EOF=ZPE1)\n");
+    print("package      : "); print(info.pkg_name); print(" "); print(info.pkg_ver); print("\n");
+    print("compiler     : "); print(info.comp_ver); print("\n");
+    print("opt_level    : -O"); print_int(opt_lvl); print("\n");
+    print("codec        : "); print(if info.codec == 1 { "ZHF1 (Canonical Huffman)" } else { "none" }); print("\n");
+    print("chunks       : ");
+    if (info.flags & 1) != 0 { print("ZXB1"); }
+    if (info.flags & 2) != 0 { print("+ZXA1"); }
+    print("\n");
+    print("extensions   : header="); print_int(info.ext_count); print(", trailer="); print_int(info.tail_ext_count); print("\n");
+    print("interface    : raw="); print_int(info.iface_raw_len); print(" B, compressed="); print_int(info.iface_comp_len); print(" B\n");
+    print("data         : raw="); print_int(info.data_raw_len); print(" B, compressed="); print_int(info.data_comp_len); print(" B\n");
+    print("recovery     : "); print_int(info.rec_pct); print("% RS("); print_int(info.rs_k + info.rs_p); print(","); print_int(info.rs_k);
+    print("), stripes="); print_int(info.num_stripes); print(", parity="); print_int(info.parity_len);
+    print(" B, max_burst="); print_int((info.rs_p / 2) * info.num_stripes); print(" B\n");
+    print("file_size    : "); print_int(raw.len); print(" B\n");
+    print("integrity    : "); print(zpx1_hex32(&raw.ptr[info.int_hash_off])); print("\n");
+    print("iface_sha256 : "); print(zpx1_hex32(&raw.ptr[info.iface_hash_off])); print("\n");
+    print("data_sha256  : "); print(zpx1_hex32(&raw.ptr[info.raw_hash_off])); print("\n");
+
+    // Decompress ONLY section 4 (ZXI1) to display explicit public interface declarations.
+    ok_id, iraw, ierr = zhf_decompress(&raw.ptr[info.iface_off], info.iface_comp_len, info.iface_raw_len);
+    if ok_id && iraw.len >= 16 && iraw.data[0] == 90 && iraw.data[1] == 88 && iraw.data[2] == 73 && iraw.data[3] == 49 {
+        int ip = 8;
+        int sc = zc_read_u32(iraw.data, ip); ip += 4;
+        *str strs = if sc > 0 { alloc(sc * sizeof(str)) as *str } else { null };
+        int si = 0;
+        while si < sc && ip + 4 <= iraw.len {
+            int sl = zc_read_u32(iraw.data, ip); ip += 4;
+            strs[si] = str_from_parts(&iraw.data[ip], sl);
+            ip += sl; si += 1;
+        }
+        if ip + 4 <= iraw.len {
+            int ec = zc_read_u32(iraw.data, ip); ip += 4;
+            print("exports ("); print_int(ec); print("):\n");
+            int ei = 0;
+            while ei < ec && ip + 32 <= iraw.len {
+                int mod_id = zc_read_u32(iraw.data, ip + 12);
+                int sig_id = zc_read_u32(iraw.data, ip + 16);
+                ip += 32;
+                print("  [");
+                if mod_id >= 0 && mod_id < sc { print(strs[mod_id]); }
+                print("] ");
+                if sig_id >= 0 && sig_id < sc { print(strs[sig_id]); }
+                print("\n");
+                ei += 1;
+            }
+        }
+        if strs != null { free(strs as *u8); }
+        zc_buf_free(&iraw);
+    } else {
+        eprint("zxpkg: warning: could not decode ZXI1 interface table\n");
+    }
+    str_free(raw);
+    return 0;
+}
+
+fn cmd_repair(str in_zp, str out_zp) => int {
+    ok_r, raw = try_read_file(in_zp);
+    if !ok_r {
+        eprint("zxpkg: error: failed to read '"); eprint(in_zp); eprint("'\n");
+        return 3;
+    }
+    *u8 work = alloc(raw.len + 1);
+    if raw.len > 0 { copy_bytes(work, raw.ptr, raw.len); }
+    int wlen = raw.len;
+    ok_rep, nfix, rerr = zpx1_try_repair_bytes(work, wlen);
+    if !ok_rep {
+        free(work); str_free(raw);
+        eprint("error[E0108]: "); eprint(rerr); eprint("\n");
+        return 1;
+    }
+    str dest = if out_zp.len > 0 { out_zp } else { in_zp };
+    if !write_file(dest, str_from_parts(work, wlen)) {
+        free(work); str_free(raw);
+        eprint("zxpkg: error: failed to write repaired package '"); eprint(dest); eprint("'\n");
+        return 3;
+    }
+    str sha = pkg_hash_bytes_hex(work, wlen);
+    free(work);
+    str_free(raw);
+    if nfix == 0 {
+        print("zxpkg: intact (0 bytes repaired): ");
+    } else {
+        print("zxpkg: repaired ");
+        print_int(nfix);
+        print(" byte(s) -> ");
+    }
+    print(dest);
     print(" (sha256 ");
-    print(actual_sha);
+    print(sha);
     print(")\n");
     return 0;
 }
 
-fn cmd_list(str dir, str lock_path) => int {
-    str root = if dir.len > 0 { dir } else { "." };
-    str lpath = if lock_path.len > 0 { lock_path } else { pkg_join(root, "zynx.lock") };
+fn cmd_list_scope(int scope, str dir, str lock_path, bool show_hdr) => int {
+    bool is_proj = scope == PKG_SCOPE_PROJECT;
+    str slabel = pkg_scope_label(scope);
+    str root = pkg_scope_root(scope, dir);
+    if show_hdr {
+        print("["); print(slabel); print("] "); print(root); print("\n");
+    }
+    if root.len == 0 {
+        if show_hdr { print("  (unavailable)\n"); }
+        return 0;
+    }
+    str lpath = if is_proj && lock_path.len > 0 { lock_path }
+        else if is_proj { pkg_join(root, "zynx.lock") }
+        else { pkg_join(root, "registry.lock") };
     bool ok_l = false;
     str text = "";
     ok_l, text = try_read_file(lpath);
     if !ok_l {
-        print("(no zynx.lock found)\n");
+        print(if is_proj { "(no zynx.lock found)\n" } else { "(no packages installed)\n" });
         return 0;
     }
     if pkg_is_toml_lock(text) {
         LockPkgList pkgs = lpl_new();
         pkg_parse_toml_lock(text, &pkgs);
+        if pkgs.len == 0 && !is_proj {
+            print("(no packages installed)\n");
+        }
         int i = 0;
         while i < pkgs.len {
             LockPkg p = pkgs.data[i];
@@ -1571,19 +2086,26 @@ fn cmd_list(str dir, str lock_path) => int {
             if !is_dir(full_dir) {
                 status = "missing";
             } else {
-                ok_cs, cs_err = pkg_verify_checksums_dir(full_dir);
-                if !ok_cs { status = "tampered"; }
+                str zp_p = pkg_join(full_dir, pkg_concat(p.name, ".zp"));
+                if is_file(zp_p) {
+                    ok_zp, zpb = try_read_file(zp_p);
+                    if !ok_zp { status = "tampered"; }
+                    else {
+                        str actual = pkg_hash_hex(zpb);
+                        str_free(zpb);
+                        if p.sha256.len == 64 && actual != p.sha256 { status = "tampered"; }
+                        str_free(actual);
+                    }
+                } else {
+                    ok_cs, cs_err = pkg_verify_checksums_dir(full_dir);
+                    if !ok_cs { status = "tampered"; }
+                }
             }
-            print(p.name);
-            print(" ");
-            print(p.version);
-            print(" ");
-            print(p.source);
-            print(" ");
-            print(p.path);
-            print(" ");
-            print(status);
-            print("\n");
+            print(p.name); print(" ");
+            print(p.version); print(" ");
+            print(p.source); print(" ");
+            print(p.path); print(" ");
+            print(status); print("\n");
             i += 1;
         }
         lpl_free(&pkgs);
@@ -1594,12 +2116,22 @@ fn cmd_list(str dir, str lock_path) => int {
     return 0;
 }
 
+fn cmd_list(int scope, str dir, str lock_path) => int {
+    if scope == 3 {
+        cmd_list_scope(PKG_SCOPE_PROJECT, dir, lock_path, true);
+        cmd_list_scope(PKG_SCOPE_USER, dir, "", true);
+        cmd_list_scope(PKG_SCOPE_GLOBAL, dir, "", true);
+        return 0;
+    }
+    return cmd_list_scope(scope, dir, lock_path, false);
+}
+
 fn cmd_lock(str dir, str lock_path) => int {
     str root = if dir.len > 0 { dir } else { "." };
     str zm_path = pkg_join(root, "zynx.zm");
     ok_zm, zm_text = try_read_file(zm_path);
     if !ok_zm {
-        eprint("zxpkg: failed to read manifest '");
+        eprint("zxpkg: error: failed to read manifest '");
         eprint(zm_path);
         eprint("'\n");
         return 3;
@@ -1660,7 +2192,7 @@ fn cmd_lock(str dir, str lock_path) => int {
     str_free(zm_text);
     if !write_file(lpath, jb_as_str(&lf)) {
         jb_free(&lf);
-        eprint("zxpkg: failed to write lockfile '");
+        eprint("zxpkg: error: failed to write lockfile '");
         eprint(lpath);
         eprint("'\n");
         return 3;
@@ -1674,14 +2206,30 @@ fn cmd_lock(str dir, str lock_path) => int {
     return 0;
 }
 
-fn cmd_verify(str dir, str lock_path) => int {
-    str root = if dir.len > 0 { dir } else { "." };
-    str lpath = if lock_path.len > 0 { lock_path } else { pkg_join(root, "zynx.lock") };
+fn cmd_verify_scope(int scope, str dir, str lock_path, bool show_hdr) => int {
+    bool is_proj = scope == PKG_SCOPE_PROJECT;
+    str slabel = pkg_scope_label(scope);
+    str root = pkg_scope_root(scope, dir);
+    if show_hdr {
+        print("["); print(slabel); print("] "); print(root); print("\n");
+    }
+    if root.len == 0 {
+        if is_proj { return 3; }
+        print("zxpkg: verified 0 package(s) in ["); print(slabel); print("]\n");
+        return 0;
+    }
+    str lpath = if is_proj && lock_path.len > 0 { lock_path }
+        else if is_proj { pkg_join(root, "zynx.lock") }
+        else { pkg_join(root, "registry.lock") };
     bool ok_l = false;
     str text = "";
     ok_l, text = try_read_file(lpath);
     if !ok_l {
-        eprint("zxpkg: failed to read lockfile '");
+        if !is_proj {
+            print("zxpkg: verified 0 package(s) in ["); print(slabel); print("]\n");
+            return 0;
+        }
+        eprint("zxpkg: error: failed to read lockfile '");
         eprint(lpath);
         eprint("'\n");
         return 3;
@@ -1694,63 +2242,84 @@ fn cmd_verify(str dir, str lock_path) => int {
         if !ok_hdr {
             lpl_free(&pkgs);
             str_free(text);
-            eprint("zxpkg: verify FAILED — invalid lock_version (expected 2)\n");
+            eprint("zxpkg: error: verify FAILED — invalid lock_version (expected 2)\n");
             return 1;
         }
         LockPkgList mdeps = lpl_new();
-        str zm_path = pkg_join(root, "zynx.zm");
         bool ok_zm = false;
         str zm_text = "";
-        ok_zm, zm_text = try_read_file(zm_path);
-        if ok_zm {
-            pkg_parse_toml_deps(zm_text, &mdeps);
+        if is_proj {
+            str zm_path = pkg_join(root, "zynx.zm");
+            ok_zm, zm_text = try_read_file(zm_path);
+            if ok_zm {
+                pkg_parse_toml_deps(zm_text, &mdeps);
+            }
         }
         int i = 0;
         while i < pkgs.len {
             LockPkg p = pkgs.data[i];
-            // Check zynx.zm [dependencies] consistency
-            bool found_dep = false;
-            int di = 0;
-            while di < mdeps.len {
-                if mdeps.data[di].name == p.name {
-                    found_dep = true;
-                    if mdeps.data[di].version.len > 0 && mdeps.data[di].version != p.version {
-                        eprint("zxpkg: verify FAILED — manifest version mismatch for ");
-                        eprint(p.name);
-                        eprint("\n");
-                        lpl_free(&pkgs);
-                        lpl_free(&mdeps);
-                        return 1;
+            if is_proj {
+                // Check zynx.zm [dependencies] consistency
+                bool found_dep = false;
+                int di = 0;
+                while di < mdeps.len {
+                    if mdeps.data[di].name == p.name {
+                        found_dep = true;
+                        if mdeps.data[di].version.len > 0 && mdeps.data[di].version != p.version {
+                            eprint("zxpkg: error: verify FAILED — manifest version mismatch for ");
+                            eprint(p.name);
+                            eprint("\n");
+                            lpl_free(&pkgs);
+                            lpl_free(&mdeps);
+                            return 1;
+                        }
+                        break;
                     }
-                    break;
+                    di += 1;
                 }
-                di += 1;
-            }
-            if !found_dep {
-                eprint("zxpkg: verify FAILED — manifest mismatch (missing in zynx.zm): ");
-                eprint(p.name);
-                eprint("\n");
-                lpl_free(&pkgs);
-                lpl_free(&mdeps);
-                return 1;
+                if !found_dep {
+                    eprint("zxpkg: error: verify FAILED — manifest mismatch (missing in zynx.zm): ");
+                    eprint(p.name);
+                    eprint("\n");
+                    lpl_free(&pkgs);
+                    lpl_free(&mdeps);
+                    return 1;
+                }
             }
             str full_dir = pkg_join(root, p.path);
             if !is_dir(full_dir) {
-                eprint("zxpkg: verify FAILED — missing package directory: ");
+                eprint("zxpkg: error: verify FAILED — missing package directory: ");
                 eprint(p.path);
                 eprint("\n");
                 lpl_free(&pkgs);
                 lpl_free(&mdeps);
                 return 1;
             }
-            ok_cs, cs_err = pkg_verify_checksums_dir(full_dir);
-            if !ok_cs {
-                eprint("zxpkg: verify FAILED — ");
-                eprint(cs_err);
-                eprint("\n");
-                lpl_free(&pkgs);
-                lpl_free(&mdeps);
-                return 1;
+            str zp_p = pkg_join(full_dir, pkg_concat(p.name, ".zp"));
+            if is_file(zp_p) {
+                ok_zp, zpb = try_read_file(zp_p);
+                if !ok_zp {
+                    eprint("zxpkg: error: verify FAILED — unreadable .zp package: "); eprint(zp_p); eprint("\n");
+                    lpl_free(&pkgs); lpl_free(&mdeps); return 1;
+                }
+                str actual = pkg_hash_hex(zpb);
+                str_free(zpb);
+                if p.sha256.len == 64 && actual != p.sha256 {
+                    str_free(actual);
+                    eprint("zxpkg: error: verify FAILED — SHA-256 mismatch for "); eprint(zp_p); eprint("\n");
+                    lpl_free(&pkgs); lpl_free(&mdeps); return 1;
+                }
+                str_free(actual);
+            } else {
+                ok_cs, cs_err = pkg_verify_checksums_dir(full_dir);
+                if !ok_cs {
+                    eprint("zxpkg: error: verify FAILED — ");
+                    eprint(cs_err);
+                    eprint("\n");
+                    lpl_free(&pkgs);
+                    lpl_free(&mdeps);
+                    return 1;
+                }
             }
             i += 1;
         }
@@ -1810,7 +2379,7 @@ fn cmd_verify(str dir, str lock_path) => int {
                 di += 1;
             }
             if dep_dir.len == 0 {
-                eprint("zxpkg: verify FAILED — dep not declared in zynx.zm: ");
+                eprint("zxpkg: error: verify FAILED — dep not declared in zynx.zm: ");
                 eprint(alias);
                 eprint("\n");
                 return 1;
@@ -1818,7 +2387,7 @@ fn cmd_verify(str dir, str lock_path) => int {
             str target = pkg_resolve_dep_hash_target(root, dep_dir);
             ok_h, actual = pkg_hash_dep_dir(target);
             if !ok_h {
-                eprint("zxpkg: verify FAILED — missing dep directory for ");
+                eprint("zxpkg: error: verify FAILED — missing dep directory for ");
                 eprint(alias);
                 eprint("\n");
                 return 1;
@@ -1826,7 +2395,7 @@ fn cmd_verify(str dir, str lock_path) => int {
             bool match_ok = actual == expected;
             str_free(actual);
             if !match_ok {
-                eprint("zxpkg: verify FAILED — dep checksum mismatch for ");
+                eprint("zxpkg: error: verify FAILED — dep checksum mismatch for ");
                 eprint(alias);
                 eprint("\n");
                 return 1;
@@ -1838,7 +2407,7 @@ fn cmd_verify(str dir, str lock_path) => int {
         str fbytes = "";
         ok_f, fbytes = try_read_file(fpath);
         if !ok_f {
-            eprint("zxpkg: verify FAILED — missing artifact ");
+            eprint("zxpkg: error: verify FAILED — missing artifact ");
             eprint(fpath);
             eprint("\n");
             return 1;
@@ -1846,7 +2415,7 @@ fn cmd_verify(str dir, str lock_path) => int {
         str actual = pkg_hash_hex(fbytes);
         str_free(fbytes);
         if actual != expected {
-            eprint("zxpkg: verify FAILED — checksum mismatch for ");
+            eprint("zxpkg: error: verify FAILED — checksum mismatch for ");
             eprint(fpath);
             eprint("\n");
             return 1;
@@ -1858,7 +2427,7 @@ fn cmd_verify(str dir, str lock_path) => int {
     if ok_zm { str_free(zm_text); }
     str_free(text);
     if !saw_hdr {
-        eprint("zxpkg: invalid lockfile header\n");
+        eprint("zxpkg: error: invalid lockfile header\n");
         return 1;
     }
     print("zxpkg: verified ");
@@ -1875,6 +2444,26 @@ fn cmd_verify(str dir, str lock_path) => int {
     return 0;
 }
 
+fn cmd_verify(int scope, str dir, str lock_path) => int {
+    if scope == 3 {
+        int r0 = 0;
+        str p_root = pkg_scope_root(PKG_SCOPE_PROJECT, dir);
+        str p_lock = if lock_path.len > 0 { lock_path } else { pkg_join(p_root, "zynx.lock") };
+        if file_exists(p_lock) {
+            r0 = cmd_verify_scope(PKG_SCOPE_PROJECT, dir, lock_path, true);
+        } else {
+            print("[project] "); print(p_root); print("\n(no zynx.lock found)\n");
+        }
+        int r1 = cmd_verify_scope(PKG_SCOPE_USER, dir, "", true);
+        int r2 = cmd_verify_scope(PKG_SCOPE_GLOBAL, dir, "", true);
+        if r0 != 0 { return r0; }
+        if r1 != 0 { return r1; }
+        if r2 != 0 { return r2; }
+        return 0;
+    }
+    return cmd_verify_scope(scope, dir, lock_path, false);
+}
+
 fn main() => int {
     int argc = arg_count();
     if argc < 2 {
@@ -1887,12 +2476,12 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxpkg 0.6.0\n");
+        print("zxpkg 0.7.0\n");
         return 0;
     }
 
     if cmd == "init" {
-        if argc < 3 { eprint("zxpkg: 'init' requires <name>\n"); return 2; }
+        if argc < 3 { eprint("zxpkg: error: 'init' requires <name>\n"); return 2; }
         str name = arg_get(2);
         str dir = "";
         int i = 3;
@@ -1927,6 +2516,10 @@ fn main() => int {
         str zynxc = "";
         str std_dir = "";
         str lock_path = "";
+        StrBuf lib_args = sb_new();
+        int opt_lvl = 2;
+        bool with_src = false;
+        int rec_pct = 5;
         int i = 2;
         while i < argc {
             str a = arg_get(i);
@@ -1935,38 +2528,167 @@ fn main() => int {
             else if a == "--zynxc" && i + 1 < argc { zynxc = arg_get(i + 1); i += 2; }
             else if a == "--std-dir" && i + 1 < argc { std_dir = arg_get(i + 1); i += 2; }
             else if a == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            else if (a == "-L" || a == "--lib-dir") && i + 1 < argc {
+                sb_push(&lib_args, " -L ");
+                sb_push(&lib_args, arg_get(i + 1));
+                i += 2;
+            }
+            else if a == "-O0" { opt_lvl = 0; i += 1; }
+            else if a == "-O1" { opt_lvl = 1; i += 1; }
+            else if a == "-O" || a == "-O2" { opt_lvl = 2; i += 1; }
+            else if a == "-O3" { opt_lvl = 3; i += 1; }
+            else if a == "--with-source" { with_src = true; i += 1; }
+            else if a == "--recovery" && i + 1 < argc {
+                str rv = arg_get(i + 1);
+                int rn = 0;
+                bool rok = rv.len > 0;
+                int ri = 0;
+                while ri < rv.len {
+                    u8 ch = rv[ri];
+                    if ch < 48 || ch > 57 { rok = false; break; }
+                    rn = rn * 10 + ((ch - 48) as int);
+                    if rn > 10 { rok = false; break; }
+                    ri += 1;
+                }
+                if !rok || rn < 1 || rn > 10 {
+                    sb_free(&lib_args);
+                    eprint("zxpkg: error: '--recovery' must be an integer in 1..10\n");
+                    return 2;
+                }
+                rec_pct = rn;
+                i += 2;
+            }
             else if entry.len == 0 && !pkg_starts_with(a, "-") { entry = a; i += 1; }
             else { i += 1; }
         }
-        return cmd_pack(entry, dir, out_zp, zynxc, std_dir, lock_path);
+        int prc = cmd_pack(entry, dir, out_zp, zynxc, std_dir, lock_path, sb_as_str(&lib_args), opt_lvl, with_src, rec_pct);
+        sb_free(&lib_args);
+        return prc;
     }
 
-    if cmd == "import" {
-        if argc < 3 { eprint("zxpkg: 'import' requires <file.zp>\n"); return 2; }
+    if cmd == "import" || cmd == "install" {
+        if argc < 3 { eprint("zxpkg: error: '"); eprint(cmd); eprint("' requires <file.zp>\n"); return 2; }
         str zp_file = arg_get(2);
         str dir = "";
         str expected_sha = "";
+        bool auto_repair = false;
+        int scope = PKG_SCOPE_PROJECT;
+        bool scope_set = false;
         int i = 3;
         while i < argc {
             str a = arg_get(i);
             if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
             else if a == "--sha256" && i + 1 < argc { expected_sha = arg_get(i + 1); i += 2; }
+            else if a == "--auto-repair" { auto_repair = true; i += 1; }
+            else if a == "--project" {
+                if scope_set && scope != PKG_SCOPE_PROJECT { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_PROJECT; scope_set = true; i += 1;
+            }
+            else if a == "--user" {
+                if scope_set && scope != PKG_SCOPE_USER { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_USER; scope_set = true; i += 1;
+            }
+            else if a == "--global" {
+                if scope_set && scope != PKG_SCOPE_GLOBAL { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_GLOBAL; scope_set = true; i += 1;
+            }
+            else if a == "--scope" && i + 1 < argc {
+                int ps = pkg_parse_scope_name(arg_get(i + 1));
+                if ps < 0 { eprint("zxpkg: error: invalid '--scope' (expected project, user, or global)\n"); return 2; }
+                if scope_set && scope != ps { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = ps; scope_set = true; i += 2;
+            }
             else { i += 1; }
         }
-        return cmd_import(zp_file, dir, expected_sha);
+        return cmd_install_scoped(zp_file, scope, dir, expected_sha, auto_repair);
+    }
+
+    if cmd == "uninstall" {
+        if argc < 3 { eprint("zxpkg: error: 'uninstall' requires <name>\n"); return 2; }
+        str pkg_name = arg_get(2);
+        str dir = "";
+        int scope = PKG_SCOPE_PROJECT;
+        bool scope_set = false;
+        int i = 3;
+        while i < argc {
+            str a = arg_get(i);
+            if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
+            else if a == "--project" {
+                if scope_set && scope != PKG_SCOPE_PROJECT { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_PROJECT; scope_set = true; i += 1;
+            }
+            else if a == "--user" {
+                if scope_set && scope != PKG_SCOPE_USER { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_USER; scope_set = true; i += 1;
+            }
+            else if a == "--global" {
+                if scope_set && scope != PKG_SCOPE_GLOBAL { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_GLOBAL; scope_set = true; i += 1;
+            }
+            else if a == "--scope" && i + 1 < argc {
+                int ps = pkg_parse_scope_name(arg_get(i + 1));
+                if ps < 0 { eprint("zxpkg: error: invalid '--scope' (expected project, user, or global)\n"); return 2; }
+                if scope_set && scope != ps { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = ps; scope_set = true; i += 2;
+            }
+            else { i += 1; }
+        }
+        return cmd_uninstall(pkg_name, scope, dir);
+    }
+
+    if cmd == "inspect" {
+        if argc < 3 { eprint("zxpkg: error: 'inspect' requires <file.zp>\n"); return 2; }
+        return cmd_inspect(arg_get(2));
+    }
+
+    if cmd == "repair" {
+        if argc < 3 { eprint("zxpkg: error: 'repair' requires <damaged.zp>\n"); return 2; }
+        str in_zp = arg_get(2);
+        str out_zp = "";
+        int i = 3;
+        while i < argc {
+            str a = arg_get(i);
+            if a == "-o" && i + 1 < argc { out_zp = arg_get(i + 1); i += 2; }
+            else { i += 1; }
+        }
+        return cmd_repair(in_zp, out_zp);
     }
 
     if cmd == "list" {
         str dir = "";
         str lock_path = "";
+        int scope = PKG_SCOPE_PROJECT;
+        bool scope_set = false;
         int i = 2;
         while i < argc {
             str a = arg_get(i);
             if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
             else if a == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            else if a == "--project" {
+                if scope_set && scope != PKG_SCOPE_PROJECT { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_PROJECT; scope_set = true; i += 1;
+            }
+            else if a == "--user" {
+                if scope_set && scope != PKG_SCOPE_USER { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_USER; scope_set = true; i += 1;
+            }
+            else if a == "--global" {
+                if scope_set && scope != PKG_SCOPE_GLOBAL { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_GLOBAL; scope_set = true; i += 1;
+            }
+            else if a == "--all" {
+                if scope_set && scope != 3 { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = 3; scope_set = true; i += 1;
+            }
+            else if a == "--scope" && i + 1 < argc {
+                int ps = pkg_parse_scope_name(arg_get(i + 1));
+                if ps < 0 { eprint("zxpkg: error: invalid '--scope' (expected project, user, or global)\n"); return 2; }
+                if scope_set && scope != ps { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = ps; scope_set = true; i += 2;
+            }
             else { i += 1; }
         }
-        return cmd_list(dir, lock_path);
+        return cmd_list(scope, dir, lock_path);
     }
 
     if cmd == "lock" {
@@ -1985,18 +2707,42 @@ fn main() => int {
     if cmd == "verify" {
         str dir = "";
         str lock_path = "";
+        int scope = PKG_SCOPE_PROJECT;
+        bool scope_set = false;
         int i = 2;
         while i < argc {
             str a = arg_get(i);
             if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
             else if a == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            else if a == "--project" {
+                if scope_set && scope != PKG_SCOPE_PROJECT { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_PROJECT; scope_set = true; i += 1;
+            }
+            else if a == "--user" {
+                if scope_set && scope != PKG_SCOPE_USER { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_USER; scope_set = true; i += 1;
+            }
+            else if a == "--global" {
+                if scope_set && scope != PKG_SCOPE_GLOBAL { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_GLOBAL; scope_set = true; i += 1;
+            }
+            else if a == "--all" {
+                if scope_set && scope != 3 { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = 3; scope_set = true; i += 1;
+            }
+            else if a == "--scope" && i + 1 < argc {
+                int ps = pkg_parse_scope_name(arg_get(i + 1));
+                if ps < 0 { eprint("zxpkg: error: invalid '--scope' (expected project, user, or global)\n"); return 2; }
+                if scope_set && scope != ps { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = ps; scope_set = true; i += 2;
+            }
             else { i += 1; }
         }
-        return cmd_verify(dir, lock_path);
+        return cmd_verify(scope, dir, lock_path);
     }
 
-    eprint("zxpkg: unknown command '");
+    eprint("zxpkg: error: unknown command '");
     eprint(cmd);
-    eprint("'\n");
+    eprint("'\n  help: run 'zxpkg --help'\n");
     return 2;
 }

@@ -1,0 +1,5 @@
+import std::{math} as m;
+
+fn main() => int {
+    return 0;
+}

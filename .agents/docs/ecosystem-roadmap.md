@@ -11,7 +11,7 @@
 3. 接口稳定、可长期兼容,不依赖领域约定。
 4. 不能在包里实现得同样好。
 
-预算:std 总行数 ≤ 约 9000(当前 `std/*.zx` 共 29 个模块、8,022 行,不含 `std.zm`)。超出需要 ADR。原 `std/crypto`(2,015 行)已于 v0.6 迁出至独立 `.zp` 包 `Zynx-Packages/packages/zx-crypto`,OS 熵源与清零原语抽离为 `std/entropy` 供 `std/rand` 与 `zx-crypto` 共用。
+预算:std 总行数 ≤ 50,000（当前 `std/` 共 10 个分类目录、37 个 `.zx` 模块、13,509 行，不含 11 个 `.zm` 清单；详见 [docs/stdlib.md](../../docs/stdlib.md)）。超出需要 ADR。原 `std/crypto`(2,015 行)已于 v0.6 迁出至独立 `.zp` 包 `Zynx-Packages/packages/zx-crypto`,OS 熵源与清零原语抽离为 `std/math/entropy` 供 `std/math/rand` 与 `zx-crypto` 共用。
 
 ## P1 网络包
 

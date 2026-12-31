@@ -1,11 +1,33 @@
 import "./sha256";
 import "./binfmt";
+import "./ast_bin";
+import "../../lib/zynx_compress/buf";
+import "../../lib/zynx_compress/huffman";
+import "../../lib/zynx_compress/rs";
 
 // =========================================================================
-// `.zp` Zynx Native Package Format (`ZPX1`, ABI v1, SHA-256 verified)
+// `.zp` Zynx Native Package Format (8-section `ZPX1`, ABI v1)
+//   1. Magic          "ZPX1" (4B)
+//   2. Meta header    abi, target_id, flags, codec, name, version, comp_ver, lengths
+//   3. Header ext     TLV table (critical bit = 0x80000000)
+//   4. Interface      ZHF1-compressed `ZXI1` explicit public interface table
+//   5. Data           ZHF1-compressed chunk stream (tag=1: ZXB1, tag=2: optional ZXA1)
+//   6. Checksum       `ZXC1` triple SHA-256 + RS-GF256 1..10% interleaved recovery parity
+//   7. Trailer ext    TLV table (outside integrity hash; signatures/SBOM reserved)
+//   8. Footer         28B fixed: check_off(u64), tail_ext_off(u64), total_size(u64), "ZPE1"
 // =========================================================================
 
 val int ZP_ABI_VERSION = 1;
+val int ZP_CODEC_NONE = 0;
+val int ZP_CODEC_ZHF1 = 1;
+val int ZP_FLAG_HAS_ZXB1 = 1;
+val int ZP_FLAG_HAS_ZXA1 = 2;
+val int ZP_FLAG_IFACE_COMP = 16;
+val int ZP_CHUNK_ZXB1 = 1;
+val int ZP_CHUNK_ZXA1 = 2;
+val int ZP_EXT_CRITICAL = 0x80000000;
+val int ZP_FOOTER_SIZE = 28;
+val int ZP_ZXC1_META_BYTES = 124; // excludes 4B header_crc32
 
 struct ZpEntry {
     str rel;
@@ -18,6 +40,16 @@ struct ZpBundle {
     str primary_src;
     int entry_start;
     int entry_len;
+    bool has_zxb1;
+    *u8 zxb_ptr;
+    int zxb_len;
+    bool zxb_loaded;
+    int zxb_entry_mod;
+    bool has_zxa1;
+    *u8 iface_ptr;
+    int iface_len;
+    int flags;
+    int recovery_pct;
 }
 
 *ZpEntry g_zp_entries = null;
@@ -53,6 +85,14 @@ fn zp_bundle_push(ZpBundle b) => int {
     g_zp_bundles[id] = b;
     g_zp_bundles_len += 1;
     return id;
+}
+
+fn zp_read_u32(*u8 b, int off) => int {
+    return zc_read_u32(b, off);
+}
+
+fn zp_read_u64(*u8 b, int off) => int {
+    return zc_read_u64(b, off);
 }
 
 fn zp_is_safe_rel(str p) => bool {
@@ -134,232 +174,526 @@ fn zp_find_entry(int bundle_id, str rel) => (bool, str) {
     return (false, "");
 }
 
-// Validates ZPX1 header + SHA-256 and registers either a full in-memory ZXA1 bundle
-// or a single-entry legacy `.zp` package. Returns `(ok, bundle_id)`.
-fn zp_register_bundle(str zp_path, str raw, int iline, int icol) => (bool, int) {
-    *u8 b = raw.ptr;
-    int blen = raw.len;
-    if blen < 12 || b[0] != 90 || b[1] != 80 || b[2] != 88 || b[3] != 49 {
-        diag_error("E0108", "invalid .zp package: bad magic header", iline, icol);
-        return (false, -1);
-    }
-    int abi = zp_read_u32(b, 4);
-    if abi != ZP_ABI_VERSION {
-        diag_error("E0108", "unsupported .zp ABI version", iline, icol);
-        return (false, -1);
-    }
-    int pos = 12;
-    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, -1); }
-    int pkg_len = zp_read_u32(b, pos);
-    pos += 4 + pkg_len;
-    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, -1); }
-    int ver_len = zp_read_u32(b, pos);
-    pos += 4 + ver_len + 32;
-    if pos + 4 > blen { diag_error("E0108", "truncated .zp package", iline, icol); return (false, -1); }
-    int src_len = zp_read_u32(b, pos);
-    pos += 4;
-    int src_off = pos;
-    if src_len < 0 || src_off + src_len + 4 > blen { diag_error("E0108", "truncated .zp source", iline, icol); return (false, -1); }
-    pos = src_off + src_len;
-    int obj_len = zp_read_u32(b, pos);
-    pos += 4;
-    int obj_off = pos;
-    if obj_len < 0 || obj_off + obj_len + 32 > blen { diag_error("E0108", "truncated .zp payload", iline, icol); return (false, -1); }
-    int hash_off = obj_off + obj_len;
-
-    // Verify SHA-256(source || obj)
-    XByteBuf pay = xb_new();
+fn zp_bytes_eq32(*u8 a, *u8 b, int boff) => bool {
     int i = 0;
-    while i < src_len { xb_push(&pay, b[src_off + i]); i += 1; }
-    i = 0;
-    while i < obj_len { xb_push(&pay, b[obj_off + i]); i += 1; }
-    *u8 actual = alloc(32);
-    xsha256_slice(pay.data, 0, pay.len, actual, 0);
-    sb_free_xb(&pay);
-    bool match_ok = true;
-    i = 0;
     while i < 32 {
-        if actual[i] != b[hash_off + i] { match_ok = false; break; }
+        if a[i] != b[boff + i] { return false; }
         i += 1;
     }
-    free(actual);
-    if !match_ok {
-        diag_error("E0108", "corrupted .zp package: SHA-256 integrity check failed", iline, icol);
-        return (false, -1);
-    }
+    return true;
+}
 
-    str primary_src = str_from_parts(&b[src_off], src_len);
-    int estart = g_zp_entries_len;
-    if obj_len >= 12 && b[obj_off] == 90 && b[obj_off + 1] == 88 && b[obj_off + 2] == 65 && b[obj_off + 3] == 49 {
-        int apos = obj_off + 4;
-        int aver = zp_read_u32(b, apos);
-        apos += 4;
-        if aver != 1 {
-            diag_error("E0108", "unsupported ZXA1 archive version in .zp package", iline, icol);
-            return (false, -1);
+fn zp_skip_tlv(*u8 b, int start, int limit, int iline, int icol) => (bool, int) {
+    if start + 4 > limit {
+        diag_error("E0108", "invalid .zp: truncated extension TLV header", iline, icol);
+        return (false, 0);
+    }
+    int cnt = zp_read_u32(b, start);
+    int pos = start + 4;
+    int i = 0;
+    while i < cnt {
+        if pos + 8 > limit {
+            diag_error("E0108", "invalid .zp: truncated extension TLV entry", iline, icol);
+            return (false, 0);
         }
-        int count = zp_read_u32(b, apos);
-        apos += 4;
-        if count < 0 || count > 4096 {
-            diag_error("E0108", "invalid ZXA1 entry count in .zp package", iline, icol);
-            return (false, -1);
+        int tag = zp_read_u32(b, pos);
+        int elen = zp_read_u32(b, pos + 4);
+        pos += 8;
+        if elen < 0 || pos + elen > limit {
+            diag_error("E0108", "invalid .zp: extension TLV overflows section", iline, icol);
+            return (false, 0);
         }
-        str mf_text = "";
-        int ei = 0;
-        while ei < count {
-            if apos + 4 > obj_off + obj_len { diag_error("E0108", "truncated ZXA1 entry in .zp", iline, icol); return (false, -1); }
-            int rlen = zp_read_u32(b, apos);
-            apos += 4;
-            if rlen <= 0 || apos + rlen + 12 > obj_off + obj_len { diag_error("E0108", "truncated ZXA1 entry in .zp", iline, icol); return (false, -1); }
-            str rel = str_from_parts(&b[apos], rlen);
-            apos += rlen;
-            int mode = zp_read_u32(b, apos);
-            apos += 4;
-            apos += 4; // mtime
-            int clen = zp_read_u32(b, apos);
-            apos += 4;
-            if clen < 0 || apos + clen > obj_off + obj_len { diag_error("E0108", "truncated ZXA1 entry data in .zp", iline, icol); return (false, -1); }
-            if !zp_is_safe_rel(rel) {
-                diag_error("E0108", "unsafe path in .zp ZXA1 archive", iline, icol);
-                return (false, -1);
-            }
-            if (mode & 0xF000) == 0xA000 {
-                diag_error("E0108", "symlink entry forbidden in .zp ZXA1 archive", iline, icol);
-                return (false, -1);
-            }
-            str content = str_from_parts(&b[apos], clen);
-            apos += clen;
-            if rel == "manifest.zm" { mf_text = content; }
-            zp_entry_push(rel, content);
-            ei += 1;
+        if (tag & ZP_EXT_CRITICAL) != 0 {
+            diag_error("E0108", "invalid .zp: unknown critical extension tag", iline, icol);
+            return (false, 0);
         }
-        int elen = g_zp_entries_len - estart;
-        str primary_rel = "";
-        if mf_text.len > 0 {
-            str exp0 = zp_parse_first_export(mf_text);
-            if exp0.len > 0 {
-                int fi = 0;
-                while fi < elen {
-                    if g_zp_entries[estart + fi].rel == exp0 {
-                        primary_rel = exp0;
-                        primary_src = g_zp_entries[estart + fi].content;
-                        break;
-                    }
-                    fi += 1;
-                }
-            }
-        }
-        if primary_rel.len == 0 {
+        pos += elen;
+        i += 1;
+    }
+    return (true, pos);
+}
+
+fn zp_parse_zxa1_entries(*u8 ptr, int len, int estart, int iline, int icol) => (bool, str, str) {
+    if len < 12 || ptr[0] != 90 || ptr[1] != 88 || ptr[2] != 65 || ptr[3] != 49 {
+        diag_error("E0108", "invalid ZXA1 archive chunk in .zp package", iline, icol);
+        return (false, "", "");
+    }
+    int apos = 4;
+    int aver = zp_read_u32(ptr, apos); apos += 4;
+    if aver != 1 {
+        diag_error("E0108", "unsupported ZXA1 archive version in .zp package", iline, icol);
+        return (false, "", "");
+    }
+    int count = zp_read_u32(ptr, apos); apos += 4;
+    if count < 0 || count > 4096 {
+        diag_error("E0108", "invalid ZXA1 entry count in .zp package", iline, icol);
+        return (false, "", "");
+    }
+    str mf_text = "";
+    int ei = 0;
+    while ei < count {
+        if apos + 4 > len { diag_error("E0108", "truncated ZXA1 entry in .zp", iline, icol); return (false, "", ""); }
+        int rlen = zp_read_u32(ptr, apos); apos += 4;
+        if rlen <= 0 || apos + rlen + 12 > len { diag_error("E0108", "truncated ZXA1 entry in .zp", iline, icol); return (false, "", ""); }
+        *u8 rbuf = alloc(rlen + 1);
+        copy_bytes(rbuf, &ptr[apos], rlen);
+        rbuf[rlen] = 0;
+        str rel = str_from_parts(rbuf, rlen);
+        apos += rlen;
+        int mode = zp_read_u32(ptr, apos); apos += 4;
+        apos += 4; // mtime
+        int clen = zp_read_u32(ptr, apos); apos += 4;
+        if clen < 0 || apos + clen > len { diag_error("E0108", "truncated ZXA1 entry data in .zp", iline, icol); return (false, "", ""); }
+        if !zp_is_safe_rel(rel) { diag_error("E0108", "unsafe path in .zp ZXA1 archive", iline, icol); return (false, "", ""); }
+        if (mode & 0xF000) == 0xA000 { diag_error("E0108", "symlink entry forbidden in .zp ZXA1 archive", iline, icol); return (false, "", ""); }
+        *u8 cbuf = alloc(clen + 1);
+        if clen > 0 { copy_bytes(cbuf, &ptr[apos], clen); }
+        cbuf[clen] = 0;
+        str content = str_from_parts(cbuf, clen);
+        apos += clen;
+        if rel == "manifest.zm" { mf_text = content; }
+        zp_entry_push(rel, content);
+        ei += 1;
+    }
+    if apos != len {
+        diag_error("E0108", "trailing bytes in ZXA1 archive chunk", iline, icol);
+        return (false, "", "");
+    }
+    int elen = g_zp_entries_len - estart;
+    str primary_rel = "";
+    str primary_src = "";
+    if mf_text.len > 0 {
+        str exp0 = zp_parse_first_export(mf_text);
+        if exp0.len > 0 {
             int fi = 0;
             while fi < elen {
-                if g_zp_entries[estart + fi].rel == "src/lib.zx" {
-                    primary_rel = "src/lib.zx";
+                if g_zp_entries[estart + fi].rel == exp0 {
+                    primary_rel = exp0;
                     primary_src = g_zp_entries[estart + fi].content;
                     break;
                 }
                 fi += 1;
             }
         }
-        if primary_rel.len == 0 {
-            int fi = 0;
-            while fi < elen {
-                ZpEntry ze = g_zp_entries[estart + fi];
-                if zp_str_has_suffix(ze.rel, ".zx") && ze.content == primary_src {
-                    primary_rel = ze.rel;
-                    break;
-                }
-                fi += 1;
+    }
+    if primary_rel.len == 0 {
+        int fi = 0;
+        while fi < elen {
+            if g_zp_entries[estart + fi].rel == "src/lib.zx" {
+                primary_rel = "src/lib.zx";
+                primary_src = g_zp_entries[estart + fi].content;
+                break;
             }
+            fi += 1;
         }
-        if primary_rel.len == 0 {
-            int fi = 0;
-            while fi < elen {
-                ZpEntry ze = g_zp_entries[estart + fi];
-                if zp_str_has_suffix(ze.rel, ".zx") {
-                    primary_rel = ze.rel;
-                    primary_src = ze.content;
-                    break;
-                }
-                fi += 1;
+    }
+    if primary_rel.len == 0 {
+        int fi = 0;
+        while fi < elen {
+            ZpEntry ze = g_zp_entries[estart + fi];
+            if zp_str_has_suffix(ze.rel, ".zx") {
+                primary_rel = ze.rel;
+                primary_src = ze.content;
+                break;
             }
+            fi += 1;
         }
-        if primary_rel.len == 0 {
-            primary_rel = "src/lib.zx";
-        }
-        int bid = zp_bundle_push(ZpBundle {
-            zp_path: zp_path,
-            primary_rel: primary_rel,
-            primary_src: primary_src,
-            entry_start: estart,
-            entry_len: elen,
-        });
-        return (true, bid);
+    }
+    return (true, primary_rel, primary_src);
+}
+
+// Validates the 8-section ZPX1 container, verifies triple SHA-256 + ZXC1 CRC-32 + ZHF1 trees,
+// and registers either/both the precompiled ZXB1 AST buffer and optional ZXA1 source entries.
+fn zp_register_bundle(str zp_path, str raw, int iline, int icol) => (bool, int) {
+    *u8 b = raw.ptr;
+    int blen = raw.len;
+
+    // Section 8: fixed 28B EOF footer (`check_off`, `tail_ext_off`, `total_size`, "ZPE1").
+    if blen < 12 + ZP_FOOTER_SIZE {
+        diag_error("E0108", "invalid or legacy .zp package (repack with 'zxpkg pack')", iline, icol);
+        return (false, -1);
+    }
+    int foff = blen - ZP_FOOTER_SIZE;
+    if b[foff + 24] != 90 || b[foff + 25] != 80 || b[foff + 26] != 69 || b[foff + 27] != 49 {
+        diag_error("E0108", "invalid or legacy .zp package: missing ZPE1 footer (repack with 'zxpkg pack')", iline, icol);
+        return (false, -1);
+    }
+    int check_off = zp_read_u64(b, foff);
+    int tail_ext_off = zp_read_u64(b, foff + 8);
+    int total_size = zp_read_u64(b, foff + 16);
+    if total_size != blen || check_off < 12 || check_off > tail_ext_off || tail_ext_off > foff {
+        diag_error("E0108", "invalid .zp footer offsets or truncated file", iline, icol);
+        return (false, -1);
     }
 
-    zp_entry_push("src/lib.zx", primary_src);
+    // Section 1: Magic "ZPX1"
+    if b[0] != 90 || b[1] != 80 || b[2] != 88 || b[3] != 49 {
+        diag_error("E0108", "invalid .zp package: bad ZPX1 magic", iline, icol);
+        return (false, -1);
+    }
+
+    // Section 2: Meta header
+    int pos = 4;
+    if pos + 16 > check_off { diag_error("E0108", "truncated .zp meta header", iline, icol); return (false, -1); }
+    int abi = zp_read_u32(b, pos); pos += 4;
+    if abi != ZP_ABI_VERSION {
+        diag_error("E0108", "unsupported .zp ABI version", iline, icol);
+        return (false, -1);
+    }
+    int target_id = zp_read_u32(b, pos); pos += 4;
+    if target_id > 3 {
+        diag_error("E0108", "invalid .zp target_id", iline, icol);
+        return (false, -1);
+    }
+    int flags = zp_read_u32(b, pos); pos += 4;
+    int codec = zp_read_u32(b, pos); pos += 4;
+    if codec != ZP_CODEC_ZHF1 && codec != ZP_CODEC_NONE {
+        diag_error("E0108", "unsupported .zp compression codec", iline, icol);
+        return (false, -1);
+    }
+    if pos + 4 > check_off { diag_error("E0108", "truncated .zp pkg_name", iline, icol); return (false, -1); }
+    int pkg_len = zp_read_u32(b, pos); pos += 4;
+    if pkg_len < 0 || pos + pkg_len + 4 > check_off { diag_error("E0108", "truncated .zp pkg_name", iline, icol); return (false, -1); }
+    pos += pkg_len;
+
+    int pv_len = zp_read_u32(b, pos); pos += 4;
+    if pv_len < 0 || pos + pv_len + 4 > check_off { diag_error("E0108", "truncated .zp pkg_version", iline, icol); return (false, -1); }
+    pos += pv_len;
+
+    int cv_len = zp_read_u32(b, pos); pos += 4;
+    if cv_len < 0 || pos + cv_len + 16 > check_off { diag_error("E0108", "truncated .zp comp_ver", iline, icol); return (false, -1); }
+    pos += cv_len;
+
+    int iface_raw_len = zp_read_u32(b, pos); pos += 4;
+    int iface_comp_len = zp_read_u32(b, pos); pos += 4;
+    int data_raw_len = zp_read_u32(b, pos); pos += 4;
+    int data_comp_len = zp_read_u32(b, pos); pos += 4;
+    if iface_raw_len < 0 || iface_comp_len < 0 || data_raw_len < 0 || data_comp_len < 0 {
+        diag_error("E0108", "invalid .zp section lengths", iline, icol);
+        return (false, -1);
+    }
+
+    // Section 3: Header extensions TLV
+    ok_he, after_he = zp_skip_tlv(b, pos, check_off, iline, icol);
+    if !ok_he { return (false, -1); }
+    int iface_off = after_he;
+    int data_off = iface_off + iface_comp_len;
+    if data_off + data_comp_len != check_off {
+        diag_error("E0108", "invalid .zp section layout before ZXC1", iline, icol);
+        return (false, -1);
+    }
+
+    // Section 6: ZXC1 Checksum & RS-GF256 Recovery record
+    if check_off + ZP_ZXC1_META_BYTES + 4 > tail_ext_off {
+        diag_error("E0108", "truncated ZXC1 checksum section", iline, icol);
+        return (false, -1);
+    }
+    if b[check_off] != 90 || b[check_off + 1] != 88 || b[check_off + 2] != 67 || b[check_off + 3] != 49 {
+        diag_error("E0108", "invalid .zp: bad ZXC1 magic", iline, icol);
+        return (false, -1);
+    }
+    int stored_crc = zp_read_u32(b, check_off + ZP_ZXC1_META_BYTES);
+    int actual_crc = crc32_ieee(&b[check_off], ZP_ZXC1_META_BYTES);
+    if stored_crc != actual_crc {
+        diag_error("E0108", "corrupted .zp: ZXC1 header CRC-32 mismatch", iline, icol);
+        return (false, -1);
+    }
+    int hash_algo = zp_read_u32(b, check_off + 4);
+    int int_hash_off = check_off + 8;
+    int iface_hash_off = check_off + 40;
+    int raw_hash_off = check_off + 72;
+    int fec_algo = zp_read_u32(b, check_off + 104);
+    int rec_pct = b[check_off + 108] as int;
+    int rs_k = b[check_off + 109] as int;
+    int rs_p = b[check_off + 110] as int;
+    int num_stripes = zp_read_u32(b, check_off + 112);
+    int protected_len = zp_read_u32(b, check_off + 116);
+    int parity_len = zp_read_u32(b, check_off + 120);
+    int parity_off = check_off + ZP_ZXC1_META_BYTES + 4;
+    if hash_algo != 1 || fec_algo != 1 || rec_pct < 1 || rec_pct > 10 || rs_k != 200 || rs_p != rec_pct * 2
+        || protected_len != check_off || parity_len != num_stripes * rs_p
+        || parity_off + parity_len != tail_ext_off {
+        diag_error("E0108", "invalid .zp: malformed ZXC1 recovery metadata", iline, icol);
+        return (false, -1);
+    }
+
+    // Verify integrity_sha256 over sections 1-5 (`bytes[0..check_off]`).
+    *u8 dig = alloc(32);
+    xsha256_slice(b, 0, check_off, dig, 0);
+    bool int_ok = zp_bytes_eq32(dig, b, int_hash_off);
+    if !int_ok {
+        free(dig);
+        diag_error("E0108", "corrupted .zp package: integrity SHA-256 mismatch (try 'zxpkg repair')", iline, icol);
+        return (false, -1);
+    }
+
+    // Section 7: Trailer extensions TLV (outside integrity_sha256)
+    ok_te, after_te = zp_skip_tlv(b, tail_ext_off, foff, iline, icol);
+    if !ok_te || after_te != foff {
+        free(dig);
+        diag_error("E0108", "invalid .zp: trailing bytes in trailer extensions", iline, icol);
+        return (false, -1);
+    }
+
+    // Section 4: Decompress & verify ZXI1 explicit interface declaration table
+    ZcBuf iface_raw = zc_buf_new();
+    if codec == ZP_CODEC_ZHF1 && (flags & ZP_FLAG_IFACE_COMP) != 0 {
+        ok_ih, dec_i, err_i = zhf_decompress(&b[iface_off], iface_comp_len, iface_raw_len);
+        if !ok_ih {
+            free(dig);
+            diag_error("E0108", str_concat("invalid .zp interface stream: ", err_i), iline, icol);
+            return (false, -1);
+        }
+        iface_raw = dec_i;
+    } else {
+        if iface_comp_len != iface_raw_len {
+            free(dig);
+            diag_error("E0108", "invalid .zp uncompressed interface length", iline, icol);
+            return (false, -1);
+        }
+        iface_raw = zc_buf_with_cap(iface_raw_len);
+        zc_buf_push_bytes(&iface_raw, &b[iface_off], iface_raw_len);
+    }
+    xsha256_slice(iface_raw.data, 0, iface_raw.len, dig, 0);
+    if !zp_bytes_eq32(dig, b, iface_hash_off) {
+        zc_buf_free(&iface_raw);
+        free(dig);
+        diag_error("E0108", "corrupted .zp: interface SHA-256 mismatch", iline, icol);
+        return (false, -1);
+    }
+    if iface_raw.len < 8 || iface_raw.data[0] != 90 || iface_raw.data[1] != 88 || iface_raw.data[2] != 73 || iface_raw.data[3] != 49 {
+        zc_buf_free(&iface_raw);
+        free(dig);
+        diag_error("E0108", "invalid .zp: bad ZXI1 interface table magic", iline, icol);
+        return (false, -1);
+    }
+
+    // Section 5: Decompress & verify data chunk stream
+    ZcBuf data_raw = zc_buf_new();
+    if codec == ZP_CODEC_ZHF1 {
+        ok_dh, dec_d, err_d = zhf_decompress(&b[data_off], data_comp_len, data_raw_len);
+        if !ok_dh {
+            zc_buf_free(&iface_raw);
+            free(dig);
+            diag_error("E0108", str_concat("invalid .zp data stream: ", err_d), iline, icol);
+            return (false, -1);
+        }
+        data_raw = dec_d;
+    } else {
+        if data_comp_len != data_raw_len {
+            zc_buf_free(&iface_raw);
+            free(dig);
+            diag_error("E0108", "invalid .zp uncompressed data length", iline, icol);
+            return (false, -1);
+        }
+        data_raw = zc_buf_with_cap(data_raw_len);
+        zc_buf_push_bytes(&data_raw, &b[data_off], data_raw_len);
+    }
+    xsha256_slice(data_raw.data, 0, data_raw.len, dig, 0);
+    bool raw_ok = zp_bytes_eq32(dig, b, raw_hash_off);
+    free(dig);
+    if !raw_ok {
+        zc_buf_free(&iface_raw);
+        zc_buf_free(&data_raw);
+        diag_error("E0108", "corrupted .zp: raw data SHA-256 mismatch", iline, icol);
+        return (false, -1);
+    }
+
+    // Parse data chunks: tag=1 -> ZXB1, tag=2 -> ZXA1
+    bool has_zxb1 = false;
+    *u8 zxb_ptr = null;
+    int zxb_len = 0;
+    bool has_zxa1 = false;
+    int estart = g_zp_entries_len;
+    str primary_rel = "";
+    str primary_src = "";
+
+    int dpos = 0;
+    while dpos < data_raw.len {
+        if dpos + 8 > data_raw.len {
+            zc_buf_free(&iface_raw);
+            zc_buf_free(&data_raw);
+            diag_error("E0108", "truncated chunk header in .zp data section", iline, icol);
+            return (false, -1);
+        }
+        int ctag = zp_read_u32(data_raw.data, dpos);
+        int clen = zp_read_u32(data_raw.data, dpos + 4);
+        dpos += 8;
+        if clen < 0 || dpos + clen > data_raw.len {
+            zc_buf_free(&iface_raw);
+            zc_buf_free(&data_raw);
+            diag_error("E0108", "truncated chunk payload in .zp data section", iline, icol);
+            return (false, -1);
+        }
+        if ctag == ZP_CHUNK_ZXB1 {
+            has_zxb1 = true;
+            zxb_len = clen;
+            zxb_ptr = alloc(if clen > 0 { clen } else { 1 });
+            if clen > 0 { copy_bytes(zxb_ptr, &data_raw.data[dpos], clen); }
+        } else if ctag == ZP_CHUNK_ZXA1 {
+            ok_z, prel, psrc = zp_parse_zxa1_entries(&data_raw.data[dpos], clen, estart, iline, icol);
+            if !ok_z {
+                zc_buf_free(&iface_raw);
+                zc_buf_free(&data_raw);
+                return (false, -1);
+            }
+            has_zxa1 = true;
+            primary_rel = prel;
+            primary_src = psrc;
+        }
+        dpos += clen;
+    }
+    zc_buf_free(&data_raw);
+
+    if !has_zxb1 && !has_zxa1 {
+        zc_buf_free(&iface_raw);
+        diag_error("E0108", "invalid .zp package: contains neither ZXB1 nor ZXA1 chunk", iline, icol);
+        return (false, -1);
+    }
+
+    int elen = g_zp_entries_len - estart;
+    if primary_rel.len == 0 { primary_rel = "src/lib.zx"; }
     int bid = zp_bundle_push(ZpBundle {
         zp_path: zp_path,
-        primary_rel: "src/lib.zx",
+        primary_rel: primary_rel,
         primary_src: primary_src,
         entry_start: estart,
-        entry_len: 1,
+        entry_len: elen,
+        has_zxb1: has_zxb1,
+        zxb_ptr: zxb_ptr,
+        zxb_len: zxb_len,
+        zxb_loaded: false,
+        zxb_entry_mod: -1,
+        has_zxa1: has_zxa1,
+        iface_ptr: iface_raw.data,
+        iface_len: iface_raw.len,
+        flags: flags,
+        recovery_pct: rec_pct,
     });
     return (true, bid);
 }
 
-fn zp_read_u32(*u8 b, int off) => int {
-    return (b[off] as int)
-        + (b[off + 1] as int) * 256
-        + (b[off + 2] as int) * 65536
-        + (b[off + 3] as int) * 16777216;
-}
+// Emits an 8-section `ZPX1` package with Canonical Huffman (`ZHF1`) compression
+// on both `ZXI1` (explicit interface table) and data (`ZXB1` [+ optional `ZXA1`]),
+// triple SHA-256 + `RS-GF256` 1..10% interleaved recovery parity, and 28B `ZPE1` footer.
+fn zp_emit_v1_huff(
+    str pkg_name,
+    str pkg_ver,
+    int opt_level,
+    int recovery_pct,
+    *ZcBuf zxi1,
+    *ZcBuf zxb1,
+    bool with_zxa1,
+    *ZcBuf zxa1
+) => XByteBuf {
+    str comp_ver = "zynxc-0.7.0";
+    int eff_rec = if recovery_pct < 1 { 1 } else if recovery_pct > 10 { 10 } else { recovery_pct };
 
-fn zp_emit(str pkg_name, int target_id, str source, *XByteBuf obj) => XByteBuf {
-    str comp_ver = "zynxc-0.6.0-beta.1";
+    // Assemble Section 5 raw chunk stream: [tag=1, len, ZXB1] (+ optional [tag=2, len, ZXA1]).
+    ZcBuf data_raw = zc_buf_new();
+    zc_buf_push_u32(&data_raw, ZP_CHUNK_ZXB1);
+    zc_buf_push_u32(&data_raw, zxb1.len);
+    zc_buf_push_bytes(&data_raw, zxb1.data, zxb1.len);
+    if with_zxa1 && zxa1 != null && zxa1.len > 0 {
+        zc_buf_push_u32(&data_raw, ZP_CHUNK_ZXA1);
+        zc_buf_push_u32(&data_raw, zxa1.len);
+        zc_buf_push_bytes(&data_raw, zxa1.data, zxa1.len);
+    }
 
-    // interface_sha256 = sha256(abi_version || target_id || source)
-    XByteBuf iface_in = xb_new();
-    xb_push_u32(&iface_in, ZP_ABI_VERSION);
-    xb_push_u32(&iface_in, target_id);
-    int i = 0;
-    while i < source.len { xb_push(&iface_in, source[i]); i += 1; }
+    // Compress Section 4 (`ZXI1`) and Section 5 (`data_raw`) via Canonical Huffman (`ZHF1`).
+    ZcBuf iface_comp = zhf_compress(zxi1.data, zxi1.len);
+    ZcBuf data_comp = zhf_compress(data_raw.data, data_raw.len);
+
+    int flags = ZP_FLAG_HAS_ZXB1 | ZP_FLAG_IFACE_COMP | ((opt_level & 3) << 2);
+    if with_zxa1 && zxa1 != null && zxa1.len > 0 {
+        flags = flags | ZP_FLAG_HAS_ZXA1;
+    }
+
+    // Build Sections 1-5 contiguously.
+    ZcBuf out = zc_buf_with_cap(iface_comp.len + data_comp.len + 512);
+    // 1. Magic "ZPX1"
+    zc_buf_push(&out, 90); zc_buf_push(&out, 80); zc_buf_push(&out, 88); zc_buf_push(&out, 49);
+    // 2. Meta header
+    zc_buf_push_u32(&out, ZP_ABI_VERSION);
+    zc_buf_push_u32(&out, 0); // target_id = 0 (platform-independent)
+    zc_buf_push_u32(&out, flags);
+    zc_buf_push_u32(&out, ZP_CODEC_ZHF1);
+    zc_buf_push_u32(&out, pkg_name.len);
+    zc_buf_push_bytes(&out, pkg_name.ptr, pkg_name.len);
+    zc_buf_push_u32(&out, pkg_ver.len);
+    zc_buf_push_bytes(&out, pkg_ver.ptr, pkg_ver.len);
+    zc_buf_push_u32(&out, comp_ver.len);
+    zc_buf_push_bytes(&out, comp_ver.ptr, comp_ver.len);
+    zc_buf_push_u32(&out, zxi1.len);
+    zc_buf_push_u32(&out, iface_comp.len);
+    zc_buf_push_u32(&out, data_raw.len);
+    zc_buf_push_u32(&out, data_comp.len);
+    // 3. Header extensions TLV (ext_count = 0)
+    zc_buf_push_u32(&out, 0);
+    // 4. Interface declaration table (ZHF1-compressed ZXI1)
+    zc_buf_push_bytes(&out, iface_comp.data, iface_comp.len);
+    // 5. Data section (ZHF1-compressed chunk stream)
+    zc_buf_push_bytes(&out, data_comp.data, data_comp.len);
+
+    int check_off = out.len;
+
+    // 6. Checksum & RS-GF256 1..10% interleaved recovery section ("ZXC1")
+    *u8 int_hash = alloc(32);
     *u8 iface_hash = alloc(32);
-    xsha256_slice(iface_in.data, 0, iface_in.len, iface_hash, 0);
-    sb_free_xb(&iface_in);
+    *u8 raw_hash = alloc(32);
+    xsha256_slice(out.data, 0, check_off, int_hash, 0);
+    xsha256_slice(zxi1.data, 0, zxi1.len, iface_hash, 0);
+    xsha256_slice(data_raw.data, 0, data_raw.len, raw_hash, 0);
 
-    // payload_sha256 = sha256(source || obj)
-    XByteBuf pay_in = xb_new();
-    i = 0;
-    while i < source.len { xb_push(&pay_in, source[i]); i += 1; }
-    i = 0;
-    while i < obj.len { xb_push(&pay_in, obj.data[i]); i += 1; }
-    *u8 pay_hash = alloc(32);
-    xsha256_slice(pay_in.data, 0, pay_in.len, pay_hash, 0);
-    sb_free_xb(&pay_in);
+    num_stripes, rs_p, parity = rs_encode_interleaved(out.data, check_off, eff_rec);
 
-    XByteBuf out = xb_new();
-    // Magic "ZPX1"
-    xb_push(&out, 90); xb_push(&out, 80); xb_push(&out, 88); xb_push(&out, 49);
-    xb_push_u32(&out, ZP_ABI_VERSION);
-    xb_push_u32(&out, target_id);
-    xb_push_u32(&out, pkg_name.len);
-    i = 0;
-    while i < pkg_name.len { xb_push(&out, pkg_name[i]); i += 1; }
-    xb_push_u32(&out, comp_ver.len);
-    i = 0;
-    while i < comp_ver.len { xb_push(&out, comp_ver[i]); i += 1; }
-    i = 0;
-    while i < 32 { xb_push(&out, iface_hash[i]); i += 1; }
-    xb_push_u32(&out, source.len);
-    i = 0;
-    while i < source.len { xb_push(&out, source[i]); i += 1; }
-    xb_push_u32(&out, obj.len);
-    i = 0;
-    while i < obj.len { xb_push(&out, obj.data[i]); i += 1; }
-    i = 0;
-    while i < 32 { xb_push(&out, pay_hash[i]); i += 1; }
+    // Build 124B ZXC1 meta header and append its IEEE CRC-32.
+    ZcBuf zxc = zc_buf_with_cap(ZP_ZXC1_META_BYTES + 4 + parity.len);
+    zc_buf_push(&zxc, 90); zc_buf_push(&zxc, 88); zc_buf_push(&zxc, 67); zc_buf_push(&zxc, 49); // "ZXC1"
+    zc_buf_push_u32(&zxc, 1); // hash_algo = SHA-256
+    zc_buf_push_bytes(&zxc, int_hash, 32);
+    zc_buf_push_bytes(&zxc, iface_hash, 32);
+    zc_buf_push_bytes(&zxc, raw_hash, 32);
+    zc_buf_push_u32(&zxc, 1); // fec_algo = RS-GF256
+    zc_buf_push(&zxc, eff_rec as u8);
+    zc_buf_push(&zxc, RS_K as u8);
+    zc_buf_push(&zxc, rs_p as u8);
+    zc_buf_push(&zxc, 0); // reserved
+    zc_buf_push_u32(&zxc, num_stripes);
+    zc_buf_push_u32(&zxc, check_off);
+    zc_buf_push_u32(&zxc, parity.len);
+    int hcrc = crc32_ieee(zxc.data, ZP_ZXC1_META_BYTES);
+    zc_buf_push_u32(&zxc, hcrc);
+    zc_buf_push_bytes(&zxc, parity.data, parity.len);
 
+    zc_buf_push_bytes(&out, zxc.data, zxc.len);
+    zc_buf_free(&zxc);
+    zc_buf_free(&parity);
+    free(int_hash);
     free(iface_hash);
-    free(pay_hash);
-    return out;
+    free(raw_hash);
+
+    // 7. Trailer extensions TLV (tail_ext_count = 0)
+    int tail_ext_off = out.len;
+    zc_buf_push_u32(&out, 0);
+
+    // 8. Fixed 28B EOF footer (`check_off`, `tail_ext_off`, `total_size`, "ZPE1")
+    int total_size = out.len + ZP_FOOTER_SIZE;
+    zc_buf_push_u64(&out, check_off);
+    zc_buf_push_u64(&out, tail_ext_off);
+    zc_buf_push_u64(&out, total_size);
+    zc_buf_push(&out, 90); zc_buf_push(&out, 80); zc_buf_push(&out, 69); zc_buf_push(&out, 49); // "ZPE1"
+
+    zc_buf_free(&data_raw);
+    zc_buf_free(&iface_comp);
+    zc_buf_free(&data_comp);
+
+    XByteBuf xb = xb_new();
+    int i = 0;
+    while i < out.len {
+        xb_push(&xb, out.data[i]);
+        i += 1;
+    }
+    zc_buf_free(&out);
+    return xb;
 }

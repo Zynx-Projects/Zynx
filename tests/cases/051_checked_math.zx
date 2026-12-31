@@ -1,0 +1,113 @@
+import "std/io/console";
+import "std/math/math";
+import "std/core/option";
+import "std/core/mem";
+import "std/core/arena";
+import "std/text/json";
+
+fn eqSome(Option<int> opt, int expected) => bool {
+    return match opt {
+        Some(v) => v == expected,
+        None => false,
+    };
+}
+
+fn main() => int {
+    // Constants
+    if INT_MIN != (-9223372036854775807) - 1 { return 1; }
+    if INT_MAX != 0x7FFFFFFFFFFFFFFF { return 2; }
+
+    // checkedAdd
+    if !isNone(checkedAdd(INT_MAX, 1)) { return 10; }
+    if !isNone(checkedAdd(INT_MIN, -1)) { return 11; }
+    if !eqSome(checkedAdd(INT_MAX, INT_MIN), -1) { return 12; }
+    if !eqSome(checkedAdd(0, INT_MIN), INT_MIN) { return 13; }
+    if !eqSome(checkedAdd(INT_MAX, 0), INT_MAX) { return 14; }
+    if !eqSome(checkedAdd(20, 22), 42) { return 15; }
+
+    // checkedSub
+    if !isNone(checkedSub(INT_MAX, -1)) { return 20; }
+    if !isNone(checkedSub(INT_MIN, 1)) { return 21; }
+    if !isNone(checkedSub(0, INT_MIN)) { return 22; }
+    if !eqSome(checkedSub(-1, INT_MIN), INT_MAX) { return 23; }
+    if !eqSome(checkedSub(INT_MIN, INT_MIN), 0) { return 24; }
+    if !eqSome(checkedSub(10, 25), -15) { return 25; }
+
+    // checkedMul
+    if !eqSome(checkedMul(0, INT_MIN), 0) { return 30; }
+    if !eqSome(checkedMul(INT_MIN, 0), 0) { return 31; }
+    if !isNone(checkedMul(INT_MIN, -1)) { return 32; }
+    if !isNone(checkedMul(-1, INT_MIN)) { return 33; }
+    if !eqSome(checkedMul(INT_MIN, 1), INT_MIN) { return 34; }
+    if !eqSome(checkedMul(1, INT_MIN), INT_MIN) { return 35; }
+    if !isNone(checkedMul(INT_MIN, 2)) { return 36; }
+    if !isNone(checkedMul(4611686018427387904, 2)) { return 37; }
+    if !eqSome(checkedMul(3037000499, 3037000499), 9223372030926249001) { return 38; }
+    if !isNone(checkedMul(3037000500, 3037000500)) { return 39; }
+
+    // checkedDiv / checkedRem / checkedNeg / checkedAbs
+    if !isNone(checkedDiv(1, 0)) { return 40; }
+    if !isNone(checkedDiv(INT_MIN, -1)) { return 41; }
+    if !eqSome(checkedDiv(INT_MIN, 1), INT_MIN) { return 42; }
+    if !eqSome(checkedDiv(-7, 2), -3) { return 43; }
+    if !isNone(checkedRem(1, 0)) { return 44; }
+    if !isNone(checkedRem(INT_MIN, -1)) { return 45; }
+    if !eqSome(checkedRem(-7, 2), -1) { return 46; }
+    if !isNone(checkedNeg(INT_MIN)) { return 47; }
+    if !eqSome(checkedNeg(0 - INT_MAX), INT_MAX) { return 48; }
+    if !isNone(checkedAbs(INT_MIN)) { return 49; }
+    if !eqSome(checkedAbs(0 - INT_MAX), INT_MAX) { return 50; }
+    if !eqSome(checkedAbs(0), 0) { return 51; }
+
+    // divCeil / checkedDivCeil (including classic INT_MAX bug & all 4 quadrants)
+    if divCeil(INT_MAX, 2) != 4611686018427387904 { return 60; }
+    if divCeil(5, 2) != 3 || divCeil(4, 2) != 2 { return 61; }
+    if divCeil(-5, -2) != 3 || divCeil(-5, 2) != -2 || divCeil(5, -2) != -2 { return 62; }
+    if divCeil(0, 2) != 0 || divCeil(0, -2) != 0 { return 63; }
+    if divCeil(INT_MAX, 1) != INT_MAX || divCeil(INT_MAX, INT_MAX) != 1 { return 64; }
+    if divCeil(INT_MIN, INT_MIN) != 1 || divCeil(INT_MIN, INT_MAX) != -1 { return 65; }
+    if divCeil(INT_MIN, 1) != INT_MIN || divCeil(INT_MIN, -2) != 4611686018427387904 { return 66; }
+    if divCeil(INT_MIN, -3) != 3074457345618258603 { return 67; }
+    if !isNone(checkedDivCeil(1, 0)) || !isNone(checkedDivCeil(INT_MIN, -1)) { return 68; }
+    if !eqSome(checkedDivCeil(INT_MAX, 2), 4611686018427387904) { return 69; }
+
+    // divFloor / checkedDivFloor
+    if divFloor(5, 2) != 2 || divFloor(-5, 2) != -3 || divFloor(5, -2) != -3 { return 70; }
+    if divFloor(-5, -2) != 2 || divFloor(0, -2) != 0 { return 71; }
+    if divFloor(INT_MIN, 2) != -4611686018427387904 { return 72; }
+    if divFloor(INT_MIN, INT_MAX) != -2 || divFloor(INT_MAX, INT_MIN) != -1 { return 73; }
+    if !isNone(checkedDivFloor(1, 0)) || !isNone(checkedDivFloor(INT_MIN, -1)) { return 74; }
+    if !eqSome(checkedDivFloor(-5, 2), -3) { return 75; }
+
+    // Allocator overflow guards return null cleanly
+    if allocArray<int>(INT_MAX) != null { return 80; }
+    if allocZeroed<int>(INT_MAX) != null { return 81; }
+    if allocBytesAligned(INT_MAX, 16) != null { return 82; }
+    if allocBytesAligned(16, INT_MAX) != null { return 83; }
+    *int pKeep = allocZeroed<int>(2);
+    if pKeep == null { return 84; }
+    pKeep[0] = 77;
+    if reallocArray<int>(pKeep, INT_MAX) != null { free(pKeep as *u8); return 85; }
+    if pKeep[0] != 77 { free(pKeep as *u8); return 86; }
+    free(pKeep as *u8);
+    {
+        Arena ar = Arena(256);
+        if ar.allocBytes(INT_MAX, 16) != null { return 87; }
+        if ar.allocBytes(16, INT_MAX) != null { return 88; }
+    }
+
+    // json_get_int exact i64 range & overflow rejection
+    ok1, v1 = json_get_int("{\"n\":9223372036854775807}", "n");
+    if !ok1 || v1 != INT_MAX { return 90; }
+    ok2, v2 = json_get_int("{\"n\":-9223372036854775808}", "n");
+    if !ok2 || v2 != INT_MIN { return 91; }
+    ok3, v3 = json_get_int("{\"n\":9223372036854775808}", "n");
+    if ok3 { return 92; }
+    ok4, v4 = json_get_int("{\"n\":-9223372036854775809}", "n");
+    if ok4 { return 93; }
+    ok5, v5 = json_get_int("{\"n\":999999999999999999999999}", "n");
+    if ok5 { return 94; }
+
+    println("checked_math: OK");
+    return 0;
+}

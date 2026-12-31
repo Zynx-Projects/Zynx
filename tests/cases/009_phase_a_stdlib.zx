@@ -1,17 +1,17 @@
-import "std/arena";
-import "std/collections";
-import "std/console";
-import "std/fs";
-import "std/io";
-import "std/math";
-import "std/mem";
-import "std/option";
-import "std/os";
-import "std/process";
-import "std/rc";
-import "std/result";
-import "std/string";
-import "std/sync";
+import "std/core/arena";
+import "std/collections/collections";
+import "std/io/console";
+import "std/io/fs";
+import "std/io/io";
+import "std/math/math";
+import "std/core/mem";
+import "std/core/option";
+import "std/sys/os";
+import "std/sys/process";
+import "std/core/rc";
+import "std/core/result";
+import "std/text/string";
+import "std/sync/sync";
 
 struct Pair {
     int a;
@@ -19,7 +19,7 @@ struct Pair {
 }
 
 fn main() => int {
-    // std/mem L2 helpers
+    // std/core/mem L2 helpers
     *Pair arr = allocArray<Pair>(4);
     arr[0] = Pair { a: 3, b: 4 };
     arr[3] = Pair { a: 10, b: 20 };
@@ -33,7 +33,7 @@ fn main() => int {
     memOk = memOk && arr[0].a == 3 && arr[3].b == 20;
     free(arr as *u8);
 
-    // std/arena
+    // std/core/arena
     bool arenaOk = false;
     {
         Arena ar = Arena(512);
@@ -45,7 +45,7 @@ fn main() => int {
         arenaOk = arenaOk && ar.bytesUsed() == 0;
     }
 
-    // std/rc (also verifies dtor tail_expr fix)
+    // std/core/rc (also verifies dtor tail_expr fix)
     bool rcOk = false;
     {
         Rc<int> r1 = Rc<int>(rcNewBox<int>(55));
@@ -65,7 +65,7 @@ fn main() => int {
         arcOk = arcOk && a1.strongCount() == 1;
     }
 
-    // std/sync
+    // std/sync/sync
     AtomicInt at = atomicNew(10);
     atomicStore(&at, 25);
     int prev = atomicFetchAdd(&at, 5);
@@ -77,7 +77,7 @@ fn main() => int {
     }
     bool syncOk = prev == 25 && casOk && atomicLoad(&at) == 43 && mu.state == 0;
 
-    // std/string + std/io
+    // std/text/string + std/io/io
     String s = String("hi");
     s.append(" ");
     s.appendInt(123);
@@ -91,7 +91,7 @@ fn main() => int {
     ioOk = ioOk && result_is_ok(wr) && result_is_ok(ap) && result_is_ok(rr) && rd.view() == "hi 123!ok";
     remove_file(tmpPath);
 
-    // std/collections
+    // std/collections/collections
     Deque<int> dq = Deque<int>();
     dq.pushBack(2);
     dq.pushFront(1);
@@ -121,10 +121,10 @@ fn main() => int {
     hmOk = hmOk && im.len() == 40 && unwrapOr(im.get(39), -1) == 1521;
     bool colOk = d1 == 1 && d2 == 3 && dq.len() == 1 && rbOk && bsOk && hmOk;
 
-    // std/math scalar helpers (`Complex`/`Matrix` extracted to `zx-matrix`)
+    // std/math/math scalar helpers (`Complex`/`Matrix` extracted to `zx-matrix`)
     bool mathOk = powInt(2, 10) == 1024 && absFloat(sqrtFloat(25.0) - 5.0) < 1e-9;
 
-    // std/process L2 wrapper
+    // std/sys/process L2 wrapper
     str cmd = if os_id() == OS_WINDOWS { "cmd /c echo proc_l2" } else { "/bin/sh -c 'printf proc_l2'" };
     ProcessOutput po = ProcessOutput();
     Result<int, IoError> pr = runProcessInto(cmd, &po);

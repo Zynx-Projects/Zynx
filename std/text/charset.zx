@@ -1,0 +1,483 @@
+//! Zynx Standard Library: Character Sets & Unicode Encoding (`import "std/text/charset";`).
+//! Pure-Zynx UTF-8 validation/iteration, BOM detection, single-byte legacy codepages
+//! (via hand-maintained `std/text/charset_tables.zx`), UTF-16LE/BE (full surrogate pairs),
+//! UTF-32LE/BE, and GB18030 ASCII + 4-byte algorithmic range (`U+10000..U+10FFFF`).
+//!
+//! Note: full 2-byte CJK BMP mapping tables (`GBK`/`Big5`/`Shift-JIS`/`EUC-JP`/`EUC-KR`)
+//! are intentionally not guessed; extend `std/text/charset_tables.zx` hooks manually when needed.
+
+import "std/text/charset_tables";
+import "std/core/mem";
+import "std/core/result";
+import "std/text/string";
+
+pub val int POLICY_STRICT = 0;
+pub val int POLICY_REPLACE = 1;
+
+pub val int BOM_NONE = 0;
+pub val int BOM_UTF8 = 1;
+pub val int BOM_UTF16LE = 2;
+pub val int BOM_UTF16BE = 3;
+pub val int BOM_UTF32LE = 4;
+pub val int BOM_UTF32BE = 5;
+
+pub val int CS_UTF8 = 1;
+pub val int CS_ASCII = 2;
+pub val int CS_UTF16LE = 3;
+pub val int CS_UTF16BE = 4;
+pub val int CS_UTF32LE = 5;
+pub val int CS_UTF32BE = 6;
+pub val int CS_ISO8859_1 = 7;
+pub val int CS_ISO8859_5 = 8;
+pub val int CS_ISO8859_9 = 9;
+pub val int CS_ISO8859_15 = 10;
+pub val int CS_WIN1251 = 11;
+pub val int CS_WIN1252 = 12;
+pub val int CS_GB18030 = 13;
+
+/// Owned raw byte buffer returned by `encodeFromUtf8` / `transcode`.
+/// Release with `byteBufFree(&b)`.
+pub struct ByteBuf {
+    *u8 data;
+    int len;
+}
+
+/// Releases heap memory owned by a `ByteBuf`.
+pub fn byteBufFree(*ByteBuf b) => void {
+    if b == null { return; }
+    if b.data != null { free(b.data); b.data = null; }
+    b.len = 0;
+}
+
+/// Result of decoding a single UTF-8 scalar value.
+pub struct Utf8Step {
+    int cp;
+    int width;
+    bool valid;
+}
+
+fn csLowerAscii(u8 ch) => u8 {
+    if ch >= 65 && ch <= 90 { return (ch + 32) as u8; }
+    return ch;
+}
+
+fn csNameEqFold(str a, str b) => bool {
+    if a.len != b.len { return false; }
+    int i = 0;
+    while i < a.len {
+        if csLowerAscii(a[i]) != csLowerAscii(b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+/// Parses common IANA / alias charset names into a `CS_*` constant.
+pub fn parseCharsetName(str name) => Result<int, str> {
+    if csNameEqFold(name, "utf-8") || csNameEqFold(name, "utf8") { return Result::Ok(CS_UTF8); }
+    if csNameEqFold(name, "ascii") || csNameEqFold(name, "us-ascii") { return Result::Ok(CS_ASCII); }
+    if csNameEqFold(name, "utf-16le") || csNameEqFold(name, "utf16le") { return Result::Ok(CS_UTF16LE); }
+    if csNameEqFold(name, "utf-16be") || csNameEqFold(name, "utf16be") { return Result::Ok(CS_UTF16BE); }
+    if csNameEqFold(name, "utf-32le") || csNameEqFold(name, "utf32le") { return Result::Ok(CS_UTF32LE); }
+    if csNameEqFold(name, "utf-32be") || csNameEqFold(name, "utf32be") { return Result::Ok(CS_UTF32BE); }
+    if csNameEqFold(name, "iso-8859-1") || csNameEqFold(name, "latin1") || csNameEqFold(name, "latin-1") { return Result::Ok(CS_ISO8859_1); }
+    if csNameEqFold(name, "iso-8859-5") || csNameEqFold(name, "cyrillic") { return Result::Ok(CS_ISO8859_5); }
+    if csNameEqFold(name, "iso-8859-9") || csNameEqFold(name, "latin5") || csNameEqFold(name, "latin-5") { return Result::Ok(CS_ISO8859_9); }
+    if csNameEqFold(name, "iso-8859-15") || csNameEqFold(name, "latin9") || csNameEqFold(name, "latin-9") { return Result::Ok(CS_ISO8859_15); }
+    if csNameEqFold(name, "windows-1251") || csNameEqFold(name, "cp1251") { return Result::Ok(CS_WIN1251); }
+    if csNameEqFold(name, "windows-1252") || csNameEqFold(name, "cp1252") { return Result::Ok(CS_WIN1252); }
+    if csNameEqFold(name, "gb18030") { return Result::Ok(CS_GB18030); }
+    return Result::Err("unsupported charset");
+}
+
+/// Detects a leading Unicode BOM. Returns `(BOM_*, byteLengthToSkip)`.
+pub fn detectBom(*u8 bytes, int len) => (int, int) {
+    if bytes == null || len <= 0 { return (BOM_NONE, 0); }
+    if len >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00 {
+        return (BOM_UTF32LE, 4);
+    }
+    if len >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF {
+        return (BOM_UTF32BE, 4);
+    }
+    if len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return (BOM_UTF8, 3);
+    }
+    if len >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        return (BOM_UTF16LE, 2);
+    }
+    if len >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        return (BOM_UTF16BE, 2);
+    }
+    return (BOM_NONE, 0);
+}
+
+/// Decodes one UTF-8 scalar value at `pos`, strictly rejecting overlongs, surrogates,
+/// truncated sequences, and code points above `U+10FFFF`.
+pub fn utf8DecodeAt(*u8 data, int len, int pos) => Utf8Step {
+    if data == null || pos < 0 || pos >= len {
+        return Utf8Step { cp: 0xFFFD, width: 0, valid: false };
+    }
+    int b0 = data[pos] as int;
+    if b0 < 0x80 {
+        return Utf8Step { cp: b0, width: 1, valid: true };
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if pos + 1 >= len { return Utf8Step { cp: 0xFFFD, width: 1, valid: false }; }
+        int b1 = data[pos + 1] as int;
+        if (b1 & 0xC0) != 0x80 { return Utf8Step { cp: 0xFFFD, width: 1, valid: false }; }
+        return Utf8Step { cp: ((b0 & 0x1F) << 6) | (b1 & 0x3F), width: 2, valid: true };
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if pos + 2 >= len { return Utf8Step { cp: 0xFFFD, width: 1, valid: false }; }
+        int b1 = data[pos + 1] as int;
+        int b2 = data[pos + 2] as int;
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+            return Utf8Step { cp: 0xFFFD, width: 1, valid: false };
+        }
+        int cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+        if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) {
+            return Utf8Step { cp: 0xFFFD, width: 1, valid: false };
+        }
+        return Utf8Step { cp: cp, width: 3, valid: true };
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if pos + 3 >= len { return Utf8Step { cp: 0xFFFD, width: 1, valid: false }; }
+        int b1 = data[pos + 1] as int;
+        int b2 = data[pos + 2] as int;
+        int b3 = data[pos + 3] as int;
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+            return Utf8Step { cp: 0xFFFD, width: 1, valid: false };
+        }
+        int cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+        if cp < 0x10000 || cp > 0x10FFFF {
+            return Utf8Step { cp: 0xFFFD, width: 1, valid: false };
+        }
+        return Utf8Step { cp: cp, width: 4, valid: true };
+    }
+    return Utf8Step { cp: 0xFFFD, width: 1, valid: false };
+}
+
+/// Returns `true` if `s` is strictly valid UTF-8.
+pub fn utf8Validate(str s) => bool {
+    int i = 0;
+    while i < s.len {
+        Utf8Step st = utf8DecodeAt(s.ptr, s.len, i);
+        if !st.valid { return false; }
+        i += st.width;
+    }
+    return true;
+}
+
+/// Counts Unicode scalar values in a UTF-8 string (invalid bytes count as 1 replacement each).
+pub fn utf8CodepointLen(str s) => int {
+    int i = 0;
+    int count = 0;
+    while i < s.len {
+        Utf8Step st = utf8DecodeAt(s.ptr, s.len, i);
+        i += if st.width > 0 { st.width } else { 1 };
+        count += 1;
+    }
+    return count;
+}
+
+/// Appends the UTF-8 encoding of Unicode scalar value `cp` into `sb`.
+pub fn utf8AppendCp(*StringBuilder sb, int cp0) => void {
+    int cp = cp0;
+    if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        cp = 0xFFFD;
+    }
+    if cp < 0x80 {
+        sb.append_byte(cp as u8);
+    } else if cp < 0x800 {
+        sb.append_byte((0xC0 | (cp >> 6)) as u8);
+        sb.append_byte((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x10000 {
+        sb.append_byte((0xE0 | (cp >> 12)) as u8);
+        sb.append_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        sb.append_byte((0x80 | (cp & 0x3F)) as u8);
+    } else {
+        sb.append_byte((0xF0 | (cp >> 18)) as u8);
+        sb.append_byte((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        sb.append_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        sb.append_byte((0x80 | (cp & 0x3F)) as u8);
+    }
+}
+
+fn csSbcsToCp(int cs, int b) => int {
+    if cs == CS_ASCII { return if b < 0x80 { b } else { -1 }; }
+    if cs == CS_ISO8859_1 { return b; }
+    if cs == CS_ISO8859_5 { return csIso88595ToUnicode(b); }
+    if cs == CS_ISO8859_9 { return csIso88599ToUnicode(b); }
+    if cs == CS_ISO8859_15 { return csIso885915ToUnicode(b); }
+    if cs == CS_WIN1251 { return csWin1251ToUnicode(b); }
+    if cs == CS_WIN1252 { return csWin1252ToUnicode(b); }
+    return -1;
+}
+
+fn csCpToSbcs(int cs, int cp) => int {
+    if cs == CS_ASCII { return if cp >= 0 && cp < 0x80 { cp } else { -1 }; }
+    if cs == CS_ISO8859_1 { return if cp >= 0 && cp <= 0xFF { cp } else { -1 }; }
+    if cs == CS_ISO8859_5 { return csUnicodeToIso88595(cp); }
+    if cs == CS_ISO8859_9 { return csUnicodeToIso88599(cp); }
+    if cs == CS_ISO8859_15 { return csUnicodeToIso885915(cp); }
+    if cs == CS_WIN1251 { return csUnicodeToWin1251(cp); }
+    if cs == CS_WIN1252 { return csUnicodeToWin1252(cp); }
+    return -1;
+}
+
+struct CsBuf {
+    *u8 data;
+    int len;
+    int cap;
+}
+
+fn csBufPush(*CsBuf b, u8 ch) => void {
+    if b.len >= b.cap {
+        int ncap = if b.cap == 0 { 64 } else { b.cap * 2 };
+        b.data = realloc_bytes(b.data, ncap);
+        b.cap = ncap;
+    }
+    b.data[b.len] = ch;
+    b.len += 1;
+}
+
+/// Decodes raw bytes in charset `cs` to a heap-owned UTF-8 `str` (`str_free`).
+pub fn decodeToUtf8(int cs, *u8 bytes, int len, int policy) => Result<str, str> {
+    if len <= 0 || bytes == null { return Result::Ok(""); }
+    StringBuilder sb = StringBuilder();
+    if cs == CS_UTF8 {
+        int i = 0;
+        while i < len {
+            Utf8Step st = utf8DecodeAt(bytes, len, i);
+            if !st.valid {
+                if policy == POLICY_STRICT { return Result::Err("invalid UTF-8 sequence"); }
+                utf8AppendCp(&sb, 0xFFFD);
+                i += 1;
+            } else {
+                utf8AppendCp(&sb, st.cp);
+                i += st.width;
+            }
+        }
+        return Result::Ok(strDup(sb.view()));
+    }
+    if cs >= CS_ASCII && cs <= CS_WIN1252 && cs != CS_UTF16LE && cs != CS_UTF16BE && cs != CS_UTF32LE && cs != CS_UTF32BE {
+        int i = 0;
+        while i < len {
+            int cp = csSbcsToCp(cs, bytes[i] as int);
+            if cp < 0 {
+                if policy == POLICY_STRICT { return Result::Err("unmapped byte in single-byte charset"); }
+                utf8AppendCp(&sb, 0xFFFD);
+            } else {
+                utf8AppendCp(&sb, cp);
+            }
+            i += 1;
+        }
+        return Result::Ok(strDup(sb.view()));
+    }
+    if cs == CS_UTF16LE || cs == CS_UTF16BE {
+        bool le = cs == CS_UTF16LE;
+        int i = 0;
+        while i < len {
+            if i + 1 >= len {
+                if policy == POLICY_STRICT { return Result::Err("truncated UTF-16 code unit"); }
+                utf8AppendCp(&sb, 0xFFFD);
+                break;
+            }
+            int u = if le { (bytes[i] as int) | ((bytes[i + 1] as int) << 8) }
+            else { ((bytes[i] as int) << 8) | (bytes[i + 1] as int) };
+            i += 2;
+            if u >= 0xD800 && u <= 0xDBFF {
+                if i + 1 >= len {
+                    if policy == POLICY_STRICT { return Result::Err("lone high surrogate in UTF-16"); }
+                    utf8AppendCp(&sb, 0xFFFD);
+                    break;
+                }
+                int lo = if le { (bytes[i] as int) | ((bytes[i + 1] as int) << 8) }
+                else { ((bytes[i] as int) << 8) | (bytes[i + 1] as int) };
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    i += 2;
+                    int cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                    utf8AppendCp(&sb, cp);
+                } else {
+                    if policy == POLICY_STRICT { return Result::Err("invalid surrogate pair in UTF-16"); }
+                    utf8AppendCp(&sb, 0xFFFD);
+                }
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+                if policy == POLICY_STRICT { return Result::Err("lone low surrogate in UTF-16"); }
+                utf8AppendCp(&sb, 0xFFFD);
+            } else {
+                utf8AppendCp(&sb, u);
+            }
+        }
+        return Result::Ok(strDup(sb.view()));
+    }
+    if cs == CS_UTF32LE || cs == CS_UTF32BE {
+        bool le = cs == CS_UTF32LE;
+        int i = 0;
+        while i < len {
+            if i + 3 >= len {
+                if policy == POLICY_STRICT { return Result::Err("truncated UTF-32 code unit"); }
+                utf8AppendCp(&sb, 0xFFFD);
+                break;
+            }
+            int cp = if le {
+                (bytes[i] as int) | ((bytes[i + 1] as int) << 8) | ((bytes[i + 2] as int) << 16) | ((bytes[i + 3] as int) << 24)
+            } else {
+                ((bytes[i] as int) << 24) | ((bytes[i + 1] as int) << 16) | ((bytes[i + 2] as int) << 8) | (bytes[i + 3] as int)
+            };
+            i += 4;
+            if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+                if policy == POLICY_STRICT { return Result::Err("invalid UTF-32 code point"); }
+                utf8AppendCp(&sb, 0xFFFD);
+            } else {
+                utf8AppendCp(&sb, cp);
+            }
+        }
+        return Result::Ok(strDup(sb.view()));
+    }
+    if cs == CS_GB18030 {
+        int i = 0;
+        while i < len {
+            int b0 = bytes[i] as int;
+            if b0 < 0x80 {
+                sb.append_byte(b0 as u8);
+                i += 1;
+            } else if b0 >= 0x81 && b0 <= 0xFE && i + 3 < len
+            && (bytes[i + 1] as int) >= 0x30 && (bytes[i + 1] as int) <= 0x39
+            && (bytes[i + 2] as int) >= 0x81 && (bytes[i + 2] as int) <= 0xFE
+            && (bytes[i + 3] as int) >= 0x30 && (bytes[i + 3] as int) <= 0x39 {
+                int b1 = bytes[i + 1] as int;
+                int b2 = bytes[i + 2] as int;
+                int b3 = bytes[i + 3] as int;
+                int linear = (((b0 - 0x81) * 10 + (b1 - 0x30)) * 126 + (b2 - 0x81)) * 10 + (b3 - 0x30);
+                i += 4;
+                if linear >= 189000 && linear <= 1237575 {
+                    utf8AppendCp(&sb, linear - 189000 + 0x10000);
+                } else {
+                    if policy == POLICY_STRICT { return Result::Err("GB18030 4-byte BMP range requires table entry"); }
+                    utf8AppendCp(&sb, 0xFFFD);
+                }
+            } else if b0 >= 0x81 && b0 <= 0xFE && i + 1 < len {
+                int code = (b0 << 8) | (bytes[i + 1] as int);
+                i += 2;
+                int cp = csDbcsLookupToUnicode(CS_GB18030, code);
+                if cp < 0 {
+                    if policy == POLICY_STRICT { return Result::Err("GB18030 2-byte BMP entry not populated in std/text/charset_tables.zx"); }
+                    utf8AppendCp(&sb, 0xFFFD);
+                } else {
+                    utf8AppendCp(&sb, cp);
+                }
+            } else {
+                if policy == POLICY_STRICT { return Result::Err("invalid GB18030 byte sequence"); }
+                utf8AppendCp(&sb, 0xFFFD);
+                i += 1;
+            }
+        }
+        return Result::Ok(strDup(sb.view()));
+    }
+    return Result::Err("unsupported charset");
+}
+
+/// Encodes a UTF-8 `str` into a heap-owned `ByteBuf` in charset `cs`. Release with `byteBufFree`.
+pub fn encodeFromUtf8(int cs, str utf8, int policy) => Result<ByteBuf, str> {
+    if utf8.len <= 0 { return Result::Ok(ByteBuf { data: null, len: 0 }); }
+    CsBuf out = CsBuf { data: null, len: 0, cap: 0 };
+    int i = 0;
+    while i < utf8.len {
+        Utf8Step st = utf8DecodeAt(utf8.ptr, utf8.len, i);
+        if !st.valid {
+            if policy == POLICY_STRICT {
+                if out.data != null { free(out.data); }
+                return Result::Err("invalid UTF-8 input");
+            }
+            i += 1;
+        } else {
+            i += st.width;
+        }
+        int cp = if st.valid { st.cp } else { 0xFFFD };
+        if cs == CS_UTF8 {
+            StringBuilder tmp = StringBuilder();
+            utf8AppendCp(&tmp, cp);
+            str v = tmp.view();
+            int k = 0;
+            while k < v.len { csBufPush(&out, v[k]); k += 1; }
+        } else if cs == CS_UTF16LE || cs == CS_UTF16BE {
+            bool le = cs == CS_UTF16LE;
+            if cp <= 0xFFFF {
+                if le { csBufPush(&out, (cp & 0xFF) as u8); csBufPush(&out, ((cp >> 8) & 0xFF) as u8); }
+                else { csBufPush(&out, ((cp >> 8) & 0xFF) as u8); csBufPush(&out, (cp & 0xFF) as u8); }
+            } else {
+                int u = cp - 0x10000;
+                int hi = 0xD800 + (u >> 10);
+                int lo = 0xDC00 + (u & 0x3FF);
+                if le {
+                    csBufPush(&out, (hi & 0xFF) as u8); csBufPush(&out, ((hi >> 8) & 0xFF) as u8);
+                    csBufPush(&out, (lo & 0xFF) as u8); csBufPush(&out, ((lo >> 8) & 0xFF) as u8);
+                } else {
+                    csBufPush(&out, ((hi >> 8) & 0xFF) as u8); csBufPush(&out, (hi & 0xFF) as u8);
+                    csBufPush(&out, ((lo >> 8) & 0xFF) as u8); csBufPush(&out, (lo & 0xFF) as u8);
+                }
+            }
+        } else if cs == CS_UTF32LE || cs == CS_UTF32BE {
+            if cs == CS_UTF32LE {
+                csBufPush(&out, (cp & 0xFF) as u8);
+                csBufPush(&out, ((cp >> 8) & 0xFF) as u8);
+                csBufPush(&out, ((cp >> 16) & 0xFF) as u8);
+                csBufPush(&out, ((cp >> 24) & 0xFF) as u8);
+            } else {
+                csBufPush(&out, ((cp >> 24) & 0xFF) as u8);
+                csBufPush(&out, ((cp >> 16) & 0xFF) as u8);
+                csBufPush(&out, ((cp >> 8) & 0xFF) as u8);
+                csBufPush(&out, (cp & 0xFF) as u8);
+            }
+        } else if cs == CS_GB18030 {
+            if cp < 0x80 {
+                csBufPush(&out, cp as u8);
+            } else if cp >= 0x10000 && cp <= 0x10FFFF {
+                int linear = cp - 0x10000 + 189000;
+                int b3 = 0x30 + (linear % 10); linear = linear / 10;
+                int b2 = 0x81 + (linear % 126); linear = linear / 126;
+                int b1 = 0x30 + (linear % 10); linear = linear / 10;
+                int b0 = 0x81 + linear;
+                csBufPush(&out, b0 as u8);
+                csBufPush(&out, b1 as u8);
+                csBufPush(&out, b2 as u8);
+                csBufPush(&out, b3 as u8);
+            } else {
+                int code = csDbcsLookupFromUnicode(CS_GB18030, cp);
+                if code >= 0 {
+                    csBufPush(&out, ((code >> 8) & 0xFF) as u8);
+                    csBufPush(&out, (code & 0xFF) as u8);
+                } else {
+                    if policy == POLICY_STRICT {
+                        if out.data != null { free(out.data); }
+                        return Result::Err("GB18030 BMP entry not populated in std/text/charset_tables.zx");
+                    }
+                    csBufPush(&out, 63);
+                }
+            }
+        } else {
+            int b = csCpToSbcs(cs, cp);
+            if b < 0 {
+                if policy == POLICY_STRICT {
+                    if out.data != null { free(out.data); }
+                    return Result::Err("character not representable in target charset");
+                }
+                csBufPush(&out, 63);
+            } else {
+                csBufPush(&out, b as u8);
+            }
+        }
+    }
+    return Result::Ok(ByteBuf { data: out.data, len: out.len });
+}
+
+/// Transcodes raw bytes from `srcCs` to `dstCs` via UTF-8 pivot.
+pub fn transcode(int srcCs, int dstCs, *u8 bytes, int len, int policy) => Result<ByteBuf, str> {
+    str u8s = match decodeToUtf8(srcCs, bytes, len, policy) {
+        Ok(s) => s,
+        Err(e) => { return Result::Err(e); },
+    };
+    Result<ByteBuf, str> res = encodeFromUtf8(dstCs, u8s, policy);
+    str_free(u8s);
+    return res;
+}

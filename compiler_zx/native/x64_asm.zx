@@ -22,11 +22,15 @@ val int XR13 = 13;
 val int XR14 = 14;
 val int XR15 = 15;
 
-// SSE2 XMM register encoding (0..3).
+// SSE2 XMM register encoding (0..7).
 val int XXMM0 = 0;
 val int XXMM1 = 1;
 val int XXMM2 = 2;
 val int XXMM3 = 3;
+val int XXMM4 = 4;
+val int XXMM5 = 5;
+val int XXMM6 = 6;
+val int XXMM7 = 7;
 
 // Condition codes.
 val int XCC_E = 4;
@@ -77,6 +81,11 @@ int xa_code_cap = 0;
 int xa_rodata_len = 0;
 int xa_rodata_cap = 0;
 
+// `.rodata` allocation entries for referenced-string GC: triples of (off, len, align).
+*int xa_ro_ents = null;
+int xa_ro_ents_len = 0;
+int xa_ro_ents_cap = 0;
+
 // `.data` byte buffer.
 *u8 xa_data = null;
 int xa_data_len = 0;
@@ -101,8 +110,8 @@ fn x_align_up(int value, int align) => int {
     if align <= 1 {
         return value;
     }
-    int v = value + (align - 1);
-    return v - (v % align);
+    int r = value % align;
+    return if r == 0 { value } else { value + (align - r) };
 }
 
 fn xin_new() => void {
@@ -114,6 +123,9 @@ fn xin_new() => void {
     xa_rodata = null;
     xa_rodata_len = 0;
     xa_rodata_cap = 0;
+    xa_ro_ents = null;
+    xa_ro_ents_len = 0;
+    xa_ro_ents_cap = 0;
     xa_data = null;
     xa_data_len = 0;
     xa_data_cap = 0;
@@ -332,6 +344,143 @@ fn xin_emit_mem_disp(int reg_field, int base, int disp) => void {
     xin_emit_i32(disp);
 }
 
+fn xin_ro_ent_push(int off, int len, int align) => void {
+    if xa_ro_ents_len + 3 > xa_ro_ents_cap {
+        int ncap = if xa_ro_ents_cap == 0 { 192 } else { xa_ro_ents_cap * 2 };
+        xa_ro_ents = realloc_bytes(xa_ro_ents as *u8, ncap * 8) as *int;
+        xa_ro_ents_cap = ncap;
+    }
+    xa_ro_ents[xa_ro_ents_len] = off;
+    xa_ro_ents[xa_ro_ents_len + 1] = len;
+    xa_ro_ents[xa_ro_ents_len + 2] = align;
+    xa_ro_ents_len += 3;
+}
+
+fn xin_ro_ent_extend_last(int extra) => void {
+    if xa_ro_ents_len >= 3 && extra > 0 {
+        xa_ro_ents[xa_ro_ents_len - 2] += extra;
+    }
+}
+
+fn xin_ro_find_ent(int target_off) => int {
+    int nents = xa_ro_ents_len / 3;
+    if nents <= 0 {
+        return -1;
+    }
+    int lo = 0;
+    int hi = nents - 1;
+    int best = -1;
+    while lo <= hi {
+        int mid = lo + (hi - lo) / 2;
+        int moff = xa_ro_ents[mid * 3];
+        if moff <= target_off {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best < 0 {
+        return -1;
+    }
+    int boff = xa_ro_ents[best * 3];
+    int blen = xa_ro_ents[best * 3 + 1];
+    if blen > 0 && target_off < boff + blen {
+        return best;
+    }
+    if blen == 0 && target_off == boff {
+        return best;
+    }
+    return -1;
+}
+
+// Compacts `.rodata` to retain only entries referenced by XREL_RODATA relocations.
+// Deterministic: preserves original registration order and entry alignments.
+fn xin_gc_rodata() => void {
+    int nents = xa_ro_ents_len / 3;
+    if nents <= 0 || xa_rodata_len <= 0 {
+        return;
+    }
+    *u8 used = alloc(nents);
+    int i = 0;
+    while i < nents {
+        used[i] = 0;
+        i += 1;
+    }
+    int r = 0;
+    while r < xa_relocs_len {
+        if xa_relocs[r + 1] == XREL_RODATA {
+            int eidx = xin_ro_find_ent(xa_relocs[r + 2]);
+            if eidx < 0 {
+                free(used);
+                return;
+            }
+            used[eidx] = 1;
+        }
+        r += 3;
+    }
+    *int new_offs = alloc(nents * 8) as *int;
+    int orig_len = xa_rodata_len;
+    *u8 new_buf = alloc(orig_len);
+    int new_len = 0;
+    int kept_ents = 0;
+    i = 0;
+    while i < nents {
+        int off = xa_ro_ents[i * 3];
+        int elen = xa_ro_ents[i * 3 + 1];
+        int al = xa_ro_ents[i * 3 + 2];
+        if used[i] == 0 || elen <= 0 {
+            new_offs[i] = 0;
+        } else {
+            int aligned = x_align_up(new_len, al);
+            while new_len < aligned {
+                new_buf[new_len] = 0;
+                new_len += 1;
+            }
+            copy_bytes(&new_buf[aligned], &xa_rodata[off], elen);
+            new_offs[i] = aligned;
+            new_len = aligned + elen;
+        }
+        i += 1;
+    }
+    // Remap XREL_RODATA relocation targets before compacting xa_ro_ents.
+    r = 0;
+    while r < xa_relocs_len {
+        if xa_relocs[r + 1] == XREL_RODATA {
+            int target_off = xa_relocs[r + 2];
+            int eidx = xin_ro_find_ent(target_off);
+            xa_relocs[r + 2] = new_offs[eidx] + (target_off - xa_ro_ents[eidx * 3]);
+        }
+        r += 3;
+    }
+    i = 0;
+    while i < nents {
+        if used[i] != 0 && xa_ro_ents[i * 3 + 1] > 0 {
+            xa_ro_ents[kept_ents * 3] = new_offs[i];
+            xa_ro_ents[kept_ents * 3 + 1] = xa_ro_ents[i * 3 + 1];
+            xa_ro_ents[kept_ents * 3 + 2] = xa_ro_ents[i * 3 + 2];
+            kept_ents += 1;
+        }
+        i += 1;
+    }
+    xa_ro_ents_len = kept_ents * 3;
+    if xa_rodata != null {
+        free(xa_rodata);
+    }
+    if new_len > 0 {
+        xa_rodata = new_buf;
+        xa_rodata_len = new_len;
+        xa_rodata_cap = orig_len;
+    } else {
+        free(new_buf);
+        xa_rodata = null;
+        xa_rodata_len = 0;
+        xa_rodata_cap = 0;
+    }
+    free(new_offs as *u8);
+    free(used);
+}
+
 fn xin_add_rodata(*u8 bytes, int len, int align) => int {
     int aligned = x_align_up(xa_rodata_len, align);
     while xa_rodata_len < aligned {
@@ -347,6 +496,7 @@ fn xin_add_rodata(*u8 bytes, int len, int align) => int {
         xa_rodata_len += 1;
         i += 1;
     }
+    xin_ro_ent_push(off, len, align);
     return off;
 }
 
@@ -368,6 +518,7 @@ fn xin_add_rodata_str(str s) => int {
     xin_rodata_grow(1);
     xa_rodata[xa_rodata_len] = 0;
     xa_rodata_len += 1;
+    xin_ro_ent_push(off, s.len + 1, 1);
     return off;
 }
 
@@ -887,6 +1038,26 @@ fn xin_movsd_rm(int dst, int base, int disp) => void {
 
 fn xin_movsd_mr(int base, int disp, int src) => void {
     xin_emit(242);
+    if src >= 8 || base >= 8 {
+        xin_rex(false, src >= 8, false, base >= 8);
+    }
+    xin_emit(15);
+    xin_emit(17);
+    xin_emit_mem_disp(src % 8, base, disp);
+}
+
+fn xin_movss_rm(int dst, int base, int disp) => void {
+    xin_emit(243);
+    if dst >= 8 || base >= 8 {
+        xin_rex(false, dst >= 8, false, base >= 8);
+    }
+    xin_emit(15);
+    xin_emit(16);
+    xin_emit_mem_disp(dst % 8, base, disp);
+}
+
+fn xin_movss_mr(int base, int disp, int src) => void {
+    xin_emit(243);
     if src >= 8 || base >= 8 {
         xin_rex(false, src >= 8, false, base >= 8);
     }

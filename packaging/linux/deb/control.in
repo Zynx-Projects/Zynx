@@ -2,7 +2,7 @@ Package: zynx
 Version: @DEB_VERSION@
 Section: devel
 Priority: optional
-Architecture: amd64
+Architecture: @DEB_ARCH@
 Installed-Size: @INSTALLED_SIZE@
 Maintainer: @MAINTAINER@
 Homepage: @HOMEPAGE@

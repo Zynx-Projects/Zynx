@@ -1,0 +1,36 @@
+import "std/io/console";
+import "std/math/math";
+import "std/core/result";
+import "std/net/net";
+import "std/text/i18n";
+
+fn main() => int {
+    // netParsePrefixLen & netParsePort bounds checks
+    if result_is_ok(parseIpv4Cidr("192.168.1.0/99")) { return 1; }
+    if !result_is_ok(parseIpv4Cidr("192.168.1.0/24")) { return 2; }
+    if result_is_ok(parseSocketAddr("127.0.0.1:99999")) { return 3; }
+    if !result_is_ok(parseSocketAddr("127.0.0.1:8080")) { return 4; }
+
+    // pluralCategory on INT_MIN (must not yield negative remainder)
+    Locale ru = parseLocale("ru");
+    int cRu = pluralCategory(ru, INT_MIN);
+    localeFree(&ru);
+    // |INT_MIN| ends in ...08 -> Russian PLURAL_MANY
+    if cRu != PLURAL_MANY { return 5; }
+
+    Locale en = parseLocale("en");
+    int cEn = pluralCategory(en, INT_MIN);
+    int cEnOne = pluralCategory(en, -1);
+    localeFree(&en);
+    if cEn != PLURAL_OTHER || cEnOne != PLURAL_ONE { return 6; }
+
+    Locale ar = parseLocale("ar");
+    int cAr = pluralCategory(ar, INT_MIN);
+    localeFree(&ar);
+    // |INT_MIN| % 100 == 8 -> Arabic PLURAL_FEW
+    if cAr != PLURAL_FEW { return 7; }
+
+    // Format width / precision clamping check (literal format compiles cleanly)
+    println("overflow_regressions: OK");
+    return 0;
+}

@@ -1,10 +1,10 @@
-import "std/console";
-import "std/mem";
-import "std/os";
-import "std/rc";
-import "std/vec";
-import "std/collections";
-import "std/arena";
+import "std/io/console";
+import "std/core/mem";
+import "std/sys/os";
+import "std/core/rc";
+import "std/collections/vec";
+import "std/collections/collections";
+import "std/core/arena";
 
 int g_dtor_count = 0;
 int g_drop_sum = 0;
@@ -29,8 +29,8 @@ fn makeMultiplier(int factor) => Fn(int) => int {
 fn testClosureEnv() => void {
     int base = 7;
     Fn(int) => int mul = (int x) => int => x * base;
-    *int fat = (&mul) as *int;
-    *int envPtr = fat[1] as *int;
+    *u8 envRaw = if sizeof(*u8) == 4 { (((&mul) as *u32)[1] as int) as *u8 } else { ((&mul) as *int)[1] as *u8 };
+    *int envPtr = envRaw as *int;
     int hasEnv = if envPtr != null { 1 } else { 0 };
     int hasDropFn = if envPtr != null && envPtr[1] != 0 { 1 } else { 0 };
     printf("clos_meta={} {} {}\n", hasEnv, hasDropFn, mul(6));

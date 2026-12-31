@@ -1,4 +1,4 @@
-import "std/console";
+import "std/io/console";
 
 interface Printable {
     fn label() => str;
@@ -26,8 +26,9 @@ class Counter {
     }
 
     pub fn make_adder(int delta) => Fn(int) => int {
+        int id = this.id;
         return (int x) => int {
-            return this.id + delta + x;
+            return id + delta + x;
         };
     }
 

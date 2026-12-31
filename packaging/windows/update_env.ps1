@@ -9,18 +9,27 @@ param(
     [string]$Scope,
 
     [string]$BinDir = "",
-    [string]$StdDir = ""
+    [string]$StdDir = "",
+    [string]$RemoveOldBinDir = "",
+    [string]$RemoveOldStdDir = "",
+    [string]$SubKeyOverride = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 function Normalize-PathEntry([string]$p) {
     if ([string]::IsNullOrWhiteSpace($p)) { return "" }
-    return $p.Trim().TrimEnd('\')
+    $t = $p.Trim()
+    while ($t.Length -gt 3 -and $t.EndsWith('\')) {
+        $t = $t.Substring(0, $t.Length - 1)
+    }
+    return $t
 }
 
 function Broadcast-EnvironmentChange {
-    Add-Type -Namespace "ZynxInstaller" -Name "NativeMethods" -MemberDefinition @'
+    try {
+        if (-not ("ZynxInstaller.NativeMethods" -as [type])) {
+            Add-Type -Namespace "ZynxInstaller" -Name "NativeMethods" -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
 public static extern System.IntPtr SendMessageTimeout(
     System.IntPtr hWnd,
@@ -31,19 +40,26 @@ public static extern System.IntPtr SendMessageTimeout(
     uint uTimeout,
     out System.UIntPtr lpdwResult);
 '@
-    [System.UIntPtr]$result = [System.UIntPtr]::Zero
-    [void][ZynxInstaller.NativeMethods]::SendMessageTimeout(
-        [System.IntPtr]0xffff,
-        0x001A, # WM_SETTINGCHANGE
-        [System.UIntPtr]::Zero,
-        "Environment",
-        0x0002, # SMTO_ABORTIFHUNG
-        5000,
-        [ref]$result
-    )
+        }
+        [System.UIntPtr]$result = [System.UIntPtr]::Zero
+        [void][ZynxInstaller.NativeMethods]::SendMessageTimeout(
+            [System.IntPtr]0xffff,
+            0x001A, # WM_SETTINGCHANGE
+            [System.UIntPtr]::Zero,
+            "Environment",
+            0x0002, # SMTO_ABORTIFHUNG
+            5000,
+            [ref]$result
+        )
+    } catch {
+        Write-Warning "Failed to broadcast WM_SETTINGCHANGE (registry update succeeded): $($_.Exception.Message)"
+    }
 }
 
-if ($Scope -eq "Machine") {
+if (-not [string]::IsNullOrWhiteSpace($SubKeyOverride)) {
+    $hive = if ($Scope -eq "Machine") { [Microsoft.Win32.RegistryHive]::LocalMachine } else { [Microsoft.Win32.RegistryHive]::CurrentUser }
+    $subKey = $SubKeyOverride
+} elseif ($Scope -eq "Machine") {
     $hive = [Microsoft.Win32.RegistryHive]::LocalMachine
     $subKey = "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
 } else {
@@ -59,9 +75,9 @@ try {
     }
     try {
         $changed = $false
+        $needPathWork = (-not [string]::IsNullOrWhiteSpace($BinDir)) -or (-not [string]::IsNullOrWhiteSpace($RemoveOldBinDir))
 
-        if (-not [string]::IsNullOrWhiteSpace($BinDir)) {
-            $normTarget = Normalize-PathEntry $BinDir
+        if ($needPathWork) {
             $rawVal = $envKey.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
             $origKind = if ($null -ne $rawVal) { $envKey.GetValueKind("Path") } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
             $rawPath = if ($null -ne $rawVal) { [string]$rawVal } else { "" }
@@ -76,34 +92,69 @@ try {
                 }
             }
 
-            if ($Action -eq "add") {
-                $exists = $false
-                foreach ($e in $entries) {
-                    if ((Normalize-PathEntry $e).Equals($normTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $exists = $true
-                        break
+            $pathChanged = $false
+
+            # Optional cleanup of an old install directory when migrating locations
+            if (-not [string]::IsNullOrWhiteSpace($RemoveOldBinDir)) {
+                $normOld = Normalize-PathEntry $RemoveOldBinDir
+                $normNew = Normalize-PathEntry $BinDir
+                if ($Action -ne "add" -or -not $normOld.Equals($normNew, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $filteredOld = @()
+                    foreach ($e in $entries) {
+                        if ((Normalize-PathEntry $e).Equals($normOld, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $pathChanged = $true
+                        } else {
+                            $filteredOld += $e
+                        }
                     }
+                    $entries = $filteredOld
                 }
-                if (-not $exists) {
-                    $entries += $BinDir.TrimEnd('\')
-                    $newPath = ($entries -join ';')
-                    if ($hasTrailingSemi) { $newPath += ";" }
-                    $envKey.SetValue("Path", $newPath, $origKind)
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($BinDir)) {
+                $normTarget = Normalize-PathEntry $BinDir
+                if ($Action -eq "add") {
+                    $exists = $false
+                    foreach ($e in $entries) {
+                        if ((Normalize-PathEntry $e).Equals($normTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $exists = $true
+                            break
+                        }
+                    }
+                    if (-not $exists) {
+                        $entries += $normTarget
+                        $pathChanged = $true
+                    }
+                } else {
+                    $filtered = @()
+                    foreach ($e in $entries) {
+                        if ((Normalize-PathEntry $e).Equals($normTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $pathChanged = $true
+                        } else {
+                            $filtered += $e
+                        }
+                    }
+                    $entries = $filtered
+                }
+            }
+
+            if ($pathChanged) {
+                $newPath = ($entries -join ';')
+                if ($hasTrailingSemi -and $newPath.Length -gt 0) { $newPath += ";" }
+                $envKey.SetValue("Path", $newPath, $origKind)
+                $changed = $true
+            }
+        }
+
+        # Optional removal of an old ZYNX_STD_DIR value during directory migration
+        if (-not [string]::IsNullOrWhiteSpace($RemoveOldStdDir)) {
+            $normOldStd = Normalize-PathEntry $RemoveOldStdDir
+            $normNewStd = Normalize-PathEntry $StdDir
+            if ($Action -ne "add" -or -not $normOldStd.Equals($normNewStd, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $curStd = $envKey.GetValue("ZYNX_STD_DIR", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if ($null -ne $curStd -and (Normalize-PathEntry ([string]$curStd)).Equals($normOldStd, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $envKey.DeleteValue("ZYNX_STD_DIR", $false)
                     $changed = $true
-                }
-            } else {
-                $filtered = @()
-                foreach ($e in $entries) {
-                    if ((Normalize-PathEntry $e).Equals($normTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $changed = $true
-                    } else {
-                        $filtered += $e
-                    }
-                }
-                if ($changed) {
-                    $newPath = ($filtered -join ';')
-                    if ($hasTrailingSemi) { $newPath += ";" }
-                    $envKey.SetValue("Path", $newPath, $origKind)
                 }
             }
         }
@@ -112,9 +163,8 @@ try {
             $normStd = Normalize-PathEntry $StdDir
             $curStd = $envKey.GetValue("ZYNX_STD_DIR", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
             if ($Action -eq "add") {
-                $targetVal = $StdDir.TrimEnd('\')
-                if ($null -eq $curStd -or -not ([string]$curStd).Equals($targetVal, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $envKey.SetValue("ZYNX_STD_DIR", $targetVal, [Microsoft.Win32.RegistryValueKind]::String)
+                if ($null -eq $curStd -or -not ([string]$curStd).Equals($normStd, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $envKey.SetValue("ZYNX_STD_DIR", $normStd, [Microsoft.Win32.RegistryValueKind]::String)
                     $changed = $true
                 }
             } else {

@@ -10,7 +10,7 @@ Release:        @RPM_RELEASE@
 Summary:        Zynx native compiler toolchain and standard library
 License:        MIT OR Apache-2.0
 URL:            @HOMEPAGE@
-BuildArch:      x86_64
+BuildArch:      @RPM_ARCH@
 AutoReqProv:    no
 
 %description

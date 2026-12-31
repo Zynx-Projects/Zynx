@@ -1,0 +1,73 @@
+import "std/io/console";
+import "std/core/mem";
+import "std/core/result";
+import "std/time/time";
+
+fn main() => int {
+    // 1. Duration normalization & arithmetic
+    Duration d1 = durationFromMillis(1500);
+    Duration d2 = durationAdd(d1, durationFromNanos(-700000000));
+    if d2.secs != 0 || d2.nanos != 800000000 || durationToMillis(d2) != 800 { return 1; }
+
+    // 2. Leap year, calendar validation, round-trip incl. pre-1970
+    if !isLeapYear(2000) || isLeapYear(1900) || !isLeapYear(2024) || daysInMonth(2024, 2) != 29 || daysInMonth(2023, 2) != 28 {
+        return 2;
+    }
+    DateTime pre = DateTime { year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 59, nanos: 0 };
+    int preSec = match dateTimeToUnixSec(pre) { Ok(v) => v, Err(_) => { return 3; }, };
+    if preSec != -1 { return 4; }
+    if dayOfWeek(DateTime { year: 2026, month: 12, day: 28, hour: 0, minute: 0, second: 0, nanos: 0 }) != 1 { return 5; }
+    if isoWeekday(DateTime { year: 2026, month: 12, day: 27, hour: 0, minute: 0, second: 0, nanos: 0 }) != 7 { return 6; }
+
+    // 3. Month-end clamping
+    DateTime jan31 = DateTime { year: 2024, month: 1, day: 31, hour: 12, minute: 0, second: 0, nanos: 0 };
+    DateTime febLeap = addMonths(jan31, 1);
+    DateTime febNorm = addMonths(DateTime { year: 2025, month: 1, day: 31, hour: 12, minute: 0, second: 0, nanos: 0 }, 1);
+    if febLeap.month != 2 || febLeap.day != 29 || febNorm.month != 2 || febNorm.day != 28 { return 7; }
+
+    // 4. Built-in IANA timezones & DST transitions (America/New_York 2026, Asia/Shanghai, Australia/Sydney)
+    TimeZone ny = match loadTimeZone("America/New_York") { Ok(v) => v, Err(_) => { return 8; }, };
+    TimeZone sh = match loadTimeZone("Asia/Shanghai") { Ok(v) => v, Err(_) => { return 9; }, };
+    TimeZone sy = match loadTimeZone("Australia/Sydney") { Ok(v) => v, Err(_) => { return 10; }, };
+
+    // 2026-03-08 06:59:59 UTC -> 01:59:59 EST (-5); +1s -> 03:00:00 EDT (-4)
+    int beforeSpring = match dateTimeToUnixSec(DateTime { year: 2026, month: 3, day: 8, hour: 6, minute: 59, second: 59, nanos: 0 }) { Ok(v) => v, Err(_) => { return 11; }, };
+    ZonedDateTime zBefore = utcToZoned(&ny, beforeSpring, 0);
+    ZonedDateTime zAfter = utcToZoned(&ny, beforeSpring + 1, 0);
+    if zBefore.isDst || zBefore.local.hour != 1 || zBefore.offsetSec != -18000 { return 12; }
+    if !zAfter.isDst || zAfter.local.hour != 3 || zAfter.offsetSec != -14400 { return 13; }
+
+    // Non-existent spring-forward gap rejected under GAP_ERROR
+    DateTime gapDt = DateTime { year: 2026, month: 3, day: 8, hour: 2, minute: 30, second: 0, nanos: 0 };
+    bool gapRejected = match zonedToUtc(&ny, gapDt, GAP_ERROR) { Ok(_) => false, Err(_) => true, };
+    if !gapRejected { return 14; }
+
+    // Ambiguous fall-back fold: 2026-11-01 01:30
+    DateTime foldDt = DateTime { year: 2026, month: 11, day: 1, hour: 1, minute: 30, second: 0, nanos: 0 };
+    int fEarly = match zonedToUtc(&ny, foldDt, GAP_EARLIER) { Ok(v) => v, Err(_) => { return 15; }, };
+    int fLate = match zonedToUtc(&ny, foldDt, GAP_LATER) { Ok(v) => v, Err(_) => { return 16; }, };
+    if fLate - fEarly != 3600 { return 17; }
+
+    // Convert NY EDT to Shanghai (+08:00) and Sydney (Southern hemisphere: July=std +10, Jan=dst +11)
+    ZonedDateTime zSh = convertZone(zAfter, &sh);
+    if zSh.offsetSec != 28800 || zSh.local.hour != 15 { return 18; }
+    int jul = match dateTimeToUnixSec(DateTime { year: 2026, month: 7, day: 15, hour: 0, minute: 0, second: 0, nanos: 0 }) { Ok(v) => v, Err(_) => { return 19; }, };
+    int jan = match dateTimeToUnixSec(DateTime { year: 2026, month: 1, day: 15, hour: 0, minute: 0, second: 0, nanos: 0 }) { Ok(v) => v, Err(_) => { return 20; }, };
+    if utcToZoned(&sy, jul, 0).isDst || !utcToZoned(&sy, jan, 0).isDst { return 21; }
+
+    // 5. RFC 3339 & ISO token formatting/parsing
+    ZonedDateTime rfc = match parseRfc3339("2026-12-28T09:30:45.123456789+08:00") { Ok(v) => v, Err(_) => { return 22; }, };
+    if rfc.local.year != 2026 || rfc.local.nanos != 123456789 || rfc.offsetSec != 28800 { return 23; }
+    str fIso = formatZonedDateTime(rfc, "YYYY-MM-DD'T'HH:mm:ss.SSSXXX");
+    bool fOk = fIso == "2026-12-28T09:30:45.123+08:00";
+    str_free(fIso);
+    if !fOk { return 24; }
+    ZonedDateTime parsedIso = match parseZonedDateTime("2026-12-28T09:30:45.123+08:00", "YYYY-MM-DD'T'HH:mm:ss.SSSXXX") { Ok(v) => v, Err(_) => { return 25; }, };
+    if parsedIso.local.nanos != 123000000 || parsedIso.offsetSec != 28800 { return 26; }
+
+    // Verify localTimeZone() works without crashing
+    TimeZone _ltz = localTimeZone();
+    timeZoneFree(&_ltz);
+    println("time_ext=OK");
+    return 0;
+}

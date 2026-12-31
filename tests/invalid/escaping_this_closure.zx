@@ -1,0 +1,12 @@
+class Counter {
+    pub int n;
+    pub Counter(int n) { this.n = n; }
+    pub fn makeGetter() => Fn() => int {
+        return () => int { return this.n; };
+    }
+}
+fn main() => int {
+    Counter c = Counter(5);
+    Fn() => int g = c.makeGetter();
+    return g();
+}

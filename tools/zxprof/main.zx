@@ -1,14 +1,14 @@
 // Pure-Zynx Standalone Profiler (`tools/zxprof`).
-// Reads `ZPROF1` trace files produced by `zynxc --profile` or `std/prof`,
+// Reads `ZPROF1` trace files produced by `zynxc --profile` or `std/diag/prof`,
 // optionally symbolizes raw addresses via `lib/zynx_binfmt`, and outputs:
 //   - Chrome Trace Event Format JSON (`zxprof chrome`)
 //   - Gregg folded FlameGraph stacks (`zxprof flamegraph`)
 //   - Human-readable hot-span summary (`zxprof summary`)
 
-import "std/console";
-import "std/fs";
-import "std/mem";
-import "std/os";
+import "std/io/console";
+import "std/io/fs";
+import "std/core/mem";
+import "std/sys/os";
 import "../../lib/zynx_binfmt/dwarf_reader";
 
 struct ProfEvent {
@@ -423,7 +423,7 @@ fn zp_emit_summary(*ProfEvent evs, int ev_len, *BinImage img, *DwProgram dw, boo
 }
 
 fn print_usage() => void {
-    print("zxprof 0.6.0 - Zynx Standalone Profiler\n\n");
+    print("zxprof 0.7.0 - Zynx Standalone Profiler\n\n");
     print("Usage:\n");
     print("  zxprof chrome <trace.zprof> [-o out.json] [--binary <bin>]\n");
     print("  zxprof flamegraph <trace.zprof> [-o out.folded] [--binary <bin>]\n");
@@ -443,13 +443,13 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxprof 0.6.0\n");
+        print("zxprof 0.7.0\n");
         return 0;
     }
     if cmd != "chrome" && cmd != "flamegraph" && cmd != "summary" {
-        eprint("zxprof: unknown command '");
+        eprint("zxprof: error: unknown command '");
         eprint(cmd);
-        eprint("'\n");
+        eprint("'\n  help: run 'zxprof --help'\n");
         return 2;
     }
 
@@ -461,16 +461,16 @@ fn main() => int {
         str a = arg_get(i);
         if a == "-o" {
             i += 1;
-            if i >= argc { eprint("zxprof: '-o' requires a path\n"); return 2; }
+            if i >= argc { eprint("zxprof: error: '-o' requires a path\n"); return 2; }
             out_path = arg_get(i);
         } else if a == "--binary" {
             i += 1;
-            if i >= argc { eprint("zxprof: '--binary' requires a path\n"); return 2; }
+            if i >= argc { eprint("zxprof: error: '--binary' requires a path\n"); return 2; }
             bin_path = arg_get(i);
         } else if trace_path.len == 0 {
             trace_path = a;
         } else {
-            eprint("zxprof: unexpected argument '");
+            eprint("zxprof: error: unexpected argument '");
             eprint(a);
             eprint("'\n");
             return 2;
@@ -478,7 +478,7 @@ fn main() => int {
         i += 1;
     }
     if trace_path.len == 0 {
-        eprint("zxprof: missing <trace.zprof> input\n");
+        eprint("zxprof: error: missing <trace.zprof> input\n");
         return 2;
     }
 
@@ -486,7 +486,7 @@ fn main() => int {
     str text = "";
     ok_rd, text = try_read_file(trace_path);
     if !ok_rd {
-        eprint("zxprof: failed to read '");
+        eprint("zxprof: error: failed to read '");
         eprint(trace_path);
         eprint("'\n");
         return 3;
@@ -497,7 +497,7 @@ fn main() => int {
     int ev_len = 0;
     ok_tr, evs, ev_len = zp_parse_trace(text);
     if !ok_tr {
-        eprint("zxprof: invalid ZPROF1 trace file\n");
+        eprint("zxprof: error: invalid ZPROF1 trace file\n");
         str_free(text);
         if evs != null { free(evs as *u8); }
         return 1;
@@ -546,7 +546,7 @@ fn main() => int {
     int rc = 0;
     if out_path.len > 0 {
         if !write_file(out_path, so_as_str(&rendered)) {
-            eprint("zxprof: failed to write output\n");
+            eprint("zxprof: error: failed to write output\n");
             rc = 3;
         }
     } else {

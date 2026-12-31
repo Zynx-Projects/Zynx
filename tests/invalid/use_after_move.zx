@@ -1,0 +1,10 @@
+class Res {
+    pub int x;
+    pub Res(int x) { this.x = x; }
+    ~Res() {}
+}
+fn main() => int {
+    Res a = Res(1);
+    Res b = a;
+    return a.x + b.x;
+}

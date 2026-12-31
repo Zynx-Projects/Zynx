@@ -22,6 +22,7 @@ HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
 case "$HOST_OS-$HOST_ARCH" in
     Linux-x86_64|Linux-amd64) TARGET="linux-x64" ;;
+    Linux-aarch64|Linux-arm64) TARGET="linux-arm64" ;;
     Darwin-arm64|Darwin-aarch64) TARGET="macos-arm64" ;;
     *)
         echo "error: unsupported host '$HOST_OS-$HOST_ARCH'" >&2

@@ -1,4 +1,4 @@
-import "std/async";
+import "std/sync/async";
 
 async fn main() => int {
     return 0;

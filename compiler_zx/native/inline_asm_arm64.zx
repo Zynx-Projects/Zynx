@@ -211,6 +211,16 @@ fn aasm_scan_clobber_mask(str body, int start_line, int start_col) => int {
             rn, rb, rsp_f, rzr_f = aasm_reg_info(t.lower);
             if rb > 0 && rsp_f == 0 && rzr_f == 0 && rn >= 19 && rn <= 28 {
                 mask = mask | (1 << rn);
+            } else if t.lower.len >= 2 && (t.lower[0] == 100 || t.lower[0] == 118 || t.lower[0] == 113) {
+                int dnum = -1;
+                if t.lower.len == 2 && t.lower[1] >= 56 && t.lower[1] <= 57 {
+                    dnum = (t.lower[1] as int) - 48;
+                } else if t.lower.len == 3 && t.lower[1] == 49 && t.lower[2] >= 48 && t.lower[2] <= 53 {
+                    dnum = 10 + ((t.lower[2] as int) - 48);
+                }
+                if dnum >= 8 && dnum <= 15 {
+                    mask = mask | (1 << (32 + (dnum - 8)));
+                }
             }
         }
         i += 1;
@@ -231,7 +241,11 @@ fn aasm_emit_ldst_unscaled(int size_log2, bool is_load, int rt, int rn, int simm
 
 fn aasm_emit_ldst(int size_log2, bool is_load, int rt, AAsmOp mem) => bool {
     if mem.kind == AOP_SYM && mem.sym_kind == 4 {
-        return aasm_emit_ldst_unscaled(size_log2, is_load, rt, 29, mem.sym_id, mem.line, mem.col);
+        if mem.sym_id >= -256 && mem.sym_id <= 255 {
+            return aasm_emit_ldst_unscaled(size_log2, is_load, rt, 29, mem.sym_id, mem.line, mem.col);
+        }
+        aa_add_ri64(AX17, AX29, mem.sym_id);
+        return aasm_emit_ldst_unscaled(size_log2, is_load, rt, 17, 0, mem.line, mem.col);
     }
     if mem.kind != AOP_MEM {
         return aasm_fail("ldr/str requires a memory operand or local variable", mem.line, mem.col);
@@ -286,8 +300,15 @@ fn aasm_emit_mov_imm(int sf, int rd, int imm) => bool {
     int c1 = aa_mask(imm >> 16, 65536);
     int c2 = aa_mask(imm >> 32, 65536);
     int c3 = aa_mask(imm >> 48, 65536);
-    aa_emit_u32(0xD2800000 | (c0 << 5) | rd);
-    if c1 != 0 { aa_emit_u32(0xF2A00000 | (c1 << 5) | rd); }
+    bool emitted = false;
+    if c0 != 0 || (c1 == 0 && c2 == 0 && c3 == 0) {
+        aa_emit_u32(0xD2800000 | (c0 << 5) | rd);
+        emitted = true;
+    }
+    if c1 != 0 {
+        if !emitted { aa_emit_u32(0xD2A00000 | (c1 << 5) | rd); emitted = true; }
+        else { aa_emit_u32(0xF2A00000 | (c1 << 5) | rd); }
+    }
     if c2 != 0 { aa_emit_u32(0xF2C00000 | (c2 << 5) | rd); }
     if c3 != 0 { aa_emit_u32(0xF2E00000 | (c3 << 5) | rd); }
     return true;
@@ -585,6 +606,10 @@ fn aasm_emit_block(str body, int start_line, int start_col, *AsmResolvedSym syms
                 continue;
             }
             if (mnem == "ldaxr" || mnem == "ldxr") && op0.kind == AOP_REG && op1.kind == AOP_MEM {
+                if op1.mem_off != 0 || op1.mem_mode != 0 {
+                    ok = aasm_fail("ldxr/ldaxr requires zero-offset [base] operand", op1.line, op1.col);
+                    break;
+                }
                 int sz = if op0.bits == 64 { 3 } else { 2 };
                 int base_opc = if mnem == "ldaxr" { 0x085FFC00 } else { 0x085F7C00 };
                 aa_emit_u32((sz << 30) | base_opc | (op1.mem_base << 5) | op0.reg);
@@ -630,7 +655,13 @@ fn aasm_emit_block(str body, int start_line, int start_col, *AsmResolvedSym syms
                 int is_sub = if mnem[0] == 115 { 1 } else { 0 };
                 int fl = if mnem.len == 4 { 1 } else { 0 };
                 if op2.kind == AOP_REG && op2.bits == op0.bits {
-                    aa_emit_u32((sf << 31) | (is_sub << 30) | (fl << 29) | 0x0B000000 | (op2.reg << 16) | (op1.reg << 5) | op0.reg);
+                    if op0.reg == 31 && op0.is_sp {
+                        aa_emit_u32((sf << 31) | (is_sub << 30) | (fl << 29) | 0x0B206000 | (op2.reg << 16) | (op1.reg << 5) | op0.reg);
+                    } else if op1.reg == 31 && op1.is_sp {
+                        aa_emit_u32((sf << 31) | (is_sub << 30) | (fl << 29) | 0x0B206000 | (op2.reg << 16) | (op1.reg << 5) | op0.reg);
+                    } else {
+                        aa_emit_u32((sf << 31) | (is_sub << 30) | (fl << 29) | 0x0B000000 | (op2.reg << 16) | (op1.reg << 5) | op0.reg);
+                    }
                     continue;
                 }
                 if op2.kind == AOP_IMM {
@@ -715,12 +746,12 @@ fn aasm_emit_block(str body, int start_line, int start_col, *AsmResolvedSym syms
         }
 
         if nops == 4 {
-            if mnem == "madd" && op0.kind == AOP_REG && op1.kind == AOP_REG && op2.kind == AOP_REG && op3.kind == AOP_REG {
+            if mnem == "madd" && op0.kind == AOP_REG && op1.kind == AOP_REG && op2.kind == AOP_REG && op3.kind == AOP_REG && op0.bits == op1.bits && op1.bits == op2.bits && op2.bits == op3.bits {
                 int sf = if op0.bits == 64 { 1 } else { 0 };
                 aa_emit_u32((sf << 31) | 0x1B000000 | (op2.reg << 16) | (op3.reg << 10) | (op1.reg << 5) | op0.reg);
                 continue;
             }
-            if mnem == "csel" && op0.kind == AOP_REG && op1.kind == AOP_REG && op2.kind == AOP_REG && op3.kind == AOP_SYM {
+            if mnem == "csel" && op0.kind == AOP_REG && op1.kind == AOP_REG && op2.kind == AOP_REG && op3.kind == AOP_SYM && op0.bits == op1.bits && op1.bits == op2.bits {
                 int cc = aasm_cond_code(asm_lower_str(op3.sym_name));
                 if cc >= 0 {
                     int sf = if op0.bits == 64 { 1 } else { 0 };

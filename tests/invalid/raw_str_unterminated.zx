@@ -1,0 +1,4 @@
+fn main() => int {
+    str s = r#"unterminated"
+    return 0;
+}

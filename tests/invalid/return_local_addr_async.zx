@@ -1,0 +1,7 @@
+import "std/sync/async";
+async fn bad() => *int {
+    int x = 7;
+    yieldOnce(0).await;
+    return &x;
+}
+fn main() => int => 0;

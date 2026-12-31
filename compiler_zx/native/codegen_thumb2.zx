@@ -1,0 +1,613 @@
+//! Pure-Zynx ARMv7 Thumb-2 code generator (`windows-arm`, PE32 `0x01C4`).
+//!
+//! Shares the uniform stack ABI and 32-bit `layout.zx` model with `codegen_arm32.zx`,
+//! targeting Thumb-2 T32 encodings with `IMAGE_REL_BASED_THUMB_MOV32` (type 7) relocations
+//! and LSB=1 interworking targets for Windows ARMv7.
+
+import "./layout";
+import "./dwarf";
+import "./runtime_windows_arm";
+
+int t2g_failed = 0;
+*int t2g_fn_lbl = null;
+*int t2g_clos_drop_lbl = null;
+*int t2g_global_off = null;
+*int t2g_class_ti_off = null;
+*int t2g_class_vt_off = null;
+*int t2g_class_itmap_off = null;
+*int t2g_ciface_it_off = null;
+
+*str t2g_str_keys = null;
+*int t2g_str_offs = null;
+int t2g_str_len = 0;
+int t2g_str_cap = 0;
+
+int t2g_frame_size = 0;
+int t2g_frame_patch = -1;
+int t2g_ret_lbl = -1;
+int t2g_ret_ty = -1;
+int t2g_ret_is_agg = 0;
+int t2g_ret_slot = 0;
+int t2g_sret_off = 8;
+int t2g_cur_file_idx = 1;
+int t2g_try_active = 0;
+int t2g_try_end_lbl = -1;
+int t2g_try_dst = 0;
+
+*int t2g_sym_off = null;
+*int t2g_sym_has = null;
+*int t2g_sym_dflag = null;
+*int t2g_sym_dirty = null;
+int t2g_sym_dirty_len = 0;
+int t2g_sym_dirty_cap = 0;
+
+*int t2g_loop_brk = null;
+*int t2g_loop_cont = null;
+int t2g_loop_len = 0;
+int t2g_loop_cap = 0;
+
+fn t2g_alloc_ints(int n, int v) => *int {
+    int sz = if n < 1 { 1 } else { n };
+    *int p = alloc(sz * 8) as *int;
+    int i = 0; while i < sz { p[i] = v; i += 1; }
+    return p;
+}
+fn t2g_ty_size(int ty) => int { s, a = xlt_size(ty); return s; }
+fn t2g_ty_align(int ty) => int { s, a = xlt_size(ty); return if a < 1 { 1 } else { a }; }
+fn t2g_ty_kind(int ty) => int { if ty < 0 { return TY_VOID; } return g_types[ty].kind; }
+fn t2g_is_float(int ty) => bool { int k = t2g_ty_kind(ty); return k == TY_FLOAT || k == TY_F32; }
+fn t2g_is_i64(int ty) => bool { int k = t2g_ty_kind(ty); return k == TY_INT || k == TY_U64; }
+fn t2g_is_unsigned(int ty) => bool {
+    int k = t2g_ty_kind(ty);
+    return k == TY_U8 || k == TY_U16 || k == TY_U32 || k == TY_U64 || k == TY_BOOL || k == TY_PTR || k == TY_FN;
+}
+fn t2g_add_str(str s) => int {
+    int i = 0; while i < t2g_str_len { if t2g_str_keys[i] == s { return t2g_str_offs[i]; } i += 1; }
+    int off = t2_alloc_rodata(s);
+    if t2g_str_len >= t2g_str_cap {
+        int nc = if t2g_str_cap == 0 { 64 } else { t2g_str_cap * 2 };
+        t2g_str_keys = realloc_bytes(t2g_str_keys as *u8, nc * sizeof(str)) as *str;
+        t2g_str_offs = realloc_bytes(t2g_str_offs as *u8, nc * 8) as *int;
+        t2g_str_cap = nc;
+    }
+    t2g_str_keys[t2g_str_len] = s; t2g_str_offs[t2g_str_len] = off; t2g_str_len += 1;
+    return off;
+}
+fn t2g_alloc_slot(int sz, int al) => int {
+    int s = if sz < 1 { 1 } else { sz };
+    int a = if al < 1 { 1 } else { if al > 8 { 8 } else { al } };
+    t2g_frame_size = t2_align_up(t2g_frame_size, a) + s;
+    return -24 - t2g_frame_size;
+}
+fn t2g_tmp_slot(int ty) => int => t2g_alloc_slot(t2g_ty_size(ty), t2g_ty_align(ty));
+fn t2g_sym_slot(int sym_id) => int {
+    if sym_id < 0 || sym_id >= g_syms_len { return t2g_alloc_slot(8, 4); }
+    if t2g_sym_has[sym_id] != 0 { return t2g_sym_off[sym_id]; }
+    SymInfo si = g_syms[sym_id];
+    int off = if si.is_boxed != 0 { t2g_alloc_slot(4, 4) } else { t2g_alloc_slot(t2g_ty_size(si.ty), t2g_ty_align(si.ty)) };
+    t2g_sym_off[sym_id] = off; t2g_sym_has[sym_id] = 1;
+    if t2g_sym_dirty_len >= t2g_sym_dirty_cap {
+        int nc = if t2g_sym_dirty_cap == 0 { 64 } else { t2g_sym_dirty_cap * 2 };
+        t2g_sym_dirty = realloc_bytes(t2g_sym_dirty as *u8, nc * 8) as *int; t2g_sym_dirty_cap = nc;
+    }
+    t2g_sym_dirty[t2g_sym_dirty_len] = sym_id; t2g_sym_dirty_len += 1;
+    return off;
+}
+fn t2g_pick_tmp(int a, int b) => int {
+    if a != T2_R2 && b != T2_R2 { return T2_R2; }
+    if a != T2_R3 && b != T2_R3 { return T2_R3; }
+    return T2_R8;
+}
+fn t2g_copy_mem(int dst_reg, int dst_off, int src_reg, int src_off, int sz) => void {
+    if sz <= 0 { return; }
+    if dst_reg == src_reg && dst_off == src_off { return; }
+    int t = t2g_pick_tmp(dst_reg, src_reg);
+    if sz == 1 { t2_ldrb(t, src_reg, src_off); t2_strb(t, dst_reg, dst_off); return; }
+    if sz == 4 { t2_ldr(t, src_reg, src_off); t2_str(t, dst_reg, dst_off); return; }
+    if sz == 8 {
+        if dst_reg == src_reg && dst_off > src_off {
+            t2_ldr(t, src_reg, src_off + 4); t2_str(t, dst_reg, dst_off + 4);
+            t2_ldr(t, src_reg, src_off); t2_str(t, dst_reg, dst_off);
+        } else {
+            t2_ldr(t, src_reg, src_off); t2_str(t, dst_reg, dst_off);
+            t2_ldr(t, src_reg, src_off + 4); t2_str(t, dst_reg, dst_off + 4);
+        }
+        return;
+    }
+    t2_add_imm(T2_R9, src_reg, src_off); t2_push_r(T2_R9);
+    t2_add_imm(T2_R8, dst_reg, dst_off); t2_pop_r(T2_R9);
+    int i = 0;
+    while i + 4 <= sz { t2_ldr(T2_IP, T2_R9, i); t2_str(T2_IP, T2_R8, i); i += 4; }
+    while i < sz { t2_ldrb(T2_IP, T2_R9, i); t2_strb(T2_IP, T2_R8, i); i += 1; }
+}
+fn t2g_zero_slot(int off, int sz) => void {
+    t2_mov_imm(T2_R0, 0); int i = 0;
+    while i + 4 <= sz { t2_str(T2_R0, T2_R11, off + i); i += 4; }
+    while i < sz { t2_strb(T2_R0, T2_R11, off + i); i += 1; }
+}
+fn t2g_load_i64(int base, int disp, int ty) => void {
+    int k = t2g_ty_kind(ty);
+    if k == TY_INT || k == TY_U64 { t2_ldr(T2_R0, base, disp); t2_ldr(T2_R1, base, disp + 4); return; }
+    if k == TY_I8 { t2_ldrsb(T2_R0, base, disp); t2_asr_imm(T2_R1, T2_R0, 31); return; }
+    if k == TY_U8 || k == TY_BOOL { t2_ldrb(T2_R0, base, disp); t2_mov_imm(T2_R1, 0); return; }
+    if k == TY_I16 { t2_ldrsh(T2_R0, base, disp); t2_asr_imm(T2_R1, T2_R0, 31); return; }
+    if k == TY_U16 { t2_ldrh(T2_R0, base, disp); t2_mov_imm(T2_R1, 0); return; }
+    if k == TY_I32 { t2_ldr(T2_R0, base, disp); t2_asr_imm(T2_R1, T2_R0, 31); return; }
+    t2_ldr(T2_R0, base, disp); t2_mov_imm(T2_R1, 0);
+}
+fn t2g_store_i64(int base, int disp, int ty) => void {
+    int k = t2g_ty_kind(ty);
+    if k == TY_I8 || k == TY_U8 || k == TY_BOOL { t2_strb(T2_R0, base, disp); return; }
+    if k == TY_I16 || k == TY_U16 { t2_strh(T2_R0, base, disp); return; }
+    t2_str(T2_R0, base, disp);
+    if k == TY_INT || k == TY_U64 { t2_str(T2_R1, base, disp + 4); }
+}
+fn t2g_load_sym_addr(int dst, int sym_id) => void {
+    SymInfo sy = g_syms[sym_id];
+    if sy.kind == SYM_GLOBAL { t2_mov_reloc(dst, T2_REL_DATA, t2g_global_off[sy.ref_id]); return; }
+    int off = t2g_sym_slot(sym_id);
+    if sy.is_boxed != 0 { t2_ldr(dst, T2_R11, off); } else { t2_add_imm(dst, T2_R11, off); }
+}
+fn t2g_any_tag(int ty) => int {
+    int k = t2g_ty_kind(ty);
+    if k == TY_INT { return 0; } if k == TY_U8 { return 1; } if k == TY_FLOAT { return 2; }
+    if k == TY_BOOL { return 3; } if k == TY_STR { return 4; }
+    return -1;
+}
+fn t2g_box_any(int e_id, int dst) => void {
+    int sty = g_exprs[e_id].ty; int tag = t2g_any_tag(sty);
+    t2g_zero_slot(dst, 24); if tag < 0 { return; }
+    t2_mov_imm(T2_R0, tag); t2_str(T2_R0, T2_R11, dst);
+    if t2g_ty_kind(sty) == TY_STR { t2g_expr(e_id, dst + 8); }
+    else { int tmp = t2g_tmp_slot(sty); t2g_expr(e_id, tmp); t2g_copy_mem(T2_R11, dst + 8, T2_R11, tmp, t2g_ty_size(sty)); }
+}
+fn t2g_push_slot_arg(int slot, int ty) => int {
+    int sz = t2g_ty_size(ty);
+    if xl_is_aggregate(ty) { int asz = t2_align_up(sz, 4); t2_sub_imm(T2_SP, T2_SP, asz); t2g_copy_mem(T2_SP, 0, T2_R11, slot, sz); return asz; }
+    if t2g_is_i64(ty) || t2g_ty_kind(ty) == TY_FLOAT {
+        t2_sub_imm(T2_SP, T2_SP, 8); t2_ldr(T2_R0, T2_R11, slot); t2_ldr(T2_R1, T2_R11, slot + 4);
+        t2_str(T2_R0, T2_SP, 0); t2_str(T2_R1, T2_SP, 4); return 8;
+    }
+    t2_ldr(T2_R0, T2_R11, slot); t2_push_r(T2_R0); return 4;
+}
+fn t2g_lvalue_addr(int e_id, int dst) => bool {
+    ExprNode e = g_exprs[e_id];
+    if (e.kind == EX_IDENT || e.kind == EX_THIS) && e.sym_id >= 0 { t2g_load_sym_addr(dst, e.sym_id); return true; }
+    if e.kind == EX_UNARY && e.a == TK_STAR { int pt = t2g_tmp_slot(g_exprs[e.b].ty); t2g_expr(e.b, pt); t2_ldr(dst, T2_R11, pt); return true; }
+    if e.kind == EX_FIELD {
+        int bty = g_exprs[e.a].ty; int ps = t2g_alloc_slot(4, 4);
+        if e.needs_arrow == 1 { t2g_expr(e.a, ps); }
+        else { if !t2g_lvalue_addr(e.a, T2_R0) { int t = t2g_tmp_slot(bty); t2g_expr(e.a, t); t2_add_imm(T2_R0, T2_R11, t); } t2_str(T2_R0, T2_R11, ps); }
+        t2_ldr(dst, T2_R11, ps);
+        if e.field_kind == 1 || e.field_kind == 3 { t2_add_imm(dst, dst, 8); return true; }
+        if e.field_kind == 4 { t2_add_imm(dst, dst, 16); return true; }
+        if e.field_kind == 2 || e.field_kind == 5 { return true; }
+        int bk = if e.needs_arrow == 1 && t2g_ty_kind(bty) == TY_PTR { g_types[bty].inner } else { bty };
+        int off = 0;
+        if t2g_ty_kind(bk) == TY_STRUCT {
+            int si = g_types[bk].inner; int fi = 0;
+            while fi < g_items[si].list_len { if g_fields[g_ints[g_items[si].list_start + fi]].name == e.sval { break; } fi += 1; }
+            off = xl_struct_field_offset(si, fi);
+        } else if t2g_ty_kind(bk) == TY_CLASS { off = xl_class_field_offset(g_types[bk].inner, e.enum_vidx); }
+        else if t2g_ty_kind(bk) == TY_TUPLE { off = xl_tuple_elem_offset(bk, e.enum_vidx); }
+        if off != 0 { t2_add_imm(dst, dst, off); } return true;
+    }
+    if e.kind == EX_INDEX {
+        int lk = t2g_ty_kind(g_exprs[e.a].ty); int esz = if lk == TY_STR { 1 } else { t2g_ty_size(e.ty) };
+        int islot = t2g_tmp_slot(g_exprs[e.b].ty); t2g_expr(e.b, islot);
+        int aslot = t2g_tmp_slot(g_exprs[e.a].ty); t2g_expr(e.a, aslot);
+        t2g_load_i64(T2_R11, islot, g_exprs[e.b].ty);
+        if esz != 1 { t2_mov_imm(T2_R2, esz); t2_mul(T2_R0, T2_R0, T2_R2); }
+        t2_ldr(T2_R2, T2_R11, aslot); t2_add_rr(dst, T2_R2, T2_R0); return true;
+    }
+    return false;
+}
+
+fn t2g_expr_coerced(int e_id, int dst, int want_ty) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    if dst != 0 && t2g_ty_kind(want_ty) == TY_ANY && t2g_ty_kind(g_exprs[e_id].ty) != TY_ANY { t2g_box_any(e_id, dst); return; }
+    t2g_expr(e_id, dst);
+}
+
+fn t2g_expr(int e_id, int dst) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id]; int k = e.kind; int ty = e.ty; int tk = t2g_ty_kind(ty);
+    if k == EX_INT || k == EX_CHAR {
+        if dst == 0 { return; }
+        t2_mov_imm(T2_R0, e.ival); t2_mov_imm(T2_R1, e.ival >> 32);
+        t2g_store_i64(T2_R11, dst, ty); return;
+    }
+    if k == EX_BOOL { if dst == 0 { return; } t2_mov_imm(T2_R0, if e.ival != 0 { 1 } else { 0 }); t2_strb(T2_R0, T2_R11, dst); return; }
+    if k == EX_NULL { if dst != 0 { t2g_zero_slot(dst, t2g_ty_size(ty)); } return; }
+    if k == EX_STR {
+        if dst == 0 { return; } t2g_zero_slot(dst, 16);
+        t2_mov_reloc(T2_R0, T2_REL_RODATA, t2g_add_str(e.sval)); t2_str(T2_R0, T2_R11, dst);
+        t2_mov_imm(T2_R0, e.sval.len); t2_str(T2_R0, T2_R11, dst + 8); return;
+    }
+    if k == EX_SIZEOF {
+        if dst == 0 { return; } t2_mov_imm(T2_R0, t2g_ty_size(e.a)); t2_str(T2_R0, T2_R11, dst);
+        t2_mov_imm(T2_R0, 0); t2_str(T2_R0, T2_R11, dst + 4); return;
+    }
+    if k == EX_FLOAT {
+        if dst == 0 { return; } t2g_zero_slot(dst, t2g_ty_size(ty)); return;
+    }
+    if k == EX_IDENT || k == EX_THIS {
+        if dst == 0 { return; }
+        if e.sym_id >= 0 && g_syms[e.sym_id].kind == SYM_FN {
+            t2_mov_reloc(T2_R0, T2_REL_CODE, t2g_fn_lbl[g_syms[e.sym_id].ref_id]); t2_str(T2_R0, T2_R11, dst);
+            if tk == TY_CLOSURE { t2_mov_imm(T2_R0, 0); t2_str(T2_R0, T2_R11, dst + 4); }
+            return;
+        }
+        t2g_load_sym_addr(T2_R0, e.sym_id); t2g_copy_mem(T2_R11, dst, T2_R0, 0, t2g_ty_size(ty)); return;
+    }
+    if k == EX_UNARY {
+        if e.a == TK_AMP { if dst == 0 { return; } if !t2g_lvalue_addr(e.b, T2_R0) { int t = t2g_tmp_slot(g_exprs[e.b].ty); t2g_expr(e.b, t); t2_add_imm(T2_R0, T2_R11, t); } t2_str(T2_R0, T2_R11, dst); return; }
+        if e.a == TK_STAR { int pt = t2g_tmp_slot(g_exprs[e.b].ty); t2g_expr(e.b, pt); if dst != 0 { t2_ldr(T2_R0, T2_R11, pt); t2g_copy_mem(T2_R11, dst, T2_R0, 0, t2g_ty_size(ty)); } return; }
+        int vs = t2g_tmp_slot(g_exprs[e.b].ty); t2g_expr(e.b, vs); if dst == 0 { return; }
+        t2g_load_i64(T2_R11, vs, g_exprs[e.b].ty);
+        if e.a == TK_BANG { t2_orr_rr(T2_R0, T2_R0, T2_R1); t2_cmp_imm8(T2_R0, 0); t2_mov_imm(T2_R0, 0); int ne = t2_new_label(); t2_bcc(T2_CC_NE, ne); t2_mov_imm(T2_R0, 1); t2_bind_label(ne); t2_strb(T2_R0, T2_R11, dst); return; }
+        if e.a == TK_TILDE { t2_mvn_rr(T2_R0, T2_R0); t2_mvn_rr(T2_R1, T2_R1); }
+        else if e.a == TK_MINUS {
+            t2_mvn_rr(T2_R0, T2_R0); t2_mvn_rr(T2_R1, T2_R1);
+            t2_mov_imm(T2_R2, 1); t2_mov_imm(T2_R3, 0);
+            t2_adds_rr(T2_R0, T2_R0, T2_R2); t2_adc_rr(T2_R1, T2_R1, T2_R3);
+        }
+        t2g_store_i64(T2_R11, dst, ty); return;
+    }
+    if k == EX_BINARY {
+        int op = e.a; int lty = g_exprs[e.b].ty; int rty = g_exprs[e.c].ty;
+        int ls = t2g_tmp_slot(lty); int rs = t2g_tmp_slot(rty);
+        t2g_expr(e.b, ls); t2g_expr(e.c, rs); if dst == 0 { return; }
+        if t2g_ty_kind(lty) == TY_STR {
+            if op == TK_PLUS {
+                int c = t2g_push_slot_arg(rs, rty); c += t2g_push_slot_arg(ls, lty);
+                t2_add_imm(T2_R0, T2_R11, dst); t2_push_r(T2_R0); c += 4;
+                t2_bl(rwa_str_concat); t2_add_imm(T2_SP, T2_SP, c); return;
+            }
+            int c = t2g_push_slot_arg(rs, rty); c += t2g_push_slot_arg(ls, lty);
+            t2_bl(if op == TK_EQEQ || op == TK_NOTEQ { rwa_str_eq } else { rwa_str_cmp });
+            t2_add_imm(T2_SP, T2_SP, c);
+            if op == TK_NOTEQ { t2_mov_imm(T2_R1, 1); t2_eor_rr(T2_R0, T2_R0, T2_R1); }
+            t2_strb(T2_R0, T2_R11, dst); return;
+        }
+        t2g_load_i64(T2_R11, rs, rty); t2_mov_rr(T2_R2, T2_R0); t2_mov_rr(T2_R3, T2_R1);
+        t2g_load_i64(T2_R11, ls, lty);
+        if op == TK_PLUS { t2_adds_rr(T2_R0, T2_R0, T2_R2); t2_adc_rr(T2_R1, T2_R1, T2_R3); }
+        else if op == TK_MINUS { t2_subs_rr(T2_R0, T2_R0, T2_R2); t2_sbc_rr(T2_R1, T2_R1, T2_R3); }
+        else if op == TK_AMP { t2_and_rr(T2_R0, T2_R0, T2_R2); t2_and_rr(T2_R1, T2_R1, T2_R3); }
+        else if op == TK_PIPE { t2_orr_rr(T2_R0, T2_R0, T2_R2); t2_orr_rr(T2_R1, T2_R1, T2_R3); }
+        else if op == TK_CARET { t2_eor_rr(T2_R0, T2_R0, T2_R2); t2_eor_rr(T2_R1, T2_R1, T2_R3); }
+        else if op == TK_STAR {
+            t2_umull(T2_R4, T2_R5, T2_R0, T2_R2); t2_mla(T2_R5, T2_R0, T2_R3, T2_R5); t2_mla(T2_R5, T2_R1, T2_R2, T2_R5);
+            t2_mov_rr(T2_R0, T2_R4); t2_mov_rr(T2_R1, T2_R5);
+        } else if op == TK_SLASH || op == TK_PERCENT {
+            bool is_u = t2g_is_unsigned(lty);
+            t2_sub_imm(T2_SP, T2_SP, 16); t2_str(T2_R0, T2_SP, 0); t2_str(T2_R1, T2_SP, 4); t2_str(T2_R2, T2_SP, 8); t2_str(T2_R3, T2_SP, 12);
+            t2_bl(if op == TK_SLASH { (if is_u { rwa_udiv64 } else { rwa_idiv64 }) } else { (if is_u { rwa_urem64 } else { rwa_irem64 }) });
+            t2_add_imm(T2_SP, T2_SP, 16);
+        } else if op == TK_LTLT || op == TK_GTGT {
+            t2_sub_imm(T2_SP, T2_SP, 12); t2_str(T2_R0, T2_SP, 0); t2_str(T2_R1, T2_SP, 4); t2_str(T2_R2, T2_SP, 8);
+            t2_bl(if op == TK_LTLT { rwa_shl64 } else if t2g_is_unsigned(lty) { rwa_shr_u64 } else { rwa_shr_s64 });
+            t2_add_imm(T2_SP, T2_SP, 12);
+        } else if op == TK_EQEQ || op == TK_NOTEQ || op == TK_LT || op == TK_LTEQ || op == TK_GT || op == TK_GTEQ {
+            int lt = t2_new_label(); int lf = t2_new_label(); int ld = t2_new_label();
+            bool u = t2g_is_unsigned(lty);
+            if op == TK_EQEQ { t2_cmp_rr(T2_R0, T2_R2); t2_bcc(T2_CC_NE, lf); t2_cmp_rr(T2_R1, T2_R3); t2_bcc(T2_CC_NE, lf); t2_b(lt); }
+            else if op == TK_NOTEQ { t2_cmp_rr(T2_R0, T2_R2); t2_bcc(T2_CC_NE, lt); t2_cmp_rr(T2_R1, T2_R3); t2_bcc(T2_CC_NE, lt); t2_b(lf); }
+            else {
+                t2_cmp_rr(T2_R1, T2_R3);
+                if op == TK_LT { t2_bcc(if u { T2_CC_CC } else { T2_CC_LT }, lt); t2_bcc(if u { T2_CC_HI } else { T2_CC_GT }, lf); t2_cmp_rr(T2_R0, T2_R2); t2_bcc(T2_CC_CC, lt); t2_b(lf); }
+                else if op == TK_LTEQ { t2_bcc(if u { T2_CC_CC } else { T2_CC_LT }, lt); t2_bcc(if u { T2_CC_HI } else { T2_CC_GT }, lf); t2_cmp_rr(T2_R0, T2_R2); t2_bcc(T2_CC_LS, lt); t2_b(lf); }
+                else if op == TK_GT { t2_bcc(if u { T2_CC_HI } else { T2_CC_GT }, lt); t2_bcc(if u { T2_CC_CC } else { T2_CC_LT }, lf); t2_cmp_rr(T2_R0, T2_R2); t2_bcc(T2_CC_HI, lt); t2_b(lf); }
+                else { t2_bcc(if u { T2_CC_HI } else { T2_CC_GT }, lt); t2_bcc(if u { T2_CC_CC } else { T2_CC_LT }, lf); t2_cmp_rr(T2_R0, T2_R2); t2_bcc(T2_CC_CS, lt); t2_b(lf); }
+            }
+            t2_bind_label(lt); t2_mov_imm(T2_R0, 1); t2_strb(T2_R0, T2_R11, dst); t2_b(ld);
+            t2_bind_label(lf); t2_mov_imm(T2_R0, 0); t2_strb(T2_R0, T2_R11, dst); t2_bind_label(ld); return;
+        }
+        t2g_store_i64(T2_R11, dst, ty); return;
+    }
+    if k == EX_CALL {
+        if e.call_kind == 7 { return; }
+        bool agg_ret = xl_is_aggregate(ty); int out_dst = dst;
+        if agg_ret && out_dst == 0 { out_dst = t2g_tmp_slot(ty); }
+        if e.call_kind == 8 { if out_dst != 0 { t2g_zero_slot(out_dst, t2g_ty_size(ty)); } return; }
+        if (e.call_kind == 0 || e.call_kind == 1) && e.call_fn_id >= 0 {
+            FnInfo cf = g_fns[e.call_fn_id];
+            if cf.kind == FN_EXTERN && cf.abi == "native" {
+                if cf.name == "os_id" { if dst != 0 { t2_mov_imm(T2_R0, 2); t2_str(T2_R0, T2_R11, dst); t2_mov_imm(T2_R0, 0); t2_str(T2_R0, T2_R11, dst + 4); } return; }
+                if cf.name == "arch_id" { if dst != 0 { t2_mov_imm(T2_R0, 4); t2_str(T2_R0, T2_R11, dst); t2_mov_imm(T2_R0, 0); t2_str(T2_R0, T2_R11, dst + 4); } return; }
+            }
+        }
+        IntBuf aslots = ib_new(); IntBuf atys = ib_new();
+        int i = 0; int fixed_n = if e.variadic_fixed >= 0 { e.variadic_fixed } else { e.list_len };
+        int cp_s = 0; int cp_l = 0;
+        if (e.call_kind == 0 || e.call_kind == 1) && e.call_fn_id >= 0 { cp_s = g_fns[e.call_fn_id].params_start; cp_l = g_fns[e.call_fn_id].params_len; }
+        while i < fixed_n && i < e.list_len {
+            int ae = g_ints[e.list_start + i]; int aty = g_exprs[ae].ty;
+            int pty = if i < cp_l { g_params[g_ints[cp_s + i]].ty } else { aty };
+            int s = t2g_tmp_slot(if t2g_ty_kind(pty) == TY_ANY { pty } else { aty });
+            t2g_expr_coerced(ae, s, pty); ib_push(&aslots, s); ib_push(&atys, if t2g_ty_kind(pty) == TY_ANY { pty } else { aty });
+            i += 1;
+        }
+        int clean = 0;
+        i = aslots.len - 1; while i >= 0 { clean += t2g_push_slot_arg(aslots.data[i], atys.data[i]); i -= 1; }
+        if agg_ret { t2_add_imm(T2_R0, T2_R11, out_dst); t2_push_r(T2_R0); clean += 4; }
+        ib_free(&aslots); ib_free(&atys);
+        if e.call_fn_id >= 0 && t2g_fn_lbl[e.call_fn_id] >= 0 { t2_bl(t2g_fn_lbl[e.call_fn_id]); }
+        if clean > 0 { t2_add_imm(T2_SP, T2_SP, clean); }
+        if !agg_ret && dst != 0 && tk != TY_VOID && tk != TY_NEVER { t2g_store_i64(T2_R11, dst, ty); }
+        return;
+    }
+    if k == EX_INDEX || k == EX_FIELD { if dst != 0 { t2g_lvalue_addr(e_id, T2_R0); t2g_copy_mem(T2_R11, dst, T2_R0, 0, t2g_ty_size(ty)); } return; }
+    if k == EX_CAST {
+        int sty = g_exprs[e.a].ty; if dst == 0 { int t = t2g_tmp_slot(sty); t2g_expr(e.a, t); return; }
+        if tk == TY_ANY { t2g_box_any(e.a, dst); return; }
+        int ss = t2g_tmp_slot(sty); t2g_expr(e.a, ss);
+        if xl_is_aggregate(ty) && xl_is_aggregate(sty) { t2g_copy_mem(T2_R11, dst, T2_R11, ss, t2g_ty_size(ty)); return; }
+        t2g_load_i64(T2_R11, ss, sty); t2g_store_i64(T2_R11, dst, ty); return;
+    }
+    if k == EX_STRUCT {
+        if dst == 0 { return; } t2g_zero_slot(dst, t2g_ty_size(ty));
+        int item = g_types[ty].inner; int i = 0;
+        while i < e.list_len {
+            FieldInitNode fi = g_finits[g_ints[e.list_start + i]]; int fidx = 0;
+            while fidx < g_items[item].list_len { if g_fields[g_ints[g_items[item].list_start + fidx]].name == fi.name { break; } fidx += 1; }
+            t2g_expr(fi.expr_id, dst + xl_struct_field_offset(item, fidx)); i += 1;
+        }
+        return;
+    }
+    if k == EX_ENUM {
+        if dst == 0 { return; } int item = g_types[ty].inner; t2g_zero_slot(dst, t2g_ty_size(ty));
+        t2_mov_imm(T2_R0, e.enum_vidx); t2_str(T2_R0, T2_R11, dst);
+        if e.list_len > 0 { t2g_expr(g_ints[e.list_start], dst + xl_enum_payload_offset(item)); }
+        return;
+    }
+    if k == EX_TUPLE {
+        if dst == 0 { return; } t2g_zero_slot(dst, t2g_ty_size(ty));
+        int i = 0; while i < e.list_len { t2g_expr(g_ints[e.list_start + i], dst + xl_tuple_elem_offset(ty, i)); i += 1; }
+        return;
+    }
+    if k == EX_SLICE {
+        if dst == 0 { return; } t2g_zero_slot(dst, 24);
+        if e.list_len > 0 {
+            int ety = g_types[ty].inner; int esz = t2g_ty_size(ety);
+            int arr = t2g_alloc_slot(e.list_len * esz, t2g_ty_align(ety));
+            int i = 0; while i < e.list_len { t2g_expr(g_ints[e.list_start + i], arr + i * esz); i += 1; }
+            t2_add_imm(T2_R0, T2_R11, arr); t2_str(T2_R0, T2_R11, dst);
+            t2_mov_imm(T2_R0, e.list_len); t2_str(T2_R0, T2_R11, dst + 8); t2_str(T2_R0, T2_R11, dst + 16);
+        }
+        return;
+    }
+    if k == EX_BLOCK { t2g_block(e.a, dst); return; }
+    if k == EX_IF {
+        int els = t2_new_label(); int dn = t2_new_label();
+        int cs = t2g_tmp_slot(g_exprs[e.a].ty); t2g_expr(e.a, cs);
+        t2g_load_i64(T2_R11, cs, g_exprs[e.a].ty); t2_orr_rr(T2_R0, T2_R0, T2_R1);
+        t2_cmp_imm8(T2_R0, 0); t2_bcc(T2_CC_EQ, els);
+        t2g_block(e.b, dst); if e.c >= 0 { t2_b(dn); }
+        t2_bind_label(els);
+        if e.c >= 0 { if e.d == 1 { t2g_expr(e.c, dst); } else { t2g_block(e.c, dst); } t2_bind_label(dn); }
+        return;
+    }
+    if k == EX_MATCH {
+        int sty = g_exprs[e.a].ty; int stk = t2g_ty_kind(sty); int ss = t2g_tmp_slot(sty); t2g_expr(e.a, ss);
+        int dn = t2_new_label(); int i = 0;
+        while i < e.list_len {
+            ArmNode arm = g_arms[g_ints[e.list_start + i]]; int nxt = t2_new_label();
+            if arm.res_kind == 2 && stk == TY_ENUM {
+                int vid = g_ints[g_items[arm.res_enum_id].list_start + arm.res_vidx];
+                t2_ldr(T2_R0, T2_R11, ss); t2_mov_imm(T2_R1, g_variants[vid].tag); t2_cmp_rr(T2_R0, T2_R1); t2_bcc(T2_CC_NE, nxt);
+            } else if arm.res_kind == 4 && stk == TY_ANY {
+                t2_ldr(T2_R0, T2_R11, ss); t2_cmp_imm8(T2_R0, t2g_any_tag(arm.res_ty)); t2_bcc(T2_CC_NE, nxt);
+            } else if arm.res_kind == 3 && arm.pat_kind != PAT_STR {
+                t2g_load_i64(T2_R11, ss, sty); t2_mov_imm(T2_R2, arm.pat_ival); t2_cmp_rr(T2_R0, T2_R2); t2_bcc(T2_CC_NE, nxt);
+            }
+            if arm.res_sym_id >= 0 {
+                int bdst = t2g_sym_slot(arm.res_sym_id); int bsz = t2g_ty_size(g_syms[arm.res_sym_id].ty);
+                if arm.res_kind == 2 && stk == TY_ENUM { t2g_copy_mem(T2_R11, bdst, T2_R11, ss + xl_enum_payload_offset(arm.res_enum_id), bsz); }
+                else if arm.res_kind == 4 && stk == TY_ANY { t2g_copy_mem(T2_R11, bdst, T2_R11, ss + 8, bsz); }
+                else { t2g_copy_mem(T2_R11, bdst, T2_R11, ss, bsz); }
+            }
+            t2g_expr(arm.body_expr, dst); t2_b(dn); t2_bind_label(nxt); i += 1;
+        }
+        t2_bind_label(dn); return;
+    }
+    if dst != 0 && tk != TY_VOID && tk != TY_NEVER { t2g_zero_slot(dst, t2g_ty_size(ty)); }
+}
+
+fn t2g_stmt(int sid) => void {
+    if sid < 0 || sid >= g_stmts_len { return; }
+    StmtNode s = g_stmts[sid];
+    if g_dwarf_enabled && s.line > 0 { dw_add_line(t2_code_len, t2g_cur_file_idx, s.line, s.col); }
+    int k = s.kind;
+    if k == ST_ASM { diag_error("E0251", "inline @asm is not yet supported on windows-arm", s.line, s.col); t2g_failed = 1; return; }
+    if k == ST_BLOCK { t2g_block(s.a, 0); return; }
+    if k == ST_EXPR { if s.a >= 0 { t2g_expr(s.a, 0); } return; }
+    if k == ST_LET || (k == ST_ASSIGN && s.assign_is_decl == 1) {
+        int sym = s.sym_id; int init_e = if k == ST_LET { s.b } else { s.c };
+        int sty = g_syms[sym].ty; int off = t2g_sym_slot(sym);
+        if init_e >= 0 { t2g_expr_coerced(init_e, off, sty); } else { t2g_zero_slot(off, t2g_ty_size(sty)); }
+        return;
+    }
+    if k == ST_ASSIGN {
+        int rs = t2g_tmp_slot(g_exprs[s.c].ty); t2g_expr(s.c, rs);
+        int ps = t2g_alloc_slot(4, 4); t2g_lvalue_addr(s.a, T2_R0); t2_str(T2_R0, T2_R11, ps);
+        if s.b == TK_EQ { t2_ldr(T2_R0, T2_R11, ps); t2g_copy_mem(T2_R0, 0, T2_R11, rs, t2g_ty_size(g_exprs[s.a].ty)); return; }
+        t2g_load_i64(T2_R11, rs, g_exprs[s.c].ty); t2_mov_rr(T2_R2, T2_R0); t2_mov_rr(T2_R3, T2_R1);
+        t2_ldr(T2_R4, T2_R11, ps); t2g_load_i64(T2_R4, 0, g_exprs[s.a].ty);
+        if s.b == TK_PLUSEQ { t2_adds_rr(T2_R0, T2_R0, T2_R2); t2_adc_rr(T2_R1, T2_R1, T2_R3); }
+        else if s.b == TK_MINUSEQ { t2_subs_rr(T2_R0, T2_R0, T2_R2); t2_sbc_rr(T2_R1, T2_R1, T2_R3); }
+        t2g_store_i64(T2_R4, 0, g_exprs[s.a].ty); return;
+    }
+    if k == ST_MULTI {
+        int rty = g_exprs[s.a].ty; int rs = t2g_tmp_slot(rty); t2g_expr(s.a, rs); int i = 0;
+        while i < s.list_len {
+            int sym = g_ints[s.multi_syms_start + i];
+            t2g_load_sym_addr(T2_R4, sym);
+            t2g_copy_mem(T2_R4, 0, T2_R11, rs + xl_tuple_elem_offset(rty, i), t2g_ty_size(g_syms[sym].ty)); i += 1;
+        }
+        return;
+    }
+    if k == ST_RETURN {
+        if s.a >= 0 {
+            if t2g_ret_is_agg != 0 { int tmp = t2g_tmp_slot(t2g_ret_ty); t2g_expr_coerced(s.a, tmp, t2g_ret_ty); t2_ldr(T2_R4, T2_R11, t2g_sret_off); t2g_copy_mem(T2_R4, 0, T2_R11, tmp, t2g_ty_size(t2g_ret_ty)); }
+            else if t2g_ty_kind(t2g_ret_ty) != TY_VOID && t2g_ty_kind(t2g_ret_ty) != TY_NEVER { t2g_expr_coerced(s.a, t2g_ret_slot, t2g_ret_ty); }
+        }
+        t2_b(t2g_ret_lbl); return;
+    }
+    if k == ST_WHILE {
+        int cont = t2_new_label(); int brk = t2_new_label();
+        if t2g_loop_len >= t2g_loop_cap {
+            int nc = if t2g_loop_cap == 0 { 16 } else { t2g_loop_cap * 2 };
+            t2g_loop_brk = realloc_bytes(t2g_loop_brk as *u8, nc * 8) as *int;
+            t2g_loop_cont = realloc_bytes(t2g_loop_cont as *u8, nc * 8) as *int; t2g_loop_cap = nc;
+        }
+        t2g_loop_brk[t2g_loop_len] = brk; t2g_loop_cont[t2g_loop_len] = cont; t2g_loop_len += 1;
+        t2_bind_label(cont); int cs = t2g_tmp_slot(g_exprs[s.a].ty); t2g_expr(s.a, cs);
+        t2g_load_i64(T2_R11, cs, g_exprs[s.a].ty); t2_orr_rr(T2_R0, T2_R0, T2_R1);
+        t2_cmp_imm8(T2_R0, 0); t2_bcc(T2_CC_EQ, brk);
+        t2g_block(s.b, 0); t2_b(cont); t2_bind_label(brk); t2g_loop_len -= 1; return;
+    }
+    if k == ST_BREAK && t2g_loop_len > 0 { t2_b(t2g_loop_brk[t2g_loop_len - 1]); return; }
+    if k == ST_CONTINUE && t2g_loop_len > 0 { t2_b(t2g_loop_cont[t2g_loop_len - 1]); return; }
+}
+
+fn t2g_block(int bid, int dst) => void {
+    if bid < 0 || bid >= g_blocks_len { return; }
+    BlockNode b = g_blocks[bid];
+    int i = 0; while i < b.stmts_len { t2g_stmt(g_ints[b.stmts_start + i]); i += 1; }
+    if b.tail_expr >= 0 { t2g_expr(b.tail_expr, dst); }
+}
+
+fn t2g_reset_fn() => void {
+    int i = 0; while i < t2g_sym_dirty_len { t2g_sym_has[t2g_sym_dirty[i]] = 0; i += 1; }
+    t2g_sym_dirty_len = 0; t2g_loop_len = 0; t2g_frame_size = 0; t2g_ret_lbl = t2_new_label();
+}
+
+fn t2g_emit_fn_body(int fid) => void {
+    FnInfo f = g_fns[fid]; t2g_reset_fn();
+    t2g_ret_ty = f.ret_ty; t2g_ret_is_agg = if xl_is_aggregate(t2g_ret_ty) { 1 } else { 0 };
+    t2g_sret_off = 8;
+    t2g_ret_slot = if t2g_ty_kind(t2g_ret_ty) != TY_VOID && t2g_ty_kind(t2g_ret_ty) != TY_NEVER { t2g_tmp_slot(t2g_ret_ty) } else { 0 };
+    if t2g_ret_is_agg != 0 && t2g_ret_slot != 0 { t2g_zero_slot(t2g_ret_slot, t2g_ty_size(t2g_ret_ty)); }
+
+    t2_bind_label(t2g_fn_lbl[fid]);
+    int dbg_start = t2_code_len;
+    if g_dwarf_enabled {
+        str fpath = if f.kind == FN_NORMAL && f.item_or_expr >= 0 && f.item_or_expr < g_items_len { g_item_files[f.item_or_expr] } else { "main.zx" };
+        if fpath.len == 0 { fpath = "main.zx"; }
+        t2g_cur_file_idx = dw_intern_file(fpath);
+        if f.line > 0 {
+            dw_add_line(t2_code_len, t2g_cur_file_idx, f.line, 1);
+        }
+    }
+    t2_push_mask(0x4BF0); t2_add_imm(T2_R11, T2_SP, 24);
+    t2g_frame_patch = t2_sub_imm_patchable(T2_SP, T2_SP);
+
+    int p_off = if t2g_ret_is_agg != 0 { 12 } else { 8 }; int i = 0;
+    while i < f.params_len {
+        int pid = g_ints[f.params_start + i]; int pty = g_params[pid].ty; int psym = g_params[pid].sym_id;
+        int psz = t2g_ty_size(pty);
+        int asz = if xl_is_aggregate(pty) { t2_align_up(psz, 4) } else if t2g_is_i64(pty) || t2g_ty_kind(pty) == TY_FLOAT { 8 } else { 4 };
+        t2g_copy_mem(T2_R11, t2g_sym_slot(psym), T2_R11, p_off, psz);
+        p_off += asz; i += 1;
+    }
+
+    int body_is_expr = 0; int body_id = -1;
+    if f.kind == FN_NORMAL { body_is_expr = g_items[f.item_or_expr].body_is_expr; body_id = g_items[f.item_or_expr].body_id; }
+    else if f.kind == FN_MONO { body_is_expr = g_monos[f.item_or_expr].body_is_expr; body_id = g_monos[f.item_or_expr].body_id; }
+    else if f.kind == FN_LAMBDA { body_is_expr = g_exprs[f.item_or_expr].c; body_id = g_exprs[f.item_or_expr].b; }
+    else if f.kind == FN_CLASS_METHOD { body_is_expr = g_cmethods[f.item_or_expr].body_is_expr; body_id = g_cmethods[f.item_or_expr].body_id; }
+    else if f.kind == FN_CLASS_CTOR { body_id = g_cdecls[g_classes[f.item_or_expr].decl_id].ctor_body_block; }
+    else if f.kind == FN_CLASS_DTOR { ClassDeclNode dd = g_cdecls[g_classes[f.item_or_expr].decl_id]; body_id = if dd.has_dtor != 0 { dd.dtor_body_block } else { -1 }; }
+
+    if body_is_expr == 1 { t2g_expr_coerced(body_id, t2g_ret_slot, t2g_ret_ty); }
+    else if body_id >= 0 { t2g_block(body_id, t2g_ret_slot); }
+    if t2g_ret_is_agg != 0 && t2g_ret_slot != 0 { t2_ldr(T2_R4, T2_R11, t2g_sret_off); t2g_copy_mem(T2_R4, 0, T2_R11, t2g_ret_slot, t2g_ty_size(t2g_ret_ty)); }
+    t2_b(t2g_ret_lbl);
+    t2_bind_label(t2g_ret_lbl);
+    if t2g_ret_is_agg == 0 && t2g_ty_kind(t2g_ret_ty) != TY_VOID && t2g_ty_kind(t2g_ret_ty) != TY_NEVER {
+        t2g_load_i64(T2_R11, t2g_ret_slot, t2g_ret_ty);
+    }
+    t2_patch_movw_movt(t2_code, t2g_frame_patch, t2_align_up(t2g_frame_size + 16, 8));
+    t2_sub_imm(T2_SP, T2_R11, 24);
+    t2_pop_mask(0x8BF0);
+    if g_dwarf_enabled && f.kind != FN_LAMBDA {
+        dw_push_func(DbgFunc {
+            name: f.name, code_start: dbg_start, code_end: t2_code_len,
+            file_idx: t2g_cur_file_idx, line: f.line, ret_ty_idx: dw_intern_ty(t2g_ret_ty),
+            loc_start: g_dw_locs_len, loc_len: 0,
+        });
+    }
+}
+
+fn t2g_compile() => bool {
+    t2g_failed = 0; t2g_str_len = 0; t2_new(); rwa_allocate();
+    if g_dwarf_enabled { dw_reset(); }
+    t2g_fn_lbl = t2g_alloc_ints(g_fns_len, -1);
+    t2g_clos_drop_lbl = t2g_alloc_ints(g_fns_len, -1);
+    t2g_global_off = t2g_alloc_ints(g_items_len, 0);
+    t2g_class_ti_off = t2g_alloc_ints(g_classes_len, -1);
+    t2g_class_vt_off = t2g_alloc_ints(g_classes_len, -1);
+    t2g_class_itmap_off = t2g_alloc_ints(g_classes_len, -1);
+    t2g_ciface_it_off = t2g_alloc_ints(g_sem_cifaces_len, -1);
+    t2g_sym_off = t2g_alloc_ints(g_syms_len, 0);
+    t2g_sym_has = t2g_alloc_ints(g_syms_len, 0);
+    t2g_sym_dflag = t2g_alloc_ints(g_syms_len, 0);
+    t2g_sym_dirty_len = 0;
+
+    int i = 0;
+    while i < g_fns_len {
+        if sema_fn_unavail_pkg(i).len > 0 { i += 1; continue; }
+        FnInfo f = g_fns[i];
+        if f.kind == FN_EXTERN && f.abi == "native" {
+            int lbl = rwa_lookup_extern(f.name);
+            if lbl < 0 { diag_error("E0401", str_concat3("unknown native extern '", f.name, "' on windows-arm"), f.line, f.col); return false; }
+            t2g_fn_lbl[i] = lbl;
+        } else if f.kind == FN_EXTERN && f.abi == "c" { t2g_fn_lbl[i] = t2_new_label(); }
+        else if (f.kind == FN_NORMAL && f.tp_len == 0) || f.kind == FN_MONO || f.kind == FN_LAMBDA
+            || (f.kind == FN_CLASS_METHOD && f.tp_len == 0) || f.kind == FN_CLASS_CTOR || f.kind == FN_CLASS_DTOR || f.kind == FN_DROP_GLUE {
+            t2g_fn_lbl[i] = t2_new_label();
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < g_items_len {
+        if g_items[i].kind == IT_GLOBAL { t2g_global_off[i] = t2_alloc_data(t2g_ty_size(g_items[i].ty), t2g_ty_align(g_items[i].ty)); }
+        i += 1;
+    }
+    int init_lbl = t2_new_label();
+    int main_lbl = if g_entry_fn >= 0 { t2g_fn_lbl[g_entry_fn] } else { init_lbl };
+    bool main_ret_int = g_entry_fn >= 0 && t2g_ty_kind(g_fns[g_entry_fn].ret_ty) == TY_INT;
+    rwa_emit(init_lbl, main_lbl, main_ret_int);
+
+    t2g_reset_fn(); t2_bind_label(init_lbl);
+    t2_push_mask(0x4BF0); t2_add_imm(T2_R11, T2_SP, 24);
+    int ifp = t2_sub_imm_patchable(T2_SP, T2_SP);
+    i = 0;
+    while i < g_items_len {
+        if g_items[i].kind == IT_GLOBAL && g_items[i].body_id >= 0 {
+            int gty = g_items[i].ty; int gt = t2g_tmp_slot(gty); t2g_expr_coerced(g_items[i].body_id, gt, gty);
+            t2_mov_reloc(T2_R4, T2_REL_DATA, t2g_global_off[i]); t2g_copy_mem(T2_R4, 0, T2_R11, gt, t2g_ty_size(gty));
+        }
+        i += 1;
+    }
+    t2_patch_movw_movt(t2_code, ifp, t2_align_up(t2g_frame_size + 16, 8));
+    t2_sub_imm(T2_SP, T2_R11, 24); t2_pop_mask(0x8BF0);
+
+    i = 0;
+    while i < g_fns_len {
+        FnInfo f = g_fns[i];
+        if sema_fn_unavail_pkg(i).len == 0 && t2g_fn_lbl[i] >= 0 && f.kind != FN_EXTERN {
+            if f.kind == FN_DROP_GLUE { t2_bind_label(t2g_fn_lbl[i]); t2_bx(T2_LR); }
+            else { t2g_emit_fn_body(i); }
+        }
+        i += 1;
+    }
+    t2_finalize_labels();
+    if t2_unbound > 0 {
+        diag_error("E0402", str_concat("windows-arm backend: unbound code label id=", int_to_str(t2_first_unbound)), 0, 0);
+        return false;
+    }
+    return t2g_failed == 0;
+}

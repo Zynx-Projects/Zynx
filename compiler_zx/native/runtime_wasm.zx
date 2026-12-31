@@ -1,0 +1,119 @@
+//! WebAssembly runtime primitive classifier & host ABI definitions.
+//! Shared by `wasm32-browser` (`zynx_env_v1`) and `wasm32-wasi` (`wasi_snapshot_preview1`).
+//!
+//! Non-portable native primitives (`run_cmd`, `thread_*`, `dl_*`, `ffi_call*`, `linux_syscall6`)
+//! are rejected with `E0401` strictly when reachable from entry / `@export("wasm")` roots.
+
+import "./wasm_enc";
+
+val int WRT_UNSUPPORTED = -1;
+val int WRT_INLINE_OS_ID = 1;
+val int WRT_INLINE_ARCH_ID = 2;
+val int WRT_INLINE_COPY_BYTES = 3;
+val int WRT_INLINE_STR_FROM_PARTS = 4;
+val int WRT_INLINE_ATOMIC_ADD = 5;
+val int WRT_INLINE_ATOMIC_CAS = 6;
+val int WRT_INLINE_STR_FREE = 7;
+
+val int WRT_HOST_PRINT = 10;
+val int WRT_HOST_EPRINT = 11;
+val int WRT_HOST_READ_BYTE = 12;
+val int WRT_HOST_EXIT = 13;
+val int WRT_HOST_ARG_COUNT = 14;
+val int WRT_HOST_ARG_GET = 15;
+val int WRT_HOST_ENV_GET = 16;
+val int WRT_HOST_CLOCK_NS = 17;
+val int WRT_HOST_SLEEP_MS = 18;
+val int WRT_HOST_READ_FILE = 19;
+val int WRT_HOST_WRITE_FILE = 20;
+val int WRT_HOST_APPEND_FILE = 21;
+val int WRT_HOST_FILE_EXISTS = 22;
+val int WRT_HOST_FILE_SIZE = 23;
+val int WRT_HOST_REMOVE_FILE = 24;
+val int WRT_HOST_RENAME_FILE = 25;
+val int WRT_HOST_IS_DIR = 26;
+val int WRT_HOST_IS_FILE = 27;
+val int WRT_HOST_IS_SYMLINK = 28;
+val int WRT_HOST_MKDIR = 29;
+val int WRT_HOST_RMDIR = 30;
+val int WRT_HOST_DIR_OPEN = 31;
+val int WRT_HOST_DIR_NEXT = 32;
+val int WRT_HOST_DIR_CLOSE = 33;
+val int WRT_HOST_GETCWD = 34;
+val int WRT_HOST_CHDIR = 35;
+val int WRT_HOST_ENV_RAW_PTR = 36;
+val int WRT_HOST_ENV_SWAP_RAW = 37;
+
+val int WRT_ALLOC = 50;
+val int WRT_REALLOC = 51;
+val int WRT_FREE = 52;
+
+// Intrinsic opcodes for `@extern("wasm-intrinsic")` used by `std/sys/wasm_rt.zx`.
+val int WINTR_MEM_SIZE = 100;
+val int WINTR_MEM_GROW = 101;
+val int WINTR_MEM_FILL = 102;
+val int WINTR_MEM_COPY = 103;
+val int WINTR_UNREACHABLE = 104;
+
+fn wrt_classify_native(str name) => int {
+    if name == "os_id" { return WRT_INLINE_OS_ID; }
+    if name == "arch_id" { return WRT_INLINE_ARCH_ID; }
+    if name == "copy_bytes" { return WRT_INLINE_COPY_BYTES; }
+    if name == "str_from_parts" { return WRT_INLINE_STR_FROM_PARTS; }
+    if name == "atomic_add" { return WRT_INLINE_ATOMIC_ADD; }
+    if name == "atomic_cas" { return WRT_INLINE_ATOMIC_CAS; }
+    if name == "str_free" { return WRT_INLINE_STR_FREE; }
+    if name == "alloc" { return WRT_ALLOC; }
+    if name == "realloc_bytes" { return WRT_REALLOC; }
+    if name == "free" { return WRT_FREE; }
+
+    if name == "print" { return WRT_HOST_PRINT; }
+    if name == "eprint" { return WRT_HOST_EPRINT; }
+    if name == "read_byte" { return WRT_HOST_READ_BYTE; }
+    if name == "exit_proc" { return WRT_HOST_EXIT; }
+    if name == "arg_count" { return WRT_HOST_ARG_COUNT; }
+    if name == "arg_get" { return WRT_HOST_ARG_GET; }
+    if name == "env_get" { return WRT_HOST_ENV_GET; }
+    if name == "env_raw_ptr" { return WRT_HOST_ENV_RAW_PTR; }
+    if name == "env_swap_raw" { return WRT_HOST_ENV_SWAP_RAW; }
+    if name == "clock_monotonic_ns" { return WRT_HOST_CLOCK_NS; }
+    if name == "sleep_ms" { return WRT_HOST_SLEEP_MS; }
+
+    if name == "read_file" { return WRT_HOST_READ_FILE; }
+    if name == "write_file" { return WRT_HOST_WRITE_FILE; }
+    if name == "append_file" { return WRT_HOST_APPEND_FILE; }
+    if name == "file_exists" { return WRT_HOST_FILE_EXISTS; }
+    if name == "file_size" { return WRT_HOST_FILE_SIZE; }
+    if name == "remove_file" { return WRT_HOST_REMOVE_FILE; }
+    if name == "rename_file" { return WRT_HOST_RENAME_FILE; }
+    if name == "is_dir" { return WRT_HOST_IS_DIR; }
+    if name == "is_file" { return WRT_HOST_IS_FILE; }
+    if name == "is_symlink" { return WRT_HOST_IS_SYMLINK; }
+    if name == "mkdir" { return WRT_HOST_MKDIR; }
+    if name == "rmdir" { return WRT_HOST_RMDIR; }
+    if name == "dir_open" { return WRT_HOST_DIR_OPEN; }
+    if name == "dir_next_raw" { return WRT_HOST_DIR_NEXT; }
+    if name == "dir_close" { return WRT_HOST_DIR_CLOSE; }
+    if name == "getcwd_raw" { return WRT_HOST_GETCWD; }
+    if name == "chdir" { return WRT_HOST_CHDIR; }
+
+    // Explicitly unsupported on WASM: run_cmd, run_cmd_capture_raw, thread_*, dl_*, ffi_call*, linux_syscall6.
+    return WRT_UNSUPPORTED;
+}
+
+fn wrt_classify_intrinsic(str name) => int {
+    if name == "wasm_mem_size" { return WINTR_MEM_SIZE; }
+    if name == "wasm_mem_grow" { return WINTR_MEM_GROW; }
+    if name == "wasm_mem_fill" { return WINTR_MEM_FILL; }
+    if name == "wasm_mem_copy" { return WINTR_MEM_COPY; }
+    if name == "wasm_unreachable" { return WINTR_UNREACHABLE; }
+    return -1;
+}
+
+fn wrt_is_pure_inline(int cls) => bool {
+    return cls >= 1 && cls <= 9;
+}
+
+fn wrt_host_mod_name(int target) => str {
+    return if target == XTARGET_WASI { "wasi_snapshot_preview1" } else { "zynx_env_v1" };
+}

@@ -2,18 +2,82 @@
 // Section 1: Standard Library Imports & Core Containers
 // =========================================================================
 
-import "std/console";
-import "std/fs";
-import "std/mem";
-import "std/os";
+import "std/io/console";
+import "std/io/fs";
+import "std/core/mem";
+import "std/sys/os";
 
 bool g_cli_unchecked = false;
 bool g_cli_strict = false;
 bool g_cli_no_dep_lock = false;
 int g_cli_opt = 0; // 0=-O0 (default), 1=-O1, 2=-O/-O2, 3=-O3
+int g_cli_page_size = 65536; // Linux ARM64 ELF64 segment align: 4096 | 16384 | 65536
+int g_cli_fp_contract = 0; // 0=off (strict IEEE-754), 1=fast (FMA contraction opt-in)
+int g_cli_target_cpu = 0; // 0=generic, 1=apple-m1, 2=neoverse-n1
+bool g_cli_feat_lse = false;
+bool g_cli_feat_crc = false;
+bool g_cli_feat_sha2 = false;
 bool g_cli_zir = false;
 bool g_cli_emit_zir = false;
-int g_compile_target = 0; // 1=windows-x64, 2=linux-x64, 3=macos-arm64
+bool g_cli_reproducible = false;
+int g_cli_pe_timestamp = 0;
+int g_compile_target = 0; // 1=windows-x64, 2=linux-x64, 3=macos-arm64, 4=linux-arm64, 5=wasm32-browser, 6=wasm32-wasi, 7=linux-x86, 8=windows-x86, 9=linux-arm, 10=windows-arm
+int g_ptr_size = 8; // 8 on 64-bit targets, 4 on wasm32/x86/arm32
+int g_cli_wasm_stack_size = 1048576; // default 1 MiB shadow stack
+int g_cli_wasm_init_mem = 32; // default 32 pages (2 MiB)
+int g_cli_wasm_max_mem = 32768; // default 32768 pages (2 GiB)
+bool g_cli_wasm_reactor = false;
+
+val int XTARGET_WASM32 = 5;
+val int XTARGET_WASI = 6;
+val int XTARGET_LINUX_X86 = 7;
+val int XTARGET_WINDOWS_X86 = 8;
+val int XTARGET_LINUX_ARM = 9;
+val int XTARGET_WINDOWS_ARM = 10;
+
+fn target_os(int t) => int {
+    if t == 1 || t == 8 || t == 10 { return OS_WINDOWS; }
+    if t == 2 || t == 4 || t == 7 || t == 9 { return OS_LINUX; }
+    if t == 3 { return OS_MACOS; }
+    if t == 5 { return OS_WASM; }
+    if t == 6 { return OS_WASI; }
+    return 0;
+}
+
+fn target_arch(int t) => int {
+    if t == 1 || t == 2 { return ARCH_X64; }
+    if t == 3 || t == 4 { return ARCH_ARM64; }
+    if t == 5 || t == 6 { return ARCH_WASM32; }
+    if t == 7 || t == 8 { return ARCH_X86; }
+    if t == 9 || t == 10 { return ARCH_ARM; }
+    return 0;
+}
+
+fn target_is_wasm(int t) => bool {
+    return t == 5 || t == 6;
+}
+
+fn target_is_32bit(int t) => bool {
+    return t >= 5 && t <= 10;
+}
+
+fn target_ptr_size(int t) => int {
+    return if target_is_32bit(t) { 4 } else { 8 };
+}
+
+fn target_canonical_name(int t) => str {
+    if t == 1 { return "windows-x64"; }
+    if t == 2 { return "linux-x64"; }
+    if t == 3 { return "macos-arm64"; }
+    if t == 4 { return "linux-arm64"; }
+    if t == 5 { return "wasm32-browser"; }
+    if t == 6 { return "wasm32-wasi"; }
+    if t == 7 { return "linux-x86"; }
+    if t == 8 { return "windows-x86"; }
+    if t == 9 { return "linux-arm"; }
+    if t == 10 { return "windows-arm"; }
+    return "unknown";
+}
 *int g_fn_live = null;
 int g_fn_live_len = 0;
 

@@ -15,6 +15,7 @@ fn xu32(int x) => int {
 *int xsha_st_buf = null;
 *int xsha_w_buf = null;
 *u8 xsha_tail_buf = null;
+*u8 xsha_zero4k_digest = null;
 int xsha_inited = 0;
 
 fn xsha_init_tables() => void {
@@ -26,6 +27,7 @@ fn xsha_init_tables() => void {
     xsha_st_buf = alloc(8 * 8) as *int;
     xsha_w_buf = alloc(64 * 8) as *int;
     xsha_tail_buf = alloc(128);
+    xsha_zero4k_digest = alloc(32);
 
     xsha_k = alloc(64 * 8) as *int;
     xsha_k[0] = 0x428a2f98;  xsha_k[1] = 0x71374491;  xsha_k[2] = 0xb5c0fbcf;  xsha_k[3] = 0xe9b5dba5;
@@ -44,29 +46,27 @@ fn xsha_init_tables() => void {
     xsha_k[52] = 0x391c0cb3; xsha_k[53] = 0x4ed8aa4a; xsha_k[54] = 0x5b9cca4f; xsha_k[55] = 0x682e6ff3;
     xsha_k[56] = 0x748f82ee; xsha_k[57] = 0x78a5636f; xsha_k[58] = 0x84c87814; xsha_k[59] = 0x8cc70208;
     xsha_k[60] = 0x90befffa; xsha_k[61] = 0xa4506ceb; xsha_k[62] = 0xbef9a3f7; xsha_k[63] = 0xc67178f2;
+    // Precompute digest of an all-zero 4096-byte page for Mach-O CodeDirectory gap skipping.
+    *u8 zbuf = alloc(4096);
+    *int zp = zbuf as *int;
+    int zi = 0;
+    while zi < 512 { zp[zi] = 0; zi += 1; }
+    xsha256_slice(zbuf, 0, 4096, xsha_zero4k_digest, 0);
+    free(zbuf);
 }
 
 fn xsha_compress(*int st, *u8 blk, int blk_off, *int w) => void {
     *int kt = xsha_k;
     int m32 = XU32_MASK;
+    int off = blk_off;
 
     int i = 0;
     while i < 16 {
-        int off = blk_off + (i << 2);
         w[i] = ((blk[off] as int) << 24)
             | ((blk[off + 1] as int) << 16)
             | ((blk[off + 2] as int) << 8)
             | (blk[off + 3] as int);
-        i += 1;
-    }
-
-    i = 16;
-    while i < 64 {
-        int w15 = w[i - 15];
-        int s0 = (((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3)) & m32;
-        int w2 = w[i - 2];
-        int s1 = (((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10)) & m32;
-        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & m32;
+        off += 4;
         i += 1;
     }
 
@@ -79,23 +79,32 @@ fn xsha_compress(*int st, *u8 blk, int blk_off, *int w) => void {
     int g = st[6];
     int h = st[7];
 
+    // Split rounds 0..15 and 16..63 with 2x unrolling and minimal locals so all
+    // hot variables stay within the compact FP offset window on ARM64.
+    int t1 = 0;
+    int wi = 0;
     i = 0;
+    while i < 16 {
+        t1 = (h + (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7)))
+            + ((e & f) ^ ((~e) & g)) + kt[i] + w[i]) & m32;
+        h = g; g = f; f = e; e = (d + t1) & m32; d = c; c = b; b = a;
+        a = (t1 + (((b >> 2) | (b << 30)) ^ ((b >> 13) | (b << 19)) ^ ((b >> 22) | (b << 10)))
+            + ((b & c) ^ (b & d) ^ (c & d))) & m32;
+        i += 1;
+    }
     while i < 64 {
-        int s1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & m32;
-        int ch = (e & f) ^ ((~e) & g);
-        int temp1 = (h + s1 + ch + kt[i] + w[i]) & m32;
-        int s0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & m32;
-        int maj = (a & b) ^ (a & c) ^ (b & c);
-        int temp2 = (s0 + maj) & m32;
-
-        h = g;
-        g = f;
-        f = e;
-        e = (d + temp1) & m32;
-        d = c;
-        c = b;
-        b = a;
-        a = (temp1 + temp2) & m32;
+        t1 = w[(i + 1) & 15];
+        wi = w[(i + 14) & 15];
+        wi = (w[i & 15]
+            + (((t1 >> 7) | (t1 << 25)) ^ ((t1 >> 18) | (t1 << 14)) ^ (t1 >> 3))
+            + w[(i + 9) & 15]
+            + (((wi >> 17) | (wi << 15)) ^ ((wi >> 19) | (wi << 13)) ^ (wi >> 10))) & m32;
+        w[i & 15] = wi;
+        t1 = (h + (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7)))
+            + ((e & f) ^ ((~e) & g)) + kt[i] + wi) & m32;
+        h = g; g = f; f = e; e = (d + t1) & m32; d = c; c = b; b = a;
+        a = (t1 + (((b >> 2) | (b << 30)) ^ ((b >> 13) | (b << 19)) ^ ((b >> 22) | (b << 10)))
+            + ((b & c) ^ (b & d) ^ (c & d))) & m32;
         i += 1;
     }
 
@@ -127,10 +136,11 @@ fn xsha256_slice(*u8 data, int data_off, int len, *u8 out_buf, int out_off) => v
 
     int rem_start = data_off + (full_blocks << 6);
     int rem_len = len & 63;
-    int i = 0;
-    while i < 128 {
-        tail[i] = 0;
-        i += 1;
+    *int tp = tail as *int;
+    int ti = 0;
+    while ti < 16 {
+        tp[ti] = 0;
+        ti += 1;
     }
     if rem_len > 0 {
         copy_bytes(tail, &data[rem_start], rem_len);
@@ -141,7 +151,7 @@ fn xsha256_slice(*u8 data, int data_off, int len, *u8 out_buf, int out_off) => v
     int bit_len = len << 3;
     int bpos = total_tail - 1;
     int bl_rem = bit_len;
-    i = 0;
+    int i = 0;
     while i < 8 {
         tail[bpos - i] = (bl_rem & 255) as u8;
         bl_rem >>= 8;
@@ -163,4 +173,25 @@ fn xsha256_slice(*u8 data, int data_off, int len, *u8 out_buf, int out_off) => v
         out_buf[p + 3] = (word & 255) as u8;
         i += 1;
     }
+}
+
+fn xsha256_page4k(*u8 data, int data_off, *u8 out_buf, int out_off) => void {
+    xsha_init_tables();
+    if (((data_off & 7) == 0) && (((data as int) & 7) == 0)) {
+        *int p = (&data[data_off]) as *int;
+        int i = 0;
+        bool all_zero = true;
+        while i < 512 {
+            if p[i] != 0 {
+                all_zero = false;
+                break;
+            }
+            i += 1;
+        }
+        if all_zero {
+            copy_bytes(&out_buf[out_off], xsha_zero4k_digest, 32);
+            return;
+        }
+    }
+    xsha256_slice(data, data_off, 4096, out_buf, out_off);
 }

@@ -1,0 +1,15 @@
+struct BoxCb {
+    Fn() => int cb;
+}
+class Counter {
+    pub int n;
+    pub Counter(int n) { this.n = n; }
+    pub fn makeBox() => BoxCb {
+        return BoxCb { cb: () => int { return this.n; } };
+    }
+}
+fn main() => int {
+    Counter c = Counter(5);
+    BoxCb b = c.makeBox();
+    return 0;
+}

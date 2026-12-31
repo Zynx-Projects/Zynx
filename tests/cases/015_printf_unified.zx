@@ -1,4 +1,4 @@
-import "std/console";
+import "std/io/console";
 
 val str GLOBAL_FMT = "global:{tag}={valNum%04d}\n";
 

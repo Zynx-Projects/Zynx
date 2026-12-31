@@ -1,4 +1,4 @@
-import "std/async";
+import "std/sync/async";
 
 fn bad() => int {
     return yieldOnce(1).await;

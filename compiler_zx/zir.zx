@@ -115,6 +115,7 @@ struct ZirFn {
     int ret_ty;
     int num_spills;
     int num_pregs_used;
+    int num_fpregs_used;
     int lowered;
 }
 
@@ -165,6 +166,10 @@ int g_zl_failed = 0;
 int g_zl_loop_depth = 0;
 *int g_zl_sym_slot = null;
 int g_zl_sym_slot_cap = 0;
+*int g_zl_sym_dirty = null;
+int g_zl_sym_dirty_len = 0;
+int g_zl_sym_dirty_cap = 0;
+*float g_zir_fb_buf = null;
 *int g_zl_slot_ty = null;
 int g_zl_slot_cap = 0;
 int g_zl_slots_len = 0;
@@ -252,18 +257,25 @@ fn zir_float_bits(str s) => int {
         }
         fval = fval + (fpart as float) / denom;
     }
-    int e = 0;
-    if exp10 > 0 {
-        while e < exp10 { fval = fval * 10.0; e += 1; }
-    } else {
-        while e > exp10 { fval = fval / 10.0; e -= 1; }
+    if exp10 > 340 { exp10 = 340; }
+    if exp10 < -340 { exp10 = -340; }
+    int e = if exp10 < 0 { 0 - exp10 } else { exp10 };
+    float base = 10.0;
+    float p = 1.0;
+    while e > 0 {
+        if (e & 1) != 0 { p = p * base; }
+        base = base * base;
+        e = e >> 1;
     }
-    *float fp = alloc(8) as *float;
-    fp[0] = fval;
-    *int ip = fp as *int;
+    if exp10 > 0 { fval = fval * p; }
+    else if exp10 < 0 { fval = fval / p; }
+    if g_zir_fb_buf == null {
+        g_zir_fb_buf = alloc(8) as *float;
+    }
+    g_zir_fb_buf[0] = fval;
+    *int ip = g_zir_fb_buf as *int;
     int bits = ip[0];
     if neg == 1 { bits = bits ^ zir_int_min(); }
-    free(fp as *u8);
     return bits;
 }
 
@@ -541,6 +553,13 @@ fn zl_get_slot(int sym_id, int ty) => int {
     int s = g_zl_slots_len;
     g_zl_slot_ty[s] = zty;
     g_zl_sym_slot[sym_id] = s;
+    if g_zl_sym_dirty_len >= g_zl_sym_dirty_cap {
+        int dcap = if g_zl_sym_dirty_cap == 0 { 64 } else { g_zl_sym_dirty_cap * 2 };
+        g_zl_sym_dirty = realloc_bytes(g_zl_sym_dirty as *u8, dcap * 8) as *int;
+        g_zl_sym_dirty_cap = dcap;
+    }
+    g_zl_sym_dirty[g_zl_sym_dirty_len] = sym_id;
+    g_zl_sym_dirty_len += 1;
     g_zl_slots_len += 1;
     return s;
 }
@@ -816,15 +835,32 @@ fn zl_lower_expr(int e_id) => int {
         int crty = zir_ty_from_ast(cf.ret_ty);
         if crty < 0 { g_zl_failed = 1; return -1; }
         int astart = g_zir_args_len;
-        int ai = 0;
-        while ai < e.list_len {
-            int ae = g_ints[e.list_start + ai];
-            int az = zir_ty_from_ast(g_exprs[ae].ty);
-            if !zl_is_scalar_ty(az) { g_zl_failed = 1; return -1; }
-            int av = zl_lower_expr(ae);
-            if g_zl_failed != 0 { return -1; }
-            zir_push_arg(av);
-            ai += 1;
+        if e.list_len > 0 {
+            *int tmp_args = alloc(e.list_len * 8) as *int;
+            int ai = 0;
+            while ai < e.list_len {
+                int ae = g_ints[e.list_start + ai];
+                int az = zir_ty_from_ast(g_exprs[ae].ty);
+                if !zl_is_scalar_ty(az) {
+                    free(tmp_args as *u8);
+                    g_zl_failed = 1;
+                    return -1;
+                }
+                int av = zl_lower_expr(ae);
+                if g_zl_failed != 0 {
+                    free(tmp_args as *u8);
+                    return -1;
+                }
+                tmp_args[ai] = av;
+                ai += 1;
+            }
+            astart = g_zir_args_len;
+            ai = 0;
+            while ai < e.list_len {
+                zir_push_arg(tmp_args[ai]);
+                ai += 1;
+            }
+            free(tmp_args as *u8);
         }
         return zl_emit(ZOP_CALL, crty, callee, astart, e.list_len, e.line);
     }
@@ -1039,18 +1075,25 @@ fn zir_lower_fn(int fn_id) => int {
     }
     if body_id < 0 { return -1; }
 
-    // Prepare per-function lowering buffers.
+    // Prepare per-function lowering buffers (O(touched) dirty clear, not O(g_syms_len)).
     if g_syms_len > g_zl_sym_slot_cap {
-        int ncap = if g_zl_sym_slot_cap == 0 { 128 } else { g_zl_sym_slot_cap };
+        int ocap = g_zl_sym_slot_cap;
+        int ncap = if ocap == 0 { 128 } else { ocap };
         while ncap < g_syms_len { ncap = ncap * 2; }
         g_zl_sym_slot = realloc_bytes(g_zl_sym_slot as *u8, ncap * 8) as *int;
+        int zi = ocap;
+        while zi < ncap { g_zl_sym_slot[zi] = -1; zi += 1; }
         g_zl_sym_slot_cap = ncap;
     }
-    int si = 0;
-    while si < g_syms_len {
-        g_zl_sym_slot[si] = -1;
-        si += 1;
+    int di = 0;
+    while di < g_zl_sym_dirty_len {
+        int dsym = g_zl_sym_dirty[di];
+        if dsym >= 0 && dsym < g_zl_sym_slot_cap {
+            g_zl_sym_slot[dsym] = -1;
+        }
+        di += 1;
     }
+    g_zl_sym_dirty_len = 0;
     g_zl_slots_len = 0;
     g_zl_tbbs_len = 0;
     g_zl_tinsts_len = 0;
@@ -1230,8 +1273,13 @@ fn zir_verify_fn(int zfn_id) => bool {
                 diag_error("E0402", "ZIR verifier: invalid CBR condition vreg", bb.line, 0);
                 return false;
             }
-            if bb.succ0 < zf.bb_start || bb.succ0 >= bb_end || bb.succ1 < zf.bb_start || bb.succ1 >= bb_end {
+            if bb.succ0 < zf.bb_start || bb.succ0 >= bb_end || bb.succ1 < zf.bb_start || bb.succ1 >= bb_end
+                || g_zir_bbs[bb.succ0].dead != 0 || g_zir_bbs[bb.succ1].dead != 0 {
                 diag_error("E0402", "ZIR verifier: invalid CBR successor", bb.line, 0);
+                return false;
+            }
+            if g_zir_bbs[bb.succ0].param_len != 0 || g_zir_bbs[bb.succ1].param_len != 0 {
+                diag_error("E0402", "ZIR verifier: CBR successor has unexpected block params", bb.line, 0);
                 return false;
             }
         } else if bb.term_kind == ZTERM_RET && bb.term_val >= 0 {
@@ -1271,6 +1319,10 @@ fn zir_verify_fn(int zfn_id) => bool {
                         return false;
                     }
                 } else if ins.op == ZOP_CALL {
+                    if ins.a < 0 || ins.a >= g_fns_len {
+                        diag_error("E0402", "ZIR verifier: invalid CALL target function", ins.line, 0);
+                        return false;
+                    }
                     int ai = 0;
                     while ai < ins.aux {
                         if !zir_vreg_in_fn(zf, g_zir_args[ins.b + ai]) {
@@ -1358,6 +1410,10 @@ fn zir_opt_pass(int zfn_id) => bool {
     *int slot_read_other = alloc((if sn > 0 { sn } else { 1 }) * 8) as *int;
     *int slot_writer_bb = alloc((if sn > 0 { sn } else { 1 }) * 8) as *int;
     *int uses = alloc((if vn > 0 { vn } else { 1 }) * 8) as *int;
+
+    if zir_prune_unreachable(zfn_id) {
+        changed = true;
+    }
 
     int i = 0;
     while i < vn { copy_of[i] = -1; uses[i] = 0; i += 1; }
@@ -1636,9 +1692,8 @@ fn zir_opt_fn(int zfn_id, int level) => void {
 // =========================================================================
 
 fn zir_reg_pool_size(int target) => int {
-    if target == 2 { return 4; } // XTARGET_LINUX: RBX, R12, R13, R14
-    if target == 3 { return 9; } // XTARGET_MACOS_ARM64: X19..X27
-    return 6;                    // XTARGET_WINDOWS: RBX, RDI, RSI, R12, R13, R14
+    if target == 3 || target == 4 { return 10; } // ARM64 (macOS & Linux): X19..X28
+    return 4;                    // x64 (Linux & Windows): RBX, R12, R13, R14 (RDI/RSI clobbered by internal calls)
 }
 
 fn zir_lsra_fn(int zfn_id, int target) => void {
@@ -1712,6 +1767,10 @@ fn zir_lsra_fn(int zfn_id, int target) => void {
                     ivs[r2].uses += 1;
                     ivs[r2].weight += mult;
                 } else if ins.op == ZOP_CALL {
+                    if ins.a < 0 || ins.a >= g_fns_len {
+                        diag_error("E0402", "ZIR verifier: invalid CALL target function", ins.line, 0);
+                        return false;
+                    }
                     int ai = 0;
                     while ai < ins.aux {
                         int rv = g_zir_args[ins.b + ai] - v0;
@@ -1746,36 +1805,122 @@ fn zir_lsra_fn(int zfn_id, int target) => void {
         }
         i += 1;
     }
-    i = 1;
-    while i < cnt {
-        int key = order[i];
-        int j = i - 1;
-        while j >= 0 && (ivs[order[j]].start_pos > ivs[key].start_pos
-            || (ivs[order[j]].start_pos == ivs[key].start_pos && ivs[order[j]].vreg > ivs[key].vreg)) {
-            order[j + 1] = order[j];
-            j -= 1;
+    // Deterministic O(N log N) bottom-up merge sort by (start_pos, vreg).
+    if cnt > 1 {
+        *int tmp_ord = alloc(cnt * 8) as *int;
+        int width = 1;
+        while width < cnt {
+            int left = 0;
+            while left < cnt {
+                int mid = left + width;
+                if mid > cnt { mid = cnt; }
+                int right = left + width * 2;
+                if right > cnt { right = cnt; }
+                int p1 = left;
+                int p2 = mid;
+                int out_p = left;
+                while p1 < mid && p2 < right {
+                    int a_idx = order[p1];
+                    int b_idx = order[p2];
+                    if ivs[a_idx].start_pos < ivs[b_idx].start_pos
+                        || (ivs[a_idx].start_pos == ivs[b_idx].start_pos && ivs[a_idx].vreg <= ivs[b_idx].vreg) {
+                        tmp_ord[out_p] = a_idx;
+                        p1 += 1;
+                    } else {
+                        tmp_ord[out_p] = b_idx;
+                        p2 += 1;
+                    }
+                    out_p += 1;
+                }
+                while p1 < mid { tmp_ord[out_p] = order[p1]; p1 += 1; out_p += 1; }
+                while p2 < right { tmp_ord[out_p] = order[p2]; p2 += 1; out_p += 1; }
+                left = right;
+            }
+            int cp = 0;
+            while cp < cnt { order[cp] = tmp_ord[cp]; cp += 1; }
+            width = width * 2;
         }
-        order[j + 1] = key;
-        i += 1;
+        free(tmp_ord as *u8);
     }
 
     // Note: cross-block values currently flow through frame slots, so each SSA vreg's
     // exact live range ends at its last use `end_pos` (no bogus back-edge extension needed).
 
-    // Linear scan allocation.
+    // Linear scan allocation: separate ARM64 FPR pool D8..D15 (preg = 100..107) for F64.
+    bool use_fpr = (target == 3 || target == 4);
+    int fpool = 8;
     *int active_iv = alloc((pool + 1) * 8) as *int;
     *int reg_busy = alloc(pool * 8) as *int;
+    *int factive_iv = alloc((fpool + 1) * 8) as *int;
+    *int freg_busy = alloc(fpool * 8) as *int;
     int active_len = 0;
+    int factive_len = 0;
     int spills = 0;
     int max_reg_used = -1;
+    int max_freg_used = -1;
     i = 0;
     while i < pool { reg_busy[i] = 0; i += 1; }
+    i = 0;
+    while i < fpool { freg_busy[i] = 0; i += 1; }
 
     int oi = 0;
     while oi < cnt {
         int idx = order[oi];
         int cur_start = ivs[idx].start_pos;
-        // Expire finished intervals.
+        bool is_fp = use_fpr && g_zir_vregs[v0 + idx].ty == ZTY_F64;
+        if is_fp {
+            int ai = 0;
+            while ai < factive_len {
+                int aidx = factive_iv[ai];
+                if ivs[aidx].end_pos < cur_start {
+                    freg_busy[ivs[aidx].preg - 100] = 0;
+                    factive_iv[ai] = factive_iv[factive_len - 1];
+                    factive_len -= 1;
+                } else {
+                    ai += 1;
+                }
+            }
+            int free_f = -1;
+            int r = 0;
+            while r < fpool {
+                if freg_busy[r] == 0 { free_f = r; break; }
+                r += 1;
+            }
+            if free_f >= 0 {
+                ivs[idx].preg = 100 + free_f;
+                freg_busy[free_f] = 1;
+                factive_iv[factive_len] = idx;
+                factive_len += 1;
+                if free_f > max_freg_used { max_freg_used = free_f; }
+            } else {
+                int victim_pos = -1;
+                int min_w = ivs[idx].weight;
+                ai = 0;
+                while ai < factive_len {
+                    int aidx = factive_iv[ai];
+                    if ivs[aidx].weight < min_w {
+                        min_w = ivs[aidx].weight;
+                        victim_pos = ai;
+                    }
+                    ai += 1;
+                }
+                if victim_pos >= 0 {
+                    int vidx = factive_iv[victim_pos];
+                    int pr = ivs[vidx].preg;
+                    ivs[vidx].preg = -1;
+                    ivs[vidx].spill_slot = spills;
+                    spills += 1;
+                    ivs[idx].preg = pr;
+                    factive_iv[victim_pos] = idx;
+                } else {
+                    ivs[idx].spill_slot = spills;
+                    spills += 1;
+                }
+            }
+            oi += 1;
+            continue;
+        }
+        // Expire finished GP intervals.
         int ai = 0;
         while ai < active_len {
             int aidx = active_iv[ai];
@@ -1840,12 +1985,15 @@ fn zir_lsra_fn(int zfn_id, int target) => void {
     }
     zf.num_spills = spills;
     zf.num_pregs_used = if max_reg_used >= 0 { max_reg_used + 1 } else { 0 };
+    zf.num_fpregs_used = if max_freg_used >= 0 { max_freg_used + 1 } else { 0 };
     g_zir_fns[zfn_id] = zf;
 
     free(ivs as *u8);
     free(order as *u8);
     free(active_iv as *u8);
     free(reg_busy as *u8);
+    free(factive_iv as *u8);
+    free(freg_busy as *u8);
 }
 
 fn zir_build_program(int opt_level, int target) => bool {

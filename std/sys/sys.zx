@@ -1,0 +1,840 @@
+//! Zynx Standard Library: Extended System, Environment & Host APIs (`import "std/sys/sys";`).
+//! Complements `std/sys/os` with cross-platform environment mutation (`setEnv`, `unsetEnv`,
+//! `listEnv`), process IDs (`pid`, `ppid`), CPU/page queries (`cpuCount`, `pageSize`),
+//! host/user/path discovery (`hostname`, `username`, `homeDir`, `tempDir`, `currentExePath`),
+//! and terminal detection (`isTty`).
+//!
+//! Kept separate from `std/sys/os` so `compiler_zx/` remains compilable by older `stage0` binaries
+//! that predate the `env_raw_ptr` / `env_swap_raw` native runtime hooks.
+//!
+//! Platform implementation matrix:
+//! - Windows x64: `kernel32.dll` (`SetEnvironmentVariableW`, `GetEnvironmentStringsW`,
+//!   `GetCurrentProcessId`, `CreateToolhelp32Snapshot`, `GetSystemInfo`, `GetComputerNameA`,
+//!   `GetModuleFileNameW`, `GetStdHandle`/`GetConsoleMode`).
+//! - macOS ARM64: `libSystem` (`setenv`, `unsetenv`, `_NSGetEnviron`, `getpid`, `getppid`,
+//!   `getpagesize`, `gethostname`, `_NSGetExecutablePath`, `isatty`, `sysctlbyname`).
+//! - Linux x64 (static ELF64): `linux_syscall6` / `/proc` / `/sys`, plus lock-protected CoW
+//!   heap replacement of the runtime `xrt_envp_off` table so `env_get()` and child processes
+//!   both observe `setEnv`/`unsetEnv` changes immediately.
+
+import "std/sys/ffi";
+import "std/core/mem";
+import "std/sys/os";
+import "std/sync/sync";
+import "std/collections/vec";
+
+@extern("native") fn env_raw_ptr() => *u8;
+@extern("native") fn env_swap_raw(*u8 newEnvp) => void;
+
+val int SYS_LINUX_READ = 0;
+val int SYS_LINUX_OPEN = 2;
+val int SYS_LINUX_CLOSE = 3;
+val int SYS_LINUX_IOCTL = 16;
+val int SYS_LINUX_GETPID = 39;
+val int SYS_LINUX_UNAME = 63;
+val int SYS_LINUX_READLINK = 89;
+val int SYS_LINUX_GETPPID = 110;
+val int SYS_LINUX_TCGETS = 0x5401;
+val int SYS_LINUX_AT_PAGESZ = 6;
+
+Mutex gSysEnvMu = Mutex { state: 0 };
+AtomicInt gSysLibState = AtomicInt { value: 0 }; // 0=uninit, 1=initing, 2=ready, -1=failed
+*u8 gSysLib = null;
+*u8 gSysFnSetEnv = null;
+*u8 gSysFnUnsetEnv = null;
+*u8 gSysFnGetEnvBlock = null;
+*u8 gSysFnFreeEnvBlock = null;
+*u8 gSysFnGetPid = null;
+*u8 gSysFnGetPpid = null;
+*u8 gSysFnGetSysInfo = null;
+*u8 gSysFnGetPageSize = null;
+*u8 gSysFnGetHostName = null;
+*u8 gSysFnGetExePath = null;
+*u8 gSysFnGetStdHandle = null;
+*u8 gSysFnGetConsoleMode = null;
+*u8 gSysFnIsatty = null;
+*u8 gSysFnSysctlByName = null;
+*u8 gSysFnNsGetEnviron = null;
+*u8 gSysFnSnapCreate = null;
+*u8 gSysFnProcFirstW = null;
+*u8 gSysFnProcNextW = null;
+*u8 gSysFnCloseHandle = null;
+
+fn sysEnsureInit() => bool {
+    int st = atomicLoad(&gSysLibState);
+    if st == 2 { return true; }
+    if st == -1 { return false; }
+    int os = os_id();
+    if os == OS_LINUX {
+        atomicCompareExchange(&gSysLibState, 0, 2);
+        return true;
+    }
+    if atomicCompareExchange(&gSysLibState, 0, 1) {
+        if os == OS_WINDOWS {
+            *u8 lib = dl_open("kernel32.dll");
+            if lib == null { atomicStore(&gSysLibState, -1); return false; }
+            gSysLib = lib;
+            gSysFnSetEnv = dl_sym(lib, "SetEnvironmentVariableW");
+            gSysFnGetEnvBlock = dl_sym(lib, "GetEnvironmentStringsW");
+            gSysFnFreeEnvBlock = dl_sym(lib, "FreeEnvironmentStringsW");
+            gSysFnGetPid = dl_sym(lib, "GetCurrentProcessId");
+            gSysFnGetSysInfo = dl_sym(lib, "GetSystemInfo");
+            gSysFnGetHostName = dl_sym(lib, "GetComputerNameA");
+            gSysFnGetExePath = dl_sym(lib, "GetModuleFileNameW");
+            gSysFnGetStdHandle = dl_sym(lib, "GetStdHandle");
+            gSysFnGetConsoleMode = dl_sym(lib, "GetConsoleMode");
+            gSysFnSnapCreate = dl_sym(lib, "CreateToolhelp32Snapshot");
+            gSysFnProcFirstW = dl_sym(lib, "Process32FirstW");
+            gSysFnProcNextW = dl_sym(lib, "Process32NextW");
+            gSysFnCloseHandle = dl_sym(lib, "CloseHandle");
+            atomicStore(&gSysLibState, 2);
+            return true;
+        }
+        if os == OS_MACOS {
+            *u8 lib = dl_open("/usr/lib/libSystem.B.dylib");
+            if lib == null { atomicStore(&gSysLibState, -1); return false; }
+            gSysLib = lib;
+            gSysFnSetEnv = dl_sym(lib, "setenv");
+            gSysFnUnsetEnv = dl_sym(lib, "unsetenv");
+            gSysFnNsGetEnviron = dl_sym(lib, "_NSGetEnviron");
+            gSysFnGetPid = dl_sym(lib, "getpid");
+            gSysFnGetPpid = dl_sym(lib, "getppid");
+            gSysFnGetPageSize = dl_sym(lib, "getpagesize");
+            gSysFnGetHostName = dl_sym(lib, "gethostname");
+            gSysFnGetExePath = dl_sym(lib, "_NSGetExecutablePath");
+            gSysFnIsatty = dl_sym(lib, "isatty");
+            gSysFnSysctlByName = dl_sym(lib, "sysctlbyname");
+            atomicStore(&gSysLibState, 2);
+            return true;
+        }
+        atomicStore(&gSysLibState, -1);
+        return false;
+    }
+    while atomicLoad(&gSysLibState) == 1 {
+        sleep_ms(1);
+    }
+    return atomicLoad(&gSysLibState) == 2;
+}
+
+fn sysCopyOwned(str s) => str {
+    if s.len <= 0 || s.ptr == null { return ""; }
+    *u8 buf = alloc(s.len + 1);
+    if buf == null { return ""; }
+    copy_bytes(buf, s.ptr, s.len);
+    buf[s.len] = 0;
+    return str_from_parts(buf, s.len);
+}
+
+fn sysCopyCstrOwned(*u8 p) => str {
+    if p == null { return ""; }
+    int n = 0;
+    while p[n] != 0 { n += 1; }
+    if n == 0 { return ""; }
+    *u8 buf = alloc(n + 1);
+    if buf == null { return ""; }
+    copy_bytes(buf, p, n);
+    buf[n] = 0;
+    return str_from_parts(buf, n);
+}
+
+fn sysMakeCstr(str s) => *u8 {
+    *u8 buf = alloc(s.len + 1);
+    if buf == null { return null; }
+    if s.len > 0 && s.ptr != null {
+        copy_bytes(buf, s.ptr, s.len);
+    }
+    buf[s.len] = 0;
+    return buf;
+}
+
+fn sysUtf8ToUtf16(str s) => *u16 {
+    *u16 out = alloc((s.len + 1) * 2) as *u16;
+    if out == null { return null; }
+    int i = 0;
+    int w = 0;
+    while i < s.len {
+        int b0 = s[i] as int;
+        int cp = 0xFFFD;
+        if b0 < 0x80 {
+            cp = b0;
+            i += 1;
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < s.len {
+            cp = ((b0 & 0x1F) << 6) | ((s[i + 1] as int) & 0x3F);
+            i += 2;
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < s.len {
+            cp = ((b0 & 0x0F) << 12) | (((s[i + 1] as int) & 0x3F) << 6) | ((s[i + 2] as int) & 0x3F);
+            i += 3;
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < s.len {
+            cp = ((b0 & 0x07) << 18) | (((s[i + 1] as int) & 0x3F) << 12) | (((s[i + 2] as int) & 0x3F) << 6) | ((s[i + 3] as int) & 0x3F);
+            i += 4;
+        } else {
+            i += 1;
+        }
+        if cp <= 0xFFFF {
+            out[w] = cp as u16;
+            w += 1;
+        } else {
+            int u = cp - 0x10000;
+            out[w] = (0xD800 + (u >> 10)) as u16;
+            out[w + 1] = (0xDC00 + (u & 0x3FF)) as u16;
+            w += 2;
+        }
+    }
+    out[w] = 0;
+    return out;
+}
+
+fn sysUtf16ToUtf8(*u16 ws, int wlen) => str {
+    if ws == null || wlen <= 0 { return ""; }
+    *u8 out = alloc(wlen * 3 + 1);
+    if out == null { return ""; }
+    int i = 0;
+    int o = 0;
+    while i < wlen {
+        int u = ws[i] as int;
+        int cp = u;
+        i += 1;
+        if u >= 0xD800 && u <= 0xDBFF && i < wlen {
+            int lo = ws[i] as int;
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                i += 1;
+            } else {
+                cp = 0xFFFD;
+            }
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            cp = 0xFFFD;
+        }
+        if cp < 0x80 {
+            out[o] = cp as u8;
+            o += 1;
+        } else if cp < 0x800 {
+            out[o] = (0xC0 | (cp >> 6)) as u8;
+            out[o + 1] = (0x80 | (cp & 0x3F)) as u8;
+            o += 2;
+        } else if cp < 0x10000 {
+            out[o] = (0xE0 | (cp >> 12)) as u8;
+            out[o + 1] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+            out[o + 2] = (0x80 | (cp & 0x3F)) as u8;
+            o += 3;
+        } else {
+            out[o] = (0xF0 | (cp >> 18)) as u8;
+            out[o + 1] = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+            out[o + 2] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+            out[o + 3] = (0x80 | (cp & 0x3F)) as u8;
+            o += 4;
+        }
+    }
+    out[o] = 0;
+    return str_from_parts(out, o);
+}
+
+fn sysEnvKeyMatches(*u8 entry, str name) => bool {
+    if entry == null || name.len <= 0 { return false; }
+    int i = 0;
+    while i < name.len {
+        if entry[i] != name[i] { return false; }
+        i += 1;
+    }
+    return entry[name.len] == 61;
+}
+
+fn sysValidEnvName(str name) => bool {
+    if name.len <= 0 { return false; }
+    int i = 0;
+    while i < name.len {
+        if name[i] == 61 || name[i] == 0 { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+/// Sets process environment variable `name` to `value`.
+/// Visible to `env_get()` and inherited by child processes on Windows, macOS, and Linux.
+pub fn setEnv(str name, str value) => bool {
+    if !sysValidEnvName(name) || !sysEnsureInit() {
+        return false;
+    }
+    int os = os_id();
+    if os == OS_WINDOWS {
+        if gSysFnSetEnv == null { return false; }
+        Lock _g = Lock(&gSysEnvMu);
+        *u16 wname = sysUtf8ToUtf16(name);
+        *u16 wval = sysUtf8ToUtf16(value);
+        if wname == null || wval == null {
+            if wname != null { free(wname as *u8); }
+            if wval != null { free(wval as *u8); }
+            return false;
+        }
+        int rc = ffiCall2(gSysFnSetEnv, wname as int, wval as int);
+        free(wname as *u8);
+        free(wval as *u8);
+        if rc == 0 { return false; }
+        env_swap_raw(null);
+        return true;
+    }
+    if os == OS_MACOS {
+        if gSysFnSetEnv == null { return false; }
+        Lock _g = Lock(&gSysEnvMu);
+        *u8 cname = sysMakeCstr(name);
+        *u8 cval = sysMakeCstr(value);
+        if cname == null || cval == null {
+            if cname != null { free(cname); }
+            if cval != null { free(cval); }
+            return false;
+        }
+        int rc = ffiCall3(gSysFnSetEnv, cname as int, cval as int, 1);
+        free(cname);
+        free(cval);
+        return rc == 0;
+    }
+    if os == OS_LINUX {
+        Lock _g = Lock(&gSysEnvMu);
+        **u8 old = env_raw_ptr() as **u8;
+        int count = 0;
+        if old != null {
+            while old[count] != null { count += 1; }
+        }
+        *u8 kv = alloc(name.len + 1 + value.len + 1);
+        if kv == null { return false; }
+        copy_bytes(kv, name.ptr, name.len);
+        kv[name.len] = 61;
+        if value.len > 0 && value.ptr != null {
+            copy_bytes(&kv[name.len + 1], value.ptr, value.len);
+        }
+        kv[name.len + 1 + value.len] = 0;
+
+        **u8 next = alloc((count + 2) * sizeof(*u8)) as **u8;
+        if next == null {
+            free(kv);
+            return false;
+        }
+        int w = 0;
+        int i = 0;
+        bool replaced = false;
+        while i < count {
+            if sysEnvKeyMatches(old[i], name) {
+                if !replaced {
+                    next[w] = kv;
+                    w += 1;
+                    replaced = true;
+                }
+            } else {
+                next[w] = old[i];
+                w += 1;
+            }
+            i += 1;
+        }
+        if !replaced {
+            next[w] = kv;
+            w += 1;
+        }
+        next[w] = null;
+        env_swap_raw(next as *u8);
+        return true;
+    }
+    return false;
+}
+
+/// Removes process environment variable `name` (succeeds if already unset).
+/// Visible to `env_get()` and inherited by child processes on Windows, macOS, and Linux.
+pub fn unsetEnv(str name) => bool {
+    if !sysValidEnvName(name) || !sysEnsureInit() {
+        return false;
+    }
+    int os = os_id();
+    if os == OS_WINDOWS {
+        if gSysFnSetEnv == null { return false; }
+        Lock _g = Lock(&gSysEnvMu);
+        *u16 wname = sysUtf8ToUtf16(name);
+        if wname == null { return false; }
+        int rc = ffiCall2(gSysFnSetEnv, wname as int, 0);
+        free(wname as *u8);
+        if rc == 0 { return false; }
+        env_swap_raw(null);
+        return true;
+    }
+    if os == OS_MACOS {
+        if gSysFnUnsetEnv == null { return false; }
+        Lock _g = Lock(&gSysEnvMu);
+        *u8 cname = sysMakeCstr(name);
+        if cname == null { return false; }
+        int rc = ffiCall1(gSysFnUnsetEnv, cname as int);
+        free(cname);
+        return rc == 0;
+    }
+    if os == OS_LINUX {
+        Lock _g = Lock(&gSysEnvMu);
+        **u8 old = env_raw_ptr() as **u8;
+        if old == null { return true; }
+        int count = 0;
+        while old[count] != null { count += 1; }
+        **u8 next = alloc((count + 1) * sizeof(*u8)) as **u8;
+        if next == null { return false; }
+        int w = 0;
+        int i = 0;
+        while i < count {
+            if !sysEnvKeyMatches(old[i], name) {
+                next[w] = old[i];
+                w += 1;
+            }
+            i += 1;
+        }
+        next[w] = null;
+        env_swap_raw(next as *u8);
+        return true;
+    }
+    return false;
+}
+
+/// Appends heap-owned `"KEY=VALUE"` strings for all current environment entries into `out`.
+///
+/// # Ownership
+/// - Callers must release each pushed `str` via `str_free`.
+pub fn listEnv(*Vec<str> out) => int {
+    if out == null || !sysEnsureInit() { return 0; }
+    int os = os_id();
+    int added = 0;
+    if os == OS_WINDOWS {
+        if gSysFnGetEnvBlock == null || gSysFnFreeEnvBlock == null { return 0; }
+        *u16 block = ffiCall0(gSysFnGetEnvBlock) as *u16;
+        if block == null { return 0; }
+        int pos = 0;
+        while block[pos] != 0 {
+            int len = 0;
+            while block[pos + len] != 0 { len += 1; }
+            if len > 0 && block[pos] != 61 {
+                str entry = sysUtf16ToUtf8(&block[pos], len);
+                if entry.len > 0 {
+                    out.push(entry);
+                    added += 1;
+                }
+            }
+            pos = pos + len + 1;
+        }
+        ffiCall1(gSysFnFreeEnvBlock, block as int);
+        return added;
+    }
+    if os == OS_MACOS {
+        if gSysFnNsGetEnviron == null { return 0; }
+        *int envPtr = ffiCall0(gSysFnNsGetEnviron) as *int;
+        if envPtr == null || *envPtr == 0 { return 0; }
+        *int env = (*envPtr) as *int;
+        int i = 0;
+        while env[i] != 0 {
+            str entry = sysCopyCstrOwned(env[i] as *u8);
+            if entry.len > 0 {
+                out.push(entry);
+                added += 1;
+            }
+            i += 1;
+        }
+        return added;
+    }
+    if os == OS_LINUX {
+        **u8 env = env_raw_ptr() as **u8;
+        if env == null { return 0; }
+        int i = 0;
+        while env[i] != null {
+            str entry = sysCopyCstrOwned(env[i]);
+            if entry.len > 0 {
+                out.push(entry);
+                added += 1;
+            }
+            i += 1;
+        }
+        return added;
+    }
+    return 0;
+}
+
+/// Returns the current process ID, or `-1` if unavailable.
+pub fn pid() => int {
+    if !sysEnsureInit() { return -1; }
+    int os = os_id();
+    if os == OS_LINUX {
+        int arch = arch_id();
+        int sysGetpid = if arch == ARCH_ARM64 { 172 } else if arch == ARCH_X86 || arch == ARCH_ARM { 20 } else { SYS_LINUX_GETPID };
+        return linux_syscall6(sysGetpid, 0, 0, 0, 0, 0, 0);
+    }
+    if gSysFnGetPid == null { return -1; }
+    return ffiCall0(gSysFnGetPid) & 0xFFFFFFFF;
+}
+
+/// Returns the parent process ID, or `-1` if unavailable.
+pub fn ppid() => int {
+    if !sysEnsureInit() { return -1; }
+    int os = os_id();
+    if os == OS_LINUX {
+        int arch = arch_id();
+        int sysGetppid = if arch == ARCH_ARM64 { 173 } else if arch == ARCH_X86 || arch == ARCH_ARM { 64 } else { SYS_LINUX_GETPPID };
+        return linux_syscall6(sysGetppid, 0, 0, 0, 0, 0, 0);
+    }
+    if os == OS_MACOS {
+        if gSysFnGetPpid == null { return -1; }
+        return ffiCall0(gSysFnGetPpid) & 0xFFFFFFFF;
+    }
+    if os == OS_WINDOWS {
+        if gSysFnSnapCreate == null || gSysFnProcFirstW == null || gSysFnProcNextW == null || gSysFnCloseHandle == null {
+            return -1;
+        }
+        int selfPid = pid();
+        int snap = ffiCall2(gSysFnSnapCreate, 2, 0);
+        if snap == -1 || snap == 0 { return -1; }
+        bool is32 = arch_id() == ARCH_X86 || arch_id() == ARCH_ARM;
+        int peSize = if is32 { 556 } else { 568 };
+        int ppidOff = if is32 { 24 } else { 32 };
+        *u8 pe = allocZeroed<u8>(peSize);
+        if pe == null {
+            ffiCall1(gSysFnCloseHandle, snap);
+            return -1;
+        }
+        *(pe as *u32) = peSize as u32;
+        int ok = ffiCall2(gSysFnProcFirstW, snap, pe as int);
+        int found = -1;
+        while ok != 0 {
+            int curPid = *((&pe[8]) as *u32) as int;
+            if curPid == selfPid {
+                found = *((&pe[ppidOff]) as *u32) as int;
+                break;
+            }
+            ok = ffiCall2(gSysFnProcNextW, snap, pe as int);
+        }
+        free(pe);
+        ffiCall1(gSysFnCloseHandle, snap);
+        return found;
+    }
+    return -1;
+}
+
+fn sysReadSmallFile(str path, *u8 buf, int cap) => int {
+    *u8 cpath = sysMakeCstr(path);
+    if cpath == null { return -1; }
+    int arch = arch_id();
+    int sysOpen = if arch == ARCH_ARM64 { 56 } else if arch == ARCH_X86 || arch == ARCH_ARM { 5 } else { SYS_LINUX_OPEN };
+    int fd = if arch == ARCH_ARM64 {
+        linux_syscall6(sysOpen, -100, cpath as int, 0, 0, 0, 0)
+    } else {
+        linux_syscall6(sysOpen, cpath as int, 0, 0, 0, 0, 0)
+    };
+    free(cpath);
+    if fd < 0 { return -1; }
+    int sysRead = if arch == ARCH_ARM64 { 63 } else if arch == ARCH_X86 || arch == ARCH_ARM { 3 } else { SYS_LINUX_READ };
+    int sysClose = if arch == ARCH_ARM64 { 57 } else if arch == ARCH_X86 || arch == ARCH_ARM { 6 } else { SYS_LINUX_CLOSE };
+    int n = linux_syscall6(sysRead, fd, buf as int, cap, 0, 0, 0);
+    linux_syscall6(sysClose, fd, 0, 0, 0, 0, 0);
+    return n;
+}
+
+fn sysCountLinuxCpuRanges(*u8 buf, int n) => int {
+    int total = 0;
+    int i = 0;
+    while i < n {
+        while i < n && (buf[i] == 32 || buf[i] == 10 || buf[i] == 13 || buf[i] == 44) { i += 1; }
+        if i >= n { break; }
+        int a = 0;
+        bool hasA = false;
+        while i < n && buf[i] >= 48 && buf[i] <= 57 {
+            a = a * 10 + ((buf[i] - 48) as int);
+            hasA = true;
+            i += 1;
+        }
+        if !hasA { break; }
+        if i < n && buf[i] == 45 {
+            i += 1;
+            int b = 0;
+            bool hasB = false;
+            while i < n && buf[i] >= 48 && buf[i] <= 57 {
+                b = b * 10 + ((buf[i] - 48) as int);
+                hasB = true;
+                i += 1;
+            }
+            if hasB && b >= a {
+                total = total + (b - a + 1);
+            } else {
+                total += 1;
+            }
+        } else {
+            total += 1;
+        }
+    }
+    return total;
+}
+
+/// Returns the number of logical CPUs available on the host (minimum `1`).
+pub fn cpuCount() => int {
+    if !sysEnsureInit() { return 1; }
+    int os = os_id();
+    if os == OS_WINDOWS {
+        if gSysFnGetSysInfo == null { return 1; }
+        *u8 si = allocZeroed<u8>(64);
+        if si == null { return 1; }
+        ffiCall1(gSysFnGetSysInfo, si as int);
+        int nOff = if arch_id() == ARCH_X86 || arch_id() == ARCH_ARM { 20 } else { 32 };
+        int n = *((&si[nOff]) as *u32) as int;
+        free(si);
+        return if n > 0 { n } else { 1 };
+    }
+    if os == OS_MACOS {
+        if gSysFnSysctlByName == null { return 1; }
+        *u8 name = sysMakeCstr("hw.ncpu");
+        *u8 valBuf = allocZeroed<u8>(8);
+        *u8 lenBuf = allocZeroed<u8>(8);
+        if name == null || valBuf == null || lenBuf == null {
+            if name != null { free(name); }
+            if valBuf != null { free(valBuf); }
+            if lenBuf != null { free(lenBuf); }
+            return 1;
+        }
+        *(lenBuf as *int) = 4;
+        int rc = ffiCall5(gSysFnSysctlByName, name as int, valBuf as int, lenBuf as int, 0, 0);
+        int n = *(valBuf as *u32) as int;
+        free(name);
+        free(valBuf);
+        free(lenBuf);
+        return if rc == 0 && n > 0 { n } else { 1 };
+    }
+    if os == OS_LINUX {
+        *u8 buf = allocZeroed<u8>(256);
+        if buf == null { return 1; }
+        int n = sysReadSmallFile("/sys/devices/system/cpu/online", buf, 255);
+        int count = if n > 0 { sysCountLinuxCpuRanges(buf, n) } else { 0 };
+        free(buf);
+        return if count > 0 { count } else { 1 };
+    }
+    return 1;
+}
+
+/// Returns the OS virtual memory page size in bytes (fallback `4096`).
+pub fn pageSize() => int {
+    if !sysEnsureInit() { return 4096; }
+    int os = os_id();
+    if os == OS_WINDOWS {
+        if gSysFnGetSysInfo == null { return 4096; }
+        *u8 si = allocZeroed<u8>(64);
+        if si == null { return 4096; }
+        ffiCall1(gSysFnGetSysInfo, si as int);
+        int ps = *((&si[4]) as *u32) as int;
+        free(si);
+        return if ps > 0 { ps } else { 4096 };
+    }
+    if os == OS_MACOS {
+        if gSysFnGetPageSize == null { return 4096; }
+        int ps = ffiCall0(gSysFnGetPageSize) & 0xFFFFFFFF;
+        return if ps > 0 { ps } else { 4096 };
+    }
+    if os == OS_LINUX {
+        *u8 buf = allocZeroed<u8>(1024);
+        if buf == null { return 4096; }
+        int n = sysReadSmallFile("/proc/self/auxv", buf, 1024);
+        int ps = 4096;
+        bool is32 = arch_id() == ARCH_X86 || arch_id() == ARCH_ARM;
+        int stride = if is32 { 8 } else { 16 };
+        int i = 0;
+        while i + stride <= n {
+            int tag = if is32 { *((&buf[i]) as *u32) as int } else { *((&buf[i]) as *int) };
+            int v = if is32 { *((&buf[i + 4]) as *u32) as int } else { *((&buf[i + 8]) as *int) };
+            if tag == SYS_LINUX_AT_PAGESZ && v > 0 {
+                ps = v;
+                break;
+            }
+            if tag == 0 { break; }
+            i += stride;
+        }
+        free(buf);
+        return ps;
+    }
+    return 4096;
+}
+
+/// Returns the host machine name as a heap-owned `str` (caller must call `str_free`).
+pub fn hostname() => str {
+    if !sysEnsureInit() { return ""; }
+    int os = os_id();
+    if os == OS_WINDOWS {
+        if gSysFnGetHostName == null { return ""; }
+        *u8 buf = allocZeroed<u8>(256);
+        *u8 szBuf = allocZeroed<u8>(8);
+        if buf == null || szBuf == null {
+            if buf != null { free(buf); }
+            if szBuf != null { free(szBuf); }
+            return "";
+        }
+        *(szBuf as *u32) = 255 as u32;
+        int ok = ffiCall2(gSysFnGetHostName, buf as int, szBuf as int);
+        int n = *(szBuf as *u32) as int;
+        free(szBuf);
+        if ok == 0 || n <= 0 {
+            free(buf);
+            return "";
+        }
+        buf[n] = 0;
+        return str_from_parts(buf, n);
+    }
+    if os == OS_MACOS {
+        if gSysFnGetHostName == null { return ""; }
+        *u8 buf = allocZeroed<u8>(256);
+        if buf == null { return ""; }
+        int rc = ffiCall2(gSysFnGetHostName, buf as int, 255);
+        if rc != 0 {
+            free(buf);
+            return "";
+        }
+        str res = sysCopyCstrOwned(buf);
+        free(buf);
+        return res;
+    }
+    if os == OS_LINUX {
+        *u8 uts = allocZeroed<u8>(512);
+        if uts == null { return ""; }
+        int arch = arch_id();
+        int sysUname = if arch == ARCH_ARM64 { 160 } else if arch == ARCH_X86 || arch == ARCH_ARM { 122 } else { SYS_LINUX_UNAME };
+        int rc = linux_syscall6(sysUname, uts as int, 0, 0, 0, 0, 0);
+        if rc != 0 {
+            free(uts);
+            return "";
+        }
+        str res = sysCopyCstrOwned(&uts[65]);
+        free(uts);
+        return res;
+    }
+    return "";
+}
+
+/// Returns the current user name as a heap-owned `str` (caller must call `str_free`).
+pub fn username() => str {
+    str u = env_get("USER");
+    if u.len == 0 { u = env_get("USERNAME"); }
+    if u.len == 0 { u = env_get("LOGNAME"); }
+    return sysCopyOwned(u);
+}
+
+/// Returns the current user's home directory as a heap-owned `str` (caller must call `str_free`).
+pub fn homeDir() => str {
+    str h = env_get("HOME");
+    if h.len > 0 { return sysCopyOwned(h); }
+    h = env_get("USERPROFILE");
+    if h.len > 0 { return sysCopyOwned(h); }
+    str hd = env_get("HOMEDRIVE");
+    str hp = env_get("HOMEPATH");
+    if hd.len > 0 && hp.len > 0 {
+        *u8 buf = alloc(hd.len + hp.len + 1);
+        if buf == null { return ""; }
+        copy_bytes(buf, hd.ptr, hd.len);
+        copy_bytes(&buf[hd.len], hp.ptr, hp.len);
+        buf[hd.len + hp.len] = 0;
+        return str_from_parts(buf, hd.len + hp.len);
+    }
+    return "";
+}
+
+/// Returns the OS temporary directory as a heap-owned `str` (caller must call `str_free`).
+pub fn tempDir() => str {
+    str t = env_get("TMPDIR");
+    if t.len == 0 { t = env_get("TEMP"); }
+    if t.len == 0 { t = env_get("TMP"); }
+    if t.len > 0 { return sysCopyOwned(t); }
+    if os_id() == OS_WINDOWS {
+        return sysCopyOwned("C:\\Windows\\Temp");
+    }
+    return sysCopyOwned("/tmp");
+}
+
+/// Returns the path of the running executable as a heap-owned `str` (caller must call `str_free`).
+pub fn currentExePath() => str {
+    if !sysEnsureInit() { return ""; }
+    int os = os_id();
+    if os == OS_WINDOWS {
+        if gSysFnGetExePath == null { return ""; }
+        *u16 wbuf = allocZeroed<u16>(1024) as *u16;
+        if wbuf == null { return ""; }
+        int n = ffiCall3(gSysFnGetExePath, 0, wbuf as int, 1024) & 0xFFFFFFFF;
+        if n <= 0 {
+            free(wbuf as *u8);
+            return "";
+        }
+        str res = sysUtf16ToUtf8(wbuf, n);
+        free(wbuf as *u8);
+        return res;
+    }
+    if os == OS_MACOS {
+        if gSysFnGetExePath == null { return ""; }
+        *u8 buf = allocZeroed<u8>(1024);
+        *u8 szBuf = allocZeroed<u8>(8);
+        if buf == null || szBuf == null {
+            if buf != null { free(buf); }
+            if szBuf != null { free(szBuf); }
+            return "";
+        }
+        *(szBuf as *u32) = 1024 as u32;
+        int rc = ffiCall2(gSysFnGetExePath, buf as int, szBuf as int);
+        free(szBuf);
+        if rc != 0 {
+            free(buf);
+            return "";
+        }
+        str res = sysCopyCstrOwned(buf);
+        free(buf);
+        return res;
+    }
+    if os == OS_LINUX {
+        *u8 linkPath = sysMakeCstr("/proc/self/exe");
+        *u8 buf = allocZeroed<u8>(1024);
+        if linkPath == null || buf == null {
+            if linkPath != null { free(linkPath); }
+            if buf != null { free(buf); }
+            return "";
+        }
+        int arch = arch_id();
+        int n = if arch == ARCH_ARM64 {
+            linux_syscall6(78, -100, linkPath as int, buf as int, 1023, 0, 0)
+        } else if arch == ARCH_X86 || arch == ARCH_ARM {
+            linux_syscall6(85, linkPath as int, buf as int, 1023, 0, 0, 0)
+        } else {
+            linux_syscall6(SYS_LINUX_READLINK, linkPath as int, buf as int, 1023, 0, 0, 0)
+        };
+        free(linkPath);
+        if n <= 0 {
+            free(buf);
+            return "";
+        }
+        buf[n] = 0;
+        return str_from_parts(buf, n);
+    }
+    return "";
+}
+
+/// Returns `true` if file descriptor `fd` (`0`=stdin, `1`=stdout, `2`=stderr) refers to a terminal.
+pub fn isTty(int fd) => bool {
+    if fd < 0 || !sysEnsureInit() { return false; }
+    int os = os_id();
+    if os == OS_WINDOWS {
+        if gSysFnGetStdHandle == null || gSysFnGetConsoleMode == null { return false; }
+        int stdId = 0;
+        if fd == 0 { stdId = -10; }
+        else if fd == 1 { stdId = -11; }
+        else if fd == 2 { stdId = -12; }
+        else { return false; }
+        int h = ffiCall1(gSysFnGetStdHandle, stdId);
+        if h == 0 || h == -1 { return false; }
+        *u8 mode = allocZeroed<u8>(8);
+        if mode == null { return false; }
+        int ok = ffiCall2(gSysFnGetConsoleMode, h, mode as int);
+        free(mode);
+        return ok != 0;
+    }
+    if os == OS_MACOS {
+        if gSysFnIsatty == null { return false; }
+        return ffiCall1(gSysFnIsatty, fd) != 0;
+    }
+    if os == OS_LINUX {
+        *u8 term = allocZeroed<u8>(64);
+        if term == null { return false; }
+        int arch = arch_id();
+        int sysIoctl = if arch == ARCH_ARM64 { 29 } else if arch == ARCH_X86 || arch == ARCH_ARM { 54 } else { SYS_LINUX_IOCTL };
+        int rc = linux_syscall6(sysIoctl, fd, SYS_LINUX_TCGETS, term as int, 0, 0, 0);
+        free(term);
+        return rc == 0;
+    }
+    return false;
+}

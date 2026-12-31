@@ -1,0 +1,9 @@
+fn bad() => *int {
+    int x = 10;
+    *int p = &x;
+    return p;
+}
+fn main() => int {
+    *int q = bad();
+    return *q;
+}

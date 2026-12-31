@@ -1,4 +1,4 @@
-import "std/console";
+import "std/io/console";
 import "./mod_qt/base" as base;
 import "./mod_qt/wrapper" as wrap;
 

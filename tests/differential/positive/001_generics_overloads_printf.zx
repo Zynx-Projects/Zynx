@@ -1,4 +1,4 @@
-import "std/console";
+import "std/io/console";
 
 fn id<T>(T x) => T {
     return x;

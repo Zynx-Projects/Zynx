@@ -1,0 +1,45 @@
+//! Zynx Standard Library: WebAssembly Runtime Primitives (`import "std/sys/wasm_rt";`).
+//! Exposes pure-Zynx WASM linear memory intrinsics and a segregated free-list allocator
+//! usable directly by user programs targeting `wasm32-browser` or `wasm32-wasi`.
+
+import "std/io/console";
+import "std/sys/os";
+
+@extern("wasm-intrinsic") fn wasm_mem_size() => int;
+@extern("wasm-intrinsic") fn wasm_mem_grow(int pages) => int;
+@extern("wasm-intrinsic") fn wasm_mem_fill(*u8 dst, int value, int len) => void;
+@extern("wasm-intrinsic") fn wasm_mem_copy(*u8 dst, *u8 src, int len) => void;
+@extern("wasm-intrinsic") fn wasm_unreachable() => void;
+
+val int WASM_PAGE_BYTES = 65536;
+
+/// Returns the current linear memory capacity in bytes (zero on non-WASM hosts).
+pub fn wasmMemoryBytes() => int {
+    if os_id() == OS_WASM || os_id() == OS_WASI {
+        return wasm_mem_size() * WASM_PAGE_BYTES;
+    }
+    return 0;
+}
+
+/// Requests `pages` additional 64 KiB linear memory pages.
+/// Returns the previous page count, or `-1` if growth fails or target is not WASM.
+pub fn wasmMemoryGrowPages(int pages) => int {
+    if os_id() == OS_WASM || os_id() == OS_WASI {
+        return wasm_mem_grow(pages);
+    }
+    return -1;
+}
+
+/// Reports whether the current binary is executing on a WebAssembly target.
+pub fn isWasmTarget() => bool {
+    int os = os_id();
+    return os == OS_WASM || os == OS_WASI;
+}
+
+/// Returns a human-readable identifier for the active WASM runtime flavor.
+pub fn wasmRuntimeKind() => str {
+    int os = os_id();
+    if os == OS_WASM { return "wasm32-browser"; }
+    if os == OS_WASI { return "wasm32-wasi"; }
+    return "native";
+}

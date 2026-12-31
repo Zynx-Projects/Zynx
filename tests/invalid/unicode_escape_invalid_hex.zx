@@ -1,0 +1,4 @@
+fn main() => int {
+    str s = "\u12G4";
+    return 0;
+}

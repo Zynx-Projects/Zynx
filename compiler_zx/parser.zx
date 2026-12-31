@@ -84,7 +84,9 @@ fn expect(int kind, str desc) => bool {
         bump();
         return true;
     }
-    parse_err("E0100", str_concat("expected ", desc));
+    Token t = cur_tok();
+    str found = if t.kind == TK_EOF { "end of file" } else { t.text };
+    parse_err("E0100", str_concat(str_concat3("expected ", desc, ", found '"), str_concat(found, "'")));
     return false;
 }
 
@@ -541,7 +543,14 @@ fn parse_ret_and_body(bool is_lambda) => (bool, int, int, int) {
         return (true, -1, 0, blk);
     }
 
-    if !expect(TK_FATARROW, "expected '{' or '=>'") {
+    if at(TK_MINUS) && peek_kind(1) == TK_GT {
+        Token mt = cur_tok();
+        if !g_silent_speculate {
+            diag_error_h("E0100", "expected '{' or '=>', found '->'", mt.line, mt.col, "Zynx uses '=>' for return types, not '->'");
+        }
+        return (false, -1, 0, -1);
+    }
+    if !expect(TK_FATARROW, "'{' or '=>'") {
         return (false, -1, 0, -1);
     }
 
@@ -1752,7 +1761,9 @@ fn parse_primary() => int {
         return add_expr(e);
     }
 
-    parse_err("E0103", "expected an expression");
+    Token et = cur_tok();
+    str efound = if et.kind == TK_EOF { "end of file" } else { et.text };
+    parse_err("E0103", str_concat3("expected an expression, found '", efound, "'"));
     return -1;
 }
 
@@ -1996,6 +2007,114 @@ fn parse_reset_arenas() => void {
     g_exprs_len = 0;
     g_ints_len = 0;
     g_strs_len = 0;
+}
+
+fn parse_import_join(str prefix, str seg) => str {
+    if prefix.len == 0 { return seg; }
+    if prefix[prefix.len - 1] == 47 || prefix[prefix.len - 1] == 92 {
+        return str_concat(prefix, seg);
+    }
+    return str_concat3(prefix, "/", seg);
+}
+
+fn parse_import_emit(str path, str imp_alias, int line, int col) => void {
+    add_item(ItemNode {
+        kind: IT_IMPORT,
+        name: path,
+        abi: imp_alias,
+        is_val: 0,
+        ty: -1,
+        body_is_expr: 0,
+        body_id: -1,
+        list_start: 0,
+        list_len: 0,
+        line: line,
+        col: col,
+        sem_id: -1,
+        tp_start: 0,
+        tp_len: 0,
+    });
+}
+
+fn parse_import_group(str prefix) => bool {
+    if !expect(TK_LBRACE, "'{' to start import group") { return false; }
+    if at(TK_RBRACE) {
+        parse_err("E0100", "empty import group is not allowed");
+        return false;
+    }
+    while !at(TK_RBRACE) {
+        if !parse_import_tree(prefix) { return false; }
+        if at(TK_COMMA) {
+            bump();
+            if at(TK_RBRACE) { break; }
+        } else if !at(TK_RBRACE) {
+            parse_err("E0100", "expected ',' or '}' in import group");
+            return false;
+        }
+    }
+    bump(); // consume '}'
+    if at(TK_AS) {
+        parse_err("E0100", "alias is only allowed on individual imported modules, not groups");
+        return false;
+    }
+    return true;
+}
+
+fn parse_import_tree(str prefix) => bool {
+    ok0, seg0, ln, cl = expect_ident();
+    if !ok0 { return false; }
+    str path = parse_import_join(prefix, seg0);
+    while at(TK_COLONCOLON) {
+        bump();
+        if at(TK_LBRACE) {
+            return parse_import_group(path);
+        }
+        okn, segn, lnn, cln = expect_ident();
+        if !okn { return false; }
+        path = parse_import_join(path, segn);
+        ln = lnn;
+        cl = cln;
+    }
+    if at(TK_AS) {
+        bump();
+        if at(TK_LBRACE) {
+            return parse_import_group(path);
+        }
+        oka, aname, aln, acl = expect_ident();
+        if !oka { return false; }
+        parse_import_emit(path, aname, ln, cl);
+        return true;
+    }
+    parse_import_emit(path, "", ln, cl);
+    return true;
+}
+
+fn parse_import_decl(int kw_line, int kw_col) => bool {
+    if at(TK_STR) {
+        Token ptok = cur_tok();
+        bump();
+        if at(TK_AS) {
+            bump();
+            if at(TK_LBRACE) {
+                if !parse_import_group(ptok.text) { return false; }
+                return expect(TK_SEMI, "';'");
+            }
+            oka, aname, aln, acl = expect_ident();
+            if !oka { return false; }
+            if !expect(TK_SEMI, "';'") { return false; }
+            parse_import_emit(ptok.text, aname, kw_line, kw_col);
+            return true;
+        }
+        if !expect(TK_SEMI, "';'") { return false; }
+        parse_import_emit(ptok.text, "", kw_line, kw_col);
+        return true;
+    }
+    if at(TK_IDENT) {
+        if !parse_import_tree("") { return false; }
+        return expect(TK_SEMI, "';'");
+    }
+    parse_err("E0100", "expected import path string literal or module path");
+    return false;
 }
 
 fn parse_program() => bool {
@@ -2485,36 +2604,7 @@ fn parse_append_items() => bool {
             if !parse_interface_item(item_vis) { return false; }
         } else if t.kind == TK_IMPORT {
             bump();
-            Token ptok = cur_tok();
-            if ptok.kind != TK_STR {
-                parse_err("E0100", "expected import path string literal");
-                return false;
-            }
-            bump();
-            str imp_alias = "";
-            if at(TK_AS) {
-                bump();
-                ok, aname, aline, acol = expect_ident();
-                if !ok { return false; }
-                imp_alias = aname;
-            }
-            if !expect(TK_SEMI, "';'") { return false; }
-            add_item(ItemNode {
-                kind: IT_IMPORT,
-                name: ptok.text,
-                abi: imp_alias,
-                is_val: 0,
-                ty: -1,
-                body_is_expr: 0,
-                body_id: -1,
-                list_start: 0,
-                list_len: 0,
-                line: t.line,
-                col: t.col,
-                sem_id: -1,
-                tp_start: 0,
-                tp_len: 0,
-            });
+            if !parse_import_decl(t.line, t.col) { return false; }
         } else if t.kind == TK_LINK {
             bump();
             Token ltok = cur_tok();

@@ -1,0 +1,4 @@
+module math;
+entry "./math.zx";
+import "./rand";
+import "./entropy";

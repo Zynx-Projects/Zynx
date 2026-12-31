@@ -1,10 +1,10 @@
-import "std/console";
-import "std/ffi";
-import "std/mem";
-import "std/os";
-import "std/poll";
-import "std/result";
-import "std/vec";
+import "std/io/console";
+import "std/sys/ffi";
+import "std/core/mem";
+import "std/sys/os";
+import "std/sync/poll";
+import "std/core/result";
+import "std/collections/vec";
 
 fn main() => int {
     Poller p = Poller();

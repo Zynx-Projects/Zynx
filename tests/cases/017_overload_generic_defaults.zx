@@ -1,5 +1,5 @@
-import "std/console";
-import "std/result";
+import "std/io/console";
+import "std/core/result";
 
 fn pick(int x) => int => 10;
 fn pick<T>(T x) => int => 20;

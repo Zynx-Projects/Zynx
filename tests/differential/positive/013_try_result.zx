@@ -1,5 +1,5 @@
-import "std/io";
-import "std/result";
+import "std/io/io";
+import "std/core/result";
 
 fn parse_positive(int x) => Result<int, IoError> {
     if x <= 0 {

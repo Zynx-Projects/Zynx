@@ -1,4 +1,4 @@
-# Zynx v0.6.0 形式文法
+# Zynx v0.7.0 形式文法
 
 > 状态：已由自举 `compiler_zx/` 与工具共享库 `lib/zynx_syntax/` 实现，涵盖核心语法、§10 的面向对象/闭包/链接/泛型类型/`try` 错误传播/`--strict` 约束，以及 §10.5 的 Phase B/C 定宽类型、属性诊断、默认/命名参数、扩展函数、解构声明与 `!!` 解包。
 
@@ -41,11 +41,12 @@ new         delete      is          link        try
 | 整数 | 十进制、`0x`/`0X` 十六进制、`0b`/`0B` 二进制、`0o`/`0O` 八进制；允许 `_` 分隔；`0x`/`0b`/`0o` 支持 64 位位模式，十进制支持 `0 ..= 9223372036854775807` 以及一元负号折叠的 `INT_MIN`（`-9223372036854775808`）。 |
 | 字符 | 单引号单字节字符字面量（如 `'a'`、`'\n'`、`'\x41'`）；默认类型 `u8`，整数期望类型上下文允许推断；禁止空字符 `''`、多字符 `'ab'` 与非 ASCII 多字节字符（不做 Unicode `'\u{...}'`）。 |
 | 浮点 | 十进制小数（`1.5`）或指数（`1e9`、`1.5e-3`）；小数点后必须紧跟数字。必须有限。 |
-| 字符串 | 双引号；支持 `\\`、`\"`、`\'`、`\n`、`\r`、`\t`、`\0`、`\xNN`。禁止裸换行。 |
+| 字符串 | 双引号；支持 `\\`、`\"`、`\'`、`\n`、`\r`、`\t`、`\0`、`\xNN`、`\uXXXX`、`\u{H...}`（1–6 位十六进制，拒绝代理项与 `> U+10FFFF`），禁止裸换行；另支持 Rust 风格跨行 raw 字符串 `r"..."` / `r#"..."#` / `r##"..."##`（最多 255 个 `#`，内部不解析转义）。 |
 | 布尔 / 空 | `true`、`false`、`null`，均为关键字。 |
 
 - `\xNN` 在字符串中生成 Unicode 标量 U+00NN 再按 UTF-8 编码（`str.len` 是字节长度）；在字符字面量中生成单字节值 `0x00..=0xFF`（默认 `u8`；`i8` 上下文校验 `<= 127`）。
-- 暂不支持 raw string 与 Unicode `'\u{...}'` 字符字面量。
+- `\uXXXX` 与 `\u{H...}` 仅在双引号字符串 `"..."` 内生效，编码为合法 UTF-8 字节；单引号字符字面量 `'...'` 保持单字节 `u8` 契约，不接入 `\u`。
+- 排除 `br"..."`/`rb"..."` 字节串与 `"""..."""` 三引号；`r` 仅在紧跟 `"` 或 `#`（无空白）时作为 raw 字符串前缀，仍是合法标识符。
 - `-9223372036854775808` 可直接书写（含 `match` 模式），由解析器直接折叠；裸正十进制 `9223372036854775808` 报 `E0005`。
 
 ### 1.4 符号
@@ -79,7 +80,11 @@ TopLevelItem   := ImportDecl
                 | GlobalVarDecl
 
 Vis            := "pub" | "private" | "protected"
-ImportDecl     := "import" STRING ";"
+ImportDecl     := "import" ( STRING ImportTail? | ImportTree ) ";"
+ImportTail     := "as" ( IDENT | "{" ImportItem ( "," ImportItem )* ","? "}" )
+ImportTree     := IdentPath ( "::" "{" ImportItem ( "," ImportItem )* ","? "}" | ImportTail )?
+ImportItem     := ImportTree
+IdentPath      := IDENT ( "::" IDENT )*
 LinkDecl       := "link" STRING ";"
 ErrorAttrDecl  := "@" "error" "(" STRING "," STRING ")" ";"
 ExternFnDecl   := "@" "extern" "(" STRING ")" ( "link" STRING )? "fn" IDENT
@@ -126,7 +131,7 @@ InterfaceMethod := "fn" IDENT "(" ParamList? ")" ( "=>" Type )? ";"
 
 说明：
 
-- `@extern` 的字符串支持 `"native"`（绑定至编译器内置的零外部工具链原生机器码运行时桩，供 `std/*.zx` 使用；macOS 侧通过 `libSystem` 绑定系统接口）与 `"c"`（保留用于 C ABI FFI 兼容）。
+- `@extern` 的字符串支持 `"native"`（绑定至编译器内置的零外部工具链原生机器码运行时桩，供 `std/` 各分类模块使用；macOS 侧通过 `libSystem` 绑定系统接口）与 `"c"`（保留用于 C ABI FFI 兼容）。
 - 具名函数与 Lambda 均可省略返回类型 `=> Type`：
   - `fn f() { ... }` / `fn f() => expr;` / `(int x) => expr` / `(int x) { ... }` 由语义阶段根据函数体按需推断返回类型（无返回值时为 `void`）；
   - `@extern("native") fn foo();` 省略返回类型时默认为 `void`。
@@ -137,11 +142,16 @@ InterfaceMethod := "fn" IDENT "(" ParamList? ")" ( "=>" Type )? ";"
 - 结构体至少需要一个字段，枚举至少需要一个变体。这是 Sema 约束，不是语法约束。
 - 全局初始化器限制为常量表达式。
 - 多文件模块导入与模块限定名：
-  - `import` 语法：`import "path" ("as" IDENT)?;`。省略 `as` 时默认别名为路径最后一段（去掉 `.zx`/`.zm`/`.zp` 后缀；`foo/mod.zm` 取父目录名 `foo`）。同一模块内两个不同目标共享同一别名报 `E0107`。
+  - `import` 支持 **Rust 风格路径分组** 与 **C 风格引号** 双语法（零新关键字，保持 43 个保留字）：
+    - Rust 风格：`import std::{math, sys::os, text::string, time};`、`import std::io::console;`、`import std::math as m;`（展开为标准 `IT_IMPORT`；空分组 `{}` 与分组别名均报 `E0100`）；
+    - C 风格引号：`import "./clock_face";`（相对本地文件）、`import "zx-ui";`（`.zp` 库名，不做 `_` ↔ `-` 文件名模糊猜测）；
+    - 目录聚合与选择性导入：`import "std/core";` / `import std::core;` 读取 `std/core/mod.zm` 自动导入全部子模块并透传子模块别名（如 `mem::`、`result::`、`rand::`）；`import "std/core" as {mem, result};`（支持叶子 `as`）不读取 `mod.zm`，仅在 `std/core/` 下按需导入指定子模块。
+    - 省略 `as` 时默认别名为路径最后一段（去掉 `.zx`/`.zm`/`.zp` 后缀；`foo/mod.zm` 取父目录名 `foo`），并将 `-` 规范为 `_`（如 `"zx-ui"` 自动得别名 `zx_ui`）。同一模块内两个不同目标共享同一别名报 `E0107`。
+  - 默认隐式 Prelude：加载入口模块前（若 `std/` 可达且未传 `--no-prelude` 或 `ZYNX_NO_PRELUDE=1`）自动载入 `std/core/mem`、`std/core/option`、`std/core/result`；用户同名定义静默优先（不发出 `W0203`），显式导入自动去重。
   - 模块限定访问复用 `::`：`alias::fn(args...)`、`alias::fn<T...>(args...)`、`alias::GLOBAL`、`alias::Class(...)`，以及类型注解位置 `alias::Type` / `alias::Type<T...>`；同模块内的 `enum`/`class` 优先于同名模块别名。
-  - `std` 是目录前缀而非模块：禁止 `import "..." as std;`（`E0107`）与 `std::X` 限定写法（`E0200`，含表达式与类型位置）；应写 `crypto::sha256`、`math::floor` 等模块别名。
+  - `std` 是目录前缀而非模块：禁止 `import "..." as std;`（`E0107`）与表达式/类型限定位置的 `std::X`（`E0200`；`import std::...;` 路径导入语法本身合法）；应写 `math::floor`、`mem::alloc` 等模块别名。
   - Sema 符号表以 `(module_id, name)` 为键，**重载集仅在同一模块内成立**。无限定调用/类型优先解析 `@bind(...)` 与当前模块；若当前模块无定义，则仅在可见模块中唯一时可用，跨模块重名时报错（调用报 `E0206`，符号/类型报 `E0200`/`E0210`/`E0211`）并提示两种 `alias::name` 限定写法或 `@bind(...)`。
-  - `import "std/console";` 的标准库加载优先级（5 级确定性查找，**不搜索源码祖先目录**）及 `std_hash` 信任边界详见唯一权威规范 [module-loader.md](./module-loader.md)；
+  - `import "std/io/console";` 的标准库加载优先级（5 级确定性查找，**不搜索源码祖先目录**）、分类目录旧路径发出 `W0108` 弃用警告规则及 `std_hash` 信任边界详见唯一权威规范 [module-loader.md](./module-loader.md)；
   - `import "./helper";`（可省略 `.zx`）按当前文件相对路径加载：先查 `<path>.zx`，不存在再查 `<path>/mod.zm`（或显式 `.zm`）；`zynx.zm` 可通过 `dep <alias> "<dir>";` 映射本地包前缀。
 
 ## 3. 类型
@@ -223,7 +233,7 @@ ReturnStmt     := "return" Expr? ";"
 说明：
 
 - `Block` 末尾不带分号的 `Expr` 是块的值（表达式块）。没有尾表达式时块类型为 `void`。
-- `@asm("x64") { ... }` / `@asm("arm64") { ... }` 为 MSVC `__asm` 风格的无限制裸内联汇编块（不新增保留字，仍保持 43 个关键字）：必须声明 `"x64"`（Intel 语法）或 `"arm64"`（ARM A64 语法），严禁跨架构编译与静默跳过（`E0251`）；支持直接引用当前作用域局部变量/参数/全局变量/函数与块内局部标签跳转（`label:`）；不对 `@asm` 及所在函数做任何优化（直接绕过 `opt.zx` 与 ZIR，1:1 按书写顺序发射目标机器码）；不封禁 `rsp`/`rbp`/`sp`/`x29`/`x30`、`val` 或 `async fn`，仅由汇编检查器校验指令编码合法性（`E0411`）。
+- `@asm("x64") { ... }` / `@asm("arm64") { ... }` 为 MSVC `__asm` 风格的无限制裸内联汇编块（不新增保留字，仍保持 43 个关键字）：必须声明 `"x64"`（Intel 语法）或 `"arm64"`（ARM A64 语法），严禁跨架构编译与静默跳过（`E0251`）；支持直接引用当前作用域局部变量/参数/全局变量/函数与块内局部标签跳转（`label:`）；不对 `@asm` 及所在函数做任何优化（直接绕过 `opt.zx` 与 ZIR，1:1 按书写顺序生成目标机器码）；不封禁 `rsp`/`rbp`/`sp`/`x29`/`x30`、`val` 或 `async fn`，仅由汇编检查器校验指令编码合法性（`E0411`）。
 - `if` / `match` / `try { ... }` 是表达式；作为语句时尾部 `;` 可省略。`loop` / `while` / `for` 是语句，不需要 `;`。
 - 普通表达式语句必须有 `;`。
 - `break` / `continue` 只允许出现在循环（`loop` / `while` / `for`）体内（违反报 `E0214`）；在 `for` 中 `continue` 跳至步进子句或迭代计数器递增。
@@ -257,7 +267,7 @@ ReturnStmt     := "return" Expr? ";"
 
 赋值（`=` `+=` `-=` `*=` `/=` `%=` `&=` `|=` `^=` `<<=` `>>=`）与 `delete expr;` 处于语句层（见 §4），不产生值。`-x as int` 解析为 `(-x) as int`（一元高于 `as`）；`delete obj.ptr;` 解析为 `delete (obj.ptr);`。
 
-### 5.2 EBNF
+### 5.2 产生式文法（EBNF）
 
 ```ebnf
 Expr        := OrExpr
@@ -348,7 +358,7 @@ Literal := INT | FLOAT | STRING | "true" | "false" | "null"
 - `IDENT(binding)` 匹配带载荷的变体，并把载荷绑定到 `binding`。
 - 字面量模式匹配整数、浮点、布尔、字符串、null。
 - 变体模式不写枚举名；由 scrutinee 类型解析。构造时必须写 `Enum::Variant`。
-- v0.6.0 不支持嵌套模式、范围模式和 `|` 或模式。
+- 当前版本不支持嵌套模式、范围模式和 `|` 或模式。
 
 ## 7. 歧义消解
 
@@ -377,7 +387,7 @@ Literal := INT | FLOAT | STRING | "true" | "false" | "null"
 - **Lambda 与闭包**：无捕获 Lambda 可直接作为裸函数指针 `fn(...) => R`；捕获外层局部变量的闭包类型为胖指针 `Fn(...) => R`（`{ fn_ptr, env_ptr }`）。
 - **结构体/枚举**：按值布局；禁止直接或间接的无限大小递归（指针/切片可以打破递归）。
 - **`match` 穷尽性**：枚举 scrutinee 必须覆盖所有变体或包含 `_`；`any` 必须覆盖 `{int, u8, float, bool, str}` 全部 5 种类型或包含 `_`；整数/字符串等必须包含 `_`。
-- **`printf` 与格式化**：`std/console` 提供 `printf(any v)`（单参打印动态值或字面量输出普通运行时 `str`）与 `printf(str fmt, ...any args)`。当格式串用于多参 `printf` 或单参格式串为编译期常量（字符串字面量或 `val str` 常量）且含 `{`/`}`/`%` 时，语义阶段统一解析并严格校验：
+- **`printf` 与格式化**：`std/io/console` 提供 `printf(any v)`（单参打印动态值或字面量输出普通运行时 `str`）与 `printf(str fmt, ...any args)`。当格式串用于多参 `printf` 或单参格式串为编译期常量（字符串字面量或 `val str` 常量）且含 `{`/`}`/`%` 时，语义阶段统一解析并严格校验：
   - 支持 `{{`/`}}` 转义花括号、`%%` 转义百分号；
   - 支持 `{name}` 具名变量插值、`{}` 位置占位符、`{%spec}` / `{name%spec}` 与裸 C `%[flags][width][.precision][length]conv` 说明符（`d`/`i`/`u`/`x`/`X`/`o`/`f`/`F`/`g`/`G`/`s`/`c`/`p`/`b`，花括号内省略转换符的 `{%.2}` / `{score%.2}` 等价于 `.2f`）；
   - 允许在同一格式串内混用 `{name}`、`{{}}`、`{}` 与 `%spec`，但要求显式实参个数严格等于位置占位符总数（不足或多余均报 `E0206`）；在**未使用 `%`** 的前提下混用 `{name}` 与 `{}` 会发出警告 `W0201`（推荐统一使用 `{name}`）；
@@ -388,7 +398,7 @@ Literal := INT | FLOAT | STRING | "true" | "false" | "null"
 ## 9. 示例
 
 ```zynx
-import "std/console";
+import "std/io/console";
 
 struct Node {
     int value;
@@ -423,7 +433,7 @@ fn main() => int {
 
 ### 10.1 `class`、`interface`、泛型类型与 ABI 约定
 
-- `class` / `interface`、`Fn` 闭包与 C ABI 布局细节详见 [adr-abi-v1.md](./adr-abi-v1.md)、[adr-object-model.md](./adr-object-model.md) 与 [adr-generic-types.md](./adr-generic-types.md)。
+- `class` / `interface`、`Fn` 闭包与 C ABI 布局细节详见 [adr-abi-v2.md](./adr-abi-v2.md)（当前生效）、[adr-abi-v1.md](./adr-abi-v1.md)、[adr-object-model.md](./adr-object-model.md) 与 [adr-generic-types.md](./adr-generic-types.md)。
 - 泛型 `struct<T>` / `enum<T>` / `class<T>` 采用编译期单态化，嵌套泛型 `>>` 自动拆分。
 - `~ClassName()` 作为析构函数声明（由 `~` + 类名组成）；`link "lib";` 声明外部库依赖，与 CLI `-l` 协同。
 
@@ -433,7 +443,7 @@ fn main() => int {
 - 在 `try { ... }` 块外，外层函数返回类型必须为 `Result<_, E>`，否则报 `E0240`；
 - 在 `try { ... }` 块内，`try` 的目标收拢为最内层 `try` 块：
   - 若上下文期望类型为 `Result<T, E>`，则块内 `try` 的错误类型必须与 `E` 一致（否则报 `E0242`），块尾值必须兼容 `T`（否则报 `E0202`）；
-  - 否则由块内首个 `try` 推断 `E`（块内无 `try` 且无期望 `Result` 类型时报 `E0203`），后续 `try` 的错误类型必须与该 `E` 一致（否则报 `E0242`），块类型为 `Result<T, E>`（要求已导入 `std/result` 中的 `Result<T, E>`）；
+  - 否则由块内首个 `try` 推断 `E`（块内无 `try` 且无期望 `Result` 类型时报 `E0203`），后续 `try` 的错误类型必须与该 `E` 一致（否则报 `E0242`），块类型为 `Result<T, E>`（要求已导入 `std/core/result` 中的 `Result<T, E>`）；
   - 遇到 `Err(e)` 时，按 LIFO 顺序仅执行该 `try` 块内已注册的 `defer` 与 RAII 析构函数后短路跳出该块并求值为 `Err(e)`；正常到达块尾时求值为 `Ok(尾值)`（无尾表达式时为 `Ok(void)`），并执行该块自身的 `defer`/析构；
   - 嵌套 `try` 块各自独立，块内 `return` 仍返回外层函数。
 - 操作数与外层函数或 `try` 块的错误类型 `E` 必须一致，否则报 `E0242`；

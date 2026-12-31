@@ -1,0 +1,12 @@
+struct Pair {
+    int a;
+    int b;
+}
+fn bad() => *int {
+    Pair p = Pair { a: 1, b: 2 };
+    return &p.b;
+}
+fn main() => int {
+    *int q = bad();
+    return *q;
+}

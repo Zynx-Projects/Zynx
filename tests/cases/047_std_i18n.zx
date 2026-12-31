@@ -1,0 +1,72 @@
+import "std/io/console";
+import "std/text/i18n";
+import "std/core/mem";
+import "std/core/option";
+import "std/time/time";
+import "std/collections/vec";
+
+fn main() => int {
+    // 1. BCP 47 normalization & fallback chain
+    Locale zh = parseLocale("zh_hans_cn.UTF-8");
+    str zhTag = formatLocale(zh);
+    bool tagOk = zhTag == "zh-Hans-CN";
+    str_free(zhTag);
+
+    Vec<str> chain = Vec<str>();
+    localeFallbackChain(zh, &chain);
+    []str cs = chain.asSlice();
+    bool fbOk = cs.len == 4 && cs[0] == "zh-Hans-CN" && cs[1] == "zh-CN" && cs[2] == "zh" && cs[3] == "en-US";
+    int i = 0;
+    while i < cs.len { str_free(cs[i]); i += 1; }
+    if !tagOk || !fbOk { localeFree(&zh); return 1; }
+
+    // 2. MessageCatalog fallback + {name} formatting + escaping
+    MessageCatalog cat = MessageCatalog();
+    cat.put("zh-CN", "greet", "你好，{name}！{{ok}}");
+    cat.put("en-US", "bye", "Bye, {name}.");
+    str tpl = match cat.get(zh, "greet") { Some(v) => v, None => { localeFree(&zh); return 2; }, };
+    Vec<str> keys = Vec<str>();
+    Vec<str> vals = Vec<str>();
+    keys.push("name"); vals.push("Zynx");
+    str msg = formatMessage(tpl, keys.asSlice(), vals.asSlice());
+    bool msgOk = msg == "你好，Zynx！{ok}";
+    str_free(msg);
+    if !msgOk { localeFree(&zh); return 3; }
+
+    // 3. CLDR plural rules
+    Locale en = parseLocale("en-US");
+    Locale ru = parseLocale("ru-RU");
+    Locale ar = parseLocale("ar-SA");
+    bool plOk = selectPlural(en, 1, "item", "items") == "item"
+        && selectPlural(en, 2, "item", "items") == "items"
+        && pluralCategory(zh, 1) == PLURAL_OTHER
+        && pluralCategory(ru, 21) == PLURAL_ONE
+        && pluralCategory(ru, 22) == PLURAL_FEW
+        && pluralCategory(ru, 11) == PLURAL_MANY
+        && pluralCategory(ar, 0) == PLURAL_ZERO
+        && pluralCategory(ar, 2) == PLURAL_TWO;
+    if !plOk { localeFree(&zh); localeFree(&en); localeFree(&ru); localeFree(&ar); return 4; }
+
+    // 4. Number / percent / currency / ISO localized date formatting
+    Locale de = parseLocale("de-DE");
+    str nEn = formatNumber(en, 1234567.5, 2);
+    str nDe = formatNumber(de, 1234567.5, 2);
+    str cEn = formatCurrency(en, 42.5, "");
+    str cDe = formatCurrency(de, 42.5, "");
+    str pZh = formatPercent(zh, 0.256, 1);
+    DateTime dt = DateTime { year: 2026, month: 12, day: 28, hour: 9, minute: 30, second: 0, nanos: 0 };
+    str dZh = formatLocalizedDate(zh, dt, DATE_LONG);
+    str dDe = formatLocalizedDate(de, dt, DATE_MEDIUM);
+    bool fmtOk = nEn == "1,234,567.50" && nDe == "1.234.567,50"
+        && cEn == "$42.50" && cDe == "42,50 €"
+        && pZh == "25.6%"
+        && dZh == "2026年12月28日" && dDe == "28.12.2026";
+    str_free(nEn); str_free(nDe); str_free(cEn); str_free(cDe); str_free(pZh); str_free(dZh); str_free(dDe);
+    localeFree(&zh); localeFree(&en); localeFree(&ru); localeFree(&ar); localeFree(&de);
+    if !fmtOk { return 5; }
+
+    Locale sys = systemLocale();
+    localeFree(&sys);
+    println("i18n=OK");
+    return 0;
+}

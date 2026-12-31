@@ -1,4 +1,4 @@
-import "std/console";
+import "std/io/console";
 
 fn main() => int {
     str dynFmt = "x={}\n";

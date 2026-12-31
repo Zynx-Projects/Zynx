@@ -41,6 +41,11 @@ jobs:
             is_windows: false
             is_linux: true
             is_macos: false
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            is_windows: false
+            is_linux: true
+            is_macos: false
           - label: macos-arm64
             os: macos-latest
             is_windows: false
@@ -101,7 +106,7 @@ jobs:
             $runOut = (& "$bin/zynxc.exe" run "tests/hello.zx" | Out-String).Trim()
             if ($LASTEXITCODE -ne 0 -or $runOut -ne "Hello, Zynx!") { throw "unexpected run output: $runOut" }
             $strictSrc = "$tmp/strict_unwrap.zx"
-            "import `"std/option`";`nfn main() => int { Option<int> o = Option::Some(1); return o!! - 1; }`n" | Set-Content -Encoding UTF8 $strictSrc
+            "import `"std/core/option`";`nfn main() => int { Option<int> o = Option::Some(1); return o!! - 1; }`n" | Set-Content -Encoding UTF8 $strictSrc
             $strictErr = (& "$bin/zynxc.exe" build --strict $strictSrc -o "$tmp/strict_unwrap.exe" 2>&1) -join "`n"
             if ($LASTEXITCODE -ne 0 -or $strictErr -notmatch 'W0204') { throw "expected W0204 under --strict: $strictErr" }
             $ndErr = (& "$bin/zynxc.exe" build --no-dep-lock "tests/hello.zx" -o "$tmp/nd.exe" 2>&1) -join "`n"
@@ -112,13 +117,17 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "zxtest --help failed" }
             & "$bin/zxtest.exe" --zynxc "$bin/zynxc.exe" --std-dir std --root . --opt --binfmt-verify
             if ($LASTEXITCODE -ne 0) { throw "zxtest --opt --binfmt-verify failed" }
+            if (Get-Command node -ErrorAction SilentlyContinue) {
+              & "$bin/zxtest.exe" --zynxc "$bin/zynxc.exe" --std-dir std --root . --wasm
+              if ($LASTEXITCODE -ne 0) { throw "zxtest --wasm failed" }
+            }
 
             # -O self-compile fixed point & cross-target binfmt matrix
-            & "$bin/zynxc.exe" build -O --std-dir std --target windows-x64 compiler_zx/zynx.zm -o "$tmp/zynxc_o1.exe"
+            & "$bin/zynxc.exe" build -O --reproducible --std-dir std --target windows-x64 compiler_zx/zynx.zm -o "$tmp/zynxc_o1.exe"
             if ($LASTEXITCODE -ne 0) { throw "-O stage1 failed" }
-            & "$tmp/zynxc_o1.exe" build -O --std-dir std --target windows-x64 compiler_zx/zynx.zm -o "$tmp/zynxc_o2.exe"
+            & "$tmp/zynxc_o1.exe" build -O --reproducible --std-dir std --target windows-x64 compiler_zx/zynx.zm -o "$tmp/zynxc_o2.exe"
             if ($LASTEXITCODE -ne 0) { throw "-O stage2 failed" }
-            & "$tmp/zynxc_o2.exe" build -O --std-dir std --target windows-x64 compiler_zx/zynx.zm -o "$tmp/zynxc_o3.exe"
+            & "$tmp/zynxc_o2.exe" build -O --reproducible --std-dir std --target windows-x64 compiler_zx/zynx.zm -o "$tmp/zynxc_o3.exe"
             if ($LASTEXITCODE -ne 0) { throw "-O stage3 failed" }
             $h2 = (Get-FileHash "$tmp/zynxc_o2.exe" -Algorithm SHA256).Hash
             $h3 = (Get-FileHash "$tmp/zynxc_o3.exe" -Algorithm SHA256).Hash
@@ -129,7 +138,7 @@ jobs:
             # zxfmt (multi-path, --recursive, --verify)
             & "$bin/zxfmt.exe" --verify tools/zxfmt/main.zx
             if ($LASTEXITCODE -ne 0) { throw "zxfmt --verify failed on tools/zxfmt/main.zx" }
-            & "$bin/zxfmt.exe" --check std/entropy.zx std/rand.zx
+            & "$bin/zxfmt.exe" --check std/math/entropy.zx std/math/rand.zx
             if ($LASTEXITCODE -ne 0) { throw "zxfmt multi-path --check failed" }
             $rDir = "$tmp/fmt_rec/sub"
             New-Item -ItemType Directory -Force -Path $rDir | Out-Null
@@ -140,15 +149,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "zxfmt --recursive --check failed" }
 
             # zxdoc (--deny-missing, --check-markers, -o, --symbol)
-            & "$bin/zxdoc.exe" --deny-missing std/entropy.zx
-            if ($LASTEXITCODE -ne 0) { throw "zxdoc --deny-missing failed on std/entropy.zx" }
-            & "$bin/zxdoc.exe" --deny-missing std/rand.zx
-            if ($LASTEXITCODE -ne 0) { throw "zxdoc --deny-missing failed on std/rand.zx" }
+            & "$bin/zxdoc.exe" --deny-missing std/math/entropy.zx
+            if ($LASTEXITCODE -ne 0) { throw "zxdoc --deny-missing failed on std/math/entropy.zx" }
+            & "$bin/zxdoc.exe" --deny-missing std/math/rand.zx
+            if ($LASTEXITCODE -ne 0) { throw "zxdoc --deny-missing failed on std/math/rand.zx" }
             & "$bin/zxdoc.exe" --check-markers lib/zynx_syntax
             if ($LASTEXITCODE -ne 0) { throw "zxdoc --check-markers failed on lib/zynx_syntax" }
-            & "$bin/zxdoc.exe" std/rc.zx -o "$tmp/docs" --format md
+            & "$bin/zxdoc.exe" std/core/rc.zx -o "$tmp/docs" --format md
             if ($LASTEXITCODE -ne 0 -or -not (Get-ChildItem "$tmp/docs" -File)) { throw "zxdoc -o failed" }
-            $symOut = (& "$bin/zxdoc.exe" std/rc.zx --symbol tryGet | Out-String)
+            $symOut = (& "$bin/zxdoc.exe" std/core/rc.zx --symbol tryGet | Out-String)
             if ($LASTEXITCODE -ne 0 -or $symOut -notmatch 'tryGet') { throw "zxdoc --symbol failed: $symOut" }
 
             # zxdb (--version, inspect, symbols, addr2line)
@@ -217,8 +226,16 @@ jobs:
           }
           Copy-Item "target/bootstrap-native/zynxc.exe" "release/stage0-zynxc-${{ matrix.label }}.exe"
           Copy-Item "bootstrap/bootstrap.lock" "$pkg/bootstrap.lock"
-          Copy-Item "std/*.zx" "$pkg/std/"
           Copy-Item "std/std.zm" "$pkg/std/"
+          Get-ChildItem -Path "std" -Directory | ForEach-Object {
+            $dstSub = Join-Path "$pkg/std" $_.Name
+            New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+            Copy-Item -Force (Join-Path $_.FullName "*.zx") $dstSub
+            $modZm = Join-Path $_.FullName "mod.zm"
+            if (Test-Path $modZm) {
+              Copy-Item -Force $modZm $dstSub
+            }
+          }
           Copy-Item "README.md","README.en.md","LICENSE","LICENSE-MIT","LICENSE-APACHE" "$pkg/"
           Compress-Archive -Path "$pkg/*" -DestinationPath "release/$name.zip" -Force
 
@@ -235,11 +252,17 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build_nsis.ps1 -Version $ver -OutDir $pkgOut
           $setup = (Get-ChildItem "$pkgOut\zynx-$ver-windows-x64-setup.exe" | Select-Object -First 1).FullName
           $tmpInst = Join-Path $env:RUNNER_TEMP "zynx-ci-nsis-inst"
-          Remove-Item -Recurse -Force $tmpInst -ErrorAction SilentlyContinue
+          $tmpInst2 = Join-Path $env:RUNNER_TEMP "zynx-ci-nsis-inst2"
+          Remove-Item -Recurse -Force $tmpInst, $tmpInst2 -ErrorAction SilentlyContinue
+          # Simulate legacy std/crypto.zx left behind by an older installation
+          New-Item -ItemType Directory -Force -Path "$tmpInst\std" | Out-Null
+          "version `"0.5.0`";`n" | Set-Content -Encoding UTF8 "$tmpInst\std\std.zm"
+          "// stale`n" | Set-Content -Encoding UTF8 "$tmpInst\std\crypto.zx"
           $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryView]::Registry64)
           $ek = $base.OpenSubKey("Environment", $false)
           $origPath = $ek.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
           $origKind = if ($null -ne $origPath) { $ek.GetValueKind("Path") } else { $null }
+          $origStd = $ek.GetValue("ZYNX_STD_DIR", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
           $ek.Dispose()
           $p = Start-Process -FilePath $setup -ArgumentList "/CurrentUser","/S","/D=$tmpInst" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "NSIS install failed with exit $($p.ExitCode)" }
@@ -247,15 +270,31 @@ jobs:
             if (-not (Test-Path "$tmpInst\bin\$t.exe")) { throw "missing installed $t.exe" }
           }
           if (-not (Test-Path "$tmpInst\std\std.zm")) { throw "missing installed std/std.zm" }
+          if (-not (Test-Path "$tmpInst\std\core\mem.zx")) { throw "missing installed std/core/mem.zx" }
+          if (Test-Path "$tmpInst\std\crypto.zx") { throw "upgrade did not remove stale std/crypto.zx" }
+          if (-not (Test-Path "$tmpInst\docs\design.md")) { throw "missing installed docs/design.md" }
+          if (-not (Test-Path "$tmpInst\CHANGELOG.md")) { throw "missing installed CHANGELOG.md" }
           if (-not (Test-Path "$tmpInst\LICENSE")) { throw "missing installed LICENSE" }
+          $smDir = Join-Path ([Environment]::GetFolderPath("Programs")) "Zynx"
+          if (-not (Test-Path "$smDir\Zynx Developer Prompt.lnk")) { throw "missing Start Menu shortcut" }
           $ek = $base.OpenSubKey("Environment", $false)
           $newPath = [string]$ek.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
           $newKind = $ek.GetValueKind("Path")
-          $newStd = [string]$ek.GetValue("ZYNX_STD_DIR", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $newStd = $ek.GetValue("ZYNX_STD_DIR", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
           $ek.Dispose()
           if ($null -ne $origKind -and $newKind -ne $origKind) { throw "PATH registry kind changed: $origKind -> $newKind" }
           if ($newPath -notlike "*$tmpInst\bin*") { throw "user PATH missing $tmpInst\bin" }
-          if ($newStd -ne "$tmpInst\std") { throw "unexpected ZYNX_STD_DIR: $newStd" }
+          if ($newStd -ne $origStd) { throw "ZYNX_STD_DIR should remain unchanged by default (expected=$origStd, got=$newStd)" }
+          $uk = $base.OpenSubKey("Software\Microsoft\Windows\CurrentVersion\Uninstall\Zynx", $false)
+          if ($null -eq $uk) { throw "missing HKCU uninstall key" }
+          $mPath = $uk.GetValue("ManagedPath", "")
+          $mStd = $uk.GetValue("ManagedStdDir", "")
+          $mSm = $uk.GetValue("ManagedShortcuts", "")
+          $instDate = $uk.GetValue("InstallDate", "")
+          $uk.Dispose()
+          if ($mPath -ne "1" -or $mStd -ne "0" -or $mSm -ne "1" -or $instDate -notmatch '^\d{8}$') {
+            throw "unexpected ARP metadata: ManagedPath=$mPath ManagedStdDir=$mStd ManagedShortcuts=$mSm InstallDate=$instDate"
+          }
           $work = Join-Path $env:RUNNER_TEMP "zynx-ci-smoke-work"
           New-Item -ItemType Directory -Force -Path $work | Out-Null
           Copy-Item "tests/hello.zx" "$work\hello.zx"
@@ -263,11 +302,11 @@ jobs:
           $savedStd = $env:ZYNX_STD_DIR
           try {
             $env:PATH = "$tmpInst\bin;$env:SystemRoot\System32"
-            $env:ZYNX_STD_DIR = "$tmpInst\std"
+            Remove-Item Env:ZYNX_STD_DIR -ErrorAction SilentlyContinue
             Push-Location $work
             cmd /c "zynxc build hello.zx -o hello.exe && hello.exe" | Tee-Object -Variable out
             Pop-Location
-            if (($out -join "`n").Trim() -ne "Hello, Zynx!") { throw "unexpected cmd smoke output: $out" }
+            if (($out -join "`n").Trim() -ne "Hello, Zynx!") { throw "unexpected cmd smoke output without ZYNX_STD_DIR: $out" }
           } finally {
             $env:PATH = $savedPath
             $env:ZYNX_STD_DIR = $savedStd
@@ -282,12 +321,35 @@ jobs:
             $afterPath = $ek.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
             $afterKind = if ($null -ne $afterPath) { $ek.GetValueKind("Path") } else { $null }
             $ek.Dispose()
-            if (-not (Test-Path "$tmpInst\bin\zynxc.exe") -and $afterPath -eq $origPath) { break }
+            if (-not (Test-Path "$tmpInst\bin\zynxc.exe") -and -not (Test-Path "$smDir\Zynx Developer Prompt.lnk") -and $afterPath -eq $origPath) { break }
             Start-Sleep -Milliseconds 500
           }
-          $base.Dispose()
           if (Test-Path "$tmpInst\bin\zynxc.exe") { throw "uninstall left zynxc.exe behind" }
+          if (Test-Path "$smDir\Zynx Developer Prompt.lnk") { throw "uninstall left Start Menu shortcut behind" }
           if ($null -ne $origKind -and $afterKind -ne $origKind) { throw "user PATH registry kind changed after uninstall: $origKind -> $afterKind" }
+          # Verify opt-in /STDDIR, /NOPATH, /NOSHORTCUTS silent flags
+          $p2 = Start-Process -FilePath $setup -ArgumentList "/CurrentUser","/S","/STDDIR","/NOPATH","/NOSHORTCUTS","/D=$tmpInst2" -Wait -PassThru -NoNewWindow
+          if ($p2.ExitCode -ne 0) { throw "NSIS opt-in flags install failed with exit $($p2.ExitCode)" }
+          $ek = $base.OpenSubKey("Environment", $false)
+          $p2Path = $ek.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $p2Std = [string]$ek.GetValue("ZYNX_STD_DIR", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $ek.Dispose()
+          if ($p2Path -ne $origPath) { throw "/NOPATH modified PATH" }
+          if ($p2Std -ne "$tmpInst2\std") { throw "/STDDIR did not set ZYNX_STD_DIR (got=$p2Std)" }
+          if (Test-Path "$smDir\Zynx Developer Prompt.lnk") { throw "/NOSHORTCUTS created shortcut" }
+          $up2 = Start-Process -FilePath "$tmpInst2\uninstall.exe" -ArgumentList "/S" -Wait -PassThru -NoNewWindow
+          if ($up2.ExitCode -ne 0) { throw "NSIS opt-in uninstall failed with exit $($up2.ExitCode)" }
+          $deadline2 = (Get-Date).AddSeconds(20)
+          $afterStd2 = $null
+          while ((Get-Date) -lt $deadline2) {
+            $ek = $base.OpenSubKey("Environment", $false)
+            $afterStd2 = $ek.GetValue("ZYNX_STD_DIR", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $ek.Dispose()
+            if (-not (Test-Path "$tmpInst2\bin\zynxc.exe") -and $afterStd2 -eq $origStd) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if ($afterStd2 -ne $origStd) { throw "ZYNX_STD_DIR was not cleaned up after /STDDIR uninstall (got=$afterStd2)" }
+          $base.Dispose()
           if ($afterPath -ne $origPath) { throw "user PATH not restored cleanly after uninstall`norig ='$origPath'`nafter='$afterPath'" }
 
       - name: Run Rust-free self-hosted bootstrap & stdlib checks (POSIX)
@@ -324,7 +386,7 @@ jobs:
             echo "unexpected run output: $run_out" >&2
             exit 1
           fi
-          printf 'import "std/option";\nfn main() => int { Option<int> o = Option::Some(1); return o!! - 1; }\n' > "$tmp/strict_unwrap.zx"
+          printf 'import "std/core/option";\nfn main() => int { Option<int> o = Option::Some(1); return o!! - 1; }\n' > "$tmp/strict_unwrap.zx"
           strict_err="$("$bin/zynxc" build --strict "$tmp/strict_unwrap.zx" -o "$tmp/strict_unwrap" 2>&1)"
           printf '%s\n' "$strict_err" | grep -q 'W0204'
           nd_err="$("$bin/zynxc" build --no-dep-lock tests/hello.zx -o "$tmp/nd" 2>&1)"
@@ -333,20 +395,27 @@ jobs:
           # zxtest (full suite already ran inside bootstrap_selfhosted.sh)
           "$bin/zxtest" --help
           "$bin/zxtest" --zynxc "$bin/zynxc" --std-dir std --root . --opt --binfmt-verify
+          if command -v node >/dev/null 2>&1; then
+            "$bin/zxtest" --zynxc "$bin/zynxc" --std-dir std --root . --wasm
+          fi
 
           # -O self-compile fixed point & binfmt matrix verification
           host_tgt="linux-x64"
-          if [ "$(uname -s)" = "Darwin" ]; then host_tgt="macos-arm64"; fi
-          "$bin/zynxc" build -O --std-dir std --target "$host_tgt" compiler_zx/zynx.zm -o "$tmp/zynxc_o1"
-          "$tmp/zynxc_o1" build -O --std-dir std --target "$host_tgt" compiler_zx/zynx.zm -o "$tmp/zynxc_o2"
-          "$tmp/zynxc_o2" build -O --std-dir std --target "$host_tgt" compiler_zx/zynx.zm -o "$tmp/zynxc_o3"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            host_tgt="macos-arm64"
+          elif [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
+            host_tgt="linux-arm64"
+          fi
+          "$bin/zynxc" build -O --reproducible --std-dir std --target "$host_tgt" compiler_zx/zynx.zm -o "$tmp/zynxc_o1"
+          "$tmp/zynxc_o1" build -O --reproducible --std-dir std --target "$host_tgt" compiler_zx/zynx.zm -o "$tmp/zynxc_o2"
+          "$tmp/zynxc_o2" build -O --reproducible --std-dir std --target "$host_tgt" compiler_zx/zynx.zm -o "$tmp/zynxc_o3"
           if ! cmp -s "$tmp/zynxc_o2" "$tmp/zynxc_o3"; then
             echo "error: -O self-compile fixed point mismatch" >&2
             exit 1
           fi
           python3 scripts/verify_binfmt.py -q "$tmp/zynxc_o2"
           printf '@export("c") pub fn add2(int a, int b) => int { return a + b; }\n' > "$tmp/lib_exp.zx"
-          for tgt in windows-x64 linux-x64 macos-arm64; do
+          for tgt in windows-x64 linux-x64 linux-arm64 macos-arm64; do
             for optf in -O0 -O; do
               "$bin/zynxc" build $optf --target "$tgt" tests/cases/001_hello.zx -o "$tmp/h_${tgt}_${optf}.bin"
               "$bin/zynxc" build $optf --unchecked --target "$tgt" tests/cases/031_opt_pipeline.zx -o "$tmp/o_${tgt}_${optf}.bin"
@@ -365,7 +434,7 @@ jobs:
 
           # zxfmt (multi-path, --recursive, --verify)
           "$bin/zxfmt" --verify tools/zxfmt/main.zx
-          "$bin/zxfmt" --check std/entropy.zx std/rand.zx
+          "$bin/zxfmt" --check std/math/entropy.zx std/math/rand.zx
           mkdir -p "$tmp/fmt_rec/sub"
           cp tests/hello.zx "$tmp/fmt_rec/sub/a.zx"
           set +e
@@ -379,12 +448,12 @@ jobs:
           "$bin/zxfmt" --recursive --check "$tmp/fmt_rec"
 
           # zxdoc (--deny-missing, --check-markers, -o, --symbol)
-          "$bin/zxdoc" --deny-missing std/entropy.zx
-          "$bin/zxdoc" --deny-missing std/rand.zx
+          "$bin/zxdoc" --deny-missing std/math/entropy.zx
+          "$bin/zxdoc" --deny-missing std/math/rand.zx
           "$bin/zxdoc" --check-markers lib/zynx_syntax
-          "$bin/zxdoc" std/rc.zx -o "$tmp/docs" --format md
+          "$bin/zxdoc" std/core/rc.zx -o "$tmp/docs" --format md
           test -n "$(ls -A "$tmp/docs")"
-          "$bin/zxdoc" std/rc.zx --symbol tryGet | grep -q 'tryGet'
+          "$bin/zxdoc" std/core/rc.zx --symbol tryGet | grep -q 'tryGet'
 
           # zxdb (--version, inspect, symbols, addr2line, run)
           "$bin/zxdb" --version | grep -qE '^zxdb [0-9]'
@@ -438,7 +507,16 @@ jobs:
           done
           install -m 0755 "target/bootstrap-native/zynxc" "release/stage0-zynxc-${{ matrix.label }}"
           install -m 0644 bootstrap/bootstrap.lock "$pkg/bootstrap.lock"
-          install -m 0644 std/*.zx std/std.zm "$pkg/std/"
+          install -m 0644 std/std.zm "$pkg/std/std.zm"
+          for sub in std/*/; do
+            [ -d "$sub" ] || continue
+            sub_name="$(basename "$sub")"
+            mkdir -p "$pkg/std/$sub_name"
+            install -m 0644 "$sub"/*.zx "$pkg/std/$sub_name/"
+            if [ -f "$sub/mod.zm" ]; then
+              install -m 0644 "$sub/mod.zm" "$pkg/std/$sub_name/mod.zm"
+            fi
+          done
           install -m 0644 README.md README.en.md LICENSE LICENSE-MIT LICENSE-APACHE "$pkg/"
           tar -C release -czf "release/$name.tar.gz" "$name"
 
@@ -456,10 +534,16 @@ jobs:
           mkdir -p "$pkg_out"
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends rpm
-          bash packaging/linux/build_deb.sh --version "$ver" --out-dir "$pkg_out"
-          bash packaging/linux/build_rpm.sh --version "$ver" --out-dir "$pkg_out"
-          deb_file="$(ls "$pkg_out"/zynx_*_amd64.deb)"
-          rpm_file="$(ls "$pkg_out"/zynx-*.x86_64.rpm)"
+          deb_arch="amd64"
+          rpm_arch="x86_64"
+          if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
+            deb_arch="arm64"
+            rpm_arch="aarch64"
+          fi
+          bash packaging/linux/build_deb.sh --arch "$deb_arch" --version "$ver" --out-dir "$pkg_out"
+          bash packaging/linux/build_rpm.sh --arch "$rpm_arch" --version "$ver" --out-dir "$pkg_out"
+          deb_file="$(ls "$pkg_out"/zynx_*_"${deb_arch}".deb)"
+          rpm_file="$(ls "$pkg_out"/zynx-*."${rpm_arch}".rpm)"
           dpkg-deb --info "$deb_file"
           dpkg-deb --contents "$deb_file"
           dpkg --compare-versions "0.2.3~rc.1" lt "0.2.3"

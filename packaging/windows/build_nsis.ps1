@@ -30,7 +30,11 @@ if ($Version -match '^v') {
 if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$') {
     throw "Invalid SemVer 2.0.0 version: '$Version'"
 }
-$ViProductVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+$VersionMajor = $Matches[1]
+$VersionMinor = $Matches[2]
+$VersionPatch = $Matches[3]
+$ViProductVersion = "$VersionMajor.$VersionMinor.$VersionPatch.0"
+$InstallDate = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
 
 if (-not $MakensisPath) {
     $cmd = Get-Command "makensis.exe" -ErrorAction SilentlyContinue
@@ -58,23 +62,51 @@ foreach ($t in $Tools) {
 if (-not (Test-Path (Join-Path $StdPath "std.zm"))) {
     throw "Missing std/std.zm in $StdPath"
 }
-foreach ($f in @("bootstrap/bootstrap.lock", "README.md", "README.en.md", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE")) {
+foreach ($f in @("bootstrap/bootstrap.lock", "CHANGELOG.md", "README.md", "README.en.md", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE")) {
     $p = Join-Path $RepoRoot $f
     if (-not (Test-Path $p)) {
         throw "Missing required file: $p"
     }
 }
+$DocsPath = Join-Path $RepoRoot "docs"
+$DocFiles = @(Get-ChildItem -Path $DocsPath -File -Filter "*.md" -ErrorAction Stop)
+if ($DocFiles.Count -eq 0) {
+    throw "No documentation markdown files found in $DocsPath"
+}
 
 $StageDir = Join-Path $OutPath ".stage-windows-x64"
 Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "bin"), (Join-Path $StageDir "std") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "bin"), (Join-Path $StageDir "std"), (Join-Path $StageDir "docs") | Out-Null
 
 foreach ($t in $Tools) {
     Copy-Item -Force (Join-Path $BinPath "$t.exe") (Join-Path $StageDir "bin\$t.exe")
 }
-Copy-Item -Force (Join-Path $StdPath "*.zx") (Join-Path $StageDir "std\")
 Copy-Item -Force (Join-Path $StdPath "std.zm") (Join-Path $StageDir "std\")
+$WebSrc = Join-Path $RepoRoot "web"
+if (Test-Path $WebSrc) {
+    $WebDst = Join-Path $StageDir "web"
+    New-Item -ItemType Directory -Force -Path (Join-Path $WebDst "playground") | Out-Null
+    Copy-Item -Force (Join-Path $WebSrc "zynx-host.mjs") $WebDst
+    Copy-Item -Force (Join-Path $WebSrc "zynx-run.mjs") $WebDst
+    foreach ($wf in @("index.html", "playground.mjs", "build-assets.mjs")) {
+        $wp = Join-Path (Join-Path $WebSrc "playground") $wf
+        if (Test-Path $wp) { Copy-Item -Force $wp (Join-Path $WebDst "playground") }
+    }
+}
+Get-ChildItem -Path $StdPath -Directory | ForEach-Object {
+    $dstSub = Join-Path (Join-Path $StageDir "std") $_.Name
+    New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+    Copy-Item -Force (Join-Path $_.FullName "*.zx") $dstSub
+    $modZm = Join-Path $_.FullName "mod.zm"
+    if (Test-Path $modZm) {
+        Copy-Item -Force $modZm $dstSub
+    }
+}
+foreach ($df in $DocFiles) {
+    Copy-Item -Force $df.FullName (Join-Path $StageDir "docs\$($df.Name)")
+}
 Copy-Item -Force (Join-Path $RepoRoot "bootstrap/bootstrap.lock") (Join-Path $StageDir "bootstrap.lock")
+Copy-Item -Force (Join-Path $RepoRoot "CHANGELOG.md") (Join-Path $StageDir "CHANGELOG.md")
 Copy-Item -Force (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.md")
 Copy-Item -Force (Join-Path $RepoRoot "README.en.md") (Join-Path $StageDir "README.en.md")
 Copy-Item -Force (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE")
@@ -90,6 +122,10 @@ $nsiArgs = @(
     "/V3",
     "/INPUTCHARSET", "UTF8",
     "/DVERSION=$Version",
+    "/DVERSION_MAJOR=$VersionMajor",
+    "/DVERSION_MINOR=$VersionMinor",
+    "/DVERSION_PATCH=$VersionPatch",
+    "/DINSTALL_DATE=$InstallDate",
     "/DVIPRODUCTVERSION=$ViProductVersion",
     "/DPUBLISHER=$Publisher",
     "/DHOMEPAGE=$Homepage",

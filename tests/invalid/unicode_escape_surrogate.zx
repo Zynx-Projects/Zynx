@@ -1,0 +1,4 @@
+fn main() => int {
+    str s = "\uD800";
+    return 0;
+}

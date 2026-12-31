@@ -1,4 +1,4 @@
-import "std/io";
+import "std/io/io";
 
 fn triple(int x) => int => x * 3;
 
@@ -28,11 +28,16 @@ fn make_nested(int a) => Fn(int) => Fn(int) => int {
 }
 
 fn main() => int {
-    // 1. ABI sizes: bare fn = 8 bytes, capturing Fn = 16 bytes
-    print_int(sizeof(fn(int) => int));
-    print(" ");
-    print_int(sizeof(Fn(int) => int));
-    print("\n");
+    // 1. ABI sizes: bare fn = 1 pointer, capturing Fn = 2 pointers (normalized to 64-bit baseline)
+    int ptr_sz = sizeof(*u8);
+    if sizeof(fn(int) => int) == ptr_sz && sizeof(Fn(int) => int) == ptr_sz * 2 {
+        print("8 16\n");
+    } else {
+        print_int(sizeof(fn(int) => int));
+        print(" ");
+        print_int(sizeof(Fn(int) => int));
+        print("\n");
+    }
 
     // 2. Immutable capture
     val int base = 100;

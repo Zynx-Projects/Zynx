@@ -1,6 +1,6 @@
-import "std/console";
-import "std/ffi";
-import "std/mem";
+import "std/io/console";
+import "std/sys/ffi";
+import "std/core/mem";
 
 fn f64Bits(float x) => int {
     float v = x;

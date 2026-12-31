@@ -1,4 +1,4 @@
-//! Native backend ABI v1 type layout engine shared by x86-64 and ARM64 codegen.
+//! Native backend type layout engine shared by x86-64 and ARM64 codegen (Internal ABI v2).
 //! Computes deterministic byte sizes, natural alignments, and field/payload offsets:
 //! - Scalars: `u8`/`bool` 1B, `int`/`float`/pointers/bare `fn` 8B.
 //! - Built-in aggregates: `str`/`Fn`/`interface` 16B, `[]T`/`any` 24B.
@@ -41,7 +41,15 @@ fn xlt_size(int ty) => (int, int) {
     if k == TY_U32 || k == TY_I32 || k == TY_F32 {
         return (4, 4);
     }
-    if k == TY_STR || k == TY_CLOSURE || k == TY_INTERFACE {
+    if k == TY_PTR || k == TY_FN {
+        int ps = if g_ptr_size == 4 { 4 } else { 8 };
+        return (ps, ps);
+    }
+    if k == TY_CLOSURE || k == TY_INTERFACE {
+        int ps = if g_ptr_size == 4 { 4 } else { 8 };
+        return (ps * 2, ps);
+    }
+    if k == TY_STR {
         return (16, 8);
     }
     if k == TY_SLICE {
@@ -274,11 +282,12 @@ fn xl_closure_env_size(int fn_id) => int {
     int cap_start = g_fns[fn_id].cap_start;
     int cap_len = g_fns[fn_id].cap_len;
     int off = 16;
+    int ps = if g_ptr_size == 4 { 4 } else { 8 };
     int i = 0;
     while i < cap_len {
         int csym = g_ints[cap_start + i];
-        int sz = 8;
-        int al = 8;
+        int sz = ps;
+        int al = ps;
         if g_syms[csym].is_boxed == 0 {
             s, a = xlt_size(g_syms[csym].ty);
             sz = s;
@@ -293,11 +302,12 @@ fn xl_closure_env_size(int fn_id) => int {
 fn xl_closure_cap_offset(int fn_id, int index) => int {
     int cap_start = g_fns[fn_id].cap_start;
     int off = 16;
+    int ps = if g_ptr_size == 4 { 4 } else { 8 };
     int i = 0;
     while i < index {
         int csym = g_ints[cap_start + i];
-        int sz = 8;
-        int al = 8;
+        int sz = ps;
+        int al = ps;
         if g_syms[csym].is_boxed == 0 {
             s, a = xlt_size(g_syms[csym].ty);
             sz = s;
@@ -307,7 +317,7 @@ fn xl_closure_cap_offset(int fn_id, int index) => int {
         i += 1;
     }
     int csym = g_ints[cap_start + index];
-    int al = 8;
+    int al = ps;
     if g_syms[csym].is_boxed == 0 {
         s, a = xlt_size(g_syms[csym].ty);
         al = if a < 1 { 1 } else { a };
@@ -315,10 +325,11 @@ fn xl_closure_cap_offset(int fn_id, int index) => int {
     return x_align_up(off, al);
 }
 
-// Class layout: polymorphic classes reserve offset 0..8 for `__vptr`.
+// Class layout: polymorphic classes reserve offset 0..g_ptr_size for `__vptr`.
 fn xl_class_align(int cid) => int {
     ClassInfo c = g_classes[cid];
-    int maxa = if c.is_polymorphic != 0 { 8 } else { 1 };
+    int vp = if g_ptr_size == 4 { 4 } else { 8 };
+    int maxa = if c.is_polymorphic != 0 { vp } else { 1 };
     int i = 0;
     while i < c.fields_len {
         int a = xlt_align(g_sem_cfields[c.fields_start + i].ty);
@@ -328,12 +339,13 @@ fn xl_class_align(int cid) => int {
     return maxa;
 }
 
-/// Computes total byte size of class `cid`, reserving offset `0..8` for `__vptr`
+/// Computes total byte size of class `cid`, reserving offset `0..g_ptr_size` for `__vptr`
 /// when `c.is_polymorphic != 0`.
 fn xl_class_size(int cid) => int {
     ClassInfo c = g_classes[cid];
-    int off = if c.is_polymorphic != 0 { 8 } else { 0 };
-    int maxa = if c.is_polymorphic != 0 { 8 } else { 1 };
+    int vp = if g_ptr_size == 4 { 4 } else { 8 };
+    int off = if c.is_polymorphic != 0 { vp } else { 0 };
+    int maxa = if c.is_polymorphic != 0 { vp } else { 1 };
     int i = 0;
     while i < c.fields_len {
         s, a = xlt_size(g_sem_cfields[c.fields_start + i].ty);
@@ -349,7 +361,8 @@ fn xl_class_size(int cid) => int {
 
 fn xl_class_field_offset(int cid, int index) => int {
     ClassInfo c = g_classes[cid];
-    int off = if c.is_polymorphic != 0 { 8 } else { 0 };
+    int vp = if g_ptr_size == 4 { 4 } else { 8 };
+    int off = if c.is_polymorphic != 0 { vp } else { 0 };
     int i = 0;
     while i < index {
         s, a = xlt_size(g_sem_cfields[c.fields_start + i].ty);

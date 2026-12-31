@@ -2,12 +2,12 @@
 //! Reuses `lib/zynx_syntax/docscan.zx` to emit deterministic API docs
 //! (with English outer headings) and validate `docs/comments.md` rules.
 
-import "std/console";
-import "std/dir";
-import "std/fs";
-import "std/mem";
-import "std/os";
-import "std/path";
+import "std/io/console";
+import "std/io/dir";
+import "std/io/fs";
+import "std/core/mem";
+import "std/sys/os";
+import "std/io/path";
 import "../../lib/zynx_syntax/docscan";
 
 struct StrList {
@@ -119,13 +119,13 @@ fn collectZxFiles(str target, *StrList out) => bool {
         return true;
     }
     if !is_dir(target) {
-        eprint("error: path does not exist: ");
+        eprint("zxdoc: error: path does not exist: ");
         eprintln(target);
         return false;
     }
     ok, entries = read_dir(target);
     if !ok {
-        eprint("error: failed to read directory: ");
+        eprint("zxdoc: error: failed to read directory: ");
         eprintln(target);
         return false;
     }
@@ -630,7 +630,7 @@ fn printLoc(str filePath, int line, int col) => void {
 }
 
 fn printUsage() => void {
-    println("zxdoc 0.6.0 - Pure Zynx documentation extractor & comment checker");
+    println("zxdoc 0.7.0 - Pure Zynx documentation extractor & comment checker");
     println("");
     println("Usage:");
     println("  zxdoc <file|dir> -o <out_dir> [--format md|txt|html] [--all]   Export deterministic API docs");
@@ -687,7 +687,7 @@ fn main() => int {
             symbolQuery = arg_get(i);
         } else if a == "-o" || a == "--out" {
             if i + 1 >= argc {
-                eprintln("error: missing output directory after -o");
+                eprintln("zxdoc: error: missing output directory after -o");
                 return 2;
             }
             i += 1;
@@ -695,7 +695,7 @@ fn main() => int {
         } else if target.len == 0 {
             target = a;
         } else {
-            eprint("error: unexpected argument '");
+            eprint("zxdoc: error: unexpected argument '");
             eprint(a);
             eprintln("'");
             return 2;
@@ -704,18 +704,18 @@ fn main() => int {
     }
 
     if target.len == 0 {
-        eprintln("error: missing input file or directory");
+        eprintln("zxdoc: error: missing input file or directory");
         return 2;
     }
     if !modeCheck && !modeMarkers && outDir.len == 0 && symbolQuery.len == 0 {
-        eprintln("error: specify -o <out_dir>, --symbol <name>, --check, or --check-markers");
+        eprintln("zxdoc: error: specify -o <out_dir>, --symbol <name>, --check, or --check-markers");
         return 2;
     }
     if format.len == 0 {
         format = if symbolQuery.len > 0 && outDir.len == 0 { "txt" } else { "md" };
     }
     if format != "md" && format != "txt" && format != "html" {
-        eprint("error: unsupported format '");
+        eprint("zxdoc: error: unsupported format '");
         eprint(format);
         eprintln("' (expected md, txt, or html)");
         return 2;
@@ -729,7 +729,7 @@ fn main() => int {
     slSort(&files);
 
     if outDir.len > 0 && !mkdir_all(outDir) {
-        eprint("error: failed to create output directory: ");
+        eprint("zxdoc: error: failed to create output directory: ");
         eprintln(outDir);
         slFree(&files);
         return 3;
@@ -758,7 +758,7 @@ fn main() => int {
         str fpath = files.data[fi];
         okRd, src = try_read_file(fpath);
         if !okRd {
-            eprint("error: failed to read '");
+            eprint("zxdoc: error: failed to read '");
             eprint(fpath);
             eprintln("'");
             errorCount += 1;
@@ -847,7 +847,7 @@ fn main() => int {
             dbFree(&fnBuf);
             str outPath = path_join(outDir, outName);
             if !write_file(outPath, rendered) {
-                eprint("error: failed to write '");
+                eprint("zxdoc: error: failed to write '");
                 eprint(outPath);
                 eprintln("'");
                 errorCount += 1;
@@ -882,7 +882,7 @@ fn main() => int {
 
     if symbolQuery.len > 0 {
         if symMatches == 0 {
-            eprint("error: symbol '");
+            eprint("zxdoc: error: symbol '");
             eprint(symbolQuery);
             eprintln("' not found");
             errorCount += 1;
@@ -908,7 +908,7 @@ fn main() => int {
         str idxPath = path_join(outDir, idxName);
         str idxText = dbTake(&indexBuf);
         if !write_file(idxPath, idxText) {
-            eprint("error: failed to write '");
+            eprint("zxdoc: error: failed to write '");
             eprint(idxPath);
             eprintln("'");
             errorCount += 1;

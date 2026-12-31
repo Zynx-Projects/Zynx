@@ -20,11 +20,11 @@
 
 //   zxfmt --check <file.zx>   # exit 0 if already formatted, 1 if diff
 
-import "std/console";
-import "std/dir";
-import "std/fs";
-import "std/mem";
-import "std/os";
+import "std/io/console";
+import "std/io/dir";
+import "std/io/fs";
+import "std/core/mem";
+import "std/sys/os";
 import "../../lib/zynx_syntax/cst";
 
 struct FmtBuf {
@@ -45,7 +45,7 @@ fn fb_grow(*FmtBuf b, int extra) => void {
     if need <= b.cap {
         return;
     }
-    int ncap = if b.cap == 0 { 1024 }else { b.cap * 2 };
+    int ncap = if b.cap == 0 { 1024 } else { b.cap * 2 };
     while ncap < need {
         ncap = ncap * 2;
     }
@@ -162,6 +162,9 @@ fn need_space_between(int prev_idx, int cur_idx, int prev_prev_kind, int generic
     if ck == TK_LBRACE {
         return true;
     }
+    if pk == TK_RBRACE && is_word_tok(ck) {
+        return true;
+    }
 
     // `[]T` slice type vs indexing `a[i]`: no space after `]` when preceded by `[` (`[]u8`, `[]*Node`)
 
@@ -169,21 +172,30 @@ fn need_space_between(int prev_idx, int cur_idx, int prev_prev_kind, int generic
         return false;
     }
     if ck == TK_LBRACKET {
-        // `foo[i]`, `arr[0][1]`, `f()[0]` have no space; `[]u8` after type/keyword/op gets space
+        // `foo[i]`, `arr[0][1]`, `f()[0]`, `*[]T` have no space; `[]u8` after type/keyword/op gets space
 
         if pk == TK_IDENT || pk == TK_RPAREN || pk == TK_RBRACKET {
+            return false;
+        }
+        if pk == TK_STAR && !is_expr_end_tok(prev_prev_kind) {
             return false;
         }
         return true;
     }
 
-    // Calls `foo(...)`, `sizeof(...)`, `@extern(...)` vs control-flow `if (...)`, `match (...)`
+    // Calls `foo(...)`, `sizeof(...)`, `fn(...)`, `*(p)`, `-(x)`, `@extern(...)` vs control-flow `if (...)`, `match (...)`
 
     if ck == TK_LPAREN {
-        if pk == TK_IDENT || pk == TK_SIZEOF || pk == TK_RPAREN || pk == TK_RBRACKET {
+        if pk == TK_IDENT || pk == TK_SIZEOF || pk == TK_FN || pk == TK_RPAREN || pk == TK_RBRACKET {
             return false;
         }
-        if pk == TK_GT && generic_depth == 0 && !tok_had_leading_space(cur_idx) {
+        if pk == TK_STAR && !is_expr_end_tok(prev_prev_kind) {
+            return false;
+        }
+        if pk == TK_MINUS && is_prefix_context(prev_prev_kind) {
+            return false;
+        }
+        if (pk == TK_GT || pk == TK_GTGT) && generic_depth == 0 && !tok_had_leading_space(cur_idx) {
             return false;
         }
         return true;
@@ -217,6 +229,7 @@ fn need_space_between(int prev_idx, int cur_idx, int prev_prev_kind, int generic
     }
     if ck == TK_AMP {
         if pk == TK_AMP { return true; } // avoid forming `&&`
+        if pk == TK_COMMA || pk == TK_SEMI || pk == TK_COLON { return true; }
         if !is_prefix_context(pk) { return true; }
         return is_word_tok(pk);
     }
@@ -250,6 +263,9 @@ fn need_space_between(int prev_idx, int cur_idx, int prev_prev_kind, int generic
         if pk == TK_STAR && !is_expr_end_tok(prev_prev_kind) {
             return false; // `**u8`
         }
+        if generic_depth > 0 && pk == TK_LT {
+            return false; // `Option<*T>`
+        }
         if is_expr_end_tok(pk) {
             return true;
         }
@@ -279,8 +295,20 @@ fn need_space_between(int prev_idx, int cur_idx, int prev_prev_kind, int generic
         }
         return true;
     }
+    if ck == TK_GTGT {
+        if generic_depth >= 2 {
+            return false;
+        }
+        return true;
+    }
     if pk == TK_GT {
         if !tok_had_leading_space(cur_idx) && ck == TK_LPAREN {
+            return false;
+        }
+        return true;
+    }
+    if pk == TK_GTGT {
+        if generic_depth == 0 && !tok_had_leading_space(cur_idx) && ck == TK_LPAREN {
             return false;
         }
         return true;
@@ -350,7 +378,7 @@ fn normalize_line_comment(str text) => str {
     *u8 buf = alloc(out_len + 1);
     copy_bytes(buf, text.ptr, pfx);
     buf[pfx] = 32;
-    copy_bytes(&buf[pfx + 1],&text.ptr[pfx], text.len - pfx);
+    copy_bytes(&buf[pfx + 1], &text.ptr[pfx], text.len - pfx);
     buf[out_len] = 0;
     return str_from_parts(buf, out_len);
 }
@@ -377,7 +405,7 @@ fn fb_push_comment(*FmtBuf b, SynTrivia tr) => void {
         if norm.ptr != tr.text.ptr {
             str_free(norm);
         }
-    }else {
+    } else {
         fb_push_str(b, tr.text);
     }
 }
@@ -403,7 +431,7 @@ fn format_source(str src) => (bool, str) {
             fb_push_str(&out, tok.raw);
             emitted_any = true;
             at_bol = false;
-            prev_prev_kind = if prev_tok_idx >= 0 { g_syn_toks[prev_tok_idx].kind }else { -1 };
+            prev_prev_kind = if prev_tok_idx >= 0 { g_syn_toks[prev_tok_idx].kind } else { -1 };
             prev_tok_idx = i;
             i += 1;
             continue;
@@ -429,7 +457,7 @@ fn format_source(str src) => (bool, str) {
                 if rtr.kind == TRIVIA_LINE_COMMENT || rtr.kind == TRIVIA_BLOCK_COMMENT {
                     fb_push_byte(&out, 32);
                     fb_push_comment(&out, rtr);
-                }else if rtr.kind == TRIVIA_NEWLINE {
+                } else if rtr.kind == TRIVIA_NEWLINE {
                     fb_push_byte(&out, 10);
                     at_bol = true;
                 }
@@ -478,11 +506,11 @@ fn format_source(str src) => (bool, str) {
                     nl_run += 1;
                     // Immediately after a comment, the first newline ends the comment line itself;
                     // only a second consecutive newline represents an intentional blank line.
-                    int threshold = if after_comment { 2 }else { 1 };
+                    int threshold = if after_comment { 2 } else { 1 };
                     if nl_run >= threshold && emitted_any && !prev_was_open_brace {
                         blank_pending = true;
                     }
-                }else if tr.kind == TRIVIA_LINE_COMMENT || tr.kind == TRIVIA_BLOCK_COMMENT {
+                } else if tr.kind == TRIVIA_LINE_COMMENT || tr.kind == TRIVIA_BLOCK_COMMENT {
                     if !at_bol {
                         fb_push_byte(&out, 10);
                         at_bol = true;
@@ -526,7 +554,7 @@ fn format_source(str src) => (bool, str) {
                 if tr.kind == TRIVIA_LINE_COMMENT || tr.kind == TRIVIA_BLOCK_COMMENT {
                     if at_bol {
                         fb_push_indent(&out, indent);
-                    }else {
+                    } else {
                         fb_push_byte(&out, 32);
                     }
                     fb_push_comment(&out, tr);
@@ -557,7 +585,7 @@ fn format_source(str src) => (bool, str) {
                 if at_bol {
                     fb_push_indent(&out, indent);
                     at_bol = false;
-                }else {
+                } else {
                     fb_push_byte(&out, 32);
                 }
                 fb_push_comment(&out, tr);
@@ -577,9 +605,9 @@ fn format_source(str src) => (bool, str) {
         if at_bol {
             fb_push_indent(&out, indent);
             at_bol = false;
-        }else if emitted_inline_comment {
+        } else if emitted_inline_comment {
             fb_push_byte(&out, 32);
-        }else if prev_tok_idx >= 0 {
+        } else if prev_tok_idx >= 0 {
             if need_space_between(prev_tok_idx, i, prev_prev_kind, generic_depth) {
                 fb_push_byte(&out, 32);
             }
@@ -589,20 +617,22 @@ fn format_source(str src) => (bool, str) {
 
         if entering_generic {
             generic_depth += 1;
-        }else if k == TK_GT && generic_depth > 0 {
+        } else if k == TK_GT && generic_depth > 0 {
             generic_depth -= 1;
-        }else if k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE {
+        } else if k == TK_GTGT && generic_depth >= 2 {
+            generic_depth -= 2;
+        } else if k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE {
             generic_depth = 0;
         }
 
         if k == TK_LBRACE && is_ml_brace {
             indent += 1;
             prev_was_open_brace = true;
-        }else {
+        } else {
             prev_was_open_brace = false;
         }
 
-        prev_prev_kind = if prev_tok_idx >= 0 { g_syn_toks[prev_tok_idx].kind }else { -1 };
+        prev_prev_kind = if prev_tok_idx >= 0 { g_syn_toks[prev_tok_idx].kind } else { -1 };
         prev_tok_idx = i;
 
         // Emit trailing same-line trivia for token `i` (comments + newline).
@@ -615,7 +645,7 @@ fn format_source(str src) => (bool, str) {
             if tr.kind == TRIVIA_LINE_COMMENT || tr.kind == TRIVIA_BLOCK_COMMENT {
                 fb_push_byte(&out, 32);
                 fb_push_comment(&out, tr);
-            }else if tr.kind == TRIVIA_NEWLINE {
+            } else if tr.kind == TRIVIA_NEWLINE {
                 fb_push_byte(&out, 10);
                 at_bol = true;
                 prev_tok_idx = -1;
@@ -635,7 +665,7 @@ fn format_source(str src) => (bool, str) {
 }
 
 fn print_usage() => void {
-    println("zxfmt 0.6.0 - Pure Zynx CST-based source formatter");
+    println("zxfmt 0.7.0 - Pure Zynx CST-based source formatter");
     println("");
     println("Usage:");
     println("  zxfmt <path...>                     Format file(s) and print to stdout");
@@ -657,7 +687,7 @@ fn fpl_new() => FmtPathList {
 
 fn fpl_push(*FmtPathList list, str p) => void {
     if list.len >= list.cap {
-        int ncap = if list.cap == 0 { 16 }else { list.cap * 2 };
+        int ncap = if list.cap == 0 { 16 } else { list.cap * 2 };
         list.data = realloc_bytes(list.data as *u8, ncap * sizeof(str)) as *str;
         list.cap = ncap;
     }
@@ -704,7 +734,7 @@ fn fmt_collect_dir(str dir_path, *FmtPathList out, *int err_count) => void {
                     if !is_symlink(full) {
                         if is_dir(full) {
                             fmt_collect_dir(full, out, err_count);
-                        }else if is_file(full) && fmt_is_zx_file(full) {
+                        } else if is_file(full) && fmt_is_zx_file(full) {
                             fpl_push(out, full);
                         }
                     }
@@ -714,7 +744,7 @@ fn fmt_collect_dir(str dir_path, *FmtPathList out, *int err_count) => void {
             dir_entries_free(&entries);
         }
         Err(_e) => {
-            eprint("error: failed to list directory '");
+            eprint("zxfmt: error: failed to list directory '");
             eprint(dir_path);
             eprintln("'");
             *err_count += 1;
@@ -725,7 +755,7 @@ fn fmt_collect_dir(str dir_path, *FmtPathList out, *int err_count) => void {
 fn fmt_process_one(str path, bool mode_write, bool mode_check, bool mode_verify) => int {
     ok_rd, src = try_read_file(path);
     if !ok_rd {
-        eprint("error: failed to read '");
+        eprint("zxfmt: error: failed to read '");
         eprint(path);
         eprintln("'");
         return 3;
@@ -733,7 +763,7 @@ fn fmt_process_one(str path, bool mode_write, bool mode_check, bool mode_verify)
 
     ok_f1, fmt1 = format_source(src);
     if !ok_f1 {
-        eprint("error[");
+        eprint("zxfmt: error[");
         eprint(g_syn_err_code);
         eprint("]: ");
         eprintln(g_syn_err_msg);
@@ -744,10 +774,10 @@ fn fmt_process_one(str path, bool mode_write, bool mode_check, bool mode_verify)
     if mode_verify {
         // 1) Lossless CST round-trip (modulo optional UTF-8 BOM)
         str recon = cst_reconstruct();
-        int src_off = if src.len >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 { 3 }else { 0 };
+        int src_off = if src.len >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 { 3 } else { 0 };
         str src_nobom = str_from_parts(&src.ptr[src_off], src.len - src_off);
         if recon != src_nobom {
-            eprint("verify failed (lossless CST mismatch): ");
+            eprint("zxfmt: error: verify failed (CST mismatch): ");
             eprintln(path);
             str_free(recon);
             str_free(fmt1);
@@ -761,7 +791,7 @@ fn fmt_process_one(str path, bool mode_write, bool mode_check, bool mode_verify)
         // 2) Idempotence: format(format(x)) == format(x)
         ok_f2, fmt2 = format_source(fmt1);
         if !ok_f2 || fmt1 != fmt2 {
-            eprint("verify failed (not idempotent): ");
+            eprint("zxfmt: error: verify failed (not idempotent): ");
             eprintln(path);
             if ok_f2 { str_free(fmt2); }
             str_free(fmt1);
@@ -772,7 +802,7 @@ fn fmt_process_one(str path, bool mode_write, bool mode_check, bool mode_verify)
         // 3) Comment preservation count
         int fmt_comments = cst_comment_count();
         if fmt_comments != orig_comments {
-            eprint("verify failed (comment count changed): ");
+            eprint("zxfmt: error: verify failed (comment count changed): ");
             eprintln(path);
             str_free(fmt2);
             str_free(fmt1);
@@ -791,7 +821,7 @@ fn fmt_process_one(str path, bool mode_write, bool mode_check, bool mode_verify)
         str_free(fmt1);
         str_free(src);
         if !clean {
-            eprint("needs formatting: ");
+            eprint("zxfmt: error: needs formatting: ");
             eprintln(path);
             return 1;
         }
@@ -801,7 +831,7 @@ fn fmt_process_one(str path, bool mode_write, bool mode_check, bool mode_verify)
     if mode_write {
         if src != fmt1 {
             if !write_file(path, fmt1) {
-                eprint("error: failed to write '");
+                eprint("zxfmt: error: failed to write '");
                 eprint(path);
                 eprintln("'");
                 str_free(fmt1);
@@ -840,15 +870,15 @@ fn main() => int {
             fpl_free(&inputs);
             print_usage();
             return 0;
-        }else if a == "--write" || a == "-w" {
+        } else if a == "--write" || a == "-w" {
             mode_write = true;
-        }else if a == "--check" || a == "-c" {
+        } else if a == "--check" || a == "-c" {
             mode_check = true;
-        }else if a == "--verify" {
+        } else if a == "--verify" {
             mode_verify = true;
-        }else if a == "--recursive" || a == "-r" {
+        } else if a == "--recursive" || a == "-r" {
             mode_recursive = true;
-        }else {
+        } else {
             fpl_push(&inputs, a);
         }
         i += 1;
@@ -856,7 +886,7 @@ fn main() => int {
 
     if inputs.len == 0 {
         fpl_free(&inputs);
-        eprintln("error: missing source file path");
+        eprintln("zxfmt: error: missing source file path");
         return 2;
     }
 
@@ -868,15 +898,15 @@ fn main() => int {
         str p = inputs.data[k];
         if is_dir(p) {
             if !mode_recursive {
-                eprint("error: '");
+                eprint("zxfmt: error: '");
                 eprint(p);
                 eprintln("' is a directory (use --recursive / -r)");
                 fpl_free(&files);
                 fpl_free(&inputs);
                 return 2;
             }
-            fmt_collect_dir(p,&files,&collect_errs);
-        }else {
+            fmt_collect_dir(p, &files, &collect_errs);
+        } else {
             fpl_push(&files, p);
         }
         k += 1;

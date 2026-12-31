@@ -1,0 +1,2567 @@
+//! Pure-Zynx i386 (x86-32) + SSE2 code generator (`linux-x86` & `windows-x86`).
+//!
+//! Design contract (docs/adr-32bit.md):
+//! - `g_ptr_size == 4`, `int`/`u64`/`float` remain 64-bit.
+//! - `str` (16B), `[]T` (24B), `any` (24B) preserve exact 64-bit field offsets via `layout.zx`.
+//! - cdecl-style stack ABI: all args pushed right-to-left (4B aligned), `sret` hidden first arg,
+//!   trailing `env` ptr for capturing closures, `EDX:EAX` for 64-bit int returns, `XMM0` for floats.
+//! - Relocations support both fixed-base ELF32 (`0x08048000`) and ASLR PE32 (`HIGHLOW`).
+
+import "./layout";
+import "./dwarf";
+import "./runtime_linux_x86";
+import "./runtime_windows_x86";
+
+// Compilation state.
+int x86_target = 0;
+int x86_failed = 0;
+bool x86_is_lib = false;
+
+*int x86_fn_lbl = null;
+*int x86_clos_drop_lbl = null;
+*int x86_global_off = null;
+*int x86_class_ti_off = null;
+*int x86_class_vt_off = null;
+*int x86_class_itmap_off = null;
+*int x86_ciface_it_off = null;
+*int x86_mod_file_roff = null;
+*int x86_mod_file_len = null;
+
+// String literal dedup table.
+*str x86_str_keys = null;
+*int x86_str_offs = null;
+int x86_str_len = 0;
+int x86_str_cap = 0;
+
+// Per-function state.
+int x86_cur_fn = -1;
+int x86_frame_size = 0;
+int x86_frame_patch = -1;
+int x86_ret_lbl = -1;
+int x86_ret_ty = -1;
+int x86_ret_is_agg = 0;
+int x86_ret_slot = 0;
+int x86_sret_off = 8;
+int x86_env_off = 0;
+int x86_cur_panic_roff = 0;
+int x86_cur_panic_len = 0;
+int x86_cur_file_idx = 1;
+int x86_try_active = 0;
+int x86_try_end_lbl = -1;
+int x86_try_dst = 0;
+
+*int x86_sym_off = null;
+*int x86_sym_has = null;
+*int x86_sym_dflag = null;
+*int x86_sym_dirty = null;
+int x86_sym_dirty_len = 0;
+int x86_sym_dirty_cap = 0;
+
+*int x86_defer_base = null;
+*int x86_defer_count = null;
+*int x86_defer_dirty = null;
+int x86_defer_dirty_len = 0;
+int x86_defer_dirty_cap = 0;
+*int x86_defer_cap_slots = null;
+*int x86_defer_cap_tys = null;
+int x86_defer_cap_len = 0;
+int x86_defer_cap_cap = 0;
+
+*int x86_loop_brk = null;
+*int x86_loop_cont = null;
+int x86_loop_len = 0;
+int x86_loop_cap = 0;
+
+*int x86_goto_lbls = null;
+int x86_goto_cap = 0;
+
+fn x86_alloc_ints(int n, int v) => *int {
+    int sz = if n < 1 { 1 } else { n };
+    *int p = alloc(sz * 8) as *int;
+    int i = 0;
+    while i < sz { p[i] = v; i += 1; }
+    return p;
+}
+
+fn x86_ty_size(int ty) => int {
+    s, a = xlt_size(ty);
+    return s;
+}
+
+fn x86_ty_align(int ty) => int {
+    s, a = xlt_size(ty);
+    return if a < 1 { 1 } else { a };
+}
+
+fn x86_ty_kind(int ty) => int {
+    if ty < 0 { return TY_VOID; }
+    return g_types[ty].kind;
+}
+
+fn x86_is_float(int ty) => bool {
+    int k = x86_ty_kind(ty);
+    return k == TY_FLOAT || k == TY_F32;
+}
+
+fn x86_is_i64(int ty) => bool {
+    int k = x86_ty_kind(ty);
+    return k == TY_INT || k == TY_U64;
+}
+
+fn x86_is_unsigned(int ty) => bool {
+    int k = x86_ty_kind(ty);
+    return k == TY_U8 || k == TY_U16 || k == TY_U32 || k == TY_U64 || k == TY_BOOL || k == TY_PTR || k == TY_FN;
+}
+
+fn x86_add_str(str s) => int {
+    int i = 0;
+    while i < x86_str_len {
+        if x86_str_keys[i] == s { return x86_str_offs[i]; }
+        i += 1;
+    }
+    int off = i86_alloc_rodata(s);
+    if x86_str_len >= x86_str_cap {
+        int nc = if x86_str_cap == 0 { 64 } else { x86_str_cap * 2 };
+        x86_str_keys = realloc_bytes(x86_str_keys as *u8, nc * sizeof(str)) as *str;
+        x86_str_offs = realloc_bytes(x86_str_offs as *u8, nc * 8) as *int;
+        x86_str_cap = nc;
+    }
+    x86_str_keys[x86_str_len] = s;
+    x86_str_offs[x86_str_len] = off;
+    x86_str_len += 1;
+    return off;
+}
+
+fn x86_float_from_str(str s) => float {
+    int i = 0;
+    int neg = 0;
+    if i < s.len && s[i] == 45 { neg = 1; i += 1; }
+    float ipart = 0.0;
+    while i < s.len {
+        int c = s[i] as int;
+        if c < 48 || c > 57 { break; }
+        ipart = ipart * 10.0 + ((c - 48) as float);
+        i += 1;
+    }
+    float fpart = 0.0;
+    float fscale = 1.0;
+    if i < s.len && s[i] == 46 {
+        i += 1;
+        while i < s.len {
+            int c = s[i] as int;
+            if c < 48 || c > 57 { break; }
+            fpart = fpart * 10.0 + ((c - 48) as float);
+            fscale = fscale * 10.0;
+            i += 1;
+        }
+    }
+    float acc = ipart + fpart / fscale;
+    if i < s.len && (s[i] == 101 || s[i] == 69) {
+        i += 1;
+        int eneg = 0;
+        if i < s.len && s[i] == 45 { eneg = 1; i += 1; }
+        else if i < s.len && s[i] == 43 { i += 1; }
+        int exp = 0;
+        while i < s.len {
+            int c = s[i] as int;
+            if c < 48 || c > 57 { break; }
+            exp = exp * 10 + (c - 48);
+            i += 1;
+        }
+        int ei = 0;
+        while ei < exp {
+            if eneg != 0 { acc = acc / 10.0; } else { acc = acc * 10.0; }
+            ei += 1;
+        }
+    }
+    if neg != 0 { acc = 0.0 - acc; }
+    return acc;
+}
+
+fn x86_f64_rodata(str s) => int {
+    float f = x86_float_from_str(s);
+    *float fp = alloc(8) as *float;
+    fp[0] = f;
+    int off = i86_alloc_rodata_bytes(fp as *u8, 8, 8);
+    free(fp as *u8);
+    return off;
+}
+
+fn x86_f32_rodata(str s) => int {
+    f32 f = x86_float_from_str(s) as f32;
+    *f32 fp = alloc(4) as *f32;
+    fp[0] = f;
+    int off = i86_alloc_rodata_bytes(fp as *u8, 4, 4);
+    free(fp as *u8);
+    return off;
+}
+
+fn x86_alloc_slot(int sz, int al) => int {
+    int s = if sz < 1 { 1 } else { sz };
+    int a = if al < 1 { 1 } else { if al > 8 { 8 } else { al } };
+    x86_frame_size = i86_align_up(x86_frame_size, a) + s;
+    return -12 - x86_frame_size;
+}
+
+fn x86_tmp_slot(int ty) => int {
+    return x86_alloc_slot(x86_ty_size(ty), x86_ty_align(ty));
+}
+
+fn x86_sym_slot(int sym_id) => int {
+    if sym_id < 0 || sym_id >= g_syms_len { return x86_alloc_slot(8, 4); }
+    if x86_sym_has[sym_id] != 0 { return x86_sym_off[sym_id]; }
+    SymInfo si = g_syms[sym_id];
+    if g_sym_moved_any != null && sym_id < g_sym_cstr_cap && g_sym_moved_any[sym_id] != 0 && si.is_boxed == 0 {
+        x86_sym_dflag[sym_id] = x86_alloc_slot(4, 4);
+    }
+    int off = if si.is_boxed != 0 { x86_alloc_slot(4, 4) } else { x86_alloc_slot(x86_ty_size(si.ty), x86_ty_align(si.ty)) };
+    x86_sym_off[sym_id] = off;
+    x86_sym_has[sym_id] = 1;
+    if x86_sym_dirty_len >= x86_sym_dirty_cap {
+        int nc = if x86_sym_dirty_cap == 0 { 64 } else { x86_sym_dirty_cap * 2 };
+        x86_sym_dirty = realloc_bytes(x86_sym_dirty as *u8, nc * 8) as *int;
+        x86_sym_dirty_cap = nc;
+    }
+    x86_sym_dirty[x86_sym_dirty_len] = sym_id;
+    x86_sym_dirty_len += 1;
+    return off;
+}
+
+fn x86_sym_has_dflag(int sym) => bool {
+    return sym >= 0 && sym < g_syms_len && x86_sym_dflag[sym] != 0;
+}
+
+fn x86_set_dflag(int sym, int v) => void {
+    if !x86_sym_has_dflag(sym) { return; }
+    i86_mov_mi32(I86_EBP, x86_sym_dflag[sym], v);
+}
+
+fn x86_set_panic_file(int fid) => void {
+    int mid = if fid >= 0 { g_fn_mod[fid] } else { 0 };
+    if mid < 0 || mid >= g_mods_len {
+        x86_cur_panic_roff = 0; x86_cur_panic_len = 0; return;
+    }
+    if x86_mod_file_roff[mid] < 0 {
+        str rel = g_mods_rel[mid];
+        if rel.len == 0 { rel = "main.zx"; }
+        x86_mod_file_roff[mid] = x86_add_str(rel);
+        x86_mod_file_len[mid] = rel.len;
+    }
+    x86_cur_panic_roff = x86_mod_file_roff[mid];
+    x86_cur_panic_len = x86_mod_file_len[mid];
+}
+
+fn x86_emit_panic(int reason, int line) => void {
+    i86_push_imm(0); i86_push_imm(line);
+    i86_push_imm(0); i86_push_imm(x86_cur_panic_len);
+    if x86_cur_panic_len > 0 { i86_push_reloc(I86_REL_RODATA, x86_cur_panic_roff); }
+    else { i86_push_imm(0); }
+    i86_push_imm(0); i86_push_imm(reason);
+    i86_call_label(r86_panic_loc);
+    i86_ud2();
+}
+
+fn x86_pick_tmp(int a, int b) => int {
+    if a != I86_EAX && b != I86_EAX { return I86_EAX; }
+    if a != I86_ECX && b != I86_ECX { return I86_ECX; }
+    return I86_EDX;
+}
+
+// Memory copy helper between [base_reg + disp] regions, safe for any register aliasing.
+fn x86_copy_mem(int dst_reg, int dst_off, int src_reg, int src_off, int sz) => void {
+    if sz <= 0 { return; }
+    if dst_reg == src_reg && dst_off == src_off { return; }
+    if sz == 1 {
+        int t = x86_pick_tmp(dst_reg, src_reg);
+        i86_movzx_rm8(t, src_reg, src_off);
+        i86_mov_mr8(dst_reg, dst_off, t);
+        return;
+    }
+    if sz == 4 {
+        int t = x86_pick_tmp(dst_reg, src_reg);
+        i86_mov_rm32(t, src_reg, src_off);
+        i86_mov_mr32(dst_reg, dst_off, t);
+        return;
+    }
+    if sz == 8 {
+        int t = x86_pick_tmp(dst_reg, src_reg);
+        if dst_reg == src_reg && dst_off > src_off {
+            i86_mov_rm32(t, src_reg, src_off + 4);
+            i86_mov_mr32(dst_reg, dst_off + 4, t);
+            i86_mov_rm32(t, src_reg, src_off);
+            i86_mov_mr32(dst_reg, dst_off, t);
+        } else {
+            i86_mov_rm32(t, src_reg, src_off);
+            i86_mov_mr32(dst_reg, dst_off, t);
+            i86_mov_rm32(t, src_reg, src_off + 4);
+            i86_mov_mr32(dst_reg, dst_off + 4, t);
+        }
+        return;
+    }
+    if dst_reg == I86_ESI && src_reg == I86_EDI {
+        i86_push(I86_ESI);
+        i86_lea(I86_ESI, I86_EDI, src_off);
+        i86_pop(I86_EDI);
+        if dst_off != 0 { i86_add_ri(I86_EDI, dst_off); }
+    } else if dst_reg == I86_ESI {
+        i86_lea(I86_EDI, dst_reg, dst_off);
+        i86_lea(I86_ESI, src_reg, src_off);
+    } else {
+        i86_lea(I86_ESI, src_reg, src_off);
+        i86_lea(I86_EDI, dst_reg, dst_off);
+    }
+    i86_mov_ri(I86_ECX, sz);
+    i86_cld(); i86_rep_movsb();
+}
+
+fn x86_zero_slot(int off, int sz) => void {
+    if sz <= 0 { return; }
+    if sz <= 8 {
+        if sz == 1 { i86_mov_mi8(I86_EBP, off, 0); return; }
+        if sz == 2 { i86_mov_ri(I86_EAX, 0); i86_mov_mr16(I86_EBP, off, I86_EAX); return; }
+        i86_mov_mi32(I86_EBP, off, 0);
+        if sz > 4 { i86_mov_mi32(I86_EBP, off + 4, 0); }
+        return;
+    }
+    i86_lea(I86_EDI, I86_EBP, off);
+    i86_mov_ri(I86_EAX, 0);
+    i86_mov_ri(I86_ECX, sz);
+    i86_cld(); i86_rep_stosb();
+}
+
+// Load scalar at [base + disp] into EDX:EAX (extended according to signedness).
+fn x86_load_i64_mem(int base, int disp, int ty) => void {
+    int k = x86_ty_kind(ty);
+    if k == TY_INT || k == TY_U64 {
+        i86_mov_rm32(I86_EAX, base, disp);
+        i86_mov_rm32(I86_EDX, base, disp + 4);
+        return;
+    }
+    if k == TY_I8 { i86_movsx_rm8(I86_EAX, base, disp); i86_cdq(); return; }
+    if k == TY_U8 || k == TY_BOOL { i86_movzx_rm8(I86_EAX, base, disp); i86_mov_ri(I86_EDX, 0); return; }
+    if k == TY_I16 { i86_movsx_rm16(I86_EAX, base, disp); i86_cdq(); return; }
+    if k == TY_U16 { i86_movzx_rm16(I86_EAX, base, disp); i86_mov_ri(I86_EDX, 0); return; }
+    if k == TY_I32 { i86_mov_rm32(I86_EAX, base, disp); i86_cdq(); return; }
+    i86_mov_rm32(I86_EAX, base, disp);
+    i86_mov_ri(I86_EDX, 0);
+}
+
+// Store EDX:EAX into [base + disp] truncated to `ty`.
+fn x86_store_i64_mem(int base, int disp, int ty) => void {
+    int k = x86_ty_kind(ty);
+    if k == TY_I8 || k == TY_U8 || k == TY_BOOL { i86_mov_mr8(base, disp, I86_EAX); return; }
+    if k == TY_I16 || k == TY_U16 { i86_mov_mr16(base, disp, I86_EAX); return; }
+    i86_mov_mr32(base, disp, I86_EAX);
+    if k == TY_INT || k == TY_U64 {
+        i86_mov_mr32(base, disp + 4, I86_EDX);
+    }
+}
+
+fn x86_load_sym_addr(int dst_reg, int sym_id) => void {
+    SymInfo sy = g_syms[sym_id];
+    if sy.kind == SYM_GLOBAL {
+        i86_mov_ri_reloc(dst_reg, I86_REL_DATA, x86_global_off[sy.ref_id]);
+        return;
+    }
+    int off = x86_sym_slot(sym_id);
+    if sy.is_boxed != 0 {
+        i86_mov_rm32(dst_reg, I86_EBP, off);
+    } else {
+        i86_lea(dst_reg, I86_EBP, off);
+    }
+}
+
+fn x86_any_tag(int ty) => int {
+    int k = x86_ty_kind(ty);
+    if k == TY_INT { return 0; }
+    if k == TY_U8 { return 1; }
+    if k == TY_FLOAT { return 2; }
+    if k == TY_BOOL { return 3; }
+    if k == TY_STR { return 4; }
+    return -1;
+}
+
+fn x86_box_to_any(int e_id, int dst) => void {
+    int sty = g_exprs[e_id].ty;
+    int sk = x86_ty_kind(sty);
+    int tag = x86_any_tag(sty);
+    x86_zero_slot(dst, 24);
+    if tag < 0 { return; }
+    i86_mov_mi32(I86_EBP, dst, tag);
+    if sk == TY_STR {
+        x86_expr(e_id, dst + 8);
+    } else if x86_is_float(sty) {
+        int tmp = x86_tmp_slot(sty);
+        x86_expr(e_id, tmp);
+        if sk == TY_FLOAT { x86_copy_mem(I86_EBP, dst + 8, I86_EBP, tmp, 8); }
+        else { i86_mov_rm32(I86_EAX, I86_EBP, tmp); i86_mov_mr32(I86_EBP, dst + 8, I86_EAX); }
+    } else {
+        int tmp = x86_tmp_slot(sty);
+        x86_expr(e_id, tmp);
+        x86_load_i64_mem(I86_EBP, tmp, sty);
+        i86_mov_mr32(I86_EBP, dst + 8, I86_EAX);
+        i86_mov_mr32(I86_EBP, dst + 12, I86_EDX);
+    }
+}
+
+fn x86_emit_lvalue_addr(int e_id, int dst_reg) => bool {
+    ExprNode e = g_exprs[e_id];
+    if e.kind == EX_IDENT && e.sym_id >= 0 {
+        x86_load_sym_addr(dst_reg, e.sym_id);
+        return true;
+    }
+    if e.kind == EX_THIS && e.sym_id >= 0 {
+        x86_load_sym_addr(dst_reg, e.sym_id);
+        return true;
+    }
+    if e.kind == EX_ENUM && e.field_kind == 1 && e.sym_id >= 0 {
+        x86_load_sym_addr(dst_reg, e.sym_id);
+        return true;
+    }
+    if e.kind == EX_UNARY && e.a == TK_STAR {
+        int pt = x86_tmp_slot(g_exprs[e.b].ty);
+        x86_expr(e.b, pt);
+        i86_mov_rm32(dst_reg, I86_EBP, pt);
+        return true;
+    }
+    if e.kind == EX_FIELD {
+        int bty = g_exprs[e.a].ty;
+        int ptr_slot = x86_alloc_slot(4, 4);
+        if e.needs_arrow == 1 {
+            x86_expr(e.a, ptr_slot);
+        } else {
+            if !x86_emit_lvalue_addr(e.a, I86_EAX) {
+                int tmp = x86_tmp_slot(bty);
+                x86_expr(e.a, tmp);
+                i86_lea(I86_EAX, I86_EBP, tmp);
+            }
+            i86_mov_mr32(I86_EBP, ptr_slot, I86_EAX);
+        }
+        i86_mov_rm32(dst_reg, I86_EBP, ptr_slot);
+        if e.field_kind == 1 || e.field_kind == 3 { i86_add_ri(dst_reg, 8); return true; }
+        if e.field_kind == 4 { i86_add_ri(dst_reg, 16); return true; }
+        if e.field_kind == 2 || e.field_kind == 5 { return true; }
+        int base_k = if e.needs_arrow == 1 && x86_ty_kind(bty) == TY_PTR { g_types[bty].inner } else { bty };
+        int off = 0;
+        if x86_ty_kind(base_k) == TY_STRUCT {
+            int sitem = g_types[base_k].inner;
+            int fi = 0;
+            while fi < g_items[sitem].list_len {
+                if g_fields[g_ints[g_items[sitem].list_start + fi]].name == e.sval { break; }
+                fi += 1;
+            }
+            off = xl_struct_field_offset(sitem, fi);
+        } else if x86_ty_kind(base_k) == TY_CLASS {
+            off = xl_class_field_offset(g_types[base_k].inner, e.enum_vidx);
+        } else if x86_ty_kind(base_k) == TY_TUPLE {
+            off = xl_tuple_elem_offset(base_k, e.enum_vidx);
+        }
+        if off != 0 { i86_add_ri(dst_reg, off); }
+        return true;
+    }
+    if e.kind == EX_INDEX {
+        int lk = x86_ty_kind(g_exprs[e.a].ty);
+        int islot = x86_tmp_slot(g_exprs[e.b].ty);
+        x86_expr(e.b, islot);
+        int esz = if lk == TY_STR { 1 } else { x86_ty_size(e.ty) };
+        if lk == TY_PTR {
+            int pslot = x86_tmp_slot(g_exprs[e.a].ty);
+            x86_expr(e.a, pslot);
+            x86_load_i64_mem(I86_EBP, islot, g_exprs[e.b].ty);
+            if esz != 1 {
+                i86_mov_ri(I86_ECX, esz);
+                i86_imul_rr(I86_EAX, I86_ECX);
+            }
+            i86_mov_rr(I86_ECX, I86_EAX);
+            i86_mov_rm32(dst_reg, I86_EBP, pslot);
+            i86_add_rr(dst_reg, I86_ECX);
+            return true;
+        }
+        int aslot = x86_tmp_slot(g_exprs[e.a].ty);
+        x86_expr(e.a, aslot);
+        if !g_cli_unchecked {
+            x86_load_i64_mem(I86_EBP, islot, g_exprs[e.b].ty);
+            i86_mov_rm32(I86_ECX, I86_EBP, aslot + 8);
+            i86_mov_rm32(I86_EBX, I86_EBP, aslot + 12);
+            int ok = i86_new_label();
+            int bad = i86_new_label();
+            i86_cmp_rr(I86_EDX, I86_EBX);
+            i86_jcc(I86_CC_B, ok);
+            i86_jcc(I86_CC_A, bad);
+            i86_cmp_rr(I86_EAX, I86_ECX);
+            i86_jcc(I86_CC_B, ok);
+            i86_bind_label(bad);
+            x86_emit_panic(0, e.line);
+            i86_bind_label(ok);
+        }
+        x86_load_i64_mem(I86_EBP, islot, g_exprs[e.b].ty);
+        if esz != 1 {
+            i86_mov_ri(I86_ECX, esz);
+            i86_imul_rr(I86_EAX, I86_ECX);
+        }
+        i86_mov_rr(I86_ECX, I86_EAX);
+        i86_mov_rm32(dst_reg, I86_EBP, aslot);
+        i86_add_rr(dst_reg, I86_ECX);
+        return true;
+    }
+    return false;
+}
+
+fn x86_push_slot_arg(int slot, int ty) => int {
+    int sz = x86_ty_size(ty);
+    if xl_is_aggregate(ty) {
+        int asz = i86_align_up(sz, 4);
+        i86_sub_ri(I86_ESP, asz);
+        i86_mov_rr(I86_EDI, I86_ESP);
+        i86_lea(I86_ESI, I86_EBP, slot);
+        i86_mov_ri(I86_ECX, sz);
+        i86_cld(); i86_rep_movsb();
+        return asz;
+    }
+    if x86_is_float(ty) {
+        if x86_ty_kind(ty) == TY_FLOAT {
+            i86_sub_ri(I86_ESP, 8);
+            i86_mov_rm32(I86_EAX, I86_EBP, slot);
+            i86_mov_rm32(I86_EDX, I86_EBP, slot + 4);
+            i86_mov_mr32(I86_ESP, 0, I86_EAX);
+            i86_mov_mr32(I86_ESP, 4, I86_EDX);
+            return 8;
+        }
+        i86_mov_rm32(I86_EAX, I86_EBP, slot);
+        i86_push(I86_EAX);
+        return 4;
+    }
+    x86_load_i64_mem(I86_EBP, slot, ty);
+    if x86_is_i64(ty) {
+        i86_push(I86_EDX);
+        i86_push(I86_EAX);
+        return 8;
+    }
+    i86_push(I86_EAX);
+    return 4;
+}
+
+fn x86_store_return(int dst, int rty, bool agg_ret) => void {
+    if agg_ret || dst == 0 { return; }
+    int k = x86_ty_kind(rty);
+    if k == TY_VOID || k == TY_NEVER { return; }
+    if k == TY_FLOAT { i86_movsd_mx(I86_EBP, dst, I86_XMM0); return; }
+    if k == TY_F32 { i86_movss_mx(I86_EBP, dst, I86_XMM0); return; }
+    x86_store_i64_mem(I86_EBP, dst, rty);
+}
+
+fn x86_expr_coerced(int e_id, int dst, int want_ty) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    if dst != 0 && x86_ty_kind(want_ty) == TY_ANY && x86_ty_kind(g_exprs[e_id].ty) != TY_ANY {
+        x86_box_to_any(e_id, dst);
+        return;
+    }
+    if dst != 0 && x86_ty_kind(want_ty) == TY_INTERFACE && x86_ty_kind(g_exprs[e_id].ty) == TY_PTR {
+        int inner = g_types[g_exprs[e_id].ty].inner;
+        if inner >= 0 && x86_ty_kind(inner) == TY_CLASS {
+            int pslot = x86_alloc_slot(4, 4);
+            x86_expr(e_id, pslot);
+            int target_iid = g_types[want_ty].inner;
+            int lp = i86_new_label(); int found = i86_new_label(); int miss = i86_new_label(); int dn = i86_new_label();
+            i86_mov_rm32(I86_EBX, I86_EBP, pslot);
+            i86_mov_mr32(I86_EBP, dst, I86_EBX);
+            i86_mov_mi32(I86_EBP, dst + 4, 0);
+            i86_test_rr(I86_EBX, I86_EBX); i86_jcc(I86_CC_E, dn);
+            i86_mov_rm32(I86_EAX, I86_EBX, 0); // vptr
+            i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, dn);
+            i86_mov_rm32(I86_EAX, I86_EAX, 0); // ti
+            i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, dn);
+            i86_mov_rm32(I86_ECX, I86_EAX, 16); // ifaces_len
+            i86_mov_rm32(I86_ESI, I86_EAX, 20); // itmap
+            i86_test_rr(I86_ESI, I86_ESI); i86_jcc(I86_CC_E, miss);
+            i86_bind_label(lp);
+            i86_test_rr(I86_ECX, I86_ECX); i86_jcc(I86_CC_E, miss);
+            i86_mov_rm32(I86_EDX, I86_ESI, 0);
+            i86_cmp_ri(I86_EDX, target_iid); i86_jcc(I86_CC_E, found);
+            i86_add_ri(I86_ESI, 8); i86_sub_ri(I86_ECX, 1); i86_jmp_label(lp);
+            i86_bind_label(found);
+            i86_mov_rm32(I86_EAX, I86_ESI, 4);
+            i86_mov_mr32(I86_EBP, dst + 4, I86_EAX);
+            i86_bind_label(miss);
+            i86_bind_label(dn);
+            return;
+        }
+    }
+    if dst != 0 && x86_ty_kind(want_ty) == TY_CLOSURE && x86_ty_kind(g_exprs[e_id].ty) == TY_FN {
+        ExprNode ae = g_exprs[e_id];
+        if ae.kind == EX_LAMBDA && ae.call_fn_id >= 0 {
+            i86_mov_mi32_reloc(I86_EBP, dst, I86_REL_CODE, x86_fn_lbl[ae.call_fn_id]);
+            i86_mov_mi32(I86_EBP, dst + 4, 0);
+            return;
+        }
+        if ae.kind == EX_IDENT && ae.sym_id >= 0 && g_syms[ae.sym_id].kind == SYM_FN {
+            i86_mov_mi32_reloc(I86_EBP, dst, I86_REL_CODE, x86_fn_lbl[g_syms[ae.sym_id].ref_id]);
+            i86_mov_mi32(I86_EBP, dst + 4, 0);
+            return;
+        }
+        int tmp = x86_tmp_slot(ae.ty);
+        x86_expr(e_id, tmp);
+        i86_mov_rm32(I86_EAX, I86_EBP, tmp);
+        i86_mov_mr32(I86_EBP, dst, I86_EAX);
+        i86_mov_mi32(I86_EBP, dst + 4, 0);
+        return;
+    }
+    x86_expr(e_id, dst);
+}
+
+fn x86_emit_call(ExprNode e, int dst) => void {
+    if e.call_kind == 7 { return; }
+    if e.call_kind == 8 {
+        if dst != 0 && x86_ty_kind(e.ty) != TY_VOID && x86_ty_kind(e.ty) != TY_NEVER {
+            x86_zero_slot(dst, x86_ty_size(e.ty));
+        }
+        return;
+    }
+    int rty = e.ty;
+    bool agg_ret = xl_is_aggregate(rty);
+    int out_dst = dst;
+    if agg_ret && out_dst == 0 { out_dst = x86_tmp_slot(rty); }
+
+    // Inline os_id() / arch_id() directly.
+    if (e.call_kind == 0 || e.call_kind == 1) && e.call_fn_id >= 0 {
+        FnInfo cf = g_fns[e.call_fn_id];
+        if cf.kind == FN_EXTERN && cf.abi == "native" {
+            if cf.name == "os_id" {
+                if dst != 0 {
+                    i86_mov_mi32(I86_EBP, dst, target_os(x86_target));
+                    i86_mov_mi32(I86_EBP, dst + 4, 0);
+                }
+                return;
+            }
+            if cf.name == "arch_id" {
+                if dst != 0 {
+                    i86_mov_mi32(I86_EBP, dst, target_arch(x86_target));
+                    i86_mov_mi32(I86_EBP, dst + 4, 0);
+                }
+                return;
+            }
+        }
+    }
+
+    // Class constructor (`call_kind == 4`).
+    if e.call_kind == 4 {
+        int cid = e.enum_id;
+        int obj_slot = if out_dst != 0 { out_dst } else { x86_tmp_slot(rty) };
+        x86_zero_slot(obj_slot, xl_class_size(cid));
+        if x86_class_vt_off[cid] >= 0 {
+            i86_mov_mi32_reloc(I86_EBP, obj_slot, I86_REL_DATA, x86_class_vt_off[cid]);
+        }
+        if e.call_fn_id >= 0 {
+            IntBuf aslots = ib_new(); IntBuf atys = ib_new();
+            int i = 0;
+            while i < e.list_len {
+                int ae = g_ints[e.list_start + i];
+                int aty = g_exprs[ae].ty;
+                int s = x86_tmp_slot(aty);
+                x86_expr(ae, s);
+                ib_push(&aslots, s); ib_push(&atys, aty);
+                i += 1;
+            }
+            int clean = 0;
+            i = aslots.len - 1;
+            while i >= 0 { clean += x86_push_slot_arg(aslots.data[i], atys.data[i]); i -= 1; }
+            i86_lea(I86_EAX, I86_EBP, obj_slot); i86_push(I86_EAX); clean += 4;
+            i86_call_label(x86_fn_lbl[e.call_fn_id]);
+            if clean > 0 { i86_add_ri(I86_ESP, clean); }
+            ib_free(&aslots); ib_free(&atys);
+        }
+        return;
+    }
+
+    int this_slot = 0;
+    int fat_slot = 0;
+    int callee_slot = 0;
+    if e.call_kind == 5 {
+        int base_id = g_exprs[e.a].a;
+        this_slot = x86_alloc_slot(4, 4);
+        if g_exprs[base_id].kind == EX_SUPER {
+            x86_load_sym_addr(I86_EAX, g_exprs[base_id].sym_id);
+            i86_mov_rm32(I86_EAX, I86_EAX, 0);
+            i86_mov_mr32(I86_EBP, this_slot, I86_EAX);
+        } else if e.needs_arrow == 1 {
+            if !x86_emit_lvalue_addr(base_id, I86_EAX) {
+                int bt = x86_tmp_slot(g_exprs[base_id].ty);
+                x86_expr(base_id, bt);
+                i86_lea(I86_EAX, I86_EBP, bt);
+            }
+            i86_mov_mr32(I86_EBP, this_slot, I86_EAX);
+        } else {
+            x86_expr(base_id, this_slot);
+        }
+    } else if e.call_kind == 6 {
+        int base_id = g_exprs[e.a].a;
+        fat_slot = x86_alloc_slot(8, 4);
+        x86_expr(base_id, fat_slot);
+    } else if e.call_kind == 2 {
+        callee_slot = x86_alloc_slot(4, 4);
+        x86_expr(e.a, callee_slot);
+    } else if e.call_kind == 3 {
+        callee_slot = x86_alloc_slot(8, 4);
+        x86_expr(e.a, callee_slot);
+    }
+
+    IntBuf aslots = ib_new();
+    IntBuf atys = ib_new();
+    int ptr_ty = make_prim_ty(TY_PTR, 0, 0);
+    if e.call_kind == 5 { ib_push(&aslots, this_slot); ib_push(&atys, ptr_ty); }
+    else if e.call_kind == 6 { ib_push(&aslots, fat_slot); ib_push(&atys, ptr_ty); }
+
+    if e.printf_interp_idx >= 0 {
+        PrintfPlan pp = g_pplans[e.printf_interp_idx];
+        int str_ty = make_prim_ty(TY_STR, e.line, e.col);
+        int any_ty = make_prim_ty(TY_ANY, e.line, e.col);
+        int sl_any_ty = add_type(TypeNode { kind: TY_SLICE, name: "", inner: any_ty, list_start: 0, list_len: 0, line: e.line, col: e.col });
+        int str_slot = x86_alloc_slot(16, 4);
+        int toff = x86_add_str(pp.template);
+        x86_zero_slot(str_slot, 16);
+        i86_mov_mi32_reloc(I86_EBP, str_slot, I86_REL_RODATA, toff);
+        i86_mov_mi32(I86_EBP, str_slot + 8, pp.template.len);
+        ib_push(&aslots, str_slot); ib_push(&atys, str_ty);
+
+        int sl_slot = x86_alloc_slot(24, 4);
+        x86_zero_slot(sl_slot, 24);
+        if pp.args_len > 0 {
+            int arr = x86_alloc_slot(24 * pp.args_len, 4);
+            int pk = 0;
+            while pk < pp.args_len {
+                int sym = g_ints[pp.args_start + pk * 2];
+                int sty = g_ints[pp.args_start + pk * 2 + 1];
+                int dst_a = arr + pk * 24;
+                x86_zero_slot(dst_a, 24);
+                if x86_ty_kind(sty) == TY_ANY {
+                    x86_load_sym_addr(I86_ESI, sym);
+                    i86_lea(I86_EDI, I86_EBP, dst_a);
+                    i86_mov_ri(I86_ECX, 24); i86_cld(); i86_rep_movsb();
+                } else {
+                    int tag = x86_any_tag(sty);
+                    if tag >= 0 {
+                        i86_mov_mi32(I86_EBP, dst_a, tag);
+                        if x86_ty_kind(sty) == TY_STR {
+                            x86_load_sym_addr(I86_ESI, sym);
+                            i86_lea(I86_EDI, I86_EBP, dst_a + 8);
+                            i86_mov_ri(I86_ECX, 16); i86_cld(); i86_rep_movsb();
+                        } else if x86_is_float(sty) {
+                            x86_load_sym_addr(I86_ESI, sym);
+                            x86_copy_mem(I86_EBP, dst_a + 8, I86_ESI, 0, x86_ty_size(sty));
+                        } else {
+                            x86_load_sym_addr(I86_ESI, sym);
+                            x86_load_i64_mem(I86_ESI, 0, sty);
+                            i86_mov_mr32(I86_EBP, dst_a + 8, I86_EAX);
+                            i86_mov_mr32(I86_EBP, dst_a + 12, I86_EDX);
+                        }
+                    }
+                }
+                pk += 1;
+            }
+            i86_lea(I86_EAX, I86_EBP, arr);
+            i86_mov_mr32(I86_EBP, sl_slot, I86_EAX);
+            i86_mov_mi32(I86_EBP, sl_slot + 8, pp.args_len);
+            i86_mov_mi32(I86_EBP, sl_slot + 16, pp.args_len);
+        }
+        ib_push(&aslots, sl_slot); ib_push(&atys, sl_any_ty);
+    } else {
+        int fixed_n = if e.variadic_fixed >= 0 { e.variadic_fixed } else { e.list_len };
+        int cp_start = 0; int cp_len = 0;
+        if (e.call_kind == 0 || e.call_kind == 1) && e.call_fn_id >= 0 {
+            cp_start = g_fns[e.call_fn_id].params_start;
+            cp_len = g_fns[e.call_fn_id].params_len;
+        }
+        int i = 0;
+        while i < fixed_n && i < e.list_len {
+            int ae = g_ints[e.list_start + i];
+            int aty = g_exprs[ae].ty;
+            int pty = if i < cp_len { g_params[g_ints[cp_start + i]].ty } else { aty };
+            if (x86_ty_kind(pty) == TY_ANY && x86_ty_kind(aty) != TY_ANY)
+                || (x86_ty_kind(pty) == TY_CLOSURE && x86_ty_kind(aty) == TY_FN) {
+                int s = x86_tmp_slot(pty);
+                x86_expr_coerced(ae, s, pty);
+                ib_push(&aslots, s); ib_push(&atys, pty);
+            } else {
+                int s = x86_tmp_slot(aty);
+                x86_expr(ae, s);
+                ib_push(&aslots, s); ib_push(&atys, aty);
+            }
+            i += 1;
+        }
+        if e.variadic_fixed >= 0 {
+            int elem_ty = e.variadic_elem_ty;
+            int esz = x86_ty_size(elem_ty);
+            int eal = x86_ty_align(elem_ty);
+            int vcnt = e.list_len - fixed_n;
+            if vcnt < 0 { vcnt = 0; }
+            int sl_slot = x86_alloc_slot(24, 4);
+            x86_zero_slot(sl_slot, 24);
+            if vcnt > 0 {
+                int arr = x86_alloc_slot(vcnt * esz, eal);
+                int vi = 0;
+                while vi < vcnt {
+                    int vae = g_ints[e.list_start + fixed_n + vi];
+                    x86_expr_coerced(vae, arr + vi * esz, elem_ty);
+                    vi += 1;
+                }
+                i86_lea(I86_EAX, I86_EBP, arr);
+                i86_mov_mr32(I86_EBP, sl_slot, I86_EAX);
+                i86_mov_mi32(I86_EBP, sl_slot + 8, vcnt);
+                i86_mov_mi32(I86_EBP, sl_slot + 16, vcnt);
+            }
+            ib_push(&aslots, sl_slot);
+            ib_push(&atys, add_type(TypeNode { kind: TY_SLICE, name: "", inner: elem_ty, list_start: 0, list_len: 0, line: 0, col: 0 }));
+        }
+    }
+
+    // Push cdecl args right-to-left: [sret, arg0, arg1, ..., env_ptr].
+    int clean = 0;
+    if e.call_kind == 3 {
+        i86_mov_rm32(I86_EAX, I86_EBP, callee_slot + 4);
+        i86_push(I86_EAX);
+        clean += 4;
+    }
+    int i = aslots.len - 1;
+    while i >= 0 {
+        clean += x86_push_slot_arg(aslots.data[i], atys.data[i]);
+        i -= 1;
+    }
+    if agg_ret {
+        i86_lea(I86_EAX, I86_EBP, out_dst);
+        i86_push(I86_EAX);
+        clean += 4;
+    }
+    ib_free(&aslots); ib_free(&atys);
+
+    if e.call_kind == 2 || e.call_kind == 3 {
+        i86_mov_rm32(I86_EAX, I86_EBP, callee_slot);
+        i86_call_reg(I86_EAX);
+    } else if e.call_kind == 5 && e.enum_id != 0 {
+        i86_mov_rm32(I86_EAX, I86_EBP, this_slot);
+        i86_mov_rm32(I86_EAX, I86_EAX, 0);
+        i86_mov_rm32(I86_EAX, I86_EAX, 8 + e.enum_vidx * 4);
+        i86_call_reg(I86_EAX);
+    } else if e.call_kind == 6 {
+        i86_mov_rm32(I86_EAX, I86_EBP, fat_slot + 4);
+        i86_mov_rm32(I86_EAX, I86_EAX, e.enum_vidx * 4);
+        i86_call_reg(I86_EAX);
+    } else {
+        i86_call_label(x86_fn_lbl[e.call_fn_id]);
+    }
+    if clean > 0 { i86_add_ri(I86_ESP, clean); }
+    x86_store_return(dst, rty, agg_ret);
+}
+
+fn x86_expr(int e_id, int dst) => void {
+    if e_id < 0 || e_id >= g_exprs_len { return; }
+    ExprNode e = g_exprs[e_id];
+    int k = e.kind;
+    int ty = e.ty;
+    int tk = x86_ty_kind(ty);
+
+    if k == EX_INT || k == EX_CHAR {
+        if dst == 0 { return; }
+        i86_mov_ri_raw(I86_EAX, e.ival);
+        i86_mov_ri_raw(I86_EDX, e.ival >> 32);
+        x86_store_i64_mem(I86_EBP, dst, ty);
+        return;
+    }
+    if k == EX_BOOL {
+        if dst == 0 { return; }
+        i86_mov_mi8(I86_EBP, dst, if e.ival != 0 { 1 } else { 0 });
+        return;
+    }
+    if k == EX_FLOAT {
+        if dst == 0 { return; }
+        if tk == TY_F32 {
+            int fo = x86_f32_rodata(e.sval);
+            i86_mov_ri_reloc(I86_EAX, I86_REL_RODATA, fo);
+            i86_mov_rm32(I86_EAX, I86_EAX, 0);
+            i86_mov_mr32(I86_EBP, dst, I86_EAX);
+        } else {
+            int fo = x86_f64_rodata(e.sval);
+            i86_mov_ri_reloc(I86_EAX, I86_REL_RODATA, fo);
+            x86_copy_mem(I86_EBP, dst, I86_EAX, 0, 8);
+        }
+        return;
+    }
+    if k == EX_NULL {
+        if dst != 0 { x86_zero_slot(dst, x86_ty_size(ty)); }
+        return;
+    }
+    if k == EX_STR {
+        if dst == 0 { return; }
+        int ro = x86_add_str(e.sval);
+        x86_zero_slot(dst, 16);
+        i86_mov_mi32_reloc(I86_EBP, dst, I86_REL_RODATA, ro);
+        i86_mov_mi32(I86_EBP, dst + 8, e.sval.len);
+        return;
+    }
+    if k == EX_SIZEOF {
+        if dst == 0 { return; }
+        i86_mov_mi32(I86_EBP, dst, x86_ty_size(e.a));
+        i86_mov_mi32(I86_EBP, dst + 4, 0);
+        return;
+    }
+    if k == EX_IDENT || k == EX_THIS {
+        if dst == 0 { return; }
+        if e.sym_id >= 0 && g_syms[e.sym_id].kind == SYM_FN {
+            int fid = g_syms[e.sym_id].ref_id;
+            i86_mov_mi32_reloc(I86_EBP, dst, I86_REL_CODE, x86_fn_lbl[fid]);
+            if tk == TY_CLOSURE { i86_mov_mi32(I86_EBP, dst + 4, 0); }
+            return;
+        }
+        x86_load_sym_addr(I86_ESI, e.sym_id);
+        x86_copy_mem(I86_EBP, dst, I86_ESI, 0, x86_ty_size(ty));
+        int msym = sema_expr_move_sym(e_id);
+        if msym >= 0 { x86_set_dflag(msym, 0); }
+        return;
+    }
+    if k == EX_UNARY {
+        int op = e.a;
+        if op == TK_AMP {
+            if dst == 0 { return; }
+            if !x86_emit_lvalue_addr(e.b, I86_EAX) {
+                int tmp = x86_tmp_slot(g_exprs[e.b].ty);
+                x86_expr(e.b, tmp);
+                i86_lea(I86_EAX, I86_EBP, tmp);
+            }
+            i86_mov_mr32(I86_EBP, dst, I86_EAX);
+            return;
+        }
+        if op == TK_STAR {
+            int pt = x86_tmp_slot(g_exprs[e.b].ty);
+            x86_expr(e.b, pt);
+            if dst == 0 { return; }
+            i86_mov_rm32(I86_ESI, I86_EBP, pt);
+            x86_copy_mem(I86_EBP, dst, I86_ESI, 0, x86_ty_size(ty));
+            return;
+        }
+        if op == TK_PLUSPLUS || op == TK_MINUSMINUS || op == UN_POST_INC || op == UN_POST_DEC {
+            bool is_pre = op == TK_PLUSPLUS || op == TK_MINUSMINUS;
+            int delta = if op == TK_PLUSPLUS || op == UN_POST_INC { 1 } else { -1 };
+            x86_emit_lvalue_addr(e.b, I86_EBX);
+            x86_load_i64_mem(I86_EBX, 0, ty);
+            if dst != 0 && !is_pre { x86_store_i64_mem(I86_EBP, dst, ty); }
+            i86_add_ri(I86_EAX, delta);
+            i86_adc_ri(I86_EDX, if delta < 0 { -1 } else { 0 });
+            x86_store_i64_mem(I86_EBX, 0, ty);
+            if dst != 0 && is_pre { x86_store_i64_mem(I86_EBP, dst, ty); }
+            return;
+        }
+        int vs = x86_tmp_slot(g_exprs[e.b].ty);
+        x86_expr(e.b, vs);
+        if dst == 0 { return; }
+        if op == TK_MINUS {
+            if tk == TY_FLOAT {
+                x86_copy_mem(I86_EBP, dst, I86_EBP, vs, 8);
+                i86_mov_rm32(I86_EAX, I86_EBP, dst + 4);
+                i86_xor_ri(I86_EAX, -2147483648);
+                i86_mov_mr32(I86_EBP, dst + 4, I86_EAX);
+            } else if tk == TY_F32 {
+                x86_copy_mem(I86_EBP, dst, I86_EBP, vs, 4);
+                i86_mov_rm32(I86_EAX, I86_EBP, dst);
+                i86_xor_ri(I86_EAX, -2147483648);
+                i86_mov_mr32(I86_EBP, dst, I86_EAX);
+            } else {
+                x86_load_i64_mem(I86_EBP, vs, g_exprs[e.b].ty);
+                i86_not(I86_EAX); i86_not(I86_EDX);
+                i86_add_ri(I86_EAX, 1); i86_adc_ri(I86_EDX, 0);
+                x86_store_i64_mem(I86_EBP, dst, ty);
+            }
+            return;
+        }
+        if op == TK_BANG {
+            x86_load_i64_mem(I86_EBP, vs, g_exprs[e.b].ty);
+            i86_or_rr(I86_EAX, I86_EDX);
+            i86_test_rr(I86_EAX, I86_EAX);
+            i86_setcc_al(I86_CC_E);
+            i86_mov_mr8(I86_EBP, dst, I86_EAX);
+            return;
+        }
+        if op == TK_TILDE {
+            x86_load_i64_mem(I86_EBP, vs, g_exprs[e.b].ty);
+            i86_not(I86_EAX); i86_not(I86_EDX);
+            x86_store_i64_mem(I86_EBP, dst, ty);
+            return;
+        }
+        return;
+    }
+    if k == EX_BINARY {
+        int op = e.a; int l_id = e.b; int r_id = e.c;
+        if op == TK_AMPAMP {
+            int fls = i86_new_label(); int dn = i86_new_label();
+            int ls = x86_tmp_slot(g_exprs[l_id].ty);
+            x86_expr(l_id, ls);
+            x86_load_i64_mem(I86_EBP, ls, g_exprs[l_id].ty);
+            i86_or_rr(I86_EAX, I86_EDX); i86_test_rr(I86_EAX, I86_EAX);
+            i86_jcc(I86_CC_E, fls);
+            int rs = x86_tmp_slot(g_exprs[r_id].ty);
+            x86_expr(r_id, rs);
+            if dst != 0 {
+                x86_load_i64_mem(I86_EBP, rs, g_exprs[r_id].ty);
+                i86_or_rr(I86_EAX, I86_EDX); i86_test_rr(I86_EAX, I86_EAX);
+                i86_setcc_al(I86_CC_NE); i86_mov_mr8(I86_EBP, dst, I86_EAX);
+            }
+            i86_jmp_label(dn);
+            i86_bind_label(fls);
+            if dst != 0 { i86_mov_mi8(I86_EBP, dst, 0); }
+            i86_bind_label(dn);
+            return;
+        }
+        if op == TK_PIPEPIPE {
+            int tru = i86_new_label(); int dn = i86_new_label();
+            int ls = x86_tmp_slot(g_exprs[l_id].ty);
+            x86_expr(l_id, ls);
+            x86_load_i64_mem(I86_EBP, ls, g_exprs[l_id].ty);
+            i86_or_rr(I86_EAX, I86_EDX); i86_test_rr(I86_EAX, I86_EAX);
+            i86_jcc(I86_CC_NE, tru);
+            int rs = x86_tmp_slot(g_exprs[r_id].ty);
+            x86_expr(r_id, rs);
+            if dst != 0 {
+                x86_load_i64_mem(I86_EBP, rs, g_exprs[r_id].ty);
+                i86_or_rr(I86_EAX, I86_EDX); i86_test_rr(I86_EAX, I86_EAX);
+                i86_setcc_al(I86_CC_NE); i86_mov_mr8(I86_EBP, dst, I86_EAX);
+            }
+            i86_jmp_label(dn);
+            i86_bind_label(tru);
+            if dst != 0 { i86_mov_mi8(I86_EBP, dst, 1); }
+            i86_bind_label(dn);
+            return;
+        }
+        int lty = g_exprs[l_id].ty; int rty = g_exprs[r_id].ty;
+        int ls = x86_tmp_slot(lty); int rs = x86_tmp_slot(rty);
+        x86_expr(l_id, ls);
+        x86_expr(r_id, rs);
+        if dst == 0 { return; }
+        int lk = x86_ty_kind(lty);
+        if lk == TY_STR {
+            if op == TK_PLUS {
+                int c = x86_push_slot_arg(rs, rty);
+                c += x86_push_slot_arg(ls, lty);
+                i86_lea(I86_EAX, I86_EBP, dst); i86_push(I86_EAX); c += 4;
+                i86_call_label(r86_str_concat); i86_add_ri(I86_ESP, c);
+                return;
+            }
+            int c = x86_push_slot_arg(rs, rty);
+            c += x86_push_slot_arg(ls, lty);
+            if op == TK_EQEQ || op == TK_NOTEQ {
+                i86_call_label(r86_str_eq); i86_add_ri(I86_ESP, c);
+                if op == TK_NOTEQ { i86_xor_ri(I86_EAX, 1); }
+                i86_mov_mr8(I86_EBP, dst, I86_EAX);
+                return;
+            }
+            i86_call_label(r86_str_cmp); i86_add_ri(I86_ESP, c);
+            i86_cmp_ri(I86_EAX, 0);
+            int cc = if op == TK_LT { I86_CC_L } else if op == TK_LTEQ { I86_CC_LE } else if op == TK_GT { I86_CC_G } else { I86_CC_GE };
+            i86_setcc_al(cc); i86_mov_mr8(I86_EBP, dst, I86_EAX);
+            return;
+        }
+        if lk == TY_SLICE && (op == TK_EQEQ || op == TK_NOTEQ) {
+            i86_mov_rm32(I86_EAX, I86_EBP, ls); i86_alu_rm(7, I86_EAX, I86_EBP, rs);
+            int neq = i86_new_label(); int dn = i86_new_label();
+            i86_jcc(I86_CC_NE, neq);
+            i86_mov_rm32(I86_EAX, I86_EBP, ls + 8); i86_alu_rm(7, I86_EAX, I86_EBP, rs + 8);
+            i86_jcc(I86_CC_NE, neq);
+            i86_mov_rm32(I86_EAX, I86_EBP, ls + 12); i86_alu_rm(7, I86_EAX, I86_EBP, rs + 12);
+            i86_jcc(I86_CC_NE, neq);
+            i86_mov_mi8(I86_EBP, dst, if op == TK_EQEQ { 1 } else { 0 });
+            i86_jmp_label(dn);
+            i86_bind_label(neq);
+            i86_mov_mi8(I86_EBP, dst, if op == TK_EQEQ { 0 } else { 1 });
+            i86_bind_label(dn);
+            return;
+        }
+        if x86_is_float(lty) || x86_is_float(rty) {
+            bool f64 = lk == TY_FLOAT || x86_ty_kind(rty) == TY_FLOAT;
+            if f64 {
+                i86_movsd_xm(I86_XMM0, I86_EBP, ls);
+                if lk == TY_F32 { i86_movss_xm(I86_XMM0, I86_EBP, ls); i86_cvtss2sd(I86_XMM0, I86_XMM0); }
+                i86_movsd_xm(I86_XMM1, I86_EBP, rs);
+                if x86_ty_kind(rty) == TY_F32 { i86_movss_xm(I86_XMM1, I86_EBP, rs); i86_cvtss2sd(I86_XMM1, I86_XMM1); }
+                if op == TK_PLUS { i86_addsd(I86_XMM0, I86_XMM1); i86_movsd_mx(I86_EBP, dst, I86_XMM0); return; }
+                if op == TK_MINUS { i86_subsd(I86_XMM0, I86_XMM1); i86_movsd_mx(I86_EBP, dst, I86_XMM0); return; }
+                if op == TK_STAR { i86_mulsd(I86_XMM0, I86_XMM1); i86_movsd_mx(I86_EBP, dst, I86_XMM0); return; }
+                if op == TK_SLASH { i86_divsd(I86_XMM0, I86_XMM1); i86_movsd_mx(I86_EBP, dst, I86_XMM0); return; }
+                if op == TK_LT || op == TK_LTEQ { i86_ucomisd(I86_XMM1, I86_XMM0); }
+                else { i86_ucomisd(I86_XMM0, I86_XMM1); }
+            } else {
+                i86_movss_xm(I86_XMM0, I86_EBP, ls);
+                i86_movss_xm(I86_XMM1, I86_EBP, rs);
+                if op == TK_PLUS { i86_addss(I86_XMM0, I86_XMM1); i86_movss_mx(I86_EBP, dst, I86_XMM0); return; }
+                if op == TK_MINUS { i86_subss(I86_XMM0, I86_XMM1); i86_movss_mx(I86_EBP, dst, I86_XMM0); return; }
+                if op == TK_STAR { i86_mulss(I86_XMM0, I86_XMM1); i86_movss_mx(I86_EBP, dst, I86_XMM0); return; }
+                if op == TK_SLASH { i86_divss(I86_XMM0, I86_XMM1); i86_movss_mx(I86_EBP, dst, I86_XMM0); return; }
+                if op == TK_LT || op == TK_LTEQ { i86_ucomiss(I86_XMM1, I86_XMM0); }
+                else { i86_ucomiss(I86_XMM0, I86_XMM1); }
+            }
+            if op == TK_EQEQ {
+                i86_setcc_al(I86_CC_E);
+                i86_mov_rr(I86_ECX, I86_EAX);
+                i86_setcc_al(I86_CC_NP);
+                i86_and_rr(I86_EAX, I86_ECX);
+            } else if op == TK_NOTEQ {
+                i86_setcc_al(I86_CC_NE);
+                i86_mov_rr(I86_ECX, I86_EAX);
+                i86_setcc_al(I86_CC_P);
+                i86_or_rr(I86_EAX, I86_ECX);
+            } else if op == TK_LT || op == TK_GT {
+                i86_setcc_al(I86_CC_A);
+            } else {
+                i86_setcc_al(I86_CC_AE);
+            }
+            i86_mov_mr8(I86_EBP, dst, I86_EAX);
+            return;
+        }
+        bool is_u = x86_is_unsigned(lty);
+        // Load rhs into ECX:EBX, lhs into EAX:EDX.
+        x86_load_i64_mem(I86_EBP, rs, rty);
+        i86_mov_rr(I86_ECX, I86_EAX); i86_mov_rr(I86_EBX, I86_EDX);
+        x86_load_i64_mem(I86_EBP, ls, lty);
+
+        if op == TK_EQEQ || op == TK_NOTEQ || op == TK_LT || op == TK_LTEQ || op == TK_GT || op == TK_GTEQ {
+            int l_t = i86_new_label(); int l_f = i86_new_label(); int l_dn = i86_new_label();
+            if op == TK_EQEQ {
+                i86_cmp_rr(I86_EAX, I86_ECX); i86_jcc(I86_CC_NE, l_f);
+                i86_cmp_rr(I86_EDX, I86_EBX); i86_jcc(I86_CC_NE, l_f);
+                i86_jmp_label(l_t);
+            } else if op == TK_NOTEQ {
+                i86_cmp_rr(I86_EAX, I86_ECX); i86_jcc(I86_CC_NE, l_t);
+                i86_cmp_rr(I86_EDX, I86_EBX); i86_jcc(I86_CC_NE, l_t);
+                i86_jmp_label(l_f);
+            } else {
+                i86_cmp_rr(I86_EDX, I86_EBX);
+                if op == TK_LT { i86_jcc(if is_u { I86_CC_B } else { I86_CC_L }, l_t); i86_jcc(if is_u { I86_CC_A } else { I86_CC_G }, l_f); i86_cmp_rr(I86_EAX, I86_ECX); i86_jcc(I86_CC_B, l_t); i86_jmp_label(l_f); }
+                else if op == TK_LTEQ { i86_jcc(if is_u { I86_CC_B } else { I86_CC_L }, l_t); i86_jcc(if is_u { I86_CC_A } else { I86_CC_G }, l_f); i86_cmp_rr(I86_EAX, I86_ECX); i86_jcc(I86_CC_BE, l_t); i86_jmp_label(l_f); }
+                else if op == TK_GT { i86_jcc(if is_u { I86_CC_A } else { I86_CC_G }, l_t); i86_jcc(if is_u { I86_CC_B } else { I86_CC_L }, l_f); i86_cmp_rr(I86_EAX, I86_ECX); i86_jcc(I86_CC_A, l_t); i86_jmp_label(l_f); }
+                else { i86_jcc(if is_u { I86_CC_A } else { I86_CC_G }, l_t); i86_jcc(if is_u { I86_CC_B } else { I86_CC_L }, l_f); i86_cmp_rr(I86_EAX, I86_ECX); i86_jcc(I86_CC_AE, l_t); i86_jmp_label(l_f); }
+            }
+            i86_bind_label(l_t); i86_mov_mi8(I86_EBP, dst, 1); i86_jmp_label(l_dn);
+            i86_bind_label(l_f); i86_mov_mi8(I86_EBP, dst, 0);
+            i86_bind_label(l_dn);
+            return;
+        }
+        if op == TK_PLUS { i86_add_rr(I86_EAX, I86_ECX); i86_adc_rr(I86_EDX, I86_EBX); }
+        else if op == TK_MINUS { i86_sub_rr(I86_EAX, I86_ECX); i86_sbb_rr(I86_EDX, I86_EBX); }
+        else if op == TK_AMP { i86_and_rr(I86_EAX, I86_ECX); i86_and_rr(I86_EDX, I86_EBX); }
+        else if op == TK_PIPE { i86_or_rr(I86_EAX, I86_ECX); i86_or_rr(I86_EDX, I86_EBX); }
+        else if op == TK_CARET { i86_xor_rr(I86_EAX, I86_ECX); i86_xor_rr(I86_EDX, I86_EBX); }
+        else if op == TK_STAR {
+            // 64-bit product: hi = a_lo*b_hi + a_hi*b_lo + hi(a_lo*b_lo), lo = lo(a_lo*b_lo)
+            i86_push(I86_EAX); i86_push(I86_EDX);
+            i86_imul_rr(I86_EAX, I86_EBX); // a_lo * b_hi
+            i86_imul_rr(I86_EDX, I86_ECX); // a_hi * b_lo
+            i86_add_rr(I86_EAX, I86_EDX);
+            i86_mov_rr(I86_ESI, I86_EAX);  // cross hi
+            i86_pop(I86_EDX); i86_pop(I86_EAX);
+            i86_mul_r(I86_ECX);            // EDX:EAX = a_lo * b_lo
+            i86_add_rr(I86_EDX, I86_ESI);
+        } else if op == TK_SLASH || op == TK_PERCENT {
+            if !g_cli_unchecked {
+                i86_push(I86_EAX); i86_push(I86_EDX);
+                i86_mov_rr(I86_EAX, I86_ECX); i86_or_rr(I86_EAX, I86_EBX);
+                int nz = i86_new_label(); i86_jcc(I86_CC_NE, nz);
+                x86_emit_panic(1, e.line);
+                i86_bind_label(nz);
+                i86_pop(I86_EDX); i86_pop(I86_EAX);
+                if !is_u {
+                    // Signed INT_MIN / -1 (or % -1) overflow trap.
+                    int no_ov = i86_new_label();
+                    i86_cmp_ri(I86_ECX, -1); i86_jcc(I86_CC_NE, no_ov);
+                    i86_cmp_ri(I86_EBX, -1); i86_jcc(I86_CC_NE, no_ov);
+                    i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_NE, no_ov);
+                    i86_cmp_ri(I86_EDX, -2147483648); i86_jcc(I86_CC_NE, no_ov);
+                    x86_emit_panic(2, e.line);
+                    i86_bind_label(no_ov);
+                }
+            }
+            i86_push(I86_EBX); i86_push(I86_ECX); i86_push(I86_EDX); i86_push(I86_EAX);
+            int helper = if op == TK_SLASH { (if is_u { r86_udiv64 } else { r86_idiv64 }) } else { (if is_u { r86_urem64 } else { r86_irem64 }) };
+            i86_call_label(helper);
+            i86_add_ri(I86_ESP, 16);
+        } else if op == TK_LTLT || op == TK_GTGT {
+            i86_push(I86_ECX); i86_push(I86_EDX); i86_push(I86_EAX);
+            int shfn = if op == TK_LTLT { r86_shl64 } else if is_u { r86_shr_u64 } else { r86_shr_s64 };
+            i86_call_label(shfn);
+            i86_add_ri(I86_ESP, 12);
+        }
+        x86_store_i64_mem(I86_EBP, dst, ty);
+        return;
+    }
+    if k == EX_CALL {
+        x86_emit_call(e, dst);
+        int msym = sema_expr_move_sym(e_id);
+        if msym >= 0 { x86_set_dflag(msym, 0); }
+        return;
+    }
+    if k == EX_INDEX || k == EX_FIELD {
+        if dst == 0 { return; }
+        x86_emit_lvalue_addr(e_id, I86_ESI);
+        x86_copy_mem(I86_EBP, dst, I86_ESI, 0, x86_ty_size(ty));
+        return;
+    }
+    if k == EX_CAST {
+        int sty = g_exprs[e.a].ty;
+        int sk = x86_ty_kind(sty);
+        if dst == 0 { int tmp = x86_tmp_slot(sty); x86_expr(e.a, tmp); return; }
+        if tk == TY_ANY { x86_box_to_any(e.a, dst); return; }
+        if sk == TY_FN && tk == TY_CLOSURE { x86_expr_coerced(e.a, dst, ty); return; }
+        int ss = x86_tmp_slot(sty);
+        x86_expr(e.a, ss);
+        if tk == TY_FLOAT {
+            if sk == TY_FLOAT { x86_copy_mem(I86_EBP, dst, I86_EBP, ss, 8); }
+            else if sk == TY_F32 { i86_movss_xm(I86_XMM0, I86_EBP, ss); i86_cvtss2sd(I86_XMM0, I86_XMM0); i86_movsd_mx(I86_EBP, dst, I86_XMM0); }
+            else if x86_is_i64(sty) {
+                if x86_is_unsigned(sty) {
+                    i86_mov_rm32(I86_EDX, I86_EBP, ss + 4); i86_mov_rm32(I86_EAX, I86_EBP, ss);
+                    i86_push(I86_EDX); i86_push(I86_EAX);
+                    i86_call_label(r86_u64_to_f64); i86_add_ri(I86_ESP, 8);
+                    i86_movsd_mx(I86_EBP, dst, I86_XMM0);
+                } else {
+                    i86_fild64(I86_EBP, ss);
+                    i86_fstp64(I86_EBP, dst);
+                }
+            } else {
+                x86_load_i64_mem(I86_EBP, ss, sty);
+                i86_cvtsi2sd(I86_XMM0, I86_EAX);
+                i86_movsd_mx(I86_EBP, dst, I86_XMM0);
+            }
+            return;
+        }
+        if tk == TY_F32 {
+            if sk == TY_F32 { x86_copy_mem(I86_EBP, dst, I86_EBP, ss, 4); }
+            else if sk == TY_FLOAT { i86_movsd_xm(I86_XMM0, I86_EBP, ss); i86_cvtsd2ss(I86_XMM0, I86_XMM0); i86_movss_mx(I86_EBP, dst, I86_XMM0); }
+            else {
+                x86_load_i64_mem(I86_EBP, ss, sty);
+                int t8 = x86_alloc_slot(8, 8);
+                i86_mov_mr32(I86_EBP, t8, I86_EAX); i86_mov_mr32(I86_EBP, t8 + 4, I86_EDX);
+                i86_fild64(I86_EBP, t8);
+                i86_fstp32(I86_EBP, dst);
+            }
+            return;
+        }
+        if sk == TY_FLOAT || sk == TY_F32 {
+            int t8 = x86_alloc_slot(8, 8);
+            if sk == TY_F32 { i86_movss_xm(I86_XMM0, I86_EBP, ss); i86_cvtss2sd(I86_XMM0, I86_XMM0); i86_movsd_mx(I86_EBP, t8, I86_XMM0); }
+            else { x86_copy_mem(I86_EBP, t8, I86_EBP, ss, 8); }
+            i86_mov_rm32(I86_EDX, I86_EBP, t8 + 4); i86_mov_rm32(I86_EAX, I86_EBP, t8);
+            i86_push(I86_EDX); i86_push(I86_EAX);
+            i86_call_label(if x86_is_unsigned(ty) { r86_f64_to_u64 } else { r86_f64_to_i64 });
+            i86_add_ri(I86_ESP, 8);
+            x86_store_i64_mem(I86_EBP, dst, ty);
+            return;
+        }
+        if sk == TY_CLASS && tk == TY_INTERFACE {
+            int cid = g_types[sty].inner;
+            i86_lea(I86_EAX, I86_EBP, ss);
+            i86_mov_mr32(I86_EBP, dst, I86_EAX);
+            i86_mov_mi32_reloc(I86_EBP, dst + 4, I86_REL_DATA, x86_class_itmap_off[cid]);
+            return;
+        }
+        if sk == TY_PTR && tk == TY_INTERFACE && x86_ty_kind(g_types[sty].inner) == TY_CLASS {
+            int target_iid = g_types[ty].inner;
+            int lp = i86_new_label(); int found = i86_new_label(); int dn = i86_new_label();
+            i86_mov_rm32(I86_EBX, I86_EBP, ss);
+            i86_mov_mr32(I86_EBP, dst, I86_EBX);
+            i86_mov_mi32(I86_EBP, dst + 4, 0);
+            i86_test_rr(I86_EBX, I86_EBX); i86_jcc(I86_CC_E, dn);
+            i86_mov_rm32(I86_EAX, I86_EBX, 0); i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, dn);
+            i86_mov_rm32(I86_EAX, I86_EAX, 0); i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, dn);
+            i86_mov_rm32(I86_ECX, I86_EAX, 16); i86_mov_rm32(I86_ESI, I86_EAX, 20);
+            i86_test_rr(I86_ESI, I86_ESI); i86_jcc(I86_CC_E, dn);
+            i86_bind_label(lp);
+            i86_test_rr(I86_ECX, I86_ECX); i86_jcc(I86_CC_E, dn);
+            i86_mov_rm32(I86_EDX, I86_ESI, 0);
+            i86_cmp_ri(I86_EDX, target_iid); i86_jcc(I86_CC_E, found);
+            i86_add_ri(I86_ESI, 8); i86_sub_ri(I86_ECX, 1); i86_jmp_label(lp);
+            i86_bind_label(found);
+            i86_mov_rm32(I86_EAX, I86_ESI, 4);
+            i86_mov_mr32(I86_EBP, dst + 4, I86_EAX);
+            i86_bind_label(dn);
+            return;
+        }
+        if sk == TY_PTR && tk == TY_PTR && x86_ty_kind(g_types[sty].inner) == TY_CLASS && x86_ty_kind(g_types[ty].inner) == TY_CLASS {
+            int src_cid = g_types[g_types[sty].inner].inner;
+            int tgt_cid = g_types[g_types[ty].inner].inner;
+            if tgt_cid != src_cid && class_is_subclass_of(tgt_cid, src_cid) {
+                int lp = i86_new_label(); int ok = i86_new_label(); int fail = i86_new_label(); int dn = i86_new_label();
+                i86_mov_rm32(I86_EBX, I86_EBP, ss);
+                i86_test_rr(I86_EBX, I86_EBX); i86_jcc(I86_CC_E, fail);
+                i86_mov_rm32(I86_EAX, I86_EBX, 0); i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, fail);
+                i86_mov_rm32(I86_EAX, I86_EAX, 0);
+                i86_bind_label(lp);
+                i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, fail);
+                i86_mov_rm32(I86_ECX, I86_EAX, 0);
+                i86_cmp_ri(I86_ECX, tgt_cid + 1); i86_jcc(I86_CC_E, ok);
+                i86_mov_rm32(I86_EAX, I86_EAX, 4);
+                i86_jmp_label(lp);
+                i86_bind_label(ok); i86_mov_mr32(I86_EBP, dst, I86_EBX); i86_jmp_label(dn);
+                i86_bind_label(fail); i86_mov_mi32(I86_EBP, dst, 0);
+                i86_bind_label(dn);
+                return;
+            }
+        }
+        if xl_is_aggregate(ty) && xl_is_aggregate(sty) {
+            x86_copy_mem(I86_EBP, dst, I86_EBP, ss, x86_ty_size(ty));
+            return;
+        }
+        x86_load_i64_mem(I86_EBP, ss, sty);
+        x86_store_i64_mem(I86_EBP, dst, ty);
+        return;
+    }
+    if k == EX_STRUCT {
+        if dst == 0 { return; }
+        x86_zero_slot(dst, x86_ty_size(ty));
+        int item = g_types[ty].inner;
+        int i = 0;
+        while i < e.list_len {
+            FieldInitNode fi = g_finits[g_ints[e.list_start + i]];
+            int fidx = 0;
+            while fidx < g_items[item].list_len {
+                if g_fields[g_ints[g_items[item].list_start + fidx]].name == fi.name { break; }
+                fidx += 1;
+            }
+            x86_expr(fi.expr_id, dst + xl_struct_field_offset(item, fidx));
+            i += 1;
+        }
+        return;
+    }
+    if k == EX_ENUM {
+        if e.field_kind == 2 && e.call_fn_id >= 0 {
+            // Static class method call: Class::method(args...).
+            IntBuf aslots = ib_new(); IntBuf atys = ib_new();
+            int cp_s = g_fns[e.call_fn_id].params_start;
+            int cp_l = g_fns[e.call_fn_id].params_len;
+            int i = 0;
+            while i < e.list_len {
+                int ae = g_ints[e.list_start + i];
+                int aty = g_exprs[ae].ty;
+                int pty = if i < cp_l { g_params[g_ints[cp_s + i]].ty } else { aty };
+                int s = x86_tmp_slot(pty);
+                x86_expr_coerced(ae, s, pty);
+                ib_push(&aslots, s); ib_push(&atys, pty);
+                i += 1;
+            }
+            bool agg_ret = xl_is_aggregate(ty);
+            int out_dst = if agg_ret && dst == 0 { x86_tmp_slot(ty) } else { dst };
+            int clean = 0;
+            i = aslots.len - 1;
+            while i >= 0 { clean += x86_push_slot_arg(aslots.data[i], atys.data[i]); i -= 1; }
+            if agg_ret { i86_lea(I86_EAX, I86_EBP, out_dst); i86_push(I86_EAX); clean += 4; }
+            ib_free(&aslots); ib_free(&atys);
+            i86_call_label(x86_fn_lbl[e.call_fn_id]);
+            if clean > 0 { i86_add_ri(I86_ESP, clean); }
+            if dst != 0 && !agg_ret && x86_ty_kind(ty) != TY_VOID && x86_ty_kind(ty) != TY_NEVER {
+                if x86_is_float(ty) {
+                    if x86_ty_kind(ty) == TY_FLOAT { i86_movsd_mx(I86_EBP, dst, I86_XMM0); }
+                    else { i86_movss_mx(I86_EBP, dst, I86_XMM0); }
+                } else {
+                    x86_store_i64_mem(I86_EBP, dst, ty);
+                }
+            }
+            return;
+        }
+        if dst == 0 { return; }
+        if e.field_kind == 1 && e.sym_id >= 0 {
+            x86_load_sym_addr(I86_ESI, e.sym_id);
+            x86_copy_mem(I86_EBP, dst, I86_ESI, 0, x86_ty_size(ty));
+            return;
+        }
+        int item = g_types[ty].inner;
+        x86_zero_slot(dst, x86_ty_size(ty));
+        i86_mov_mi32(I86_EBP, dst, e.enum_vidx);
+        if e.list_len > 0 { x86_expr(g_ints[e.list_start], dst + xl_enum_payload_offset(item)); }
+        return;
+    }
+    if k == EX_TUPLE {
+        if dst == 0 { return; }
+        x86_zero_slot(dst, x86_ty_size(ty));
+        int i = 0;
+        while i < e.list_len { x86_expr(g_ints[e.list_start + i], dst + xl_tuple_elem_offset(ty, i)); i += 1; }
+        return;
+    }
+    if k == EX_SLICE {
+        if dst == 0 { return; }
+        x86_zero_slot(dst, 24);
+        if e.list_len > 0 {
+            int ety = g_types[ty].inner;
+            int esz = x86_ty_size(ety);
+            int arr = x86_alloc_slot(e.list_len * esz, x86_ty_align(ety));
+            int i = 0;
+            while i < e.list_len { x86_expr(g_ints[e.list_start + i], arr + i * esz); i += 1; }
+            i86_lea(I86_EAX, I86_EBP, arr);
+            i86_mov_mr32(I86_EBP, dst, I86_EAX);
+            i86_mov_mi32(I86_EBP, dst + 8, e.list_len);
+            i86_mov_mi32(I86_EBP, dst + 16, e.list_len);
+        }
+        return;
+    }
+    if k == EX_LAMBDA {
+        int lfid = e.call_fn_id;
+        FnInfo lf = g_fns[lfid];
+        if dst == 0 { return; }
+        if lf.cap_len == 0 {
+            i86_mov_mi32_reloc(I86_EBP, dst, I86_REL_CODE, x86_fn_lbl[lfid]);
+            if tk == TY_CLOSURE { i86_mov_mi32(I86_EBP, dst + 4, 0); }
+            return;
+        }
+        int esz = xl_closure_env_size(lfid);
+        i86_push_imm(0); i86_push_imm(esz);
+        i86_call_label(r86_alloc); i86_add_ri(I86_ESP, 8);
+        i86_mov_rr(I86_EBX, I86_EAX);
+        i86_mov_mi32(I86_EBX, 0, 1); i86_mov_mi32(I86_EBX, 4, 0); // rc = 1
+        if x86_clos_drop_lbl[lfid] >= 0 { i86_mov_mi32_reloc(I86_EBX, 8, I86_REL_CODE, x86_clos_drop_lbl[lfid]); }
+        else { i86_mov_mi32(I86_EBX, 8, 0); }
+        int ci = 0;
+        while ci < lf.cap_len {
+            int csym = g_ints[lf.cap_start + ci];
+            int coff = xl_closure_cap_offset(lfid, ci);
+            if g_syms[csym].is_boxed != 0 {
+                i86_mov_rm32(I86_EAX, I86_EBP, x86_sym_slot(csym));
+                i86_mov_mr32(I86_EBX, coff, I86_EAX);
+            } else {
+                x86_load_sym_addr(I86_ESI, csym);
+                x86_copy_mem(I86_EBX, coff, I86_ESI, 0, x86_ty_size(g_syms[csym].ty));
+            }
+            ci += 1;
+        }
+        i86_mov_mi32_reloc(I86_EBP, dst, I86_REL_CODE, x86_fn_lbl[lfid]);
+        i86_mov_mr32(I86_EBP, dst + 4, I86_EBX);
+        return;
+    }
+    if k == EX_BLOCK { x86_block_into(e.a, dst, e_id); return; }
+    if k == EX_TRY_BLOCK {
+        int ret_item = g_types[ty].inner;
+        int v_ok = g_ints[g_items[ret_item].list_start];
+        int ok_ty = g_variants[v_ok].payload_ty;
+        int ok_sz = x86_ty_size(ok_ty);
+        int pa = x86_try_active; int pd = x86_try_end_lbl; int pdst = x86_try_dst;
+        x86_try_active = 1; x86_try_end_lbl = i86_new_label(); x86_try_dst = dst;
+        if e.a >= 0 && e.a < g_blocks_len {
+            BlockNode blk = g_blocks[e.a];
+            int bi = 0;
+            while bi < blk.stmts_len {
+                x86_stmt(g_ints[blk.stmts_start + bi]);
+                bi += 1;
+            }
+            if blk.tail_expr >= 0 {
+                int ok_tmp = if ok_sz > 0 { x86_tmp_slot(ok_ty) } else { 0 };
+                x86_expr_coerced(blk.tail_expr, ok_tmp, ok_ty);
+                if dst != 0 {
+                    x86_zero_slot(dst, x86_ty_size(ty));
+                    if ok_sz > 0 {
+                        x86_copy_mem(I86_EBP, dst + xl_enum_payload_offset(ret_item), I86_EBP, ok_tmp, ok_sz);
+                    }
+                }
+            } else if dst != 0 {
+                x86_zero_slot(dst, x86_ty_size(ty));
+            }
+        }
+        x86_emit_dplan(DEF_EXPR_BLOCK, e_id);
+        i86_bind_label(x86_try_end_lbl);
+        x86_try_active = pa; x86_try_end_lbl = pd; x86_try_dst = pdst;
+        return;
+    }
+    if k == EX_TRY {
+        int rty = g_exprs[e.a].ty;
+        int tmp = x86_tmp_slot(rty);
+        x86_expr(e.a, tmp);
+        int item = g_types[rty].inner;
+        int poff = xl_enum_payload_offset(item);
+        int ok = i86_new_label();
+        i86_mov_rm32(I86_EAX, I86_EBP, tmp);
+        i86_test_rr(I86_EAX, I86_EAX);
+        i86_jcc(I86_CC_E, ok);
+        if x86_try_active != 0 {
+            if x86_try_dst != 0 {
+                i86_mov_mi32(I86_EBP, x86_try_dst, 1);
+                x86_copy_mem(I86_EBP, x86_try_dst + poff, I86_EBP, tmp + poff, x86_ty_size(rty) - poff);
+            }
+            x86_emit_dplan(DEF_TRY, e_id);
+            i86_jmp_label(x86_try_end_lbl);
+        } else {
+            if x86_ret_is_agg != 0 {
+                i86_mov_rm32(I86_EBX, I86_EBP, x86_sret_off);
+                i86_mov_mi32(I86_EBX, 0, 1);
+                x86_copy_mem(I86_EBX, poff, I86_EBP, tmp + poff, x86_ty_size(rty) - poff);
+            }
+            x86_emit_dplan(DEF_TRY, e_id);
+            i86_jmp_label(x86_ret_lbl);
+        }
+        i86_bind_label(ok);
+        if dst != 0 { x86_copy_mem(I86_EBP, dst, I86_EBP, tmp + poff, x86_ty_size(ty)); }
+        return;
+    }
+    if k == EX_UNWRAP {
+        int sty = g_exprs[e.a].ty;
+        int sk = x86_ty_kind(sty);
+        int tmp = x86_tmp_slot(sty);
+        x86_expr(e.a, tmp);
+        if sk == TY_ENUM {
+            int poff = xl_enum_payload_offset(g_types[sty].inner);
+            if !g_cli_unchecked {
+                int ok = i86_new_label();
+                i86_mov_rm32(I86_EAX, I86_EBP, tmp); i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, ok);
+                x86_emit_panic(4, e.line);
+                i86_bind_label(ok);
+            }
+            if dst != 0 { x86_copy_mem(I86_EBP, dst, I86_EBP, tmp + poff, x86_ty_size(ty)); }
+        } else {
+            if !g_cli_unchecked {
+                int ok = i86_new_label();
+                i86_mov_rm32(I86_EAX, I86_EBP, tmp); i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_NE, ok);
+                x86_emit_panic(3, e.line);
+                i86_bind_label(ok);
+            }
+            if dst != 0 { x86_copy_mem(I86_EBP, dst, I86_EBP, tmp, x86_ty_size(ty)); }
+        }
+        return;
+    }
+    if k == EX_IF {
+        int els = i86_new_label(); int dn = i86_new_label();
+        int cs = x86_tmp_slot(g_exprs[e.a].ty);
+        x86_expr(e.a, cs);
+        x86_load_i64_mem(I86_EBP, cs, g_exprs[e.a].ty);
+        i86_or_rr(I86_EAX, I86_EDX); i86_test_rr(I86_EAX, I86_EAX);
+        i86_jcc(I86_CC_E, els);
+        x86_block(e.b, dst);
+        if e.c >= 0 { i86_jmp_label(dn); }
+        i86_bind_label(els);
+        if e.c >= 0 {
+            if e.d == 1 { x86_expr(e.c, dst); } else { x86_block(e.c, dst); }
+            i86_bind_label(dn);
+        }
+        return;
+    }
+    if k == EX_MATCH {
+        int sty = g_exprs[e.a].ty; int stk = x86_ty_kind(sty);
+        int ss = x86_tmp_slot(sty);
+        x86_expr(e.a, ss);
+        int dn = i86_new_label();
+        int i = 0;
+        while i < e.list_len {
+            ArmNode arm = g_arms[g_ints[e.list_start + i]];
+            int nxt = i86_new_label();
+            if arm.res_kind == 2 && stk == TY_ENUM {
+                int vid = g_ints[g_items[arm.res_enum_id].list_start + arm.res_vidx];
+                i86_mov_rm32(I86_EAX, I86_EBP, ss);
+                i86_cmp_ri(I86_EAX, g_variants[vid].tag);
+                i86_jcc(I86_CC_NE, nxt);
+            } else if arm.res_kind == 4 && stk == TY_ANY {
+                i86_mov_rm32(I86_EAX, I86_EBP, ss);
+                i86_cmp_ri(I86_EAX, x86_any_tag(arm.res_ty));
+                i86_jcc(I86_CC_NE, nxt);
+            } else if arm.res_kind == 3 {
+                if arm.pat_kind == PAT_STR {
+                    int ro = x86_add_str(arm.pat_name);
+                    int tmp = x86_alloc_slot(16, 4);
+                    x86_zero_slot(tmp, 16);
+                    i86_mov_mi32_reloc(I86_EBP, tmp, I86_REL_RODATA, ro);
+                    i86_mov_mi32(I86_EBP, tmp + 8, arm.pat_name.len);
+                    int c = x86_push_slot_arg(tmp, make_prim_ty(TY_STR, 0, 0));
+                    c += x86_push_slot_arg(ss, sty);
+                    i86_call_label(r86_str_eq); i86_add_ri(I86_ESP, c);
+                    i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, nxt);
+                } else if arm.pat_kind == PAT_NULL {
+                    i86_mov_rm32(I86_EAX, I86_EBP, ss); i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_NE, nxt);
+                } else {
+                    x86_load_i64_mem(I86_EBP, ss, sty);
+                    i86_cmp_ri(I86_EAX, arm.pat_ival); i86_jcc(I86_CC_NE, nxt);
+                    if x86_is_i64(sty) { i86_cmp_ri(I86_EDX, arm.pat_ival >> 32); i86_jcc(I86_CC_NE, nxt); }
+                }
+            }
+            if arm.res_sym_id >= 0 {
+                int bsym = arm.res_sym_id;
+                int bdst = x86_sym_slot(bsym);
+                int bsz = x86_ty_size(g_syms[bsym].ty);
+                if arm.res_kind == 2 && stk == TY_ENUM {
+                    x86_copy_mem(I86_EBP, bdst, I86_EBP, ss + xl_enum_payload_offset(arm.res_enum_id), bsz);
+                } else if arm.res_kind == 4 && stk == TY_ANY {
+                    x86_copy_mem(I86_EBP, bdst, I86_EBP, ss + 8, bsz);
+                } else {
+                    x86_copy_mem(I86_EBP, bdst, I86_EBP, ss, bsz);
+                }
+            }
+            x86_expr(arm.body_expr, dst);
+            i86_jmp_label(dn);
+            i86_bind_label(nxt);
+            i += 1;
+        }
+        i86_bind_label(dn);
+        return;
+    }
+    if k == EX_NEW {
+        int cid = g_types[g_types[ty].inner].inner;
+        int sz = xl_class_size(cid);
+        i86_push_imm(0); i86_push_imm(sz);
+        i86_call_label(r86_alloc); i86_add_ri(I86_ESP, 8);
+        int ptr_slot = x86_alloc_slot(4, 4);
+        i86_mov_mr32(I86_EBP, ptr_slot, I86_EAX);
+        i86_mov_rr(I86_EDI, I86_EAX); i86_mov_ri(I86_EAX, 0); i86_mov_ri(I86_ECX, sz);
+        i86_cld(); i86_rep_stosb();
+        if x86_class_vt_off[cid] >= 0 {
+            i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot);
+            i86_mov_mi32_reloc(I86_EAX, 0, I86_REL_DATA, x86_class_vt_off[cid]);
+        }
+        if e.call_fn_id >= 0 {
+            IntBuf aslots = ib_new(); IntBuf atys = ib_new();
+            int i = 0;
+            while i < e.list_len {
+                int ae = g_ints[e.list_start + i];
+                int s = x86_tmp_slot(g_exprs[ae].ty);
+                x86_expr(ae, s); ib_push(&aslots, s); ib_push(&atys, g_exprs[ae].ty);
+                i += 1;
+            }
+            int c = 0;
+            i = aslots.len - 1;
+            while i >= 0 { c += x86_push_slot_arg(aslots.data[i], atys.data[i]); i -= 1; }
+            i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot); i86_push(I86_EAX); c += 4;
+            i86_call_label(x86_fn_lbl[e.call_fn_id]);
+            if c > 0 { i86_add_ri(I86_ESP, c); }
+            ib_free(&aslots); ib_free(&atys);
+        }
+        if dst != 0 {
+            i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot);
+            i86_mov_mr32(I86_EBP, dst, I86_EAX);
+        }
+        return;
+    }
+    if k == EX_IS {
+        int target_cid = e.enum_id;
+        int ss = x86_tmp_slot(g_exprs[e.a].ty); x86_expr(e.a, ss);
+        if dst != 0 {
+            int lp = i86_new_label(); int ok = i86_new_label(); int fail = i86_new_label(); int dn = i86_new_label();
+            i86_mov_rm32(I86_EAX, I86_EBP, ss);
+            i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, fail);
+            i86_mov_rm32(I86_EAX, I86_EAX, 0); i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, fail);
+            i86_mov_rm32(I86_EAX, I86_EAX, 0);
+            i86_bind_label(lp);
+            i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, fail);
+            i86_mov_rm32(I86_ECX, I86_EAX, 0);
+            i86_cmp_ri(I86_ECX, target_cid + 1); i86_jcc(I86_CC_E, ok);
+            i86_mov_rm32(I86_EAX, I86_EAX, 4);
+            i86_jmp_label(lp);
+            i86_bind_label(ok); i86_mov_mi8(I86_EBP, dst, 1); i86_jmp_label(dn);
+            i86_bind_label(fail); i86_mov_mi8(I86_EBP, dst, 0);
+            i86_bind_label(dn);
+        }
+        return;
+    }
+}
+
+fn x86_emit_drop_at_ptr(int ty_id, int ptr_slot, int depth) => void {
+    if ty_id < 0 || depth > 16 || !ty_needs_drop(ty_id) { return; }
+    TypeNode t = g_types[ty_id];
+    if t.kind == TY_CLOSURE {
+        i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot);
+        i86_mov_rm32(I86_EAX, I86_EAX, 4);
+        i86_push(I86_EAX); i86_call_label(r86_closure_release); i86_add_ri(I86_ESP, 4);
+        i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot);
+        i86_mov_mi32(I86_EAX, 4, 0);
+        return;
+    }
+    if t.kind == TY_CLASS {
+        int cid = t.inner; if cid < 0 || cid >= g_classes_len { return; }
+        ClassInfo c = g_classes[cid];
+        if c.dtor_fn >= 0 {
+            i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot);
+            i86_push(I86_EAX); i86_call_label(x86_fn_lbl[c.dtor_fn]); i86_add_ri(I86_ESP, 4);
+            return;
+        }
+        int fi = c.fields_len - 1;
+        while fi >= 0 {
+            ClassFieldInfo cf = g_sem_cfields[c.fields_start + fi];
+            if ty_needs_drop(cf.ty) {
+                int fs = x86_alloc_slot(4, 4);
+                i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot);
+                i86_add_ri(I86_EAX, xl_class_field_offset(cid, fi));
+                i86_mov_mr32(I86_EBP, fs, I86_EAX);
+                x86_emit_drop_at_ptr(cf.ty, fs, depth + 1);
+            }
+            fi -= 1;
+        }
+        return;
+    }
+    if t.kind == TY_STRUCT {
+        int it = t.inner; if it < 0 || it >= g_items_len { return; }
+        int cfn = sema_future_cancel_fn(it);
+        if cfn >= 0 {
+            i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot);
+            i86_push(I86_EAX); i86_call_label(x86_fn_lbl[cfn]); i86_add_ri(I86_ESP, 4);
+            return;
+        }
+        int fi = g_items[it].list_len - 1;
+        while fi >= 0 {
+            int fty = g_fields[g_ints[g_items[it].list_start + fi]].ty;
+            if ty_needs_drop(fty) {
+                int fs = x86_alloc_slot(4, 4);
+                i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot);
+                i86_add_ri(I86_EAX, xl_struct_field_offset(it, fi));
+                i86_mov_mr32(I86_EBP, fs, I86_EAX);
+                x86_emit_drop_at_ptr(fty, fs, depth + 1);
+            }
+            fi -= 1;
+        }
+        return;
+    }
+    if t.kind == TY_TUPLE {
+        int fi = t.list_len - 1;
+        while fi >= 0 {
+            int ety = g_ints[t.list_start + fi];
+            if ty_needs_drop(ety) {
+                int fs = x86_alloc_slot(4, 4);
+                i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot);
+                i86_add_ri(I86_EAX, xl_tuple_elem_offset(ty_id, fi));
+                i86_mov_mr32(I86_EBP, fs, I86_EAX);
+                x86_emit_drop_at_ptr(ety, fs, depth + 1);
+            }
+            fi -= 1;
+        }
+        return;
+    }
+    if t.kind == TY_ENUM {
+        int it = t.inner; if it < 0 || it >= g_items_len { return; }
+        int poff = xl_enum_payload_offset(it);
+        int end_l = i86_new_label();
+        int vi = 0;
+        while vi < g_items[it].list_len {
+            int pty = g_variants[g_ints[g_items[it].list_start + vi]].payload_ty;
+            if pty >= 0 && ty_needs_drop(pty) {
+                int nxt = i86_new_label();
+                i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot);
+                i86_mov_rm32(I86_EAX, I86_EAX, 0);
+                i86_cmp_ri(I86_EAX, vi); i86_jcc(I86_CC_NE, nxt);
+                int fs = x86_alloc_slot(4, 4);
+                i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot); i86_add_ri(I86_EAX, poff);
+                i86_mov_mr32(I86_EBP, fs, I86_EAX);
+                x86_emit_drop_at_ptr(pty, fs, depth + 1);
+                i86_jmp_label(end_l);
+                i86_bind_label(nxt);
+            }
+            vi += 1;
+        }
+        i86_bind_label(end_l);
+    }
+}
+
+fn x86_drop_sym_if_flag(int sym) => void {
+    if !x86_sym_has_dflag(sym) { return; }
+    int skip = i86_new_label();
+    i86_mov_rm32(I86_EAX, I86_EBP, x86_sym_dflag[sym]);
+    i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, skip);
+    i86_mov_mi32(I86_EBP, x86_sym_dflag[sym], 0);
+    int ps = x86_alloc_slot(4, 4);
+    x86_load_sym_addr(I86_EAX, sym); i86_mov_mr32(I86_EBP, ps, I86_EAX);
+    x86_emit_drop_at_ptr(g_syms[sym].ty, ps, 0);
+    i86_bind_label(skip);
+}
+
+fn x86_emit_defer_stmt(int sid) => void {
+    if sid < 0 || sid >= g_stmts_len { return; }
+    StmtNode s = g_stmts[sid];
+    if s.kind != ST_DEFER || s.a < 0 { return; }
+    ExprNode ce = g_exprs[s.a];
+    int cs = x86_defer_base[sid]; int cl = x86_defer_count[sid];
+    if ce.kind == EX_CALL && (ce.call_kind == 0 || ce.call_kind == 1) && ce.call_fn_id >= 0 && cs >= 0 && cl >= 0 {
+        int c = 0; int k = cl - 1;
+        while k >= 0 { c += x86_push_slot_arg(x86_defer_cap_slots[cs + k], x86_defer_cap_tys[cs + k]); k -= 1; }
+        i86_call_label(x86_fn_lbl[ce.call_fn_id]);
+        if c > 0 { i86_add_ri(I86_ESP, c); }
+        return;
+    }
+    x86_expr(s.a, 0);
+}
+
+fn x86_emit_dplan(int kind, int ida) => void {
+    int p = 0;
+    while p < g_dplans_len {
+        DeferPlan dp = g_dplans[p];
+        if dp.exit_kind == kind && dp.exit_id == ida {
+            int k = 0;
+            while k < dp.list_len {
+                int entry = g_ints[dp.list_start + k];
+                if entry < 0 {
+                    DtorCleanup dc = g_dtor_cleanups[-(entry + 1)];
+                    int skip = -1;
+                    if x86_sym_has_dflag(dc.sym_id) {
+                        skip = i86_new_label();
+                        i86_mov_rm32(I86_EAX, I86_EBP, x86_sym_dflag[dc.sym_id]);
+                        i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, skip);
+                        i86_mov_mi32(I86_EBP, x86_sym_dflag[dc.sym_id], 0);
+                    }
+                    if dc.dtor_fn == -2 {
+                        x86_load_sym_addr(I86_EAX, dc.sym_id);
+                        i86_mov_rm32(I86_EAX, I86_EAX, 4);
+                        i86_push(I86_EAX); i86_call_label(r86_closure_release); i86_add_ri(I86_ESP, 4);
+                    } else if dc.dtor_fn >= 0 {
+                        x86_load_sym_addr(I86_EAX, dc.sym_id);
+                        i86_push(I86_EAX); i86_call_label(x86_fn_lbl[dc.dtor_fn]); i86_add_ri(I86_ESP, 4);
+                    }
+                    if skip >= 0 { i86_bind_label(skip); }
+                } else {
+                    x86_emit_defer_stmt(entry);
+                }
+                k += 1;
+            }
+            return;
+        }
+        p += 1;
+    }
+}
+
+fn x86_ensure_goto(int lid) => int {
+    if lid >= x86_goto_cap {
+        int nc = if x86_goto_cap == 0 { 64 } else { x86_goto_cap * 2 };
+        while nc <= lid { nc = nc * 2; }
+        int old = x86_goto_cap;
+        x86_goto_lbls = realloc_bytes(x86_goto_lbls as *u8, nc * 8) as *int;
+        int i = old; while i < nc { x86_goto_lbls[i] = -1; i += 1; }
+        x86_goto_cap = nc;
+    }
+    if x86_goto_lbls[lid] < 0 { x86_goto_lbls[lid] = i86_new_label(); }
+    return x86_goto_lbls[lid];
+}
+
+fn x86_stmt(int sid) => void {
+    if sid < 0 || sid >= g_stmts_len { return; }
+    StmtNode s = g_stmts[sid];
+    if g_dwarf_enabled && s.line > 0 {
+        dw_add_line(i86_code_len, x86_cur_file_idx, s.line, s.col);
+    }
+    int k = s.kind;
+    if k == ST_ASM { diag_error("E0251", "inline @asm is not yet supported on 32-bit x86 targets", s.line, s.col); x86_failed = 1; return; }
+    if k == ST_LABEL { i86_bind_label(x86_ensure_goto(s.sym_id)); return; }
+    if k == ST_GOTO { x86_emit_dplan(DEF_GOTO, sid); i86_jmp_label(x86_ensure_goto(s.sym_id)); return; }
+    if k == ST_BLOCK { x86_block(s.a, 0); x86_emit_dplan(DEF_BLOCK, sid); return; }
+    if k == ST_EXPR { if s.a >= 0 { x86_expr(s.a, 0); } return; }
+    if k == ST_LET || (k == ST_ASSIGN && s.assign_is_decl == 1) {
+        int sym = s.sym_id; int init_e = if k == ST_LET { s.b } else { s.c };
+        int sty = g_syms[sym].ty;
+        int off = x86_sym_slot(sym);
+        if g_syms[sym].is_boxed != 0 {
+            int bsz = x86_ty_size(sty);
+            i86_push_imm(0); i86_push_imm(bsz);
+            i86_call_label(r86_alloc); i86_add_ri(I86_ESP, 8);
+            i86_mov_mr32(I86_EBP, off, I86_EAX);
+            if init_e >= 0 {
+                int bt = x86_tmp_slot(sty);
+                x86_expr_coerced(init_e, bt, sty);
+                i86_mov_rm32(I86_EDI, I86_EBP, off);
+                x86_copy_mem(I86_EDI, 0, I86_EBP, bt, bsz);
+            }
+            return;
+        }
+        if init_e >= 0 { x86_expr_coerced(init_e, off, sty); } else { x86_zero_slot(off, x86_ty_size(sty)); }
+        x86_set_dflag(sym, 1);
+        return;
+    }
+    if k == ST_ASSIGN {
+        int op = s.b; int lty = g_exprs[s.a].ty; int rty = g_exprs[s.c].ty;
+        int rs = x86_tmp_slot(rty);
+        x86_expr(s.c, rs);
+        bool lhs_df = op == TK_EQ && g_exprs[s.a].kind == EX_IDENT && x86_sym_has_dflag(g_exprs[s.a].sym_id);
+        if lhs_df { x86_drop_sym_if_flag(g_exprs[s.a].sym_id); }
+        int ptr_slot = x86_alloc_slot(4, 4);
+        x86_emit_lvalue_addr(s.a, I86_EAX);
+        i86_mov_mr32(I86_EBP, ptr_slot, I86_EAX);
+        if op == TK_EQ {
+            i86_mov_rm32(I86_EDI, I86_EBP, ptr_slot);
+            x86_copy_mem(I86_EDI, 0, I86_EBP, rs, x86_ty_size(lty));
+            if lhs_df { x86_set_dflag(g_exprs[s.a].sym_id, 1); }
+            return;
+        }
+        int lk = x86_ty_kind(lty);
+        if lk == TY_STR && op == TK_PLUSEQ {
+            int ls = x86_tmp_slot(lty);
+            i86_mov_rm32(I86_ESI, I86_EBP, ptr_slot);
+            x86_copy_mem(I86_EBP, ls, I86_ESI, 0, 16);
+            int c = x86_push_slot_arg(rs, rty);
+            c += x86_push_slot_arg(ls, lty);
+            i86_mov_rm32(I86_EAX, I86_EBP, ptr_slot); i86_push(I86_EAX); c += 4;
+            i86_call_label(r86_str_concat); i86_add_ri(I86_ESP, c);
+            return;
+        }
+        if x86_is_float(lty) {
+            i86_mov_rm32(I86_ESI, I86_EBP, ptr_slot);
+            if lk == TY_FLOAT {
+                i86_movsd_xm(I86_XMM0, I86_ESI, 0); i86_movsd_xm(I86_XMM1, I86_EBP, rs);
+                if op == TK_PLUSEQ { i86_addsd(I86_XMM0, I86_XMM1); }
+                else if op == TK_MINUSEQ { i86_subsd(I86_XMM0, I86_XMM1); }
+                else if op == TK_STAREQ { i86_mulsd(I86_XMM0, I86_XMM1); }
+                else { i86_divsd(I86_XMM0, I86_XMM1); }
+                i86_movsd_mx(I86_ESI, 0, I86_XMM0);
+            } else {
+                i86_movss_xm(I86_XMM0, I86_ESI, 0); i86_movss_xm(I86_XMM1, I86_EBP, rs);
+                if op == TK_PLUSEQ { i86_addss(I86_XMM0, I86_XMM1); }
+                else if op == TK_MINUSEQ { i86_subss(I86_XMM0, I86_XMM1); }
+                else if op == TK_STAREQ { i86_mulss(I86_XMM0, I86_XMM1); }
+                else { i86_divss(I86_XMM0, I86_XMM1); }
+                i86_movss_mx(I86_ESI, 0, I86_XMM0);
+            }
+            return;
+        }
+        bool is_u = x86_is_unsigned(lty);
+        x86_load_i64_mem(I86_EBP, rs, rty);
+        i86_mov_rr(I86_ECX, I86_EAX); i86_mov_rr(I86_EBX, I86_EDX);
+        i86_mov_rm32(I86_ESI, I86_EBP, ptr_slot);
+        x86_load_i64_mem(I86_ESI, 0, lty);
+        if op == TK_PLUSEQ { i86_add_rr(I86_EAX, I86_ECX); i86_adc_rr(I86_EDX, I86_EBX); }
+        else if op == TK_MINUSEQ { i86_sub_rr(I86_EAX, I86_ECX); i86_sbb_rr(I86_EDX, I86_EBX); }
+        else if op == TK_AMPEQ { i86_and_rr(I86_EAX, I86_ECX); i86_and_rr(I86_EDX, I86_EBX); }
+        else if op == TK_PIPEEQ { i86_or_rr(I86_EAX, I86_ECX); i86_or_rr(I86_EDX, I86_EBX); }
+        else if op == TK_CARETEQ { i86_xor_rr(I86_EAX, I86_ECX); i86_xor_rr(I86_EDX, I86_EBX); }
+        else if op == TK_STAREQ {
+            i86_push(I86_EAX); i86_push(I86_EDX);
+            i86_imul_rr(I86_EAX, I86_EBX); i86_imul_rr(I86_EDX, I86_ECX);
+            i86_add_rr(I86_EAX, I86_EDX); i86_mov_rr(I86_EDI, I86_EAX);
+            i86_pop(I86_EDX); i86_pop(I86_EAX);
+            i86_mul_r(I86_ECX); i86_add_rr(I86_EDX, I86_EDI);
+        } else if op == TK_SLASHEQ || op == TK_PERCENTEQ {
+            if !g_cli_unchecked {
+                i86_push(I86_EAX); i86_push(I86_EDX);
+                i86_mov_rr(I86_EAX, I86_ECX); i86_or_rr(I86_EAX, I86_EBX);
+                int nz = i86_new_label(); i86_jcc(I86_CC_NE, nz);
+                x86_emit_panic(1, s.line);
+                i86_bind_label(nz);
+                i86_pop(I86_EDX); i86_pop(I86_EAX);
+                if !is_u {
+                    int no_ov = i86_new_label();
+                    i86_cmp_ri(I86_ECX, -1); i86_jcc(I86_CC_NE, no_ov);
+                    i86_cmp_ri(I86_EBX, -1); i86_jcc(I86_CC_NE, no_ov);
+                    i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_NE, no_ov);
+                    i86_cmp_ri(I86_EDX, -2147483648); i86_jcc(I86_CC_NE, no_ov);
+                    x86_emit_panic(2, s.line);
+                    i86_bind_label(no_ov);
+                }
+            }
+            i86_push(I86_EBX); i86_push(I86_ECX); i86_push(I86_EDX); i86_push(I86_EAX);
+            i86_call_label(if op == TK_SLASHEQ { (if is_u { r86_udiv64 } else { r86_idiv64 }) } else { (if is_u { r86_urem64 } else { r86_irem64 }) });
+            i86_add_ri(I86_ESP, 16);
+        } else {
+            i86_push(I86_ECX); i86_push(I86_EDX); i86_push(I86_EAX);
+            i86_call_label(if op == TK_LTLTEQ { r86_shl64 } else if is_u { r86_shr_u64 } else { r86_shr_s64 });
+            i86_add_ri(I86_ESP, 12);
+        }
+        i86_mov_rm32(I86_ESI, I86_EBP, ptr_slot);
+        x86_store_i64_mem(I86_ESI, 0, lty);
+        return;
+    }
+    if k == ST_MULTI {
+        int rty = g_exprs[s.a].ty; int rs = x86_tmp_slot(rty);
+        x86_expr(s.a, rs);
+        int i = 0;
+        while i < s.list_len {
+            int sym = g_ints[s.multi_syms_start + i];
+            x86_load_sym_addr(I86_EDI, sym);
+            x86_copy_mem(I86_EDI, 0, I86_EBP, rs + xl_tuple_elem_offset(rty, i), x86_ty_size(g_syms[sym].ty));
+            i += 1;
+        }
+        return;
+    }
+    if k == ST_DEFER {
+        int cs = x86_defer_cap_len; int cl = -1;
+        if s.a >= 0 {
+            ExprNode ce = g_exprs[s.a];
+            if ce.kind == EX_CALL && (ce.call_kind == 0 || ce.call_kind == 1) && ce.call_fn_id >= 0 && ce.printf_interp_idx < 0 && ce.variadic_fixed < 0 {
+                cl = 0;
+                int dp_start = g_fns[ce.call_fn_id].params_start;
+                int dp_len = g_fns[ce.call_fn_id].params_len;
+                int ai = 0;
+                while ai < ce.list_len {
+                    int ae = g_ints[ce.list_start + ai];
+                    int aty = g_exprs[ae].ty;
+                    int pty = if ai < dp_len { g_params[g_ints[dp_start + ai]].ty } else { aty };
+                    int sl = x86_tmp_slot(pty);
+                    x86_expr_coerced(ae, sl, pty);
+                    if x86_defer_cap_len >= x86_defer_cap_cap {
+                        int nc = if x86_defer_cap_cap == 0 { 64 } else { x86_defer_cap_cap * 2 };
+                        x86_defer_cap_slots = realloc_bytes(x86_defer_cap_slots as *u8, nc * 8) as *int;
+                        x86_defer_cap_tys = realloc_bytes(x86_defer_cap_tys as *u8, nc * 8) as *int;
+                        x86_defer_cap_cap = nc;
+                    }
+                    x86_defer_cap_slots[x86_defer_cap_len] = sl;
+                    x86_defer_cap_tys[x86_defer_cap_len] = pty;
+                    x86_defer_cap_len += 1;
+                    cl += 1; ai += 1;
+                }
+            }
+        }
+        x86_defer_base[sid] = cs; x86_defer_count[sid] = cl;
+        if x86_defer_dirty_len >= x86_defer_dirty_cap {
+            int nc = if x86_defer_dirty_cap == 0 { 32 } else { x86_defer_dirty_cap * 2 };
+            x86_defer_dirty = realloc_bytes(x86_defer_dirty as *u8, nc * 8) as *int;
+            x86_defer_dirty_cap = nc;
+        }
+        x86_defer_dirty[x86_defer_dirty_len] = sid; x86_defer_dirty_len += 1;
+        return;
+    }
+    if k == ST_RETURN {
+        if s.a >= 0 {
+            if x86_ret_is_agg != 0 {
+                int tmp = x86_tmp_slot(x86_ret_ty);
+                x86_expr_coerced(s.a, tmp, x86_ret_ty);
+                i86_mov_rm32(I86_EDI, I86_EBP, x86_sret_off);
+                x86_copy_mem(I86_EDI, 0, I86_EBP, tmp, x86_ty_size(x86_ret_ty));
+            } else if x86_ty_kind(x86_ret_ty) != TY_VOID && x86_ty_kind(x86_ret_ty) != TY_NEVER {
+                x86_expr_coerced(s.a, x86_ret_slot, x86_ret_ty);
+            } else {
+                x86_expr(s.a, 0);
+            }
+        }
+        x86_emit_dplan(DEF_RETURN, sid);
+        i86_jmp_label(x86_ret_lbl);
+        return;
+    }
+    if k == ST_BREAK { if x86_loop_len > 0 { i86_jmp_label(x86_loop_brk[x86_loop_len - 1]); } return; }
+    if k == ST_CONTINUE { if x86_loop_len > 0 { i86_jmp_label(x86_loop_cont[x86_loop_len - 1]); } return; }
+    if k == ST_WHILE {
+        int cont = i86_new_label(); int brk = i86_new_label();
+        x86_loop_push(brk, cont);
+        i86_bind_label(cont);
+        int cs = x86_tmp_slot(g_exprs[s.a].ty);
+        x86_expr(s.a, cs);
+        x86_load_i64_mem(I86_EBP, cs, g_exprs[s.a].ty);
+        i86_or_rr(I86_EAX, I86_EDX); i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, brk);
+        x86_block(s.b, 0);
+        i86_jmp_label(cont);
+        i86_bind_label(brk);
+        x86_loop_len -= 1;
+        return;
+    }
+    if k == ST_LOOP {
+        int cont = i86_new_label(); int brk = i86_new_label();
+        x86_loop_push(brk, cont);
+        i86_bind_label(cont); x86_block(s.a, 0); i86_jmp_label(cont);
+        i86_bind_label(brk);
+        x86_loop_len -= 1;
+        return;
+    }
+    if k == ST_FOR_C {
+        if s.a >= 0 { x86_stmt(s.a); }
+        int top = i86_new_label(); int step = i86_new_label(); int brk = i86_new_label();
+        x86_loop_push(brk, step);
+        i86_bind_label(top);
+        if s.b >= 0 {
+            int cs = x86_tmp_slot(g_exprs[s.b].ty);
+            x86_expr(s.b, cs);
+            x86_load_i64_mem(I86_EBP, cs, g_exprs[s.b].ty);
+            i86_or_rr(I86_EAX, I86_EDX); i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, brk);
+        }
+        x86_block(s.d, 0);
+        i86_bind_label(step);
+        if s.c >= 0 { x86_stmt(s.c); }
+        i86_jmp_label(top);
+        i86_bind_label(brk);
+        x86_loop_len -= 1;
+        return;
+    }
+    if k == ST_FOR_RANGE {
+        int it_ty = g_exprs[s.b].ty; int it_slot = x86_tmp_slot(it_ty);
+        x86_expr(s.b, it_slot);
+        int idx_slot = x86_alloc_slot(8, 4);
+        i86_mov_mi32(I86_EBP, idx_slot, 0); i86_mov_mi32(I86_EBP, idx_slot + 4, 0);
+        int v_off = x86_sym_slot(s.sym_id);
+        int esz = if s.range_mode == 0 { 1 } else { x86_ty_size(s.range_elem_ty) };
+        int top = i86_new_label(); int step = i86_new_label(); int brk = i86_new_label();
+        x86_loop_push(brk, step);
+        i86_bind_label(top);
+        i86_mov_rm32(I86_EAX, I86_EBP, idx_slot);
+        i86_alu_rm(7, I86_EAX, I86_EBP, it_slot + 8);
+        i86_jcc(I86_CC_AE, brk);
+        i86_mov_rm32(I86_EAX, I86_EBP, idx_slot);
+        if esz != 1 { i86_mov_ri(I86_ECX, esz); i86_imul_rr(I86_EAX, I86_ECX); }
+        i86_mov_rm32(I86_ESI, I86_EBP, it_slot); i86_add_rr(I86_ESI, I86_EAX);
+        if s.range_mode == 2 { i86_mov_mr32(I86_EBP, v_off, I86_ESI); }
+        else { x86_copy_mem(I86_EBP, v_off, I86_ESI, 0, esz); }
+        x86_block(s.d, 0);
+        i86_bind_label(step);
+        i86_mov_rm32(I86_EAX, I86_EBP, idx_slot); i86_add_ri(I86_EAX, 1); i86_mov_mr32(I86_EBP, idx_slot, I86_EAX);
+        i86_jmp_label(top);
+        i86_bind_label(brk);
+        x86_loop_len -= 1;
+        return;
+    }
+    if k == ST_DELETE {
+        int ps = x86_tmp_slot(g_exprs[s.a].ty); x86_expr(s.a, ps);
+        int skip = i86_new_label();
+        i86_mov_rm32(I86_EBX, I86_EBP, ps); i86_test_rr(I86_EBX, I86_EBX); i86_jcc(I86_CC_E, skip);
+        int cid = g_types[g_types[g_exprs[s.a].ty].inner].inner;
+        if cid >= 0 && cid < g_classes_len && g_classes[cid].is_polymorphic != 0 {
+            int nod = i86_new_label();
+            i86_mov_rm32(I86_EAX, I86_EBX, 0);
+            i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, nod);
+            i86_mov_rm32(I86_EAX, I86_EAX, 4);
+            i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, nod);
+            i86_push(I86_EBX); i86_call_reg(I86_EAX); i86_add_ri(I86_ESP, 4);
+            i86_bind_label(nod);
+        } else if cid >= 0 && cid < g_classes_len && g_classes[cid].dtor_fn >= 0 {
+            i86_push(I86_EBX); i86_call_label(x86_fn_lbl[g_classes[cid].dtor_fn]); i86_add_ri(I86_ESP, 4);
+        }
+        i86_push(I86_EBX); i86_call_label(r86_free); i86_add_ri(I86_ESP, 4);
+        i86_bind_label(skip);
+        return;
+    }
+}
+
+fn x86_loop_push(int brk, int cont) => void {
+    if x86_loop_len >= x86_loop_cap {
+        int nc = if x86_loop_cap == 0 { 16 } else { x86_loop_cap * 2 };
+        x86_loop_brk = realloc_bytes(x86_loop_brk as *u8, nc * 8) as *int;
+        x86_loop_cont = realloc_bytes(x86_loop_cont as *u8, nc * 8) as *int;
+        x86_loop_cap = nc;
+    }
+    x86_loop_brk[x86_loop_len] = brk;
+    x86_loop_cont[x86_loop_len] = cont;
+    x86_loop_len += 1;
+}
+
+fn x86_block_into(int bid, int dst, int owner) => void {
+    if bid < 0 || bid >= g_blocks_len { return; }
+    BlockNode b = g_blocks[bid];
+    int i = 0;
+    while i < b.stmts_len {
+        x86_stmt(g_ints[b.stmts_start + i]);
+        i += 1;
+    }
+    if b.tail_expr >= 0 { x86_expr(b.tail_expr, dst); }
+    if owner >= 0 { x86_emit_dplan(DEF_EXPR_BLOCK, owner); }
+    else { x86_emit_dplan(DEF_BLK_ID, bid); }
+}
+
+fn x86_block(int bid, int dst) => void { x86_block_into(bid, dst, -1); }
+
+fn x86_reset_fn(int fid) => void {
+    int i = 0;
+    while i < x86_sym_dirty_len {
+        int s = x86_sym_dirty[i]; x86_sym_has[s] = 0; x86_sym_dflag[s] = 0; i += 1;
+    }
+    x86_sym_dirty_len = 0;
+    i = 0;
+    while i < x86_defer_dirty_len {
+        int d = x86_defer_dirty[i]; x86_defer_base[d] = -1; x86_defer_count[d] = -1; i += 1;
+    }
+    x86_defer_dirty_len = 0; x86_defer_cap_len = 0;
+    i = 0; while i < x86_goto_cap { x86_goto_lbls[i] = -1; i += 1; }
+    x86_loop_len = 0;
+    x86_frame_size = 0;
+    x86_cur_fn = fid;
+    x86_try_active = 0;
+    x86_ret_lbl = i86_new_label();
+    x86_set_panic_file(fid);
+}
+
+fn x86_emit_fn_body(int fid) => void {
+    FnInfo f = g_fns[fid];
+    x86_reset_fn(fid);
+    x86_ret_ty = f.ret_ty;
+    x86_ret_is_agg = if xl_is_aggregate(x86_ret_ty) { 1 } else { 0 };
+    x86_sret_off = 8;
+    x86_ret_slot = if x86_ty_kind(x86_ret_ty) != TY_VOID && x86_ty_kind(x86_ret_ty) != TY_NEVER { x86_tmp_slot(x86_ret_ty) } else { 0 };
+    if x86_ret_is_agg != 0 && x86_ret_slot != 0 {
+        x86_zero_slot(x86_ret_slot, x86_ty_size(x86_ret_ty));
+    }
+
+    i86_bind_label(x86_fn_lbl[fid]);
+    int dbg_code_start = i86_code_len;
+    int dbg_fn_line = f.line;
+    if g_dwarf_enabled {
+        str fpath = if f.kind == FN_NORMAL && f.item_or_expr >= 0 && f.item_or_expr < g_items_len {
+            g_item_files[f.item_or_expr]
+        } else if fid >= 0 && g_fn_mod[fid] >= 0 && g_fn_mod[fid] < g_mods_len {
+            g_mods_rel[g_fn_mod[fid]]
+        } else { "main.zx" };
+        if fpath.len == 0 { fpath = "main.zx"; }
+        x86_cur_file_idx = dw_intern_file(fpath);
+        if dbg_fn_line > 0 {
+            dw_add_line(i86_code_len, x86_cur_file_idx, dbg_fn_line, 1);
+        }
+    }
+    i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+    i86_push(I86_EBX); i86_push(I86_ESI); i86_push(I86_EDI);
+    x86_frame_patch = i86_sub_ri_patchable(I86_ESP);
+
+    // Map incoming cdecl stack parameters into local slots (boxing if `is_boxed`).
+    int p_off = if x86_ret_is_agg != 0 { 12 } else { 8 };
+    int i = 0;
+    while i < f.params_len {
+        int pid = g_ints[f.params_start + i];
+        int pty = g_params[pid].ty;
+        int psym = g_params[pid].sym_id;
+        int psz = x86_ty_size(pty);
+        int asz = if xl_is_aggregate(pty) { i86_align_up(psz, 4) } else if x86_is_i64(pty) || x86_ty_kind(pty) == TY_FLOAT { 8 } else { 4 };
+        int slot = x86_sym_slot(psym);
+        if g_syms[psym].is_boxed != 0 {
+            i86_push_imm(0); i86_push_imm(psz);
+            i86_call_label(r86_alloc); i86_add_ri(I86_ESP, 8);
+            i86_mov_mr32(I86_EBP, slot, I86_EAX);
+            x86_copy_mem(I86_EAX, 0, I86_EBP, p_off, psz);
+        } else {
+            x86_copy_mem(I86_EBP, slot, I86_EBP, p_off, psz);
+        }
+        x86_set_dflag(psym, 1);
+        p_off += asz;
+        i += 1;
+    }
+    if f.kind == FN_LAMBDA && f.cap_len > 0 {
+        x86_env_off = p_off;
+        int ci = 0;
+        while ci < f.cap_len {
+            int csym = g_ints[f.cap_start + ci];
+            int coff = xl_closure_cap_offset(fid, ci);
+            int off = x86_sym_slot(csym);
+            i86_mov_rm32(I86_ESI, I86_EBP, x86_env_off);
+            if g_syms[csym].is_boxed != 0 {
+                i86_mov_rm32(I86_EAX, I86_ESI, coff);
+                i86_mov_mr32(I86_EBP, off, I86_EAX);
+            } else {
+                x86_copy_mem(I86_EBP, off, I86_ESI, coff, x86_ty_size(g_syms[csym].ty));
+            }
+            ci += 1;
+        }
+    }
+
+    int body_is_expr = 0; int body_id = -1;
+    if f.kind == FN_NORMAL { body_is_expr = g_items[f.item_or_expr].body_is_expr; body_id = g_items[f.item_or_expr].body_id; }
+    else if f.kind == FN_MONO { body_is_expr = g_monos[f.item_or_expr].body_is_expr; body_id = g_monos[f.item_or_expr].body_id; }
+    else if f.kind == FN_LAMBDA { body_is_expr = g_exprs[f.item_or_expr].c; body_id = g_exprs[f.item_or_expr].b; }
+    else if f.kind == FN_CLASS_METHOD { body_is_expr = g_cmethods[f.item_or_expr].body_is_expr; body_id = g_cmethods[f.item_or_expr].body_id; }
+    else if f.kind == FN_CLASS_CTOR {
+        int cid = f.item_or_expr; ClassInfo c = g_classes[cid]; ClassDeclNode decl = g_cdecls[c.decl_id];
+        if c.base_class >= 0 && g_classes[c.base_class].ctor_fn >= 0 {
+            ClassInfo bc = g_classes[c.base_class];
+            IntBuf sslots = ib_new(); IntBuf stys = ib_new();
+            if decl.ctor_has_super != 0 {
+                int sk = 0;
+                while sk < decl.ctor_super_args_len {
+                    int aid = g_ints[decl.ctor_super_args_start + sk];
+                    int aty = g_exprs[aid].ty;
+                    int pty = if sk < bc.ctor_params_len { g_params[g_ints[bc.ctor_params_start + sk]].ty } else { aty };
+                    int sl = x86_tmp_slot(pty);
+                    x86_expr_coerced(aid, sl, pty);
+                    ib_push(&sslots, sl); ib_push(&stys, pty);
+                    sk += 1;
+                }
+            }
+            int clean = 0;
+            int si = sslots.len - 1;
+            while si >= 0 { clean += x86_push_slot_arg(sslots.data[si], stys.data[si]); si -= 1; }
+            i86_mov_rm32(I86_EAX, I86_EBP, 8); i86_push(I86_EAX); clean += 4;
+            ib_free(&sslots); ib_free(&stys);
+            i86_call_label(x86_fn_lbl[bc.ctor_fn]);
+            if clean > 0 { i86_add_ri(I86_ESP, clean); }
+        }
+        int fk = 0;
+        while fk < c.fields_len {
+            ClassFieldInfo cf = g_sem_cfields[c.fields_start + fk];
+            if cf.declaring_class == cid && cf.init_expr >= 0 {
+                int ft = x86_tmp_slot(cf.ty); x86_expr(cf.init_expr, ft);
+                i86_mov_rm32(I86_EDI, I86_EBP, 8);
+                x86_copy_mem(I86_EDI, xl_class_field_offset(cid, fk), I86_EBP, ft, x86_ty_size(cf.ty));
+            }
+            fk += 1;
+        }
+        body_id = decl.ctor_body_block;
+    } else if f.kind == FN_CLASS_DTOR {
+        int cid = f.item_or_expr; ClassInfo c = g_classes[cid]; ClassDeclNode decl = g_cdecls[c.decl_id];
+        body_id = if decl.has_dtor != 0 { decl.dtor_body_block } else { -1 };
+    }
+
+    if body_is_expr == 1 { x86_expr_coerced(body_id, x86_ret_slot, x86_ret_ty); }
+    else if body_id >= 0 { x86_block(body_id, x86_ret_slot); }
+    if x86_ret_is_agg != 0 && x86_ret_slot != 0 {
+        i86_mov_rm32(I86_EDI, I86_EBP, x86_sret_off);
+        x86_copy_mem(I86_EDI, 0, I86_EBP, x86_ret_slot, x86_ty_size(x86_ret_ty));
+    }
+    x86_emit_dplan(DEF_FN, fid);
+    i86_jmp_label(x86_ret_lbl);
+    i86_bind_label(x86_ret_lbl);
+
+    if f.kind == FN_CLASS_DTOR {
+        int cid = f.item_or_expr; ClassInfo c = g_classes[cid];
+        int dfi = c.fields_len - 1;
+        while dfi >= 0 {
+            ClassFieldInfo cf = g_sem_cfields[c.fields_start + dfi];
+            if cf.declaring_class == cid && ty_needs_drop(cf.ty) {
+                int fs = x86_alloc_slot(4, 4);
+                i86_mov_rm32(I86_EAX, I86_EBP, 8);
+                i86_add_ri(I86_EAX, xl_class_field_offset(cid, dfi));
+                i86_mov_mr32(I86_EBP, fs, I86_EAX);
+                x86_emit_drop_at_ptr(cf.ty, fs, 0);
+            }
+            dfi -= 1;
+        }
+        if c.base_class >= 0 {
+            if x86_class_vt_off[c.base_class] >= 0 {
+                i86_mov_rm32(I86_EAX, I86_EBP, 8);
+                i86_mov_mi32_reloc(I86_EAX, 0, I86_REL_DATA, x86_class_vt_off[c.base_class]);
+            }
+            if g_classes[c.base_class].dtor_fn >= 0 {
+                i86_mov_rm32(I86_EAX, I86_EBP, 8); i86_push(I86_EAX);
+                i86_call_label(x86_fn_lbl[g_classes[c.base_class].dtor_fn]); i86_add_ri(I86_ESP, 4);
+            }
+        }
+    }
+
+    if x86_ret_is_agg == 0 {
+        int rk = x86_ty_kind(x86_ret_ty);
+        if rk == TY_FLOAT { i86_movsd_xm(I86_XMM0, I86_EBP, x86_ret_slot); }
+        else if rk == TY_F32 { i86_movss_xm(I86_XMM0, I86_EBP, x86_ret_slot); }
+        else if rk != TY_VOID && rk != TY_NEVER { x86_load_i64_mem(I86_EBP, x86_ret_slot, x86_ret_ty); }
+    }
+    int final_f = i86_align_up(x86_frame_size + 16, 16);
+    i86_patch_u32(x86_frame_patch, final_f);
+    i86_lea(I86_ESP, I86_EBP, -12);
+    i86_pop(I86_EDI); i86_pop(I86_ESI); i86_pop(I86_EBX);
+    i86_pop(I86_EBP); i86_ret();
+    if g_dwarf_enabled && f.kind != FN_LAMBDA {
+        int dbg_code_end = i86_code_len;
+        int ret_dty = dw_intern_ty(x86_ret_ty);
+        int lstart = g_dw_locs_len;
+        int pk = 0;
+        while pk < f.params_len {
+            int pid = g_ints[f.params_start + pk];
+            int psym = g_params[pid].sym_id;
+            if psym >= 0 && x86_sym_has[psym] != 0 {
+                dw_push_local(g_params[pid].name, dw_intern_ty(g_params[pid].ty), 1, x86_sym_off[psym]);
+            }
+            pk += 1;
+        }
+        int sk = 0;
+        while sk < x86_sym_dirty_len {
+            int dsym = x86_sym_dirty[sk];
+            if g_syms[dsym].kind == SYM_LOCAL && x86_sym_has[dsym] != 0 {
+                dw_push_local(g_syms[dsym].name, dw_intern_ty(g_syms[dsym].ty), 0, x86_sym_off[dsym]);
+            }
+            sk += 1;
+        }
+        dw_push_func(DbgFunc {
+            name: f.name,
+            code_start: dbg_code_start,
+            code_end: dbg_code_end,
+            file_idx: x86_cur_file_idx,
+            line: dbg_fn_line,
+            ret_ty_idx: ret_dty,
+            loc_start: lstart,
+            loc_len: g_dw_locs_len - lstart,
+        });
+    }
+}
+
+fn x86_emit_drop_glue(int fid) => void {
+    x86_reset_fn(fid);
+    i86_bind_label(x86_fn_lbl[fid]);
+    i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+    i86_push(I86_EBX); i86_push(I86_ESI); i86_push(I86_EDI);
+    int fp = i86_sub_ri_patchable(I86_ESP);
+    int skip = i86_new_label();
+    i86_mov_rm32(I86_EAX, I86_EBP, 8);
+    i86_test_rr(I86_EAX, I86_EAX); i86_jcc(I86_CC_E, skip);
+    int ps = x86_alloc_slot(4, 4);
+    i86_mov_mr32(I86_EBP, ps, I86_EAX);
+    x86_emit_drop_at_ptr(g_fns[fid].item_or_expr, ps, 0);
+    i86_bind_label(skip);
+    i86_patch_u32(fp, i86_align_up(x86_frame_size + 16, 16));
+    i86_lea(I86_ESP, I86_EBP, -12);
+    i86_pop(I86_EDI); i86_pop(I86_ESI); i86_pop(I86_EBX);
+    i86_pop(I86_EBP); i86_ret();
+}
+
+fn x86_compile(int target) => bool {
+    x86_target = target;
+    x86_failed = 0;
+    x86_str_len = 0;
+    i86_new();
+    r86_allocate();
+    if g_dwarf_enabled {
+        dw_reset();
+    }
+
+    x86_fn_lbl = x86_alloc_ints(g_fns_len, -1);
+    x86_clos_drop_lbl = x86_alloc_ints(g_fns_len, -1);
+    x86_global_off = x86_alloc_ints(g_items_len, 0);
+    x86_class_ti_off = x86_alloc_ints(g_classes_len, -1);
+    x86_class_vt_off = x86_alloc_ints(g_classes_len, -1);
+    x86_class_itmap_off = x86_alloc_ints(g_classes_len, -1);
+    x86_ciface_it_off = x86_alloc_ints(g_sem_cifaces_len, -1);
+    x86_mod_file_roff = x86_alloc_ints(g_mods_len, -1);
+    x86_mod_file_len = x86_alloc_ints(g_mods_len, 0);
+    x86_sym_off = x86_alloc_ints(g_syms_len, 0);
+    x86_sym_has = x86_alloc_ints(g_syms_len, 0);
+    x86_sym_dflag = x86_alloc_ints(g_syms_len, 0);
+    x86_defer_base = x86_alloc_ints(g_stmts_len, -1);
+    x86_defer_count = x86_alloc_ints(g_stmts_len, -1);
+    x86_sym_dirty_len = 0;
+    x86_defer_dirty_len = 0;
+
+    // 1. Allocate labels for all functions and native externs.
+    int i = 0;
+    while i < g_fns_len {
+        if sema_fn_unavail_pkg(i).len > 0 {
+            i += 1;
+            continue;
+        }
+        FnInfo f = g_fns[i];
+        if f.kind == FN_EXTERN && f.abi == "native" {
+            int lbl = r86_lookup_extern(f.name);
+            if lbl < 0 {
+                diag_error("E0401", str_concat3("unknown native extern '", f.name, "' on x86"), f.line, f.col);
+                return false;
+            }
+            x86_fn_lbl[i] = lbl;
+        } else if f.kind == FN_EXTERN && f.abi == "c" {
+            x86_fn_lbl[i] = i86_new_label();
+        } else if (f.kind == FN_NORMAL && f.tp_len == 0)
+            || f.kind == FN_MONO || f.kind == FN_LAMBDA
+            || (f.kind == FN_CLASS_METHOD && f.tp_len == 0)
+            || f.kind == FN_CLASS_CTOR || f.kind == FN_CLASS_DTOR
+            || f.kind == FN_DROP_GLUE {
+            x86_fn_lbl[i] = i86_new_label();
+            if f.kind == FN_LAMBDA && f.cap_len > 0 {
+                x86_clos_drop_lbl[i] = i86_new_label();
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Allocate globals and class vtable/itable metadata.
+    i = 0;
+    while i < g_items_len {
+        if g_items[i].kind == IT_GLOBAL {
+            x86_global_off[i] = i86_alloc_data(x86_ty_size(g_items[i].ty), x86_ty_align(g_items[i].ty));
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < g_classes_len {
+        ClassInfo c = g_classes[i];
+        x86_class_ti_off[i] = i86_alloc_data(24, 4);
+        if c.is_polymorphic != 0 {
+            x86_class_vt_off[i] = i86_alloc_data((2 + c.vtable_len) * 4, 4);
+        }
+        if c.ifaces_len > 0 {
+            x86_class_itmap_off[i] = i86_alloc_data(c.ifaces_len * 8, 4);
+            int ii = 0;
+            while ii < c.ifaces_len {
+                int cif = c.ifaces_start + ii;
+                int mlen = g_sem_cifaces[cif].methods_len;
+                x86_ciface_it_off[cif] = i86_alloc_data(if mlen > 0 { mlen * 4 } else { 4 }, 4);
+                ii += 1;
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < g_classes_len {
+        ClassInfo c = g_classes[i];
+        int ti = x86_class_ti_off[i];
+        i86_data[ti] = ((i + 1) & 255) as u8; i86_data[ti + 1] = (((i + 1) >> 8) & 255) as u8;
+        i86_data[ti + 2] = (((i + 1) >> 16) & 255) as u8; i86_data[ti + 3] = (((i + 1) >> 24) & 255) as u8;
+        if c.base_class >= 0 {
+            i86_add_reloc(ti + 4, I86_REL_DATA_TO_DATA, x86_class_ti_off[c.base_class]);
+        }
+        int nroff = x86_add_str(c.name);
+        i86_add_reloc(ti + 8, I86_REL_DATA_TO_RODATA, nroff);
+        i86_data[ti + 12] = (c.name.len & 255) as u8; i86_data[ti + 13] = ((c.name.len >> 8) & 255) as u8;
+        i86_data[ti + 16] = (c.ifaces_len & 255) as u8; i86_data[ti + 17] = ((c.ifaces_len >> 8) & 255) as u8;
+        if c.ifaces_len > 0 {
+            i86_add_reloc(ti + 20, I86_REL_DATA_TO_DATA, x86_class_itmap_off[i]);
+        }
+        if c.is_polymorphic != 0 {
+            i86_add_reloc(x86_class_vt_off[i], I86_REL_DATA_TO_DATA, ti);
+            if c.dtor_fn >= 0 && x86_fn_lbl[c.dtor_fn] >= 0 {
+                i86_add_reloc(x86_class_vt_off[i] + 4, I86_REL_DATA_TO_CODE, x86_fn_lbl[c.dtor_fn]);
+            }
+            int vi = 0;
+            while vi < c.vtable_len {
+                int mfid = g_ints[c.vtable_start + vi];
+                if mfid >= 0 && x86_fn_lbl[mfid] >= 0 {
+                    i86_add_reloc(x86_class_vt_off[i] + 8 + vi * 4, I86_REL_DATA_TO_CODE, x86_fn_lbl[mfid]);
+                }
+                vi += 1;
+            }
+        }
+        if c.ifaces_len > 0 {
+            int ii = 0;
+            while ii < c.ifaces_len {
+                int cif = c.ifaces_start + ii;
+                int iid = g_sem_cifaces[cif].iface_id;
+                int io = x86_class_itmap_off[i] + ii * 8;
+                i86_data[io] = (iid & 255) as u8; i86_data[io + 1] = ((iid >> 8) & 255) as u8;
+                i86_data[io + 2] = ((iid >> 16) & 255) as u8; i86_data[io + 3] = ((iid >> 24) & 255) as u8;
+                i86_add_reloc(io + 4, I86_REL_DATA_TO_DATA, x86_ciface_it_off[cif]);
+                int mlen = g_sem_cifaces[cif].methods_len;
+                int mi = 0;
+                while mi < mlen {
+                    int mfid = g_ints[g_sem_cifaces[cif].methods_start + mi];
+                    if mfid >= 0 && x86_fn_lbl[mfid] >= 0 {
+                        i86_add_reloc(x86_ciface_it_off[cif] + mi * 4, I86_REL_DATA_TO_CODE, x86_fn_lbl[mfid]);
+                    }
+                    mi += 1;
+                }
+                ii += 1;
+            }
+        }
+        i += 1;
+    }
+
+    // 3. Emit runtime & entry point.
+    int init_lbl = i86_new_label();
+    int main_lbl = if g_entry_fn >= 0 { x86_fn_lbl[g_entry_fn] } else { init_lbl };
+    bool main_ret_int = g_entry_fn >= 0 && x86_ty_kind(g_fns[g_entry_fn].ret_ty) == TY_INT;
+    if target == XTARGET_WINDOWS_X86 {
+        w86_emit(init_lbl, main_lbl, main_ret_int);
+    } else {
+        l86_main_sret_sz = if g_entry_fn >= 0 && xl_is_aggregate(g_fns[g_entry_fn].ret_ty) { x86_ty_size(g_fns[g_entry_fn].ret_ty) } else { 0 };
+        l86_emit(init_lbl, main_lbl, main_ret_int);
+    }
+
+    // 4. Emit `init_globals`.
+    x86_reset_fn(-1);
+    i86_bind_label(init_lbl);
+    i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+    i86_push(I86_EBX); i86_push(I86_ESI); i86_push(I86_EDI);
+    int ifp = i86_sub_ri_patchable(I86_ESP);
+    i = 0;
+    while i < g_items_len {
+        if g_items[i].kind == IT_GLOBAL && g_items[i].body_id >= 0 {
+            int gty = g_items[i].ty;
+            int gt = x86_tmp_slot(gty);
+            x86_expr_coerced(g_items[i].body_id, gt, gty);
+            i86_mov_ri_reloc(I86_EDI, I86_REL_DATA, x86_global_off[i]);
+            x86_copy_mem(I86_EDI, 0, I86_EBP, gt, x86_ty_size(gty));
+        }
+        i += 1;
+    }
+    i86_patch_u32(ifp, i86_align_up(x86_frame_size + 16, 16));
+    i86_lea(I86_ESP, I86_EBP, -12);
+    i86_pop(I86_EDI); i86_pop(I86_ESI); i86_pop(I86_EBX);
+    i86_pop(I86_EBP); i86_ret();
+
+    // 5. Emit all user functions.
+    i = 0;
+    while i < g_fns_len {
+        FnInfo f = g_fns[i];
+        if sema_fn_unavail_pkg(i).len == 0 && x86_fn_lbl[i] >= 0 && f.kind != FN_EXTERN {
+            if f.kind == FN_DROP_GLUE { x86_emit_drop_glue(i); }
+            else { x86_emit_fn_body(i); }
+        }
+        i += 1;
+    }
+
+    // Emit closure-drop helpers if any capturing lambda was created (placeholder safe no-op).
+    i = 0;
+    while i < g_fns_len {
+        if g_fns[i].kind == FN_LAMBDA && g_fns[i].cap_len > 0 && x86_clos_drop_lbl[i] >= 0 {
+            i86_bind_label(x86_clos_drop_lbl[i]);
+            i86_ret();
+        }
+        i += 1;
+    }
+
+    i86_finalize_labels();
+    if i86_unbound > 0 {
+        diag_error("E0402", str_concat("x86 backend: unbound code label id=", int_to_str(i86_first_unbound)), 0, 0);
+        return false;
+    }
+    return x86_failed == 0;
+}

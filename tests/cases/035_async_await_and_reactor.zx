@@ -1,7 +1,7 @@
-import "std/async";
-import "std/console";
-import "std/mem";
-import "std/poll";
+import "std/sync/async";
+import "std/io/console";
+import "std/core/mem";
+import "std/sync/poll";
 
 int g_wake_count = 0;
 
@@ -52,7 +52,7 @@ fn main() => int {
     }
     bool asyncOk = result == 70 && fut.state == -1 && polls == 4 && g_wake_count == 3;
 
-    // Verify Reactor wraps std/poll::Poller (epoll / IOCP / kqueue) and drives tasks to completion.
+    // Verify Reactor wraps std/sync/poll::Poller (epoll / IOCP / kqueue) and drives tasks to completion.
     Reactor r = Reactor();
     bool valid = r.isValid();
     bool postOk = if valid { r.postWake(99) } else { false };

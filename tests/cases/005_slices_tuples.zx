@@ -1,4 +1,4 @@
-import "std/console";
+import "std/io/console";
 
 fn divmod(int a, int b) => (int, int) => (a / b, a % b);
 

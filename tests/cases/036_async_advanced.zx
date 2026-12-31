@@ -1,5 +1,5 @@
-import "std/async";
-import "std/console";
+import "std/sync/async";
+import "std/io/console";
 
 fn appendDigit(*int log, int d) => void {
     *log = *log * 10 + d;

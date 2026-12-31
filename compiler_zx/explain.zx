@@ -1,0 +1,282 @@
+import "./core";
+
+// =========================================================================
+// Diagnostic Explanations & Default Fix Hints (`zynxc explain <code>`)
+// =========================================================================
+
+fn explain_is_eu_code(str code) => bool {
+    if code.len != 5 || code[0] != 69 || code[1] != 85 {
+        return false;
+    }
+    int i = 2;
+    while i < 5 {
+        u8 c = code[i];
+        bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 70);
+        if !ok { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Returns `(found, title, cause, fix, example)` for a compiler diagnostic code.
+fn explain_lookup(str code) => (bool, str, str, str, str) {
+    // Lexer errors (E0001-E0005)
+    if code == "E0001" {
+        return (true, "unexpected character", "character is not valid in Zynx source", "remove or replace the character with a valid token", "int x = 1; // remove '$'");
+    }
+    if code == "E0002" {
+        return (true, "unterminated block comment", "'/*' was not matched with a closing '*/'", "add closing '*/' (note: block comments nest)", "/* comment */");
+    }
+    if code == "E0003" {
+        return (true, "unterminated string or unicode escape", "string, raw string, or '\\u{...}' reached newline or EOF", "close the quote/delimiter or remove the raw newline", "str s = \"hello\"; // or r#\"multi\nline\"#");
+    }
+    if code == "E0004" {
+        return (true, "invalid escape or character literal", "escape sequence is unknown, out of Unicode range, or char is not 1 byte", "use \\n \\t \\\\ \\\" \\xNN \\uXXXX \\u{H..} (no surrogates)", "u8 ch = 'a'; str s = \"\\u{1F600}\";");
+    }
+    if code == "E0005" {
+        return (true, "invalid integer literal", "literal has bad digits or overflows signed 64-bit integer", "use valid base digits in [-9223372036854775808, 9223372036854775807]", "int x = 0xFF; int minv = -9223372036854775808;");
+    }
+
+    // Parser & module errors (E0100-E0108)
+    if code == "E0100" {
+        return (true, "unexpected token or malformed declaration", "syntax does not match the expected construct", "check punctuation, delimiters, and attribute arguments", "int x = 1;");
+    }
+    if code == "E0101" {
+        return (true, "expected identifier", "a name was required here", "provide a non-keyword identifier", "int count = 0;");
+    }
+    if code == "E0102" {
+        return (true, "expected type", "a type annotation was required here", "write a type such as 'int', 'str', '*u8', or 'Option<int>'", "fn f(int x) => int { return x; }");
+    }
+    if code == "E0103" {
+        return (true, "expected expression", "a value expression was required here", "supply an expression before this token", "int x = 1 + 2;");
+    }
+    if code == "E0104" {
+        return (true, "expected pattern", "a match arm pattern was required here", "use a literal, binding, variant, or '_'", "match v { Some(x) => x, None => 0 }");
+    }
+    if code == "E0105" {
+        return (true, "unexpected end of file", "a block, struct, enum, class, interface, or match was not closed", "add the missing closing '}'", "fn main() => int { return 0; }");
+    }
+    if code == "E0106" {
+        return (true, "invalid function or lambda body", "function/lambda requires '{ ... }' or '=> expr'", "use '{ return expr; }' or '=> expr'", "fn inc(int x) => int => x + 1;");
+    }
+    if code == "E0107" {
+        return (true, "module or manifest error", "import path is missing, cyclic, duplicated, or .zm manifest is invalid", "fix the import path/alias or check zynx.zm/mod.zm syntax", "import \"std/io/console\";");
+    }
+    if code == "E0108" {
+        return (true, "corrupted or unsupported .zp package", ".zp archive failed magic, checksum, truncation, or ABI check", "run 'zxpkg repair <file>' or rebuild the package", "zxpkg repair pkg.zp");
+    }
+
+    // Semantic errors (E0200-E0254)
+    if code == "E0200" {
+        return (true, "undeclared or ambiguous symbol", "name is missing from scope, ambiguous across imports, or uses 'std::'", "declare it, fix the spelling, or qualify with '<alias>::name'", "import \"std/io/console\"; // for printf");
+    }
+    if code == "E0201" {
+        return (true, "duplicate declaration", "symbol or label is already defined in this scope", "rename one declaration or remove the duplicate", "int a = 1; int b = 2;");
+    }
+    if code == "E0202" {
+        return (true, "type mismatch", "expression or operand type does not match what is required", "change the value type or add an explicit 'as <type>' cast", "int x = 1; str s = \"ok\";");
+    }
+    if code == "E0203" {
+        return (true, "cannot infer type", "expression ('null', '[]', or untyped 'try' block) lacks type context", "add an explicit type annotation", "*u8 p = null; []int xs = [];");
+    }
+    if code == "E0204" {
+        return (true, "cannot mutate immutable binding", "target is declared with 'val' or is otherwise read-only", "remove 'val' to make it mutable, or bind a new variable", "int x = 1; x += 1;");
+    }
+    if code == "E0205" {
+        return (true, "invalid lvalue or 'this' outside class", "operator requires a mutable place, or 'this' was used outside a method", "assign to a mutable variable/field or move 'this' into a method", "x += 1;");
+    }
+    if code == "E0206" {
+        return (true, "invalid call or argument count", "callee is not callable, wrong arg count, or overload is ambiguous", "match the parameter count/types or qualify the callee", "add(1, 2);");
+    }
+    if code == "E0207" {
+        return (true, "unknown field or member", "type has no field or member with that name", "check the field name and receiver type", "s.len");
+    }
+    if code == "E0208" {
+        return (true, "invalid indexing", "value cannot be indexed or index type is not integer", "index a pointer, slice, or str with an integer", "xs[0]");
+    }
+    if code == "E0210" {
+        return (true, "invalid struct literal", "struct literal has missing, duplicate, or unknown fields", "supply each field of the struct exactly once", "Point { x: 1, y: 2 }");
+    }
+    if code == "E0211" {
+        return (true, "invalid enum construction", "variant does not exist or payload arity does not match", "match the variant name and payload count", "Option::Some(42)");
+    }
+    if code == "E0212" {
+        return (true, "invalid type definition or cycle", "type is empty, invalid in this position, or forms a value/inheritance cycle", "break the cycle with a pointer or add a field/variant", "struct Node { *Node next; }");
+    }
+    if code == "E0213" {
+        return (true, "non-exhaustive or invalid match", "match does not cover all cases or pattern type does not match scrutinee", "add the missing variant(s) or a wildcard '_' arm", "match o { Some(v) => v, None => 0 }");
+    }
+    if code == "E0214" {
+        return (true, "invalid control-flow jump", "'break'/'continue' is outside a loop or 'goto' target is missing", "move inside a loop or declare the target label", "while cond { break; }");
+    }
+    if code == "E0215" {
+        return (true, "invalid tuple destructuring", "binding count does not match the tuple element count", "match the number of variables to the tuple arity", "val (a, b) = pair();");
+    }
+    if code == "E0216" {
+        return (true, "unsupported extern/export ABI", "ABI name or signature is unsupported (e.g. generic or variadic extern)", "use a supported ABI (\"c\", \"native\", \"wasm\") with concrete types", "@extern(\"c\") fn puts(*u8 s) => i32;");
+    }
+    if code == "E0217" {
+        return (true, "invalid lambda capture", "capturing closure cannot convert to bare 'fn' or violates capture rules", "use 'Fn(...) => R' for capturing closures", "Fn(int) => int f = (int x) => int => x + k;");
+    }
+    if code == "E0218" {
+        return (true, "invalid defer", "'defer' requires a call inside a block and cannot be crossed by 'goto'", "defer a call expression directly inside the enclosing block", "defer close(fd);");
+    }
+    if code == "E0220" {
+        return (true, "missing or invalid main", "executable has no 'fn main' or its signature is unsupported", "define 'fn main() => int' (or 'void' / 'Result<int, E>')", "fn main() => int { return 0; }");
+    }
+    if code == "E0222" {
+        return (true, "recursive return type inference", "recursive function omits its return type", "add an explicit return type '=> <type>'", "fn fact(int n) => int { ... }");
+    }
+    if code == "E0225" {
+        return (true, "non-FFI-safe @export(\"c\")", "exported C function uses generic, variadic, or non-C-ABI types", "use concrete fixed-width scalars, pointers, or @repr(C) structs", "@export(\"c\") fn api(i32 x) => i32 => x;");
+    }
+    if code == "E0230" {
+        return (true, "object slicing", "assigning a derived class value to a base class value drops fields", "pass or store a pointer '*Base' or interface instead", "*Base b = &sub;");
+    }
+    if code == "E0231" {
+        return (true, "generic virtual/override method", "generic methods cannot participate in vtable dispatch", "remove 'virtual'/'override' or make the class generic instead", "class Box<T> { pub fn get() => T { ... } }");
+    }
+    if code == "E0232" {
+        return (true, "inaccessible member", "member is 'private' or 'protected' from this call site", "mark it 'pub' or call via a public accessor method", "pub int value;");
+    }
+    if code == "E0233" {
+        return (true, "invalid override", "base method is not virtual or override signature does not match", "match the base signature and mark the base method 'virtual'", "pub override fn draw() => void {}");
+    }
+    if code == "E0234" {
+        return (true, "missing interface method", "class does not implement all methods required by its interface", "implement the missing method(s) with matching signatures", "pub fn tag() => int => 0;");
+    }
+    if code == "E0240" {
+        return (true, "'try' outside Result function", "'try' can only propagate inside a function returning Result or a 'try' block", "return Result<T, E>, wrap in 'try { ... }', or use 'match'", "try { int x = try f(); x }");
+    }
+    if code == "E0241" {
+        return (true, "'try' on non-Result expression", "operand of 'try' is not Result<T, E>", "apply 'try' only to expressions of type Result<T, E>", "int n = try parseInt(s);");
+    }
+    if code == "E0242" {
+        return (true, "'try' error type mismatch", "operand Err type does not match the enclosing function or 'try' block", "align the Err type or convert it with 'match'", "match r { Ok(v) => v, Err(e) => return Result::Err(convert(e)) }");
+    }
+    if code == "E0243" {
+        return (true, "implicit declaration under --strict", "variable was assigned without a type declaration under '--strict'", "declare it with a type, or fix the variable name typo", "int count = 0;");
+    }
+    if code == "E0244" {
+        return (true, "double delete", "class pointer may already have been deleted on an earlier path", "delete once and set the pointer to 'null' afterward", "delete p; p = null;");
+    }
+    if code == "E0245" {
+        return (true, "use after delete", "class pointer may have been deleted before this access", "use the object before 'delete' or check ownership flow", "int v = p.x; delete p;");
+    }
+    if code == "E0246" {
+        return (true, "unavailable @dep function", "called function depends on a missing or unverified package", "install/lock the dependency with 'zxpkg' or remove the call", "zxpkg install");
+    }
+    if code == "E0247" {
+        return (true, "@bind overload mismatch", "bound package has the name but no overload matching these arguments", "pass matching argument types or change the @bind package", "@bind(\"pkg\") fn f() => void { ... }");
+    }
+    if code == "E0248" {
+        return (true, "copy of type with destructor", "copying/capturing by value would run '~Class()' twice (double free)", "pass a pointer, use Rc<T>/Arc<T>, or mark @allow(\"copy\")", "*Res p = &r;");
+    }
+    if code == "E0249" {
+        return (true, "where bound violated", "generic type argument does not satisfy the required trait bound", "implement the required interface or pick a conforming type", "fn maxOf<T>(T a, T b) => T where T: Ord { ... }");
+    }
+    if code == "E0250" {
+        return (true, "invalid async/await usage", "construct violates async fn or '.await' lowering rules", "use '.await' only on a direct async call inside a non-generic async fn", "int v = fetch().await;");
+    }
+    if code == "E0251" {
+        return (true, "invalid or mismatched @asm target", "@asm architecture is missing, unknown, or mismatches '--target'", "set @asm(\"x64\") or @asm(\"arm64\") matching the target", "@asm(\"x64\") { nop }");
+    }
+    if code == "E0252" {
+        return (true, "use after move", "move-only value was already moved or dropped, or moved inside a loop", "borrow via pointer '*T', clone explicitly, or move after the loop", "useVal(&item);");
+    }
+    if code == "E0253" {
+        return (true, "escaping local address", "returning '&local' creates a dangling pointer after stack unwind", "return the value itself or allocate on the heap", "return x;");
+    }
+    if code == "E0254" {
+        return (true, "escaping closure captures 'this'", "closure capturing raw 'this' outlives the object", "copy needed fields into local variables before capturing", "int v = this.x; return () => int => v;");
+    }
+
+    // Backend & linker errors (E0400-E0416)
+    if code == "E0400" {
+        return (true, "invalid object file", "input object/archive is malformed or wrong format", "rebuild the object file for this target", "zynxc build lib.zx --emit=obj");
+    }
+    if code == "E0401" {
+        return (true, "unsupported backend feature or unresolved symbol", "native primitive, external symbol, or library is unavailable on this target", "guard with os_id()/arch_id(), link the library, or avoid the API", "if os_id() != OS_WASM { ... }");
+    }
+    if code == "E0402" {
+        return (true, "backend internal invariant", "code generator hit an unbound label or branch range limit", "simplify the function or report a minimal reproducer", "");
+    }
+    if code == "E0410" {
+        return (true, "duplicate strong symbol", "two definitions export the same global symbol", "rename or remove one of the conflicting definitions", "");
+    }
+    if code == "E0411" {
+        return (true, "inline assembly error", "instruction, register, operand, or label is invalid for the target ISA", "check mnemonic, operand sizes, register names, and labels", "@asm(\"x64\") { mov rax, rbx }");
+    }
+    if code == "E0412" {
+        return (true, "unsupported feature on target", "requested option or construct is not yet implemented for this target", "remove the flag or switch to a supported target", "zynxc build main.zx --target windows-x64");
+    }
+    if code == "E0413" {
+        return (true, "invalid WASM import/export signature", "parameter or return type cannot map to a WASM value type", "use scalars (i32/i64/f32/f64/bool) or pointers", "@export(\"wasm\") fn add(i32 a, i32 b) => i32 => a + b;");
+    }
+    if code == "E0414" {
+        return (true, "duplicate or invalid WASM name", "import/export name collides or module name is empty", "give each WASM import/export a unique non-empty name", "");
+    }
+    if code == "E0415" {
+        return (true, "invalid WASM memory setting", "stack/data exceeds initial or max memory, or exceeds 4 GiB", "increase --wasm-initial-memory/--wasm-max-memory or lower --wasm-stack-size", "--wasm-initial-memory 64");
+    }
+    if code == "E0416" {
+        return (true, "32-bit address space exceeded", "static data or object exceeds 4 GiB 32-bit limit", "reduce static data size or compile for a 64-bit target", "");
+    }
+
+    // Warnings (W0108, W0201-W0205)
+    if code == "W0108" {
+        return (true, "deprecated flat std import path", "module moved under a categorized std/<category>/<name> path", "update the import to the categorized path shown in the message", "import \"std/core/mem\";");
+    }
+    if code == "W0201" {
+        return (true, "mixed printf placeholders", "mixing '{name}' and '{}' without '%' specifiers reduces clarity", "use '{name}' consistently for all placeholders", "printf(\"x={x} y={y}\\n\", x, y);");
+    }
+    if code == "W0202" {
+        return (true, "escaping 'this' capture (upgraded to E0254)", "historical warning; now reported as hard error E0254", "copy needed fields before capturing", "int v = this.x;");
+    }
+    if code == "W0203" {
+        return (true, "local definition shadows import", "top-level item shares a name with a direct import", "add @bind(\"local\") or @bind(\"<alias>\") to make intent explicit", "@bind(\"local\") fn foo() => void {}");
+    }
+    if code == "W0204" {
+        return (true, "unwrap '!!' under --strict", "postfix '!!' traps with exit 101 on null/None", "use 'match' / 'try' or annotate the function @allow(\"unwrap\")", "@allow(\"unwrap\") fn f() => void { ... }");
+    }
+    if code == "W0205" {
+        return (true, "copy of type with destructor (upgraded to E0248)", "historical warning; now reported as hard error E0248", "share via pointer or Rc<T>/Arc<T>, or mark @allow(\"copy\")", "*Res p = &r;");
+    }
+
+    // User-defined EUXXX diagnostic range
+    if explain_is_eu_code(code) {
+        return (true, "user-defined diagnostic", "emitted by @error(\"EUXXX\", msg) or std/sys/os::panicCode", "check the message and the call site that triggered it", "@error(\"EU0A3\", \"invalid config\");");
+    }
+
+    return (false, "", "", "", "");
+}
+
+fn explain_default_fix(str code) => str {
+    ok, title, cause, fix, ex = explain_lookup(code);
+    if !ok { return ""; }
+    return fix;
+}
+
+fn explain_print(str code) => int {
+    ok, title, cause, fix, ex = explain_lookup(code);
+    if !ok {
+        eprint("error: unknown diagnostic code '");
+        eprint(code);
+        eprint("'\n  help: pass a code like E0202, W0108, or EU0A3\n");
+        return 2;
+    }
+    print(code);
+    print("  ");
+    println(title);
+    print("  cause: ");
+    println(cause);
+    if fix.len > 0 {
+        print("  fix:   ");
+        println(fix);
+    }
+    if ex.len > 0 {
+        print("  e.g.:  ");
+        println(ex);
+    }
+    return 0;
+}

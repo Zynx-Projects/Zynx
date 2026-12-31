@@ -1,4 +1,4 @@
-import "std/result";
+import "std/core/result";
 
 fn main() => int {
     val r = try {

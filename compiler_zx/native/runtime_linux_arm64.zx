@@ -1,0 +1,2352 @@
+import "./runtime_arm64";
+
+// =========================================================================
+// Hand-encoded AArch64 static Linux ELF64 runtime stubs (pure Zynx)
+// Direct `svc #0` ABI using asm-generic/unistd.h syscall numbers:
+//   X8 = syscall number, X0..X5 = args, X0 = return value (-errno on error).
+// Shares OS-agnostic AArch64 primitives/labels with `runtime_arm64.zx`.
+// =========================================================================
+
+val int AL_SYS_GETCWD = 17;
+val int AL_SYS_DUP3 = 24;
+val int AL_SYS_MKDIRAT = 34;
+val int AL_SYS_UNLINKAT = 35;
+val int AL_SYS_RENAMEAT = 38;
+val int AL_SYS_FACCESSAT = 48;
+val int AL_SYS_CHDIR = 49;
+val int AL_SYS_FCHMOD = 52;
+val int AL_SYS_OPENAT = 56;
+val int AL_SYS_CLOSE = 57;
+val int AL_SYS_PIPE2 = 59;
+val int AL_SYS_GETDENTS64 = 61;
+val int AL_SYS_LSEEK = 62;
+val int AL_SYS_READ = 63;
+val int AL_SYS_WRITE = 64;
+val int AL_SYS_PPOLL = 73;
+val int AL_SYS_NEWFSTATAT = 79;
+val int AL_SYS_EXIT = 93;
+val int AL_SYS_EXIT_GROUP = 94;
+val int AL_SYS_FUTEX = 98;
+val int AL_SYS_NANOSLEEP = 101;
+val int AL_SYS_CLOCK_GETTIME = 113;
+val int AL_SYS_MUNMAP = 215;
+val int AL_SYS_MREMAP = 216;
+val int AL_SYS_CLONE = 220;
+val int AL_SYS_EXECVE = 221;
+val int AL_SYS_MMAP = 222;
+val int AL_SYS_MPROTECT = 226;
+val int AL_SYS_WAIT4 = 260;
+
+val int AL_AT_FDCWD = -100;
+val int AL_AT_SYMLINK_NOFOLLOW = 0x100;
+val int AL_AT_REMOVEDIR = 0x200;
+val int AL_O_DIRECTORY = 0x4000;
+val int AL_O_WR_TRUNC = 0x241;   // O_WRONLY | O_CREAT | O_TRUNC
+val int AL_O_WR_APPEND = 0x441;  // O_WRONLY | O_CREAT | O_APPEND
+val int AL_EINTR = -4;
+val int AL_SIGCHLD = 17;
+// CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_CHILD_CLEARTID
+val int AL_CLONE_THREAD_FLAGS = 0x250F00;
+
+fn alrt_syscall(int num) => void {
+    aa_mov_ri64(AX8, num);
+    aa_svc(0);
+}
+
+fn alrt_emit_write_fd(int label, int fd) => void {
+    aa_bind_label(label);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub, 32);
+    aa_ldp_64(AX9, AX10, AX29, 16);
+    aa_str_64(AX29, -8, AX9);
+    aa_str_64(AX29, -16, AX10);
+
+    int w_loop = aa_new_label();
+    int w_done = aa_new_label();
+    aa_bind_label(w_loop);
+    aa_ldr_64(AX2, AX29, -16);
+    aa_cmp_ri(AX2, 0);
+    aa_b_cond(ACC_LE, w_done);
+    aa_mov_ri64(AX0, fd);
+    aa_ldr_64(AX1, AX29, -8);
+    alrt_syscall(AL_SYS_WRITE);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_EQ, w_loop);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, w_done);
+    aa_ldr_64(AX9, AX29, -8);
+    aa_add_rr(AX9, AX9, AX0);
+    aa_str_64(AX29, -8, AX9);
+    aa_ldr_64(AX10, AX29, -16);
+    aa_sub_rr(AX10, AX10, AX0);
+    aa_str_64(AX29, -16, AX10);
+    aa_b(w_loop);
+
+    aa_bind_label(w_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+}
+
+fn alrt_emit_write_or_append(int label, int flags, bool truncate_flag) => void {
+    aa_bind_label(label);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub, 64);
+    int w_fail = aa_new_label();
+    int w_cfail = aa_new_label();
+    int w_loop = aa_new_label();
+    int w_ok = aa_new_label();
+    int w_done = aa_new_label();
+
+    aa_ldp_64(AX0, AX1, AX29, 16);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+
+    aa_mov_ri64(AX0, AL_AT_FDCWD);
+    aa_ldr_64(AX1, AX29, -8);
+    aa_mov_ri64(AX2, flags);
+    aa_mov_ri64(AX3, 420); // 0644
+    alrt_syscall(AL_SYS_OPENAT);
+    aa_str_64(AX29, -16, AX0);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+
+    aa_ldr_64(AX0, AX29, -16);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, w_fail);
+
+    aa_ldr_64(AX9, AX29, 32);
+    aa_ldr_64(AX10, AX29, 40);
+    aa_str_64(AX29, -24, AX9);
+    aa_str_64(AX29, -32, AX10);
+
+    aa_bind_label(w_loop);
+    aa_ldr_64(AX2, AX29, -32);
+    aa_cmp_ri(AX2, 0);
+    aa_b_cond(ACC_LE, w_ok);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_ldr_64(AX1, AX29, -24);
+    alrt_syscall(AL_SYS_WRITE);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_EQ, w_loop);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, w_cfail);
+    aa_ldr_64(AX9, AX29, -24);
+    aa_add_rr(AX9, AX9, AX0);
+    aa_str_64(AX29, -24, AX9);
+    aa_ldr_64(AX10, AX29, -32);
+    aa_sub_rr(AX10, AX10, AX0);
+    aa_str_64(AX29, -32, AX10);
+    aa_b(w_loop);
+
+    aa_bind_label(w_ok);
+    if truncate_flag {
+        int wf_no_chmod = aa_new_label();
+        aa_ldr_64(AX10, AX29, 40);
+        aa_cmp_ri(AX10, 4);
+        aa_b_cond(ACC_LT, wf_no_chmod);
+        aa_ldr_64(AX9, AX29, 32);
+        aa_ldrb(AX11, AX9, 0);
+        aa_cmp_ri(AX11, 0x7F);
+        aa_b_cond(ACC_NE, wf_no_chmod);
+        aa_ldrb(AX11, AX9, 1);
+        aa_cmp_ri(AX11, 69); // 'E'
+        aa_b_cond(ACC_NE, wf_no_chmod);
+        aa_ldrb(AX11, AX9, 2);
+        aa_cmp_ri(AX11, 76); // 'L'
+        aa_b_cond(ACC_NE, wf_no_chmod);
+        aa_ldrb(AX11, AX9, 3);
+        aa_cmp_ri(AX11, 70); // 'F'
+        aa_b_cond(ACC_NE, wf_no_chmod);
+        aa_ldr_64(AX0, AX29, -16);
+        aa_mov_ri64(AX1, 493); // 0755
+        alrt_syscall(AL_SYS_FCHMOD);
+        aa_bind_label(wf_no_chmod);
+    }
+    aa_ldr_64(AX0, AX29, -16);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_mov_ri64(AX0, 1);
+    aa_b(w_done);
+
+    aa_bind_label(w_cfail);
+    aa_ldr_64(AX0, AX29, -16);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_bind_label(w_fail);
+    aa_mov_ri64(AX0, 0);
+
+    aa_bind_label(w_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+}
+
+fn alrt_emit_stat_kind(int label, int kind_bits) => void {
+    // ARM64 Linux struct stat (128 bytes): st_mode (u32) is at offset +16.
+    aa_bind_label(label);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub, 192);
+    aa_ldp_64(AX0, AX1, AX29, 16);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+
+    aa_mov_ri64(AX0, AL_AT_FDCWD);
+    aa_ldr_64(AX1, AX29, -8);
+    aa_add_ri64(AX2, AX29, -144);
+    aa_mov_ri64(AX3, AL_AT_SYMLINK_NOFOLLOW);
+    alrt_syscall(AL_SYS_NEWFSTATAT);
+    aa_str_64(AX29, -16, AX0);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+
+    int sk_false = aa_new_label();
+    int sk_done = aa_new_label();
+    aa_ldr_64(AX9, AX29, -16);
+    aa_cbnz(AX9, sk_false);
+    aa_ldr_32(AX10, AX29, -128); // -144 + 16 = st_mode
+    aa_mov_ri64(AX11, 0xF000);
+    aa_and_rr(AX10, AX10, AX11);
+    aa_mov_ri64(AX12, kind_bits);
+    aa_cmp_rr(AX10, AX12);
+    aa_cset(AX0, ACC_EQ);
+    aa_b(sk_done);
+    aa_bind_label(sk_false);
+    aa_mov_ri64(AX0, 0);
+    aa_bind_label(sk_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+}
+
+fn alrt_emit_path_bool(int label, int sys_num, bool use_at, int at_arg_or_mode, int at_flags) => void {
+    aa_bind_label(label);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub, 48);
+    aa_ldp_64(AX0, AX1, AX29, 16);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    if use_at {
+        aa_mov_ri64(AX0, AL_AT_FDCWD);
+        aa_ldr_64(AX1, AX29, -8);
+        if at_arg_or_mode >= 0 {
+            aa_mov_ri64(AX2, at_arg_or_mode);
+        } else if at_flags >= 0 {
+            aa_mov_ri64(AX2, at_flags);
+        }
+    } else {
+        aa_ldr_64(AX0, AX29, -8);
+    }
+    alrt_syscall(sys_num);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+    aa_ldr_64(AX9, AX29, -16);
+    aa_cmp_ri(AX9, 0);
+    aa_cset(AX0, ACC_EQ);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+}
+
+fn alrt_emit_drain_stream(int cap_append, int fd_off, int open_off, int revents_off, int buf_off, int len_off, int cap_off) => void {
+    int skip_stream = aa_new_label();
+    int try_read = aa_new_label();
+    int do_close = aa_new_label();
+    int after_stream = aa_new_label();
+
+    aa_ldr_64(AX9, AX29, open_off);
+    aa_cbz(AX9, skip_stream);
+    aa_ldrb(AX9, AX29, revents_off);
+    aa_mov_ri64(AX10, 0x11); // POLLIN | POLLHUP
+    aa_and_rr(AX11, AX9, AX10);
+    aa_cbnz(AX11, try_read);
+    aa_mov_ri64(AX10, 0x28); // POLLERR | POLLNVAL
+    aa_and_rr(AX11, AX9, AX10);
+    aa_cbnz(AX11, do_close);
+    aa_b(after_stream);
+
+    aa_bind_label(try_read);
+    aa_ldrs_32(AX0, AX29, fd_off);
+    aa_add_ri64(AX1, ASP, 64);
+    aa_mov_ri64(AX2, 1024);
+    alrt_syscall(AL_SYS_READ);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_EQ, do_close);
+    int read_ok = aa_new_label();
+    aa_b_cond(ACC_GT, read_ok);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_EQ, after_stream);
+    aa_b(do_close);
+
+    aa_bind_label(read_ok);
+    aa_mov_rr(AX4, AX0);
+    aa_add_ri64(AX0, AX29, buf_off);
+    aa_add_ri64(AX1, AX29, len_off);
+    aa_add_ri64(AX2, AX29, cap_off);
+    aa_add_ri64(AX3, ASP, 64);
+    aa_bl(cap_append);
+    aa_b(after_stream);
+
+    aa_bind_label(do_close);
+    aa_ldrs_32(AX0, AX29, fd_off);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_mov_ri64(AX9, 0);
+    aa_str_64(AX29, open_off, AX9);
+
+    aa_bind_label(skip_stream);
+    aa_bind_label(after_stream);
+}
+
+fn alrt_emit_process_runtime(int envp_off, int cat_mask) => void {
+    if (cat_mask & ART_CAT_PROC) == 0 {
+        return;
+    }
+    int sh_off = aa_add_rodata_cstr("/bin/sh");
+    int dashc_off = aa_add_rodata_cstr("-c");
+    int empty_path_off = aa_add_rodata_cstr("PATH=");
+
+    // run_cmd(str cmd) -> int
+    aa_bind_label(art_run_cmd);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_rc = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_rc, 96);
+
+    aa_ldp_64(AX0, AX1, AX29, 16);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+
+    // CLONE_VM | CLONE_VFORK | SIGCHLD = 0x4111 (avoids O(RSS) page-table copy on spawn)
+    aa_mov_ri64(AX0, 0x4111);
+    aa_mov_ri64(AX1, 0);
+    aa_mov_ri64(AX2, 0);
+    aa_mov_ri64(AX3, 0);
+    aa_mov_ri64(AX4, 0);
+    alrt_syscall(AL_SYS_CLONE);
+    aa_str_64(AX29, -16, AX0);
+    int rc_child = aa_new_label();
+    int rc_parent = aa_new_label();
+    int rc_fail = aa_new_label();
+    int rc_wait = aa_new_label();
+    int rc_sig = aa_new_label();
+    int rc_done = aa_new_label();
+    aa_cbz(AX0, rc_child);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GT, rc_parent);
+    aa_b(rc_fail);
+
+    aa_bind_label(rc_child);
+    aa_load_addr(AX9, AREL_RODATA, sh_off);
+    aa_load_addr(AX10, AREL_RODATA, dashc_off);
+    aa_ldr_64(AX11, AX29, -8);
+    aa_str_64(AX29, -64, AX9);
+    aa_str_64(AX29, -56, AX10);
+    aa_str_64(AX29, -48, AX11);
+    aa_str_64(AX29, -40, AXZR);
+    aa_mov_rr(AX0, AX9);
+    aa_add_ri64(AX1, AX29, -64);
+    aa_load_addr(AX2, AREL_DATA, envp_off);
+    aa_ldr_64(AX2, AX2, 0);
+    alrt_syscall(AL_SYS_EXECVE);
+    aa_mov_ri64(AX0, 127);
+    alrt_syscall(AL_SYS_EXIT_GROUP);
+
+    aa_bind_label(rc_parent);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+
+    aa_bind_label(rc_wait);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_add_ri64(AX1, AX29, -24);
+    aa_mov_ri64(AX2, 0);
+    aa_mov_ri64(AX3, 0);
+    alrt_syscall(AL_SYS_WAIT4);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_EQ, rc_wait);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, rc_fail);
+
+    aa_ldrs_32(AX9, AX29, -24);
+    aa_mov_ri64(AX10, 0x7F);
+    aa_and_rr(AX11, AX9, AX10);
+    aa_cbnz(AX11, rc_sig);
+    aa_mov_ri64(AX12, 8);
+    aa_asrv_rr(AX0, AX9, AX12);
+    aa_uxtb(AX0, AX0);
+    aa_b(rc_done);
+    aa_bind_label(rc_sig);
+    aa_add_ri64(AX0, AX11, 128);
+    aa_b(rc_done);
+
+    aa_bind_label(rc_fail);
+    aa_ldr_64(AX0, AX29, -8);
+    int rc_skip_free = aa_new_label();
+    aa_cbz(AX0, rc_skip_free);
+    aa_bl(art_free);
+    aa_bind_label(rc_skip_free);
+    aa_mov_ri64(AX0, -1);
+
+    aa_bind_label(rc_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // Internal helper: cap_append(X0=buf_ptr, X1=len_ptr, X2=cap_ptr, X3=src, X4=n)
+    int cap_append = aa_new_label();
+    aa_bind_label(cap_append);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_ca = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_ca, 64);
+    int ca_done = aa_new_label();
+    int ca_no_grow = aa_new_label();
+    int ca_grow_loop = aa_new_label();
+    int ca_grow_ok = aa_new_label();
+
+    aa_cmp_ri(AX4, 0);
+    aa_b_cond(ACC_LE, ca_done);
+    aa_stp_64(AX29, -64, AX0, AX1);
+    aa_stp_64(AX29, -48, AX2, AX3);
+    aa_str_64(AX29, -8, AX4);
+    aa_ldr_64(AX10, AX1, 0);
+    aa_str_64(AX29, -16, AX10);
+    aa_add_rr(AX11, AX10, AX4);
+    aa_add_ri64(AX11, AX11, 1);
+    aa_ldr_64(AX12, AX2, 0);
+    aa_cmp_rr(AX11, AX12);
+    aa_b_cond(ACC_LE, ca_no_grow);
+
+    int ca_have_cap = aa_new_label();
+    aa_cbnz(AX12, ca_have_cap);
+    aa_mov_ri64(AX12, 1024);
+    aa_bind_label(ca_have_cap);
+    aa_bind_label(ca_grow_loop);
+    aa_cmp_rr(AX12, AX11);
+    aa_b_cond(ACC_GE, ca_grow_ok);
+    aa_add_rr(AX12, AX12, AX12);
+    aa_b(ca_grow_loop);
+    aa_bind_label(ca_grow_ok);
+    aa_str_64(AX29, -24, AX12);
+    aa_ldr_64(AX0, AX0, 0);
+    aa_mov_rr(AX1, AX12);
+    aa_bl(art_realloc_bytes);
+    aa_cbz(AX0, ca_done);
+    aa_ldr_64(AX13, AX29, -64);
+    aa_str_64(AX13, 0, AX0);
+    aa_ldr_64(AX12, AX29, -24);
+    aa_ldr_64(AX13, AX29, -48);
+    aa_str_64(AX13, 0, AX12);
+
+    aa_bind_label(ca_no_grow);
+    aa_ldr_64(AX13, AX29, -64);
+    aa_ldr_64(AX0, AX13, 0);
+    aa_ldr_64(AX10, AX29, -16);
+    aa_add_rr(AX0, AX0, AX10);
+    aa_ldr_64(AX1, AX29, -40);
+    aa_ldr_64(AX2, AX29, -8);
+    aa_bl(art_copy_bytes);
+    aa_ldr_64(AX13, AX29, -64);
+    aa_ldr_64(AX0, AX13, 0);
+    aa_ldr_64(AX10, AX29, -16);
+    aa_ldr_64(AX9, AX29, -8);
+    aa_add_rr(AX10, AX10, AX9);
+    aa_add_rr(AX11, AX0, AX10);
+    aa_strb(AX11, 0, AXZR);
+    aa_ldr_64(AX13, AX29, -56);
+    aa_str_64(AX13, 0, AX10);
+
+    aa_bind_label(ca_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // run_cmd_capture_raw([sp+0]=cmd, X0=clear_path, X1=stdout_out, X2=stderr_out) -> X0=int
+    aa_bind_label(art_run_cmd_capture_raw);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_cap = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_cap, 1344);
+
+    int fail_early = aa_new_label();
+    int close_out_fail = aa_new_label();
+    int close_both_fail = aa_new_label();
+    int cap_done = aa_new_label();
+
+    aa_str_64(AX29, -184, AX0);
+    aa_stp_64(AX29, -200, AX1, AX2); // [x29-200]=stdout_out, [x29-192]=stderr_out
+    aa_mov_ri64(AX9, 0);
+    aa_str_64(AX29, -8, AX9);   // cmd cstr
+    aa_str_64(AX29, -40, AX9);  // filtered envp (if clear_path)
+    aa_str_64(AX29, -48, AX9);  // out_buf
+    aa_str_64(AX29, -56, AX9);  // out_len
+    aa_str_64(AX29, -64, AX9);  // out_cap
+    aa_str_64(AX29, -72, AX9);  // err_buf
+    aa_str_64(AX29, -80, AX9);  // err_len
+    aa_str_64(AX29, -88, AX9);  // err_cap
+    aa_str_64(AX29, -96, AX9);  // out_open
+    aa_str_64(AX29, -104, AX9); // err_open
+    aa_stp_64(AX1, 0, AXZR, AXZR);
+    aa_stp_64(AX2, 0, AXZR, AXZR);
+
+    aa_ldp_64(AX0, AX1, AX29, 16);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+
+    aa_add_ri64(AX0, AX29, -24); // stdout pipe [r=-24, w=-20]
+    aa_mov_ri64(AX1, 0);
+    alrt_syscall(AL_SYS_PIPE2);
+    aa_cbnz(AX0, fail_early);
+
+    aa_add_ri64(AX0, AX29, -32); // stderr pipe [r=-32, w=-28]
+    aa_mov_ri64(AX1, 0);
+    alrt_syscall(AL_SYS_PIPE2);
+    aa_cbnz(AX0, close_out_fail);
+
+    // Prepare envp in [x29-176] (filtered without PATH= if clear_path != 0).
+    int use_saved_env = aa_new_label();
+    int env_ready = aa_new_label();
+    aa_ldr_64(AX9, AX29, -184);
+    aa_cbz(AX9, use_saved_env);
+
+    aa_load_addr(AX9, AREL_DATA, envp_off);
+    aa_ldr_64(AX9, AX9, 0);
+    aa_mov_ri64(AX10, 0);
+    int env_cnt_loop = aa_new_label();
+    int env_cnt_done = aa_new_label();
+    aa_bind_label(env_cnt_loop);
+    aa_cbz(AX9, env_cnt_done);
+    aa_ldr_64_idx(AX13, AX9, AX10);
+    aa_cbz(AX13, env_cnt_done);
+    aa_add_ri64(AX10, AX10, 1);
+    aa_b(env_cnt_loop);
+    aa_bind_label(env_cnt_done);
+    aa_add_ri64(AX0, AX10, 2);
+    aa_lsl_ri(AX0, AX0, 3);
+    aa_bl(art_alloc);
+    aa_cbz(AX0, use_saved_env);
+    aa_str_64(AX29, -40, AX0);
+    aa_str_64(AX29, -176, AX0);
+    aa_load_addr(AX9, AREL_DATA, envp_off);
+    aa_ldr_64(AX9, AX9, 0);
+    aa_mov_ri64(AX10, 0);
+    aa_mov_ri64(AX11, 0);
+    int env_cp_loop = aa_new_label();
+    int env_cp_keep = aa_new_label();
+    int env_cp_next = aa_new_label();
+    int env_cp_done = aa_new_label();
+    aa_bind_label(env_cp_loop);
+    aa_cbz(AX9, env_cp_done);
+    aa_ldr_64_idx(AX14, AX9, AX10);
+    aa_cbz(AX14, env_cp_done);
+    aa_ldrb(AX15, AX14, 0);
+    aa_cmp_ri(AX15, 80); // 'P'
+    aa_b_cond(ACC_NE, env_cp_keep);
+    aa_ldrb(AX15, AX14, 1);
+    aa_cmp_ri(AX15, 65); // 'A'
+    aa_b_cond(ACC_NE, env_cp_keep);
+    aa_ldrb(AX15, AX14, 2);
+    aa_cmp_ri(AX15, 84); // 'T'
+    aa_b_cond(ACC_NE, env_cp_keep);
+    aa_ldrb(AX15, AX14, 3);
+    aa_cmp_ri(AX15, 72); // 'H'
+    aa_b_cond(ACC_NE, env_cp_keep);
+    aa_ldrb(AX15, AX14, 4);
+    aa_cmp_ri(AX15, 61); // '='
+    aa_b_cond(ACC_EQ, env_cp_next);
+    aa_bind_label(env_cp_keep);
+    aa_str_64_idx(AX0, AX11, AX14);
+    aa_add_ri64(AX11, AX11, 1);
+    aa_bind_label(env_cp_next);
+    aa_add_ri64(AX10, AX10, 1);
+    aa_b(env_cp_loop);
+    aa_bind_label(env_cp_done);
+    aa_load_addr(AX14, AREL_RODATA, empty_path_off);
+    aa_str_64_idx(AX0, AX11, AX14);
+    aa_add_ri64(AX11, AX11, 1);
+    aa_str_64_idx(AX0, AX11, AXZR);
+    aa_b(env_ready);
+
+    aa_bind_label(use_saved_env);
+    aa_load_addr(AX9, AREL_DATA, envp_off);
+    aa_ldr_64(AX9, AX9, 0);
+    aa_str_64(AX29, -176, AX9);
+
+    aa_bind_label(env_ready);
+    // CLONE_VM | CLONE_VFORK | SIGCHLD = 0x4111 (avoids O(RSS) page-table copy on spawn)
+    aa_mov_ri64(AX0, 0x4111);
+    aa_mov_ri64(AX1, 0);
+    aa_mov_ri64(AX2, 0);
+    aa_mov_ri64(AX3, 0);
+    aa_mov_ri64(AX4, 0);
+    alrt_syscall(AL_SYS_CLONE);
+    aa_str_64(AX29, -16, AX0);
+    int cap_child = aa_new_label();
+    int cap_parent = aa_new_label();
+    aa_cbz(AX0, cap_child);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GT, cap_parent);
+    aa_b(close_both_fail);
+
+    aa_bind_label(cap_child);
+    aa_ldrs_32(AX0, AX29, -24);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_ldrs_32(AX0, AX29, -32);
+    alrt_syscall(AL_SYS_CLOSE);
+
+    int skip_dup1 = aa_new_label();
+    aa_ldrs_32(AX0, AX29, -20);
+    aa_cmp_ri(AX0, 1);
+    aa_b_cond(ACC_EQ, skip_dup1);
+    aa_mov_ri64(AX1, 1);
+    aa_mov_ri64(AX2, 0);
+    alrt_syscall(AL_SYS_DUP3);
+    aa_ldrs_32(AX0, AX29, -20);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_bind_label(skip_dup1);
+
+    int skip_dup2 = aa_new_label();
+    aa_ldrs_32(AX0, AX29, -28);
+    aa_cmp_ri(AX0, 2);
+    aa_b_cond(ACC_EQ, skip_dup2);
+    aa_mov_ri64(AX1, 2);
+    aa_mov_ri64(AX2, 0);
+    alrt_syscall(AL_SYS_DUP3);
+    aa_ldrs_32(AX0, AX29, -28);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_bind_label(skip_dup2);
+
+    aa_load_addr(AX9, AREL_RODATA, sh_off);
+    aa_load_addr(AX10, AREL_RODATA, dashc_off);
+    aa_ldr_64(AX11, AX29, -8);
+    aa_str_64(AX29, -160, AX9);
+    aa_str_64(AX29, -152, AX10);
+    aa_str_64(AX29, -144, AX11);
+    aa_str_64(AX29, -136, AXZR);
+    aa_mov_rr(AX0, AX9);
+    aa_add_ri64(AX1, AX29, -160);
+    aa_ldr_64(AX2, AX29, -176);
+    alrt_syscall(AL_SYS_EXECVE);
+    aa_mov_ri64(AX0, 127);
+    alrt_syscall(AL_SYS_EXIT_GROUP);
+
+    aa_bind_label(cap_parent);
+    aa_ldrs_32(AX0, AX29, -20);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_ldrs_32(AX0, AX29, -28);
+    alrt_syscall(AL_SYS_CLOSE);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+    aa_str_64(AX29, -8, AXZR);
+
+    int no_free_env = aa_new_label();
+    aa_ldr_64(AX0, AX29, -40);
+    aa_cbz(AX0, no_free_env);
+    aa_bl(art_free);
+    aa_str_64(AX29, -40, AXZR);
+    aa_bind_label(no_free_env);
+
+    aa_mov_ri64(AX9, 1);
+    aa_str_64(AX29, -96, AX9);
+    aa_str_64(AX29, -104, AX9);
+
+    int poll_loop = aa_new_label();
+    int poll_go = aa_new_label();
+    int poll_done = aa_new_label();
+    aa_bind_label(poll_loop);
+    aa_ldr_64(AX9, AX29, -96);
+    aa_ldr_64(AX10, AX29, -104);
+    aa_cbnz(AX9, poll_go);
+    aa_cbnz(AX10, poll_go);
+    aa_b(poll_done);
+    aa_bind_label(poll_go);
+
+    int out_fd_neg = aa_new_label();
+    int set_out_fd = aa_new_label();
+    aa_cbz(AX9, out_fd_neg);
+    aa_ldrs_32(AX12, AX29, -24);
+    aa_b(set_out_fd);
+    aa_bind_label(out_fd_neg);
+    aa_mov_ri64(AX12, -1);
+    aa_bind_label(set_out_fd);
+    aa_str_32(AX29, -128, AX12);
+    aa_mov_ri64(AX13, 1);
+    aa_str_32(AX29, -124, AX13); // events=POLLIN, revents=0
+
+    int err_fd_neg = aa_new_label();
+    int set_err_fd = aa_new_label();
+    aa_cbz(AX10, err_fd_neg);
+    aa_ldrs_32(AX12, AX29, -32);
+    aa_b(set_err_fd);
+    aa_bind_label(err_fd_neg);
+    aa_mov_ri64(AX12, -1);
+    aa_bind_label(set_err_fd);
+    aa_str_32(AX29, -120, AX12);
+    aa_str_32(AX29, -116, AX13);
+
+    aa_add_ri64(AX0, AX29, -128);
+    aa_mov_ri64(AX1, 2);
+    aa_mov_ri64(AX2, 0);
+    aa_mov_ri64(AX3, 0);
+    aa_mov_ri64(AX4, 0);
+    alrt_syscall(AL_SYS_PPOLL);
+    int poll_check_fds = aa_new_label();
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GE, poll_check_fds);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_EQ, poll_loop);
+    aa_b(poll_done);
+
+    aa_bind_label(poll_check_fds);
+    alrt_emit_drain_stream(cap_append, -24, -96, -122, -48, -56, -64);
+    alrt_emit_drain_stream(cap_append, -32, -104, -114, -72, -80, -88);
+    aa_b(poll_loop);
+
+    aa_bind_label(poll_done);
+    int skip_close_out = aa_new_label();
+    aa_ldr_64(AX9, AX29, -96);
+    aa_cbz(AX9, skip_close_out);
+    aa_ldrs_32(AX0, AX29, -24);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_bind_label(skip_close_out);
+
+    int skip_close_err = aa_new_label();
+    aa_ldr_64(AX9, AX29, -104);
+    aa_cbz(AX9, skip_close_err);
+    aa_ldrs_32(AX0, AX29, -32);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_bind_label(skip_close_err);
+
+    int wait_retry = aa_new_label();
+    int wait_ok = aa_new_label();
+    aa_bind_label(wait_retry);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_add_ri64(AX1, AX29, -12);
+    aa_mov_ri64(AX2, 0);
+    aa_mov_ri64(AX3, 0);
+    alrt_syscall(AL_SYS_WAIT4);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GE, wait_ok);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_EQ, wait_retry);
+    aa_mov_ri64(AX0, -1);
+    aa_b(cap_done);
+
+    aa_bind_label(wait_ok);
+    aa_ldr_64(AX9, AX29, -200);
+    aa_ldr_64(AX10, AX29, -48);
+    aa_ldr_64(AX11, AX29, -56);
+    aa_stp_64(AX9, 0, AX10, AX11);
+    aa_ldr_64(AX9, AX29, -192);
+    aa_ldr_64(AX10, AX29, -72);
+    aa_ldr_64(AX11, AX29, -80);
+    aa_stp_64(AX9, 0, AX10, AX11);
+
+    aa_ldrs_32(AX9, AX29, -12);
+    aa_mov_ri64(AX10, 0x7F);
+    aa_and_rr(AX11, AX9, AX10);
+    int cap_sig = aa_new_label();
+    aa_cbnz(AX11, cap_sig);
+    aa_mov_ri64(AX12, 8);
+    aa_asrv_rr(AX0, AX9, AX12);
+    aa_uxtb(AX0, AX0);
+    aa_b(cap_done);
+    aa_bind_label(cap_sig);
+    aa_add_ri64(AX0, AX11, 128);
+    aa_b(cap_done);
+
+    aa_bind_label(close_both_fail);
+    aa_ldrs_32(AX0, AX29, -28);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_ldrs_32(AX0, AX29, -32);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_bind_label(close_out_fail);
+    aa_ldrs_32(AX0, AX29, -20);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_ldrs_32(AX0, AX29, -24);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_bind_label(fail_early);
+    int fe_no_env = aa_new_label();
+    aa_ldr_64(AX0, AX29, -40);
+    aa_cbz(AX0, fe_no_env);
+    aa_bl(art_free);
+    aa_bind_label(fe_no_env);
+    int fe_no_cmd = aa_new_label();
+    aa_ldr_64(AX0, AX29, -8);
+    aa_cbz(AX0, fe_no_cmd);
+    aa_bl(art_free);
+    aa_bind_label(fe_no_cmd);
+    aa_mov_ri64(AX0, -1);
+
+    aa_bind_label(cap_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+}
+
+fn alrt_emit(int init_lbl, int main_lbl, bool main_returns_int, int cat_mask) => void {
+    int argc_off = aa_alloc_data(8, 8);
+    int argv_off = aa_alloc_data(8, 8);
+    int envp_off = aa_alloc_data(8, 8);
+    int page_sz_off = aa_alloc_data(8, 8);
+    int hwcap_off = aa_alloc_data(8, 8);
+    int vdso_ehdr_off = aa_alloc_data(8, 8);
+    int vdso_clk_off = aa_alloc_data(8, 8);
+    int slab_cur_off = aa_alloc_data(8, 8);
+    int slab_end_off = aa_alloc_data(8, 8);
+    int slab_lock_off = aa_alloc_data(8, 8);
+    int slab_fl_off = aa_alloc_data(13 * 8, 8); // 16B..64KiB power-of-two freelists
+    int dl_err_ptr_off = 0;
+    int dl_err_len_off = 0;
+    if (cat_mask & ART_CAT_DL) != 0 {
+        dl_err_ptr_off = aa_alloc_data(8, 8);
+        dl_err_len_off = aa_alloc_data(8, 8);
+    }
+
+    // Linux ARM64 ELF64 entry point `_start`:
+    // SP points to [argc, argv[0], ..., NULL, envp[0], ..., NULL, auxv...].
+    aa_bind_label(art_entry_start);
+    aa_mov_rr(AX29, ASP);
+    aa_ldr_64(AX0, AX29, 0);
+    aa_load_addr(AX9, AREL_DATA, argc_off);
+    aa_str_64(AX9, 0, AX0);
+    aa_add_ri64(AX1, AX29, 8);
+    aa_load_addr(AX9, AREL_DATA, argv_off);
+    aa_str_64(AX9, 0, AX1);
+    aa_add_ri64(AX2, AX0, 1);
+    aa_lsl_ri(AX2, AX2, 3);
+    aa_add_rr(AX2, AX1, AX2);
+    aa_load_addr(AX9, AREL_DATA, envp_off);
+    aa_str_64(AX9, 0, AX2);
+    // Default page size to 65536 (safe on 4K/16K/64K kernels) then scan auxv.
+    aa_mov_ri64(AX10, 65536);
+    aa_load_addr(AX9, AREL_DATA, page_sz_off);
+    aa_str_64(AX9, 0, AX10);
+    int aux_skip_env = aa_new_label();
+    int aux_loop = aa_new_label();
+    int aux_next = aa_new_label();
+    int aux_done = aa_new_label();
+    int aux_chk_hw = aa_new_label();
+    int aux_chk_vdso = aa_new_label();
+    aa_bind_label(aux_skip_env);
+    aa_ldr_64(AX10, AX2, 0);
+    aa_add_ri64(AX2, AX2, 8);
+    aa_cbnz(AX10, aux_skip_env);
+    aa_bind_label(aux_loop);
+    aa_ldr_64(AX10, AX2, 0);
+    aa_cbz(AX10, aux_done);
+    aa_ldr_64(AX11, AX2, 8);
+    aa_cmp_ri(AX10, 6); // AT_PAGESZ
+    aa_b_cond(ACC_NE, aux_chk_hw);
+    aa_cbz(AX11, aux_next);
+    aa_load_addr(AX9, AREL_DATA, page_sz_off);
+    aa_str_64(AX9, 0, AX11);
+    aa_b(aux_next);
+    aa_bind_label(aux_chk_hw);
+    aa_cmp_ri(AX10, 16); // AT_HWCAP
+    aa_b_cond(ACC_NE, aux_chk_vdso);
+    aa_load_addr(AX9, AREL_DATA, hwcap_off);
+    aa_str_64(AX9, 0, AX11);
+    aa_b(aux_next);
+    aa_bind_label(aux_chk_vdso);
+    aa_cmp_ri(AX10, 33); // AT_SYSINFO_EHDR
+    aa_b_cond(ACC_NE, aux_next);
+    aa_load_addr(AX9, AREL_DATA, vdso_ehdr_off);
+    aa_str_64(AX9, 0, AX11);
+    aa_bind_label(aux_next);
+    aa_add_ri64(AX2, AX2, 16);
+    aa_b(aux_loop);
+    aa_bind_label(aux_done);
+    aa_mov_ri64(AX29, 0);
+    aa_mov_ri64(AX30, 0);
+
+    aa_bl(init_lbl);
+    aa_bl(main_lbl);
+    if !main_returns_int {
+        aa_mov_ri64(AX0, 0);
+    }
+    alrt_syscall(AL_SYS_EXIT_GROUP);
+
+    alrt_emit_write_fd(art_print, 1);
+    alrt_emit_write_fd(art_eprint, 2);
+
+    // read_byte() -> int (-1 on EOF)
+    if (cat_mask & ART_CAT_READ) != 0 {
+    aa_bind_label(art_read_byte);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_rb = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_rb, 16);
+    int rb_retry = aa_new_label();
+    int rb_ok = aa_new_label();
+    int rb_done = aa_new_label();
+    aa_bind_label(rb_retry);
+    aa_mov_ri64(AX0, 0);
+    aa_mov_rr(AX1, ASP);
+    aa_mov_ri64(AX2, 1);
+    alrt_syscall(AL_SYS_READ);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_EQ, rb_retry);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GT, rb_ok);
+    aa_mov_ri64(AX0, -1);
+    aa_b(rb_done);
+    aa_bind_label(rb_ok);
+    aa_ldrb(AX0, ASP, 0);
+    aa_bind_label(rb_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+    }
+
+    // alloc(int n) -> *u8 (16B-aligned thread-safe size-class freelist + 2 MiB slab + mmap >64 KiB)
+    // Header at [base+0]: bit0=1 -> slab/freelist bucket `b = hdr >> 1`, usable = 16 << b.
+    //                     bit0=0 -> direct mmap size (page-aligned), usable = hdr - 16.
+    // Returns base + 16 so every allocation satisfies AAPCS64 16-byte alignment.
+    aa_bind_label(art_alloc);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_al = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_al, 48);
+    int al_ok = aa_new_label();
+    int al_big = aa_new_label();
+    int al_b_ok = aa_new_label();
+    int al_lock = aa_new_label();
+    int al_spin_wait = aa_new_label();
+    int al_bump = aa_new_label();
+    int al_refill = aa_new_label();
+    int al_relock = aa_new_label();
+    int al_relock_wait = aa_new_label();
+    int al_use_new = aa_new_label();
+    int al_take = aa_new_label();
+    int al_oom_unlock = aa_new_label();
+    int al_oom = aa_new_label();
+    int al_ret_ptr = aa_new_label();
+
+    aa_mov_rr(AX9, AX0);
+    aa_cmp_ri(AX9, 0);
+    aa_b_cond(ACC_GT, al_ok);
+    aa_mov_ri64(AX9, 1);
+    aa_bind_label(al_ok);
+    aa_mov_ri64(AX10, 65536);
+    aa_cmp_rr(AX9, AX10);
+    aa_b_cond(ACC_GT, al_big);
+
+    // Compute power-of-two size class b in [0..12]: payload = 16 << b, chunk = 16 + payload.
+    aa_add_ri64(AX10, AX9, -1);
+    aa_emit_u32(0xDAC01000 | (AX10 << 5) | AX11); // clz x11, x10
+    aa_mov_ri64(AX12, 64);
+    aa_sub_rr(AX11, AX12, AX11); // ceil(log2(n))
+    aa_cmp_ri(AX11, 4);
+    aa_b_cond(ACC_GE, al_b_ok);
+    aa_mov_ri64(AX11, 4);
+    aa_bind_label(al_b_ok);
+    aa_add_ri64(AX11, AX11, -4); // bucket b in 0..12
+    aa_mov_ri64(AX12, 16);
+    aa_lslv_rr(AX12, AX12, AX11); // payload bytes (16..65536)
+    aa_add_ri64(AX9, AX12, 16);   // chunk size (incl. 16B header, multiple of 16)
+    aa_str_64(AX29, -8, AX9);     // chunk size
+    aa_str_64(AX29, -16, AX11);   // bucket idx
+
+    // Acquire spinlock on slab_lock_off with yield backoff.
+    aa_load_addr(AX12, AREL_DATA, slab_lock_off);
+    aa_mov_ri64(AX13, 1);
+    aa_bind_label(al_lock);
+    aa_emit_u32(0xC85FFD8E); // ldaxr x14, [x12]
+    aa_cbz(AX14, al_bump);
+    aa_bind_label(al_spin_wait);
+    aa_emit_u32(0xD503203F); // yield
+    aa_b(al_lock);
+    aa_bind_label(al_bump);
+    aa_emit_u32(0xC80FFD8D); // stlxr w15, x13, [x12]
+    aa_cbnz(AX15, al_lock);
+
+    // 1. Try size-class freelist first.
+    aa_ldr_64(AX11, AX29, -16);
+    aa_load_addr(AX14, AREL_DATA, slab_fl_off);
+    aa_ldr_64_idx(AX0, AX14, AX11);
+    int al_try_slab = aa_new_label();
+    aa_cbz(AX0, al_try_slab);
+    aa_ldr_64(AX15, AX0, 16);
+    aa_str_64_idx(AX14, AX11, AX15);
+    aa_b(al_ret_ptr);
+
+    // 2. Try current 2 MiB slab bump pointer.
+    aa_bind_label(al_try_slab);
+    aa_load_addr(AX10, AREL_DATA, slab_cur_off);
+    aa_ldr_64(AX0, AX10, 0);
+    aa_load_addr(AX11, AREL_DATA, slab_end_off);
+    aa_ldr_64(AX11, AX11, 0);
+    aa_cbz(AX0, al_refill);
+    aa_ldr_64(AX9, AX29, -8);
+    aa_add_rr(AX13, AX0, AX9);
+    aa_cmp_rr(AX13, AX11);
+    aa_b_cond(ACC_LE, al_take);
+
+    // 3. Release lock BEFORE calling mmap(2 MiB) so other threads do not stall.
+    aa_bind_label(al_refill);
+    aa_load_addr(AX12, AREL_DATA, slab_lock_off);
+    aa_emit_u32(0xC89FFD9F); // stlr xzr, [x12]
+    aa_mov_ri64(AX0, 0);
+    aa_mov_ri64(AX1, 2097152); // 2 MiB slab
+    aa_mov_ri64(AX2, 3);       // PROT_READ | PROT_WRITE
+    aa_mov_ri64(AX3, 0x22);    // MAP_PRIVATE | MAP_ANONYMOUS
+    aa_mov_ri64(AX4, -1);
+    aa_mov_ri64(AX5, 0);
+    alrt_syscall(AL_SYS_MMAP);
+    aa_mov_ri64(AX14, -4095);
+    aa_cmp_rr(AX0, AX14);
+    aa_b_cond(ACC_CS, al_oom);
+    aa_str_64(AX29, -24, AX0); // newly mapped slab base
+
+    // Re-acquire lock.
+    aa_load_addr(AX12, AREL_DATA, slab_lock_off);
+    aa_mov_ri64(AX13, 1);
+    aa_bind_label(al_relock);
+    aa_emit_u32(0xC85FFD8E); // ldaxr x14, [x12]
+    aa_cbz(AX14, al_relock_wait);
+    aa_emit_u32(0xD503203F); // yield
+    aa_b(al_relock);
+    aa_bind_label(al_relock_wait);
+    aa_emit_u32(0xC80FFD8D); // stlxr w15, x13, [x12]
+    aa_cbnz(AX15, al_relock);
+
+    // Check if another thread installed a slab with space while we called mmap.
+    aa_load_addr(AX10, AREL_DATA, slab_cur_off);
+    aa_ldr_64(AX0, AX10, 0);
+    aa_load_addr(AX11, AREL_DATA, slab_end_off);
+    aa_ldr_64(AX11, AX11, 0);
+    aa_cbz(AX0, al_use_new);
+    aa_ldr_64(AX9, AX29, -8);
+    aa_add_rr(AX13, AX0, AX9);
+    aa_cmp_rr(AX13, AX11);
+    aa_b_cond(ACC_GT, al_use_new);
+    // Discard redundant mmap after returning chunk from existing slab.
+    aa_str_64(AX29, -32, AX0);
+    aa_load_addr(AX14, AREL_DATA, slab_cur_off);
+    aa_str_64(AX14, 0, AX13);
+    aa_ldr_64(AX11, AX29, -16);
+    aa_lsl_ri(AX10, AX11, 1);
+    aa_add_ri64(AX10, AX10, 1);
+    aa_str_64(AX0, 0, AX10);
+    aa_load_addr(AX12, AREL_DATA, slab_lock_off);
+    aa_emit_u32(0xC89FFD9F); // stlr xzr, [x12]
+    aa_ldr_64(AX0, AX29, -24);
+    aa_mov_ri64(AX1, 2097152);
+    alrt_syscall(AL_SYS_MUNMAP);
+    aa_ldr_64(AX0, AX29, -32);
+    aa_add_ri64(AX0, AX0, 16);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    aa_bind_label(al_use_new);
+    aa_ldr_64(AX0, AX29, -24);
+    aa_mov_ri64(AX11, 2097152);
+    aa_add_rr(AX11, AX0, AX11);
+    aa_load_addr(AX14, AREL_DATA, slab_end_off);
+    aa_str_64(AX14, 0, AX11);
+    aa_ldr_64(AX9, AX29, -8);
+    aa_add_rr(AX13, AX0, AX9);
+
+    aa_bind_label(al_take);
+    aa_load_addr(AX14, AREL_DATA, slab_cur_off);
+    aa_str_64(AX14, 0, AX13);
+    aa_ldr_64(AX11, AX29, -16);
+    aa_lsl_ri(AX10, AX11, 1);
+    aa_add_ri64(AX10, AX10, 1); // bit0=1 marks slab/freelist chunk; hdr>>1 == bucket
+    aa_str_64(AX0, 0, AX10);
+
+    aa_bind_label(al_ret_ptr);
+    aa_load_addr(AX12, AREL_DATA, slab_lock_off);
+    aa_emit_u32(0xC89FFD9F); // stlr xzr, [x12]
+    aa_add_ri64(AX0, AX0, 16); // 16-byte aligned user pointer
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    aa_bind_label(al_oom_unlock);
+    aa_load_addr(AX12, AREL_DATA, slab_lock_off);
+    aa_emit_u32(0xC89FFD9F); // stlr xzr, [x12]
+    aa_b(al_oom);
+
+    aa_bind_label(al_big);
+    aa_load_addr(AX12, AREL_DATA, page_sz_off);
+    aa_ldr_64(AX12, AX12, 0); // runtime AT_PAGESZ (power of 2)
+    aa_add_ri64(AX10, AX12, 15); // 16B header + (page_sz - 1)
+    aa_add_rr(AX1, AX9, AX10);
+    aa_cmp_rr(AX1, AX9);
+    aa_b_cond(ACC_CC, al_oom);
+    aa_neg_r(AX10, AX12); // -page_sz
+    aa_and_rr(AX1, AX1, AX10);
+    aa_str_64(AX29, -8, AX1);
+    aa_mov_ri64(AX0, 0);
+    aa_mov_ri64(AX2, 3);
+    aa_mov_ri64(AX3, 0x22);
+    aa_mov_ri64(AX4, -1);
+    aa_mov_ri64(AX5, 0);
+    alrt_syscall(AL_SYS_MMAP);
+    aa_mov_ri64(AX14, -4095);
+    aa_cmp_rr(AX0, AX14);
+    aa_b_cond(ACC_CS, al_oom);
+    aa_ldr_64(AX1, AX29, -8);
+    aa_str_64(AX0, 0, AX1);
+    aa_add_ri64(AX0, AX0, 16); // 16-byte aligned user pointer
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    aa_bind_label(al_oom);
+    aa_mov_ri64(AX0, 0);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // free(X0=ptr)
+    aa_bind_label(art_free);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_mov_rr(AX9, AX0);
+    int fr_done = aa_new_label();
+    int fr_slab = aa_new_label();
+    int fr_lock = aa_new_label();
+    int fr_take = aa_new_label();
+    aa_cbz(AX9, fr_done);
+    aa_add_ri64(AX0, AX9, -16);
+    aa_ldr_64(AX1, AX0, 0);
+    aa_mov_ri64(AX10, 1);
+    aa_and_rr(AX11, AX1, AX10);
+    aa_cbnz(AX11, fr_slab);
+    alrt_syscall(AL_SYS_MUNMAP);
+    aa_b(fr_done);
+    aa_bind_label(fr_slab);
+    aa_lsr_ri(AX11, AX1, 1); // bucket idx 0..12
+    aa_load_addr(AX12, AREL_DATA, slab_lock_off);
+    aa_mov_ri64(AX13, 1);
+    aa_bind_label(fr_lock);
+    aa_emit_u32(0xC85FFD8E); // ldaxr x14, [x12]
+    aa_cbz(AX14, fr_take);
+    aa_emit_u32(0xD503203F); // yield
+    aa_b(fr_lock);
+    aa_bind_label(fr_take);
+    aa_emit_u32(0xC80FFD8D); // stlxr w15, x13, [x12]
+    aa_cbnz(AX15, fr_lock);
+    aa_load_addr(AX14, AREL_DATA, slab_fl_off);
+    aa_ldr_64_idx(AX15, AX14, AX11);
+    aa_str_64(AX0, 16, AX15);
+    aa_str_64_idx(AX14, AX11, AX0);
+    aa_emit_u32(0xC89FFD9F); // stlr xzr, [x12]
+    aa_bind_label(fr_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // realloc_bytes(X0=ptr, X1=new_size) -> X0=*u8
+    aa_bind_label(art_realloc_bytes);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_ra = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_ra, 64);
+    int ra_alloc_only = aa_new_label();
+    int ra_done = aa_new_label();
+    int ra_cp_ok = aa_new_label();
+    int ra_hdr_big = aa_new_label();
+    int ra_have_usable = aa_new_label();
+    int ra_grow = aa_new_label();
+    int ra_oom = aa_new_label();
+    int ra_ret_old = aa_new_label();
+    int ra_have_usable_big = aa_new_label();
+    aa_mov_rr(AX9, AX0);
+    aa_mov_rr(AX10, AX1);
+    aa_cmp_ri(AX10, 0);
+    int ra_sz_ok = aa_new_label();
+    aa_b_cond(ACC_GT, ra_sz_ok);
+    aa_mov_ri64(AX10, 1);
+    aa_bind_label(ra_sz_ok);
+    aa_str_64(AX29, -8, AX9);
+    aa_str_64(AX29, -16, AX10);
+    aa_cbz(AX9, ra_alloc_only);
+
+    aa_add_ri64(AX11, AX9, -16);
+    aa_ldr_64(AX12, AX11, 0);
+    aa_mov_ri64(AX13, 1);
+    aa_and_rr(AX14, AX12, AX13);
+    aa_cbz(AX14, ra_hdr_big);
+    // Slab chunk: old usable = 16 << (hdr >> 1)
+    aa_lsr_ri(AX13, AX12, 1);
+    aa_mov_ri64(AX12, 16);
+    aa_lslv_rr(AX12, AX12, AX13);
+    aa_b(ra_have_usable);
+
+    aa_bind_label(ra_hdr_big);
+    // Direct mmap chunk: use mremap(MREMAP_MAYMOVE) when staying > 64 KiB.
+    aa_mov_ri64(AX13, 65536);
+    aa_cmp_rr(AX10, AX13);
+    aa_b_cond(ACC_LE, ra_have_usable_big);
+    aa_load_addr(AX13, AREL_DATA, page_sz_off);
+    aa_ldr_64(AX13, AX13, 0);
+    aa_add_ri64(AX14, AX13, 15);
+    aa_add_rr(AX2, AX10, AX14);
+    aa_cmp_rr(AX2, AX10);
+    aa_b_cond(ACC_CC, ra_oom);
+    aa_neg_r(AX14, AX13);
+    aa_and_rr(AX2, AX2, AX14); // new_total
+    aa_cmp_rr(AX2, AX12);
+    aa_b_cond(ACC_EQ, ra_ret_old);
+    aa_str_64(AX29, -32, AX2);
+    aa_mov_rr(AX0, AX11); // old_addr
+    aa_mov_rr(AX1, AX12); // old_size
+    aa_mov_ri64(AX3, 1);  // MREMAP_MAYMOVE
+    alrt_syscall(AL_SYS_MREMAP);
+    aa_mov_ri64(AX14, -4095);
+    aa_cmp_rr(AX0, AX14);
+    aa_b_cond(ACC_CS, ra_oom);
+    aa_ldr_64(AX2, AX29, -32);
+    aa_str_64(AX0, 0, AX2);
+    aa_add_ri64(AX0, AX0, 16);
+    aa_b(ra_done);
+
+    aa_bind_label(ra_have_usable_big);
+    aa_add_ri64(AX12, AX12, -16);
+    aa_b(ra_have_usable);
+    aa_bind_label(ra_ret_old);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_b(ra_done);
+
+    aa_bind_label(ra_have_usable);
+    aa_str_64(AX29, -24, AX12);
+    aa_cmp_rr(AX10, AX12);
+    aa_b_cond(ACC_GT, ra_grow);
+    aa_mov_rr(AX0, AX9);
+    aa_b(ra_done);
+
+    aa_bind_label(ra_oom);
+    aa_mov_ri64(AX0, 0);
+    aa_b(ra_done);
+
+    aa_bind_label(ra_grow);
+    aa_mov_rr(AX0, AX10);
+    aa_bl(art_alloc);
+    aa_cbz(AX0, ra_done);
+    aa_str_64(AX29, -32, AX0);
+    aa_ldr_64(AX11, AX29, -24);
+    aa_ldr_64(AX12, AX29, -16);
+    aa_cmp_rr(AX11, AX12);
+    aa_b_cond(ACC_LE, ra_cp_ok);
+    aa_mov_rr(AX11, AX12);
+    aa_bind_label(ra_cp_ok);
+    aa_ldr_64(AX1, AX29, -8);
+    aa_mov_rr(AX2, AX11);
+    aa_bl(art_copy_bytes);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+    aa_ldr_64(AX0, AX29, -32);
+    aa_b(ra_done);
+
+    aa_bind_label(ra_alloc_only);
+    aa_mov_rr(AX0, AX10);
+    aa_bl(art_alloc);
+
+    aa_bind_label(ra_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // exit_proc(X0=code)
+    aa_bind_label(art_exit_proc);
+    alrt_syscall(AL_SYS_EXIT_GROUP);
+
+    // os_id() -> 1 (OS_LINUX)
+    aa_bind_label(art_os_id);
+    aa_mov_ri64(AX0, 1);
+    aa_ret();
+
+    art_emit_mem_str_primitives();
+    art_emit_common_scalars(argc_off, argv_off);
+
+    // env_get(X8=sret, [sp+0]=name) -> X0=sret (scans live envp_off)
+    aa_bind_label(art_env_get);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_eg = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_eg, 48);
+    int eg_loop = aa_new_label();
+    int eg_cmp = aa_new_label();
+    int eg_cmp_eq = aa_new_label();
+    int eg_next = aa_new_label();
+    int eg_miss = aa_new_label();
+    int eg_done = aa_new_label();
+
+    aa_str_64(AX29, -16, AX8);
+    aa_ldp_64(AX11, AX12, AX29, 16); // name.ptr, name.len
+    aa_cmp_ri(AX12, 0);
+    aa_b_cond(ACC_LE, eg_miss);
+    aa_load_addr(AX9, AREL_DATA, envp_off);
+    aa_ldr_64(AX9, AX9, 0);
+    aa_cbz(AX9, eg_miss);
+
+    aa_bind_label(eg_loop);
+    aa_ldr_64(AX13, AX9, 0);
+    aa_cbz(AX13, eg_miss);
+    aa_mov_ri64(AX14, 0);
+    aa_bind_label(eg_cmp);
+    aa_cmp_rr(AX14, AX12);
+    aa_b_cond(ACC_GE, eg_cmp_eq);
+    aa_add_rr(AX15, AX13, AX14);
+    aa_ldrb(AX15, AX15, 0);
+    aa_cbz(AX15, eg_next);
+    aa_add_rr(AX10, AX11, AX14);
+    aa_ldrb(AX10, AX10, 0);
+    aa_cmp_rr(AX15, AX10);
+    aa_b_cond(ACC_NE, eg_next);
+    aa_add_ri64(AX14, AX14, 1);
+    aa_b(eg_cmp);
+
+    aa_bind_label(eg_cmp_eq);
+    aa_add_rr(AX15, AX13, AX12);
+    aa_ldrb(AX10, AX15, 0);
+    aa_cmp_ri(AX10, 61); // '='
+    aa_b_cond(ACC_NE, eg_next);
+    aa_add_ri64(AX15, AX15, 1);
+    aa_str_64(AX29, -8, AX15);
+    aa_mov_rr(AX0, AX15);
+    aa_bl(art_str_len);
+    aa_ldr_64(AX9, AX29, -16);
+    aa_ldr_64(AX15, AX29, -8);
+    aa_stp_64(AX9, 0, AX15, AX0);
+    aa_b(eg_done);
+
+    aa_bind_label(eg_next);
+    aa_add_ri64(AX9, AX9, 8);
+    aa_b(eg_loop);
+
+    aa_bind_label(eg_miss);
+    aa_ldr_64(AX9, AX29, -16);
+    aa_stp_64(AX9, 0, AXZR, AXZR);
+    aa_bind_label(eg_done);
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // read_file(X8=sret, [sp+0]=path) -> X0=sret
+    if (cat_mask & ART_CAT_FS) != 0 {
+    aa_bind_label(art_read_file);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_rf = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_rf, 80);
+    int rf_fail = aa_new_label();
+    int rf_cfail = aa_new_label();
+    int rf_done = aa_new_label();
+
+    aa_str_64(AX29, -48, AX8);
+    aa_ldp_64(AX0, AX1, AX29, 16);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+
+    aa_mov_ri64(AX0, AL_AT_FDCWD);
+    aa_ldr_64(AX1, AX29, -8);
+    aa_mov_ri64(AX2, 0); // O_RDONLY
+    aa_mov_ri64(AX3, 0);
+    alrt_syscall(AL_SYS_OPENAT);
+    aa_str_64(AX29, -16, AX0);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+
+    aa_ldr_64(AX0, AX29, -16);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, rf_fail);
+
+    aa_mov_ri64(AX1, 0);
+    aa_mov_ri64(AX2, 2); // SEEK_END
+    alrt_syscall(AL_SYS_LSEEK);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, rf_cfail);
+    aa_str_64(AX29, -24, AX0);
+
+    aa_ldr_64(AX0, AX29, -16);
+    aa_mov_ri64(AX1, 0);
+    aa_mov_ri64(AX2, 0); // SEEK_SET
+    alrt_syscall(AL_SYS_LSEEK);
+
+    aa_ldr_64(AX0, AX29, -24);
+    int rf_nz = aa_new_label();
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_GT, rf_nz);
+    aa_mov_ri64(AX0, 1);
+    aa_bind_label(rf_nz);
+    aa_add_ri64(AX0, AX0, 1);
+    aa_bl(art_alloc);
+    aa_str_64(AX29, -32, AX0);
+    aa_cbz(AX0, rf_cfail);
+
+    aa_str_64(AX29, -40, AXZR);
+    int rf_loop = aa_new_label();
+    int rf_rdone = aa_new_label();
+    aa_bind_label(rf_loop);
+    aa_ldr_64(AX9, AX29, -40);
+    aa_ldr_64(AX10, AX29, -24);
+    aa_sub_rr(AX2, AX10, AX9);
+    aa_cmp_ri(AX2, 0);
+    aa_b_cond(ACC_LE, rf_rdone);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_ldr_64(AX1, AX29, -32);
+    aa_add_rr(AX1, AX1, AX9);
+    alrt_syscall(AL_SYS_READ);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_EQ, rf_loop);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, rf_rdone);
+    aa_ldr_64(AX9, AX29, -40);
+    aa_add_rr(AX9, AX9, AX0);
+    aa_str_64(AX29, -40, AX9);
+    aa_b(rf_loop);
+
+    aa_bind_label(rf_rdone);
+    aa_ldr_64(AX0, AX29, -16);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_ldr_64(AX10, AX29, -32);
+    aa_ldr_64(AX11, AX29, -40);
+    aa_add_rr(AX12, AX10, AX11);
+    aa_strb(AX12, 0, AXZR);
+    aa_ldr_64(AX9, AX29, -48);
+    aa_stp_64(AX9, 0, AX10, AX11);
+    aa_b(rf_done);
+
+    aa_bind_label(rf_cfail);
+    aa_ldr_64(AX0, AX29, -16);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_bind_label(rf_fail);
+    aa_ldr_64(AX9, AX29, -48);
+    aa_stp_64(AX9, 0, AXZR, AXZR);
+    aa_bind_label(rf_done);
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    alrt_emit_write_or_append(art_write_file, AL_O_WR_TRUNC, true);
+    alrt_emit_write_or_append(art_append_file, AL_O_WR_APPEND, false);
+
+    // file_exists(str path) -> bool
+    alrt_emit_path_bool(art_file_exists, AL_SYS_FACCESSAT, true, 0, 0);
+
+    // file_size(str path) -> int
+    aa_bind_label(art_file_size);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_fs = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_fs, 64);
+    int fs_bad = aa_new_label();
+    int fs_done = aa_new_label();
+    aa_ldp_64(AX0, AX1, AX29, 16);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_mov_ri64(AX0, AL_AT_FDCWD);
+    aa_ldr_64(AX1, AX29, -8);
+    aa_mov_ri64(AX2, 0);
+    aa_mov_ri64(AX3, 0);
+    alrt_syscall(AL_SYS_OPENAT);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, fs_bad);
+    aa_mov_ri64(AX1, 0);
+    aa_mov_ri64(AX2, 2);
+    alrt_syscall(AL_SYS_LSEEK);
+    aa_str_64(AX29, -24, AX0);
+    aa_ldr_64(AX0, AX29, -16);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_ldr_64(AX0, AX29, -24);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, fs_bad);
+    aa_b(fs_done);
+    aa_bind_label(fs_bad);
+    aa_mov_ri64(AX0, -1);
+    aa_bind_label(fs_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // remove_file(str path) -> bool
+    alrt_emit_path_bool(art_remove_file, AL_SYS_UNLINKAT, true, 0, 0);
+
+    // rename_file(str old_p, str new_p) -> bool
+    aa_bind_label(art_rename_file);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_rn = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_rn, 64);
+    aa_ldp_64(AX0, AX1, AX29, 16);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_ldp_64(AX0, AX1, AX29, 32);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -16, AX0);
+
+    aa_mov_ri64(AX0, AL_AT_FDCWD);
+    aa_ldr_64(AX1, AX29, -8);
+    aa_mov_ri64(AX2, AL_AT_FDCWD);
+    aa_ldr_64(AX3, AX29, -16);
+    alrt_syscall(AL_SYS_RENAMEAT);
+    aa_str_64(AX29, -24, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_bl(art_free);
+    aa_ldr_64(AX9, AX29, -24);
+    aa_cmp_ri(AX9, 0);
+    aa_cset(AX0, ACC_EQ);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // stat/dir/fs metadata
+    alrt_emit_stat_kind(art_is_dir, 0x4000);
+    alrt_emit_stat_kind(art_is_file, 0x8000);
+    alrt_emit_stat_kind(art_is_symlink, 0xA000);
+    alrt_emit_path_bool(art_mkdir, AL_SYS_MKDIRAT, true, 493, -1);
+    alrt_emit_path_bool(art_rmdir, AL_SYS_UNLINKAT, true, -1, AL_AT_REMOVEDIR);
+    alrt_emit_path_bool(art_chdir, AL_SYS_CHDIR, false, -1, -1);
+    }
+
+    if (cat_mask & ART_CAT_DIR) != 0 {
+    // dir_open(path: str) -> int (heap DirState: +0=fd, +8=pos, +16=end, +24=buf[16384])
+    aa_bind_label(art_dir_open);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_do = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_do, 48);
+    int do_fail = aa_new_label();
+    int do_done = aa_new_label();
+    aa_ldp_64(AX0, AX1, AX29, 16);
+    aa_bl(art_cstr_copy);
+    aa_str_64(AX29, -8, AX0);
+    aa_mov_ri64(AX0, AL_AT_FDCWD);
+    aa_ldr_64(AX1, AX29, -8);
+    aa_mov_ri64(AX2, AL_O_DIRECTORY); // O_RDONLY | O_DIRECTORY (0x4000 on ARM64 Linux)
+    aa_mov_ri64(AX3, 0);
+    alrt_syscall(AL_SYS_OPENAT);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+    aa_ldr_64(AX0, AX29, -16);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, do_fail);
+    aa_mov_ri64(AX0, 16408);
+    aa_bl(art_alloc);
+    int do_alloc_ok = aa_new_label();
+    aa_cbnz(AX0, do_alloc_ok);
+    aa_ldr_64(AX0, AX29, -16);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_b(do_fail);
+    aa_bind_label(do_alloc_ok);
+    aa_ldr_64(AX9, AX29, -16);
+    aa_str_64(AX0, 0, AX9);
+    aa_str_64(AX0, 8, AXZR);
+    aa_str_64(AX0, 16, AXZR);
+    aa_b(do_done);
+    aa_bind_label(do_fail);
+    aa_mov_ri64(AX0, -1);
+    aa_bind_label(do_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // dir_next_raw(X8=sret, X0=handle, X1=status_out) -> X0=sret
+    aa_bind_label(art_dir_next_raw);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_dn = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_dn, 80);
+    int dn_loop = aa_new_label();
+    int dn_have = aa_new_label();
+    int dn_chk2 = aa_new_label();
+    int dn_emit = aa_new_label();
+    int dn_eof = aa_new_label();
+    int dn_err = aa_new_label();
+    int dn_done = aa_new_label();
+
+    aa_str_64(AX29, -40, AX8);
+    aa_stp_64(AX29, -56, AX0, AX1); // [x29-56]=handle, [x29-48]=status_out
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, dn_err);
+
+    aa_bind_label(dn_loop);
+    aa_ldr_64(AX9, AX29, -56);
+    aa_ldr_64(AX10, AX9, 8);  // pos
+    aa_ldr_64(AX11, AX9, 16); // end
+    aa_cmp_rr(AX10, AX11);
+    aa_b_cond(ACC_LT, dn_have);
+
+    aa_ldr_64(AX0, AX9, 0);
+    aa_add_ri64(AX1, AX9, 24);
+    aa_mov_ri64(AX2, 16384);
+    alrt_syscall(AL_SYS_GETDENTS64);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_EQ, dn_loop);
+    aa_cbz(AX0, dn_eof);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, dn_err);
+    aa_ldr_64(AX9, AX29, -56);
+    aa_str_64(AX9, 8, AXZR);
+    aa_str_64(AX9, 16, AX0);
+    aa_mov_ri64(AX10, 0);
+
+    aa_bind_label(dn_have);
+    aa_add_ri64(AX12, AX9, 24);
+    aa_add_rr(AX12, AX12, AX10); // dirent64*
+    aa_ldrh(AX13, AX12, 16);     // d_reclen
+    aa_cbz(AX13, dn_err);
+    aa_add_rr(AX10, AX10, AX13);
+    aa_str_64(AX9, 8, AX10);
+    aa_add_ri64(AX14, AX12, 19); // d_name
+    aa_str_64(AX29, -8, AX14);
+    aa_mov_rr(AX0, AX14);
+    aa_bl(art_str_len);
+    aa_str_64(AX29, -16, AX0);
+    aa_ldr_64(AX14, AX29, -8);
+
+    aa_cmp_ri(AX0, 1);
+    aa_b_cond(ACC_NE, dn_chk2);
+    aa_ldrb(AX11, AX14, 0);
+    aa_cmp_ri(AX11, 46);
+    aa_b_cond(ACC_EQ, dn_loop);
+    aa_b(dn_emit);
+
+    aa_bind_label(dn_chk2);
+    aa_cmp_ri(AX0, 2);
+    aa_b_cond(ACC_NE, dn_emit);
+    aa_ldrb(AX11, AX14, 0);
+    aa_cmp_ri(AX11, 46);
+    aa_b_cond(ACC_NE, dn_emit);
+    aa_ldrb(AX11, AX14, 1);
+    aa_cmp_ri(AX11, 46);
+    aa_b_cond(ACC_EQ, dn_loop);
+
+    aa_bind_label(dn_emit);
+    aa_ldr_64(AX9, AX29, -16);
+    aa_add_ri64(AX0, AX9, 1);
+    aa_bl(art_alloc);
+    aa_cbz(AX0, dn_err);
+    aa_str_64(AX29, -24, AX0);
+    aa_ldr_64(AX1, AX29, -8);
+    aa_ldr_64(AX2, AX29, -16);
+    aa_bl(art_copy_bytes);
+    aa_ldr_64(AX0, AX29, -24);
+    aa_ldr_64(AX1, AX29, -16);
+    aa_add_rr(AX9, AX0, AX1);
+    aa_strb(AX9, 0, AXZR);
+    aa_ldr_64(AX10, AX29, -48);
+    int dn_s1 = aa_new_label();
+    aa_cbz(AX10, dn_s1);
+    aa_mov_ri64(AX11, 1);
+    aa_str_64(AX10, 0, AX11);
+    aa_bind_label(dn_s1);
+    aa_ldr_64(AX9, AX29, -40);
+    aa_stp_64(AX9, 0, AX0, AX1);
+    aa_b(dn_done);
+
+    aa_bind_label(dn_eof);
+    aa_ldr_64(AX10, AX29, -48);
+    int dn_s2 = aa_new_label();
+    aa_cbz(AX10, dn_s2);
+    aa_str_64(AX10, 0, AXZR);
+    aa_bind_label(dn_s2);
+    aa_ldr_64(AX9, AX29, -40);
+    aa_stp_64(AX9, 0, AXZR, AXZR);
+    aa_b(dn_done);
+
+    aa_bind_label(dn_err);
+    aa_ldr_64(AX10, AX29, -48);
+    int dn_s3 = aa_new_label();
+    aa_cbz(AX10, dn_s3);
+    aa_mov_ri64(AX11, -1);
+    aa_str_64(AX10, 0, AX11);
+    aa_bind_label(dn_s3);
+    aa_ldr_64(AX9, AX29, -40);
+    aa_stp_64(AX9, 0, AXZR, AXZR);
+
+    aa_bind_label(dn_done);
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // dir_close(X0=handle) -> void
+    aa_bind_label(art_dir_close);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_dc = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_dc, 16);
+    int dc_done = aa_new_label();
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LE, dc_done);
+    aa_str_64(AX29, -8, AX0);
+    aa_ldr_64(AX0, AX0, 0);
+    alrt_syscall(AL_SYS_CLOSE);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+    aa_bind_label(dc_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+    }
+
+    // getcwd_raw(X8=sret, X0=ok_out) -> X0=sret
+    if (cat_mask & ART_CAT_FS) != 0 {
+    aa_bind_label(art_getcwd_raw);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_gw = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_gw, 32);
+    int gw_bad = aa_new_label();
+    int gw_done = aa_new_label();
+    aa_stp_64(AX29, -24, AX8, AX0); // [x29-24]=sret, [x29-16]=ok_out
+    aa_mov_ri64(AX0, 4096);
+    aa_bl(art_alloc);
+    aa_cbz(AX0, gw_bad);
+    aa_str_64(AX29, -8, AX0);
+    aa_mov_ri64(AX1, 4096);
+    alrt_syscall(AL_SYS_GETCWD);
+    aa_cmp_ri(AX0, 0);
+    int gw_ok = aa_new_label();
+    aa_b_cond(ACC_GT, gw_ok);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_free);
+    aa_b(gw_bad);
+
+    aa_bind_label(gw_ok);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_bl(art_str_len);
+    aa_ldr_64(AX10, AX29, -16);
+    int gw_s1 = aa_new_label();
+    aa_cbz(AX10, gw_s1);
+    aa_mov_ri64(AX11, 1);
+    aa_strb(AX10, 0, AX11);
+    aa_bind_label(gw_s1);
+    aa_ldr_64(AX9, AX29, -24);
+    aa_ldr_64(AX10, AX29, -8);
+    aa_stp_64(AX9, 0, AX10, AX0);
+    aa_b(gw_done);
+
+    aa_bind_label(gw_bad);
+    aa_ldr_64(AX10, AX29, -16);
+    int gw_s2 = aa_new_label();
+    aa_cbz(AX10, gw_s2);
+    aa_strb(AX10, 0, AXZR);
+    aa_bind_label(gw_s2);
+    aa_ldr_64(AX9, AX29, -24);
+    aa_stp_64(AX9, 0, AXZR, AXZR);
+    aa_bind_label(gw_done);
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+    }
+
+    alrt_emit_process_runtime(envp_off, cat_mask);
+
+    // clock_monotonic_ns() -> int (vDSO __kernel_clock_gettime via AT_SYSINFO_EHDR, fallback svc #0)
+    if (cat_mask & ART_CAT_TIME) != 0 {
+    int vdso_sym_off = aa_add_rodata_cstr("__kernel_clock_gettime");
+    aa_bind_label(art_clock_monotonic_ns);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -32);
+    int clk_have = aa_new_label();
+    int clk_sys = aa_new_label();
+    int clk_vdso_call = aa_new_label();
+    int clk_resolve_fail = aa_new_label();
+    int clk_conv = aa_new_label();
+    int clk_ph_loop = aa_new_label();
+    int clk_ph_next = aa_new_label();
+    int clk_ph_done = aa_new_label();
+    int clk_dyn_loop = aa_new_label();
+    int clk_dyn_done = aa_new_label();
+    int clk_sym_loop = aa_new_label();
+    int clk_sym_cmp = aa_new_label();
+    int clk_sym_next = aa_new_label();
+    int clk_sym_found = aa_new_label();
+    int clk_dyn_str = aa_new_label();
+    int clk_dyn_sym = aa_new_label();
+    int clk_dyn_next = aa_new_label();
+    int clk_ph_dyn = aa_new_label();
+
+    aa_load_addr(AX9, AREL_DATA, vdso_clk_off);
+    aa_ldr_64(AX10, AX9, 0);
+    aa_cmp_ri(AX10, 0);
+    aa_b_cond(ACC_GT, clk_vdso_call);
+    aa_b_cond(ACC_LT, clk_sys);
+
+    // Lazy resolve __kernel_clock_gettime from mapped vDSO ELF64 (PT_LOAD + PT_DYNAMIC + DT_HASH)
+    aa_load_addr(AX9, AREL_DATA, vdso_ehdr_off);
+    aa_ldr_64(AX9, AX9, 0); // B = vdso base
+    aa_cbz(AX9, clk_resolve_fail);
+    aa_ldr_32(AX10, AX9, 0);
+    aa_mov_ri64(AX11, 0x464C457F);
+    aa_cmp_rr(AX10, AX11);
+    aa_b_cond(ACC_NE, clk_resolve_fail);
+    aa_ldr_64(AX10, AX9, 32); // e_phoff
+    aa_add_rr(AX10, AX9, AX10); // phdr ptr
+    aa_ldrh(AX11, AX9, 54);   // e_phentsize
+    aa_ldrh(AX12, AX9, 56);   // e_phnum
+    aa_mov_ri64(AX13, 0);     // load_bias
+    aa_mov_ri64(AX14, 0);     // dyn ptr
+    aa_mov_ri64(AX15, 0);     // saw_load
+
+    aa_bind_label(clk_ph_loop);
+    aa_cbz(AX12, clk_ph_done);
+    aa_ldr_32(AX0, AX10, 0); // p_type
+    aa_cmp_ri(AX0, 1); // PT_LOAD
+    aa_b_cond(ACC_NE, clk_ph_dyn);
+    aa_cbnz(AX15, clk_ph_next);
+    aa_ldr_64(AX1, AX10, 16); // p_vaddr
+    aa_sub_rr(AX13, AX9, AX1);
+    aa_mov_ri64(AX15, 1);
+    aa_b(clk_ph_next);
+    aa_bind_label(clk_ph_dyn);
+    aa_cmp_ri(AX0, 2); // PT_DYNAMIC
+    aa_b_cond(ACC_NE, clk_ph_next);
+    aa_ldr_64(AX1, AX10, 8); // p_offset
+    aa_add_rr(AX14, AX9, AX1);
+    aa_bind_label(clk_ph_next);
+    aa_add_rr(AX10, AX10, AX11);
+    aa_add_ri64(AX12, AX12, -1);
+    aa_b(clk_ph_loop);
+
+    aa_bind_label(clk_ph_done);
+    aa_cbz(AX14, clk_resolve_fail);
+    aa_cbz(AX15, clk_resolve_fail);
+    aa_mov_ri64(AX10, 0); // hash ptr (DT_HASH)
+    aa_mov_ri64(AX11, 0); // strtab ptr
+    aa_mov_ri64(AX12, 0); // symtab ptr
+    aa_mov_ri64(AX2, 0);  // gnu_hash ptr (DT_GNU_HASH)
+    int clk_dyn_ghash = aa_new_label();
+    aa_bind_label(clk_dyn_loop);
+    aa_ldr_64(AX0, AX14, 0); // d_tag
+    aa_cbz(AX0, clk_dyn_done);
+    aa_ldr_64(AX1, AX14, 8); // d_val
+    aa_cmp_ri(AX0, 4); // DT_HASH
+    aa_b_cond(ACC_NE, clk_dyn_ghash);
+    aa_cmp_rr(AX1, AX9);
+    int clk_h_ok = aa_new_label();
+    aa_b_cond(ACC_CS, clk_h_ok);
+    aa_add_rr(AX1, AX1, AX13);
+    aa_bind_label(clk_h_ok);
+    aa_mov_rr(AX10, AX1);
+    aa_b(clk_dyn_next);
+    aa_bind_label(clk_dyn_ghash);
+    aa_mov_ri64(AX3, 0x6FFFFEF5); // DT_GNU_HASH
+    aa_cmp_rr(AX0, AX3);
+    aa_b_cond(ACC_NE, clk_dyn_str);
+    aa_cmp_rr(AX1, AX9);
+    int clk_gh_ok = aa_new_label();
+    aa_b_cond(ACC_CS, clk_gh_ok);
+    aa_add_rr(AX1, AX1, AX13);
+    aa_bind_label(clk_gh_ok);
+    aa_mov_rr(AX2, AX1);
+    aa_b(clk_dyn_next);
+    aa_bind_label(clk_dyn_str);
+    aa_cmp_ri(AX0, 5); // DT_STRTAB
+    aa_b_cond(ACC_NE, clk_dyn_sym);
+    aa_cmp_rr(AX1, AX9);
+    int clk_s_ok = aa_new_label();
+    aa_b_cond(ACC_CS, clk_s_ok);
+    aa_add_rr(AX1, AX1, AX13);
+    aa_bind_label(clk_s_ok);
+    aa_mov_rr(AX11, AX1);
+    aa_b(clk_dyn_next);
+    aa_bind_label(clk_dyn_sym);
+    aa_cmp_ri(AX0, 6); // DT_SYMTAB
+    aa_b_cond(ACC_NE, clk_dyn_next);
+    aa_cmp_rr(AX1, AX9);
+    int clk_y_ok = aa_new_label();
+    aa_b_cond(ACC_CS, clk_y_ok);
+    aa_add_rr(AX1, AX1, AX13);
+    aa_bind_label(clk_y_ok);
+    aa_mov_rr(AX12, AX1);
+    aa_bind_label(clk_dyn_next);
+    aa_add_ri64(AX14, AX14, 16);
+    aa_b(clk_dyn_loop);
+
+    aa_bind_label(clk_dyn_done);
+    aa_cbz(AX11, clk_resolve_fail);
+    aa_cbz(AX12, clk_resolve_fail);
+    int clk_use_gh = aa_new_label();
+    int clk_have_nchain = aa_new_label();
+    aa_cbz(AX10, clk_use_gh);
+    aa_ldr_32(AX14, AX10, 4); // nchain from DT_HASH
+    aa_b(clk_have_nchain);
+
+    aa_bind_label(clk_use_gh);
+    aa_cbz(AX2, clk_resolve_fail);
+    // Derive sym count from DT_GNU_HASH: max(buckets) then walk chain until bit0 == 1.
+    aa_ldr_32(AX3, AX2, 0);   // nbuckets
+    aa_ldr_32(AX4, AX2, 4);   // symoffset
+    aa_ldr_32(AX5, AX2, 8);   // bloom_size
+    aa_lsl_ri(AX5, AX5, 3);
+    aa_add_ri64(AX5, AX5, 16);
+    aa_add_rr(AX5, AX2, AX5); // buckets ptr
+    aa_mov_ri64(AX14, 0);     // max_sym
+    aa_mov_ri64(AX6, 0);      // bi
+    int clk_gb_loop = aa_new_label();
+    int clk_gb_skip = aa_new_label();
+    int clk_gb_done = aa_new_label();
+    aa_bind_label(clk_gb_loop);
+    aa_cmp_rr(AX6, AX3);
+    aa_b_cond(ACC_GE, clk_gb_done);
+    aa_lsl_ri(AX7, AX6, 2);
+    aa_add_rr(AX7, AX5, AX7);
+    aa_ldr_32(AX7, AX7, 0);
+    aa_cmp_rr(AX7, AX14);
+    aa_b_cond(ACC_LE, clk_gb_skip);
+    aa_mov_rr(AX14, AX7);
+    aa_bind_label(clk_gb_skip);
+    aa_add_ri64(AX6, AX6, 1);
+    aa_b(clk_gb_loop);
+    aa_bind_label(clk_gb_done);
+    aa_cmp_rr(AX14, AX4);
+    aa_b_cond(ACC_LT, clk_resolve_fail);
+    // chains = buckets + nbuckets * 4
+    aa_lsl_ri(AX3, AX3, 2);
+    aa_add_rr(AX5, AX5, AX3);
+    int clk_gc_loop = aa_new_label();
+    aa_bind_label(clk_gc_loop);
+    aa_sub_rr(AX6, AX14, AX4);
+    aa_lsl_ri(AX6, AX6, 2);
+    aa_add_rr(AX6, AX5, AX6);
+    aa_ldr_32(AX7, AX6, 0);
+    aa_add_ri64(AX14, AX14, 1);
+    aa_mov_ri64(AX6, 1);
+    aa_and_rr(AX7, AX7, AX6);
+    aa_cbz(AX7, clk_gc_loop);
+
+    aa_bind_label(clk_have_nchain);
+    aa_mov_ri64(AX15, 1);     // sym idx 1..nchain-1
+    aa_load_addr(AX10, AREL_RODATA, vdso_sym_off);
+    aa_bind_label(clk_sym_loop);
+    aa_cmp_rr(AX15, AX14);
+    aa_b_cond(ACC_GE, clk_resolve_fail);
+    aa_mov_ri64(AX0, 24);
+    aa_mul_rr(AX0, AX15, AX0);
+    aa_add_rr(AX0, AX12, AX0); // Elf64_Sym*
+    aa_ldr_32(AX1, AX0, 0);    // st_name
+    aa_add_rr(AX1, AX11, AX1); // sym name cstr
+    aa_mov_rr(AX2, AX10);      // target "__kernel_clock_gettime"
+    aa_bind_label(clk_sym_cmp);
+    aa_ldrb(AX3, AX1, 0);
+    aa_ldrb(AX4, AX2, 0);
+    aa_cmp_rr(AX3, AX4);
+    aa_b_cond(ACC_NE, clk_sym_next);
+    aa_cbz(AX3, clk_sym_found);
+    aa_add_ri64(AX1, AX1, 1);
+    aa_add_ri64(AX2, AX2, 1);
+    aa_b(clk_sym_cmp);
+    aa_bind_label(clk_sym_next);
+    aa_add_ri64(AX15, AX15, 1);
+    aa_b(clk_sym_loop);
+
+    aa_bind_label(clk_sym_found);
+    aa_ldr_64(AX10, AX0, 8); // st_value
+    aa_cbz(AX10, clk_resolve_fail);
+    aa_add_rr(AX10, AX13, AX10);
+    aa_load_addr(AX9, AREL_DATA, vdso_clk_off);
+    aa_str_64(AX9, 0, AX10);
+    aa_b(clk_vdso_call);
+
+    aa_bind_label(clk_resolve_fail);
+    aa_mov_ri64(AX10, -1);
+    aa_load_addr(AX9, AREL_DATA, vdso_clk_off);
+    aa_str_64(AX9, 0, AX10);
+    aa_b(clk_sys);
+
+    aa_bind_label(clk_vdso_call);
+    aa_mov_ri64(AX0, 1); // CLOCK_MONOTONIC
+    aa_mov_rr(AX1, ASP);
+    aa_blr(AX10);
+    aa_cbz(AX0, clk_conv);
+
+    aa_bind_label(clk_sys);
+    aa_mov_ri64(AX0, 1); // CLOCK_MONOTONIC
+    aa_mov_rr(AX1, ASP);
+    alrt_syscall(AL_SYS_CLOCK_GETTIME);
+
+    aa_bind_label(clk_conv);
+    aa_ldr_64(AX9, ASP, 0);
+    aa_ldr_64(AX10, ASP, 8);
+    aa_mov_ri64(AX11, 1000000000);
+    aa_mul_rr(AX9, AX9, AX11);
+    aa_add_rr(AX0, AX9, AX10);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+    aa_bind_label(clk_have);
+    aa_ret();
+
+    // sleep_ms(X0=ms) -> void
+    aa_bind_label(art_sleep_ms);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -32);
+    int slp_done = aa_new_label();
+    int slp_retry = aa_new_label();
+    aa_mov_rr(AX9, AX0);
+    aa_cmp_ri(AX9, 0);
+    aa_b_cond(ACC_LE, slp_done);
+    aa_mov_ri64(AX10, 1000);
+    aa_sdiv_rr(AX11, AX9, AX10);
+    aa_msub_rrrr(AX12, AX11, AX10, AX9);
+    aa_mov_ri64(AX13, 1000000);
+    aa_mul_rr(AX12, AX12, AX13);
+    aa_str_64(AX29, -16, AX11);
+    aa_str_64(AX29, -8, AX12);
+    aa_bind_label(slp_retry);
+    aa_add_ri64(AX0, AX29, -16);
+    aa_add_ri64(AX1, AX29, -32);
+    alrt_syscall(AL_SYS_NANOSLEEP);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_NE, slp_done);
+    aa_ldr_64(AX11, AX29, -32);
+    aa_ldr_64(AX12, AX29, -24);
+    aa_str_64(AX29, -16, AX11);
+    aa_str_64(AX29, -8, AX12);
+    aa_b(slp_retry);
+    aa_bind_label(slp_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+    }
+
+    // atomic_add(*int ptr, int delta) -> int (optional LSE ldaddal; no redundant dmb ish)
+    if (cat_mask & ART_CAT_THREAD) != 0 {
+    art_emit_atomics();
+
+    // thread_spawn(X0=entry, X1=arg) -> X0=handle
+    // Note ARM64 CONFIG_CLONE_BACKWARDS arg order:
+    //   clone(flags, child_stack, ptid, tls, ctid) -> X0..X4.
+    aa_bind_label(art_thread_spawn);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    int sub_ts = aa_sub_sp_patchable();
+    aa_patch_sub_sp(sub_ts, 32);
+    int ts_fail_unmap = aa_new_label();
+    int ts_fail = aa_new_label();
+    int ts_child = aa_new_label();
+    int ts_done = aa_new_label();
+
+    aa_stp_64(AX29, -32, AX0, AX1); // [x29-32]=entry, [x29-24]=arg
+    // 1 MiB layout: [0..64K)=ctx/ctid RW, [64K..128K)=PROT_NONE guard, [128K..1M)=stack
+    aa_mov_ri64(AX0, 0);
+    aa_mov_ri64(AX1, 1048576);
+    aa_mov_ri64(AX2, 3);
+    aa_mov_ri64(AX3, 0x22);
+    aa_mov_ri64(AX4, -1);
+    aa_mov_ri64(AX5, 0);
+    alrt_syscall(AL_SYS_MMAP);
+    aa_mov_ri64(AX14, -4095);
+    aa_cmp_rr(AX0, AX14);
+    aa_b_cond(ACC_CS, ts_fail);
+
+    aa_mov_ri64(AX9, 1);
+    aa_str_64(AX0, 0, AX9); // ctid slot initially non-zero
+    aa_ldp_64(AX10, AX11, AX29, -32);
+    aa_stp_64(AX0, 8, AX10, AX11);
+    aa_str_64(AX29, -8, AX0);
+
+    // Protect guard page between ctid/ctx and bottom of thread stack.
+    aa_mov_ri64(AX12, 65536);
+    aa_add_rr(AX0, AX0, AX12);
+    aa_mov_ri64(AX1, 65536);
+    aa_mov_ri64(AX2, 0); // PROT_NONE
+    alrt_syscall(AL_SYS_MPROTECT);
+
+    aa_ldr_64(AX0, AX29, -8);
+    aa_mov_ri64(AX12, 1048560); // 16-byte aligned top-of-stack slot
+    aa_add_rr(AX1, AX0, AX12);
+    aa_str_64(AX1, 0, AX0);
+
+    aa_mov_rr(AX4, AX0); // ctid in X4 (ARM64)
+    aa_mov_ri64(AX0, AL_CLONE_THREAD_FLAGS);
+    aa_mov_ri64(AX2, 0); // ptid
+    aa_mov_ri64(AX3, 0); // tls
+    alrt_syscall(AL_SYS_CLONE);
+    aa_cbz(AX0, ts_child);
+    aa_cmp_ri(AX0, 0);
+    aa_b_cond(ACC_LT, ts_fail_unmap);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_b(ts_done);
+
+    aa_bind_label(ts_child);
+    aa_ldr_64(AX19, ASP, 0);
+    aa_mov_ri64(AX29, 0);
+    aa_mov_ri64(AX30, 0);
+    aa_add_ri64(ASP, ASP, -16);
+    aa_ldr_64(AX0, AX19, 16);
+    aa_ldr_64(AX10, AX19, 8);
+    aa_blr(AX10);
+    aa_mov_ri64(AX0, 0);
+    alrt_syscall(AL_SYS_EXIT);
+
+    aa_bind_label(ts_fail_unmap);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_mov_ri64(AX1, 1048576);
+    alrt_syscall(AL_SYS_MUNMAP);
+    aa_bind_label(ts_fail);
+    aa_mov_ri64(AX0, 0);
+    aa_bind_label(ts_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    // thread_join(X0=handle) -> X0=bool
+    aa_bind_label(art_thread_join);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_add_ri64(ASP, ASP, -16);
+    int tj_fail = aa_new_label();
+    int tj_wait = aa_new_label();
+    int tj_free = aa_new_label();
+    int tj_done = aa_new_label();
+    aa_cbz(AX0, tj_fail);
+    aa_str_64(AX29, -8, AX0);
+    aa_bind_label(tj_wait);
+    aa_ldr_32(AX2, AX0, 0);
+    aa_cbz(AX2, tj_free);
+    aa_mov_ri64(AX1, 0); // FUTEX_WAIT
+    aa_mov_ri64(AX3, 0); // timeout = NULL
+    aa_mov_ri64(AX4, 0);
+    aa_mov_ri64(AX5, 0);
+    alrt_syscall(AL_SYS_FUTEX);
+    // Abort loop on fatal futex errors (anything < 0 except -EAGAIN=-11 and -EINTR=-4).
+    aa_cmp_ri(AX0, 0);
+    int tj_reloop = aa_new_label();
+    aa_b_cond(ACC_GE, tj_reloop);
+    aa_cmp_ri(AX0, -11);
+    aa_b_cond(ACC_EQ, tj_reloop);
+    aa_cmp_ri(AX0, AL_EINTR);
+    aa_b_cond(ACC_NE, tj_fail);
+    aa_bind_label(tj_reloop);
+    aa_ldr_64(AX0, AX29, -8);
+    aa_b(tj_wait);
+    aa_bind_label(tj_free);
+    aa_mov_ri64(AX1, 1048576);
+    alrt_syscall(AL_SYS_MUNMAP);
+    aa_mov_ri64(AX0, 1);
+    aa_b(tj_done);
+    aa_bind_label(tj_fail);
+    aa_mov_ri64(AX0, 0);
+    aa_bind_label(tj_done);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+    }
+
+    art_emit_str_concat_rt();
+    art_emit_panic_loc();
+
+    // Dynamic loading unavailable in static Linux ELF64 binaries.
+    if (cat_mask & ART_CAT_DL) != 0 {
+    str dl_err_msg = "dynamic loading is unavailable in static Linux ELF64 binaries (use in-process ffi_call6 or linux_syscall6)";
+    int off_dl_err = aa_add_rodata_cstr(dl_err_msg);
+
+    // dl_error(X8=sret) -> X0=sret
+    aa_bind_label(art_dl_error);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_mov_rr(AX9, AX8);
+    aa_load_addr(AX10, AREL_DATA, dl_err_len_off);
+    aa_ldr_64(AX11, AX10, 0);
+    int dle_empty = aa_new_label();
+    int dle_done = aa_new_label();
+    aa_cmp_ri(AX11, 0);
+    aa_b_cond(ACC_LE, dle_empty);
+    aa_load_addr(AX10, AREL_DATA, dl_err_ptr_off);
+    aa_ldr_64(AX12, AX10, 0);
+    aa_stp_64(AX9, 0, AX12, AX11);
+    aa_b(dle_done);
+    aa_bind_label(dle_empty);
+    aa_stp_64(AX9, 0, AXZR, AXZR);
+    aa_bind_label(dle_done);
+    aa_mov_rr(AX0, AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    aa_bind_label(art_dl_open);
+    aa_load_addr(AX9, AREL_RODATA, off_dl_err);
+    aa_load_addr(AX10, AREL_DATA, dl_err_ptr_off);
+    aa_str_64(AX10, 0, AX9);
+    aa_load_addr(AX10, AREL_DATA, dl_err_len_off);
+    aa_mov_ri64(AX11, dl_err_msg.len);
+    aa_str_64(AX10, 0, AX11);
+    aa_mov_ri64(AX0, 0);
+    aa_ret();
+
+    aa_bind_label(art_dl_sym);
+    aa_b(art_dl_open);
+
+    aa_bind_label(art_dl_close);
+    aa_mov_ri64(AX0, 0);
+    aa_ret();
+
+    // In-process AAPCS64 FFI call trampolines (ABI v2: X0=fnPtr, X1..X6=args)
+    aa_bind_label(art_ffi_call6);
+    aa_stp_fp_lr_pre();
+    aa_mov_rr(AX29, ASP);
+    aa_mov_rr(AX9, AX0);
+    aa_mov_rr(AX0, AX1);
+    aa_mov_rr(AX1, AX2);
+    aa_mov_rr(AX2, AX3);
+    aa_mov_rr(AX3, AX4);
+    aa_mov_rr(AX4, AX5);
+    aa_mov_rr(AX5, AX6);
+    aa_blr(AX9);
+    aa_mov_rr(ASP, AX29);
+    aa_ldp_fp_lr_post();
+    aa_ret();
+
+    int afca_pass = 0;
+    while afca_pass < 2 {
+        bool ret_fp = afca_pass == 1;
+        aa_bind_label(if ret_fp { art_ffi_call_abi_f64 } else { art_ffi_call_abi });
+        aa_stp_fp_lr_pre();
+        aa_mov_rr(AX29, ASP);
+        aa_add_ri64(ASP, ASP, -256);
+        int sr = 0;
+        while sr < 7 {
+            aa_str_64(AX29, -8 - sr * 8, 19 + sr);
+            sr += 1;
+        }
+        int afca_zero = aa_new_label();
+        int afca_ok_ptr = aa_new_label();
+        int afca_loop = aa_new_label();
+        int afca_call = aa_new_label();
+        int afca_epilogue = aa_new_label();
+
+        aa_mov_rr(AX19, AX0);
+        aa_mov_rr(AX20, AX1);
+        aa_mov_rr(AX21, AX2);
+        aa_mov_rr(AX22, AX3);
+        aa_cbz(AX19, afca_zero);
+        aa_cmp_ri(AX22, 0);
+        aa_b_cond(ACC_LT, afca_zero);
+        aa_cmp_ri(AX22, 16);
+        aa_b_cond(ACC_GT, afca_zero);
+        aa_cbz(AX22, afca_call);
+        aa_cbnz(AX20, afca_ok_ptr);
+        aa_bind_label(afca_zero);
+        if ret_fp {
+            aa_fmov_gp_to_d(AD0, AXZR);
+        } else {
+            aa_mov_ri64(AX0, 0);
+        }
+        aa_b(afca_epilogue);
+
+        aa_bind_label(afca_ok_ptr);
+        aa_mov_ri64(AX23, 0);
+        aa_mov_ri64(AX24, 0);
+        aa_mov_ri64(AX25, 0);
+        aa_mov_ri64(AX14, 0);
+        aa_bind_label(afca_loop);
+        aa_cmp_rr(AX14, AX22);
+        aa_b_cond(ACC_GE, afca_call);
+        aa_ldr_64_idx(AX9, AX20, AX14);
+        aa_mov_ri64(AX10, 0);
+        int afca_kind_done = aa_new_label();
+        aa_cbz(AX21, afca_kind_done);
+        aa_add_rr(AX11, AX21, AX14);
+        aa_ldrb(AX10, AX11, 0);
+        aa_bind_label(afca_kind_done);
+        int afca_is_fp = aa_new_label();
+        int afca_stk = aa_new_label();
+        int afca_next = aa_new_label();
+        aa_cbnz(AX10, afca_is_fp);
+        aa_cmp_ri(AX23, 8);
+        aa_b_cond(ACC_GE, afca_stk);
+        aa_add_ri64(AX11, AX29, -128);
+        aa_str_64_idx(AX11, AX23, AX9);
+        aa_add_ri64(AX23, AX23, 1);
+        aa_b(afca_next);
+        aa_bind_label(afca_is_fp);
+        aa_cmp_ri(AX24, 8);
+        aa_b_cond(ACC_GE, afca_stk);
+        int di = 0;
+        while di < 8 {
+            int afca_skip_d = aa_new_label();
+            aa_cmp_ri(AX24, di);
+            aa_b_cond(ACC_NE, afca_skip_d);
+            aa_fmov_gp_to_d(di, AX9);
+            aa_add_ri64(AX24, AX24, 1);
+            aa_b(afca_next);
+            aa_bind_label(afca_skip_d);
+            di += 1;
+        }
+        aa_bind_label(afca_stk);
+        aa_str_64_idx(ASP, AX25, AX9);
+        aa_add_ri64(AX25, AX25, 1);
+        aa_bind_label(afca_next);
+        aa_add_ri64(AX14, AX14, 1);
+        aa_b(afca_loop);
+        aa_bind_label(afca_call);
+        int li = 0;
+        while li < 8 {
+            aa_ldr_64(li, AX29, -128 + li * 8);
+            li += 1;
+        }
+        aa_blr(AX19);
+        // Under ABI v2, float return is already in D0 and int return is already in X0.
+        aa_bind_label(afca_epilogue);
+        int rr = 0;
+        while rr < 7 {
+            aa_ldr_64(19 + rr, AX29, -8 - rr * 8);
+            rr += 1;
+        }
+        aa_mov_rr(ASP, AX29);
+        aa_ldp_fp_lr_post();
+        aa_ret();
+        afca_pass += 1;
+    }
+    }
+
+    // linux_syscall6(X0=num, X1..X6=a0..a5) => X0=int (leaf)
+    if (cat_mask & ART_CAT_SYSCALL) != 0 {
+    aa_bind_label(art_linux_syscall6);
+    aa_mov_rr(AX8, AX0);
+    aa_mov_rr(AX0, AX1);
+    aa_mov_rr(AX1, AX2);
+    aa_mov_rr(AX2, AX3);
+    aa_mov_rr(AX3, AX4);
+    aa_mov_rr(AX4, AX5);
+    aa_mov_rr(AX5, AX6);
+    aa_svc(0);
+    aa_ret();
+    }
+
+    art_emit_closure_rc();
+
+    // env_raw_ptr() -> X0=*u8 (acquire ordering)
+    aa_bind_label(art_env_raw_ptr);
+    aa_load_addr(AX9, AREL_DATA, envp_off);
+    aa_emit_u32(0xC8DFFC00 | (AX9 << 5) | AX0); // ldar x0, [x9]
+    aa_ret();
+
+    // env_swap_raw(X0=new_envp) -> void (release ordering)
+    aa_bind_label(art_env_swap_raw);
+    aa_load_addr(AX9, AREL_DATA, envp_off);
+    aa_emit_u32(0xC89FFC00 | (AX9 << 5) | AX0); // stlr x0, [x9]
+    aa_ret();
+}

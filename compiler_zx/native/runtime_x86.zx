@@ -1,0 +1,858 @@
+//! Shared OS-agnostic i386 (x86-32) runtime primitives and 64-bit arithmetic helpers.
+//!
+//! Calling convention (cdecl-style stack ABI):
+//! - Arguments passed right-to-left on stack at `[esp + 4..]`, 4-byte aligned.
+//! - Scalar 64-bit (`int`, `u64`) returns in `EDX:EAX` (low in `EAX`, high in `EDX`).
+//! - Scalar <= 32-bit (`*T`, `fn`, `i32`, `u32`, `bool`, etc.) returns in `EAX`.
+//! - Floating-point (`float`, `f32`) returns in `XMM0`.
+//! - Aggregate returns use a hidden `sret` pointer as the first stack argument.
+
+import "./x86_asm";
+
+// Runtime routine labels.
+int r86_entry_start = -1;
+int r86_print = -1;
+int r86_eprint = -1;
+int r86_read_byte = -1;
+int r86_exit_proc = -1;
+int r86_alloc = -1;
+int r86_realloc_bytes = -1;
+int r86_free = -1;
+int r86_str_free = -1;
+int r86_copy_bytes = -1;
+int r86_str_eq = -1;
+int r86_str_cmp = -1;
+int r86_str_concat = -1;
+int r86_str_from_parts = -1;
+int r86_arg_count = -1;
+int r86_arg_get = -1;
+int r86_env_get = -1;
+int r86_env_raw_ptr = -1;
+int r86_env_swap_raw = -1;
+int r86_read_file = -1;
+int r86_write_file = -1;
+int r86_append_file = -1;
+int r86_file_exists = -1;
+int r86_file_size = -1;
+int r86_remove_file = -1;
+int r86_rename_file = -1;
+int r86_is_dir = -1;
+int r86_is_file = -1;
+int r86_is_symlink = -1;
+int r86_mkdir = -1;
+int r86_rmdir = -1;
+int r86_dir_open = -1;
+int r86_dir_next_raw = -1;
+int r86_dir_close = -1;
+int r86_getcwd_raw = -1;
+int r86_chdir = -1;
+int r86_run_cmd = -1;
+int r86_run_cmd_capture_raw = -1;
+int r86_clock_monotonic_ns = -1;
+int r86_sleep_ms = -1;
+int r86_atomic_add = -1;
+int r86_atomic_cas = -1;
+int r86_thread_spawn = -1;
+int r86_thread_join = -1;
+int r86_dl_open = -1;
+int r86_dl_sym = -1;
+int r86_dl_close = -1;
+int r86_dl_error = -1;
+int r86_ffi_call6 = -1;
+int r86_ffi_call_abi = -1;
+int r86_ffi_call_abi_f64 = -1;
+int r86_linux_syscall6 = -1;
+int r86_panic_loc = -1;
+int r86_closure_retain = -1;
+int r86_closure_release = -1;
+int r86_os_id = -1;
+int r86_arch_id = -1;
+
+// Pure-i386 64-bit integer helpers.
+int r86_udivmod64 = -1; // (__udivmod64(alo, ahi, blo, bhi, *qlo, *qhi, *rlo, *rhi))
+int r86_idiv64 = -1;    // (alo, ahi, blo, bhi) -> EDX:EAX
+int r86_irem64 = -1;    // (alo, ahi, blo, bhi) -> EDX:EAX
+int r86_udiv64 = -1;    // (alo, ahi, blo, bhi) -> EDX:EAX
+int r86_urem64 = -1;    // (alo, ahi, blo, bhi) -> EDX:EAX
+int r86_shl64 = -1;     // (alo, ahi, shift) -> EDX:EAX
+int r86_shr_u64 = -1;   // (alo, ahi, shift) -> EDX:EAX
+int r86_shr_s64 = -1;   // (alo, ahi, shift) -> EDX:EAX
+int r86_u64_to_f64 = -1; // (alo, ahi) -> XMM0
+int r86_f64_to_i64 = -1; // (dlo, dhi) -> EDX:EAX
+int r86_f64_to_u64 = -1; // (dlo, dhi) -> EDX:EAX
+
+// Shared `.data` offsets.
+int r86_argc_off = 0;
+int r86_envp_off = 0;
+int r86_ptrs_off = 0;
+int r86_lens_off = 0;
+int r86_dl_err_ptr = 0;
+int r86_dl_err_len = 0;
+int r86_dl_err_buf = 0;
+
+val int R86_MAX_ARGS = 64;
+
+fn r86_allocate() => void {
+    r86_entry_start = i86_new_label();
+    r86_print = i86_new_label();
+    r86_eprint = i86_new_label();
+    r86_read_byte = i86_new_label();
+    r86_exit_proc = i86_new_label();
+    r86_alloc = i86_new_label();
+    r86_realloc_bytes = i86_new_label();
+    r86_free = i86_new_label();
+    r86_str_free = i86_new_label();
+    r86_copy_bytes = i86_new_label();
+    r86_str_eq = i86_new_label();
+    r86_str_cmp = i86_new_label();
+    r86_str_concat = i86_new_label();
+    r86_str_from_parts = i86_new_label();
+    r86_arg_count = i86_new_label();
+    r86_arg_get = i86_new_label();
+    r86_env_get = i86_new_label();
+    r86_env_raw_ptr = i86_new_label();
+    r86_env_swap_raw = i86_new_label();
+    r86_read_file = i86_new_label();
+    r86_write_file = i86_new_label();
+    r86_append_file = i86_new_label();
+    r86_file_exists = i86_new_label();
+    r86_file_size = i86_new_label();
+    r86_remove_file = i86_new_label();
+    r86_rename_file = i86_new_label();
+    r86_is_dir = i86_new_label();
+    r86_is_file = i86_new_label();
+    r86_is_symlink = i86_new_label();
+    r86_mkdir = i86_new_label();
+    r86_rmdir = i86_new_label();
+    r86_dir_open = i86_new_label();
+    r86_dir_next_raw = i86_new_label();
+    r86_dir_close = i86_new_label();
+    r86_getcwd_raw = i86_new_label();
+    r86_chdir = i86_new_label();
+    r86_run_cmd = i86_new_label();
+    r86_run_cmd_capture_raw = i86_new_label();
+    r86_clock_monotonic_ns = i86_new_label();
+    r86_sleep_ms = i86_new_label();
+    r86_atomic_add = i86_new_label();
+    r86_atomic_cas = i86_new_label();
+    r86_thread_spawn = i86_new_label();
+    r86_thread_join = i86_new_label();
+    r86_dl_open = i86_new_label();
+    r86_dl_sym = i86_new_label();
+    r86_dl_close = i86_new_label();
+    r86_dl_error = i86_new_label();
+    r86_ffi_call6 = i86_new_label();
+    r86_ffi_call_abi = i86_new_label();
+    r86_ffi_call_abi_f64 = i86_new_label();
+    r86_linux_syscall6 = i86_new_label();
+    r86_panic_loc = i86_new_label();
+    r86_closure_retain = i86_new_label();
+    r86_closure_release = i86_new_label();
+    r86_os_id = i86_new_label();
+    r86_arch_id = i86_new_label();
+
+    r86_udivmod64 = i86_new_label();
+    r86_idiv64 = i86_new_label();
+    r86_irem64 = i86_new_label();
+    r86_udiv64 = i86_new_label();
+    r86_urem64 = i86_new_label();
+    r86_shl64 = i86_new_label();
+    r86_shr_u64 = i86_new_label();
+    r86_shr_s64 = i86_new_label();
+    r86_u64_to_f64 = i86_new_label();
+    r86_f64_to_i64 = i86_new_label();
+    r86_f64_to_u64 = i86_new_label();
+}
+
+fn r86_emit_common_data() => void {
+    r86_argc_off = i86_alloc_data(4, 4);
+    r86_envp_off = i86_alloc_data(4, 4);
+    r86_ptrs_off = i86_alloc_data(R86_MAX_ARGS * 4, 4);
+    r86_lens_off = i86_alloc_data(R86_MAX_ARGS * 4, 4);
+    r86_dl_err_ptr = i86_alloc_data(4, 4);
+    r86_dl_err_len = i86_alloc_data(8, 4);
+    r86_dl_err_buf = i86_alloc_data(512, 4);
+}
+
+fn r86_lookup_extern(str name) => int {
+    if name == "print" { return r86_print; }
+    if name == "eprint" { return r86_eprint; }
+    if name == "read_byte" { return r86_read_byte; }
+    if name == "exit_proc" { return r86_exit_proc; }
+    if name == "alloc" { return r86_alloc; }
+    if name == "realloc_bytes" { return r86_realloc_bytes; }
+    if name == "free" { return r86_free; }
+    if name == "str_free" { return r86_str_free; }
+    if name == "copy_bytes" { return r86_copy_bytes; }
+    if name == "str_from_parts" { return r86_str_from_parts; }
+    if name == "arg_count" { return r86_arg_count; }
+    if name == "arg_get" { return r86_arg_get; }
+    if name == "env_get" { return r86_env_get; }
+    if name == "env_raw_ptr" { return r86_env_raw_ptr; }
+    if name == "env_swap_raw" { return r86_env_swap_raw; }
+    if name == "read_file" { return r86_read_file; }
+    if name == "write_file" { return r86_write_file; }
+    if name == "append_file" { return r86_append_file; }
+    if name == "file_exists" { return r86_file_exists; }
+    if name == "file_size" { return r86_file_size; }
+    if name == "remove_file" { return r86_remove_file; }
+    if name == "rename_file" { return r86_rename_file; }
+    if name == "is_dir" { return r86_is_dir; }
+    if name == "is_file" { return r86_is_file; }
+    if name == "is_symlink" { return r86_is_symlink; }
+    if name == "mkdir" { return r86_mkdir; }
+    if name == "rmdir" { return r86_rmdir; }
+    if name == "dir_open" { return r86_dir_open; }
+    if name == "dir_next_raw" { return r86_dir_next_raw; }
+    if name == "dir_close" { return r86_dir_close; }
+    if name == "getcwd_raw" { return r86_getcwd_raw; }
+    if name == "chdir" { return r86_chdir; }
+    if name == "run_cmd" { return r86_run_cmd; }
+    if name == "run_cmd_capture_raw" { return r86_run_cmd_capture_raw; }
+    if name == "clock_monotonic_ns" { return r86_clock_monotonic_ns; }
+    if name == "sleep_ms" { return r86_sleep_ms; }
+    if name == "atomic_add" { return r86_atomic_add; }
+    if name == "atomic_cas" { return r86_atomic_cas; }
+    if name == "thread_spawn" { return r86_thread_spawn; }
+    if name == "thread_join" { return r86_thread_join; }
+    if name == "dl_open" { return r86_dl_open; }
+    if name == "dl_sym" { return r86_dl_sym; }
+    if name == "dl_close" { return r86_dl_close; }
+    if name == "dl_error" { return r86_dl_error; }
+    if name == "ffi_call6" { return r86_ffi_call6; }
+    if name == "ffi_call_abi" { return r86_ffi_call_abi; }
+    if name == "ffi_call_abi_f64" { return r86_ffi_call_abi_f64; }
+    if name == "linux_syscall6" { return r86_linux_syscall6; }
+    if name == "os_id" { return r86_os_id; }
+    if name == "arch_id" { return r86_arch_id; }
+    return -1;
+}
+
+// 64-bit unsigned division/remainder using binary long division (zero external deps).
+fn r86_emit_i64_helpers() => void {
+    // r86_udivmod64(alo@8, ahi@12, blo@16, bhi@20, qptr@24, rptr@28)
+    {
+        int lp = i86_new_label();
+        int no_sub = i86_new_label();
+        int do_sub = i86_new_label();
+        int done = i86_new_label();
+        i86_bind_label(r86_udivmod64);
+        i86_push(I86_EBP);
+        i86_mov_rr(I86_EBP, I86_ESP);
+        i86_push(I86_EBX); i86_push(I86_ESI); i86_push(I86_EDI);
+        i86_sub_ri(I86_ESP, 24);
+        // [ebp-16..-12]=qlo,qhi; [ebp-24..-20]=rlo,rhi; [ebp-28]=cnt
+        i86_mov_mi32(I86_EBP, -16, 0);
+        i86_mov_mi32(I86_EBP, -20, 0);
+        i86_mov_mi32(I86_EBP, -24, 0);
+        i86_mov_mi32(I86_EBP, -28, 0);
+        // Copy dividend to ESI:EDI (lo:hi) -> wait use EAX=rlo, EDX=rhi, ESI=qlo, EDI=qhi
+        i86_mov_mi32(I86_EBP, -32, 64);
+        i86_mov_rm32(I86_EAX, I86_EBP, 16);
+        i86_or_rr(I86_EAX, I86_EAX);
+        int nz = i86_new_label();
+        i86_jcc(I86_CC_NE, nz);
+        i86_mov_rm32(I86_EAX, I86_EBP, 20);
+        i86_or_rr(I86_EAX, I86_EAX);
+        i86_jcc(I86_CC_E, done);
+        i86_bind_label(nz);
+
+        i86_bind_label(lp);
+        // Shift (rhi:rlo : dividend_hi:dividend_lo) left by 1 bit.
+        i86_mov_rm32(I86_EAX, I86_EBP, 8);
+        i86_mov_rm32(I86_ECX, I86_EBP, 12);
+        i86_mov_rm32(I86_EDX, I86_EBP, -28);
+        i86_mov_rm32(I86_EBX, I86_EBP, -24);
+        i86_add_rr(I86_EAX, I86_EAX);
+        i86_adc_rr(I86_ECX, I86_ECX);
+        i86_adc_rr(I86_EDX, I86_EDX);
+        i86_adc_rr(I86_EBX, I86_EBX);
+        i86_mov_mr32(I86_EBP, 8, I86_EAX);
+        i86_mov_mr32(I86_EBP, 12, I86_ECX);
+        i86_mov_mr32(I86_EBP, -28, I86_EDX);
+        i86_mov_mr32(I86_EBP, -24, I86_EBX);
+        // Shift q left by 1 bit.
+        i86_mov_rm32(I86_ESI, I86_EBP, -20);
+        i86_mov_rm32(I86_EDI, I86_EBP, -16);
+        i86_add_rr(I86_ESI, I86_ESI);
+        i86_adc_rr(I86_EDI, I86_EDI);
+        // Compare r (EBX:EDX) >= b ([ebp+20]:[ebp+16])
+        i86_mov_rm32(I86_EAX, I86_EBP, 20);
+        i86_cmp_rr(I86_EBX, I86_EAX);
+        i86_jcc(I86_CC_B, no_sub);
+        i86_jcc(I86_CC_A, do_sub);
+        i86_mov_rm32(I86_EAX, I86_EBP, 16);
+        i86_cmp_rr(I86_EDX, I86_EAX);
+        i86_jcc(I86_CC_B, no_sub);
+        i86_bind_label(do_sub);
+        i86_mov_rm32(I86_EAX, I86_EBP, 16);
+        i86_mov_rm32(I86_ECX, I86_EBP, 20);
+        i86_sub_rr(I86_EDX, I86_EAX);
+        i86_sbb_rr(I86_EBX, I86_ECX);
+        i86_mov_mr32(I86_EBP, -28, I86_EDX);
+        i86_mov_mr32(I86_EBP, -24, I86_EBX);
+        i86_or_ri(I86_ESI, 1);
+        i86_bind_label(no_sub);
+        i86_mov_mr32(I86_EBP, -20, I86_ESI);
+        i86_mov_mr32(I86_EBP, -16, I86_EDI);
+        i86_mov_rm32(I86_EAX, I86_EBP, -32);
+        i86_sub_ri(I86_EAX, 1);
+        i86_mov_mr32(I86_EBP, -32, I86_EAX);
+        i86_jcc(I86_CC_NE, lp);
+
+        i86_bind_label(done);
+        i86_mov_rm32(I86_EAX, I86_EBP, 24);
+        i86_test_rr(I86_EAX, I86_EAX);
+        int noq = i86_new_label();
+        i86_jcc(I86_CC_E, noq);
+        i86_mov_rm32(I86_ECX, I86_EBP, -20);
+        i86_mov_rm32(I86_EDX, I86_EBP, -16);
+        i86_mov_mr32(I86_EAX, 0, I86_ECX);
+        i86_mov_mr32(I86_EAX, 4, I86_EDX);
+        i86_bind_label(noq);
+        i86_mov_rm32(I86_EAX, I86_EBP, 28);
+        i86_test_rr(I86_EAX, I86_EAX);
+        int nor = i86_new_label();
+        i86_jcc(I86_CC_E, nor);
+        i86_mov_rm32(I86_ECX, I86_EBP, -28);
+        i86_mov_rm32(I86_EDX, I86_EBP, -24);
+        i86_mov_mr32(I86_EAX, 0, I86_ECX);
+        i86_mov_mr32(I86_EAX, 4, I86_EDX);
+        i86_bind_label(nor);
+        i86_add_ri(I86_ESP, 24);
+        i86_pop(I86_EDI); i86_pop(I86_ESI); i86_pop(I86_EBX);
+        i86_pop(I86_EBP);
+        i86_ret();
+    }
+
+    // r86_udiv64 / r86_urem64
+    int mode = 0;
+    while mode < 2 {
+        i86_bind_label(if mode == 0 { r86_udiv64 } else { r86_urem64 });
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_sub_ri(I86_ESP, 16);
+        i86_lea(I86_EAX, I86_EBP, -8);  // r
+        i86_lea(I86_ECX, I86_EBP, -16); // q
+        i86_push(I86_EAX);
+        i86_push(I86_ECX);
+        i86_mov_rm32(I86_EAX, I86_EBP, 20); i86_push(I86_EAX);
+        i86_mov_rm32(I86_EAX, I86_EBP, 16); i86_push(I86_EAX);
+        i86_mov_rm32(I86_EAX, I86_EBP, 12); i86_push(I86_EAX);
+        i86_mov_rm32(I86_EAX, I86_EBP, 8);  i86_push(I86_EAX);
+        i86_call_label(r86_udivmod64);
+        i86_add_ri(I86_ESP, 24);
+        if mode == 0 {
+            i86_mov_rm32(I86_EAX, I86_EBP, -16);
+            i86_mov_rm32(I86_EDX, I86_EBP, -12);
+        } else {
+            i86_mov_rm32(I86_EAX, I86_EBP, -8);
+            i86_mov_rm32(I86_EDX, I86_EBP, -4);
+        }
+        i86_mov_rr(I86_ESP, I86_EBP); i86_pop(I86_EBP); i86_ret();
+        mode += 1;
+    }
+
+    // r86_idiv64 / r86_irem64
+    mode = 0;
+    while mode < 2 {
+        i86_bind_label(if mode == 0 { r86_idiv64 } else { r86_irem64 });
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_sub_ri(I86_ESP, 24); // [ebp-20]=neg_flag, [ebp-16..-9]=q, [ebp-8..-1]=r
+        i86_mov_rm32(I86_EAX, I86_EBP, 8);
+        i86_mov_rm32(I86_EDX, I86_EBP, 12);
+        i86_mov_rm32(I86_ECX, I86_EBP, 20);
+        if mode == 0 {
+            i86_xor_rr(I86_ECX, I86_EDX);
+            i86_mov_mr32(I86_EBP, -20, I86_ECX);
+        } else {
+            i86_mov_mr32(I86_EBP, -20, I86_EDX);
+        }
+        // abs(a)
+        i86_test_rr(I86_EDX, I86_EDX);
+        int ap = i86_new_label();
+        i86_jcc(I86_CC_NS, ap);
+        i86_not(I86_EAX); i86_not(I86_EDX);
+        i86_add_ri(I86_EAX, 1); i86_adc_ri(I86_EDX, 0);
+        i86_bind_label(ap);
+        i86_mov_mr32(I86_EBP, 8, I86_EAX);
+        i86_mov_mr32(I86_EBP, 12, I86_EDX);
+        // abs(b)
+        i86_mov_rm32(I86_EAX, I86_EBP, 16);
+        i86_mov_rm32(I86_EDX, I86_EBP, 20);
+        i86_test_rr(I86_EDX, I86_EDX);
+        int bp = i86_new_label();
+        i86_jcc(I86_CC_NS, bp);
+        i86_not(I86_EAX); i86_not(I86_EDX);
+        i86_add_ri(I86_EAX, 1); i86_adc_ri(I86_EDX, 0);
+        i86_bind_label(bp);
+        i86_lea(I86_ECX, I86_EBP, -8); i86_push(I86_ECX);
+        i86_lea(I86_ECX, I86_EBP, -16); i86_push(I86_ECX);
+        i86_push(I86_EDX); i86_push(I86_EAX);
+        i86_mov_rm32(I86_ECX, I86_EBP, 12); i86_push(I86_ECX);
+        i86_mov_rm32(I86_ECX, I86_EBP, 8); i86_push(I86_ECX);
+        i86_call_label(r86_udivmod64);
+        i86_add_ri(I86_ESP, 24);
+        if mode == 0 {
+            i86_mov_rm32(I86_EAX, I86_EBP, -16);
+            i86_mov_rm32(I86_EDX, I86_EBP, -12);
+        } else {
+            i86_mov_rm32(I86_EAX, I86_EBP, -8);
+            i86_mov_rm32(I86_EDX, I86_EBP, -4);
+        }
+        i86_mov_rm32(I86_ECX, I86_EBP, -20);
+        i86_test_rr(I86_ECX, I86_ECX);
+        int sp_ok = i86_new_label();
+        i86_jcc(I86_CC_NS, sp_ok);
+        i86_not(I86_EAX); i86_not(I86_EDX);
+        i86_add_ri(I86_EAX, 1); i86_adc_ri(I86_EDX, 0);
+        i86_bind_label(sp_ok);
+        i86_mov_rr(I86_ESP, I86_EBP); i86_pop(I86_EBP); i86_ret();
+        mode += 1;
+    }
+
+    // r86_shl64(alo@4, ahi@8, sh@12) -> EDX:EAX
+    {
+        int ge32 = i86_new_label();
+        int done = i86_new_label();
+        i86_bind_label(r86_shl64);
+        i86_mov_rm32(I86_EAX, I86_ESP, 4);
+        i86_mov_rm32(I86_EDX, I86_ESP, 8);
+        i86_mov_rm32(I86_ECX, I86_ESP, 12);
+        i86_and_ri(I86_ECX, 63);
+        i86_cmp_ri(I86_ECX, 32);
+        i86_jcc(I86_CC_AE, ge32);
+        i86_shld_cl(I86_EDX, I86_EAX);
+        i86_shl_cl(I86_EAX);
+        i86_jmp_label(done);
+        i86_bind_label(ge32);
+        i86_sub_ri(I86_ECX, 32);
+        i86_mov_rr(I86_EDX, I86_EAX);
+        i86_shl_cl(I86_EDX);
+        i86_mov_ri(I86_EAX, 0);
+        i86_bind_label(done);
+        i86_ret();
+    }
+
+    // r86_shr_u64(alo@4, ahi@8, sh@12) -> EDX:EAX
+    {
+        int ge32 = i86_new_label();
+        int done = i86_new_label();
+        i86_bind_label(r86_shr_u64);
+        i86_mov_rm32(I86_EAX, I86_ESP, 4);
+        i86_mov_rm32(I86_EDX, I86_ESP, 8);
+        i86_mov_rm32(I86_ECX, I86_ESP, 12);
+        i86_and_ri(I86_ECX, 63);
+        i86_cmp_ri(I86_ECX, 32);
+        i86_jcc(I86_CC_AE, ge32);
+        i86_shrd_cl(I86_EAX, I86_EDX);
+        i86_shr_cl(I86_EDX);
+        i86_jmp_label(done);
+        i86_bind_label(ge32);
+        i86_sub_ri(I86_ECX, 32);
+        i86_mov_rr(I86_EAX, I86_EDX);
+        i86_shr_cl(I86_EAX);
+        i86_mov_ri(I86_EDX, 0);
+        i86_bind_label(done);
+        i86_ret();
+    }
+
+    // r86_shr_s64(alo@4, ahi@8, sh@12) -> EDX:EAX
+    {
+        int ge32 = i86_new_label();
+        int done = i86_new_label();
+        i86_bind_label(r86_shr_s64);
+        i86_mov_rm32(I86_EAX, I86_ESP, 4);
+        i86_mov_rm32(I86_EDX, I86_ESP, 8);
+        i86_mov_rm32(I86_ECX, I86_ESP, 12);
+        i86_and_ri(I86_ECX, 63);
+        i86_cmp_ri(I86_ECX, 32);
+        i86_jcc(I86_CC_AE, ge32);
+        i86_shrd_cl(I86_EAX, I86_EDX);
+        i86_sar_cl(I86_EDX);
+        i86_jmp_label(done);
+        i86_bind_label(ge32);
+        i86_sub_ri(I86_ECX, 32);
+        i86_mov_rr(I86_EAX, I86_EDX);
+        i86_sar_cl(I86_EAX);
+        i86_sar_imm(I86_EDX, 31);
+        i86_bind_label(done);
+        i86_ret();
+    }
+
+    // r86_f64_to_i64(dlo@4, dhi@8) -> EDX:EAX using x87 truncation mode (pure i686, no SSE3).
+    {
+        i86_bind_label(r86_f64_to_i64);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_sub_ri(I86_ESP, 16);
+        i86_fnstcw(I86_EBP, -2);
+        i86_movzx_rm16(I86_EAX, I86_EBP, -2);
+        i86_or_ri(I86_EAX, 0x0C00); // round toward zero
+        i86_mov_mr16(I86_EBP, -4, I86_EAX);
+        i86_fldcw(I86_EBP, -4);
+        i86_fld64(I86_EBP, 8);
+        i86_fistp64(I86_EBP, -16);
+        i86_fldcw(I86_EBP, -2);
+        i86_mov_rm32(I86_EAX, I86_EBP, -16);
+        i86_mov_rm32(I86_EDX, I86_EBP, -12);
+        i86_mov_rr(I86_ESP, I86_EBP); i86_pop(I86_EBP); i86_ret();
+    }
+    // r86_f64_to_u64 falls back to signed truncation (matches common positive cases).
+    {
+        i86_bind_label(r86_f64_to_u64);
+        i86_jmp_label(r86_f64_to_i64);
+    }
+    // r86_u64_to_f64(alo@4, ahi@8) -> XMM0 (adds 2^64 if sign bit set).
+    {
+        *u8 two64 = alloc(8);
+        i86_put_u32(two64, 0, 0);
+        i86_put_u32(two64, 4, 0x43F00000);
+        int two64_off = i86_alloc_rodata_bytes(two64, 8, 8);
+        free(two64);
+        i86_bind_label(r86_u64_to_f64);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_sub_ri(I86_ESP, 8);
+        i86_fild64(I86_EBP, 8);
+        i86_fstp64(I86_EBP, -8);
+        i86_movsd_xm(I86_XMM0, I86_EBP, -8);
+        i86_mov_rm32(I86_EAX, I86_EBP, 12);
+        i86_test_rr(I86_EAX, I86_EAX);
+        int pos = i86_new_label();
+        i86_jcc(I86_CC_NS, pos);
+        i86_mov_ri_reloc(I86_EAX, I86_REL_RODATA, two64_off);
+        i86_movsd_xm(I86_XMM1, I86_EAX, 0);
+        i86_addsd(I86_XMM0, I86_XMM1);
+        i86_bind_label(pos);
+        i86_mov_rr(I86_ESP, I86_EBP); i86_pop(I86_EBP); i86_ret();
+    }
+}
+
+fn r86_emit_mem_str_primitives() => void {
+    // copy_bytes(dst@8, src@12, nlo@16, nhi@20)
+    {
+        i86_bind_label(r86_copy_bytes);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_push(I86_ESI); i86_push(I86_EDI);
+        i86_mov_rm32(I86_EDI, I86_EBP, 8);
+        i86_mov_rm32(I86_ESI, I86_EBP, 12);
+        i86_mov_rm32(I86_ECX, I86_EBP, 16);
+        i86_test_rr(I86_EDI, I86_EDI);
+        int dn = i86_new_label();
+        i86_jcc(I86_CC_E, dn);
+        i86_test_rr(I86_ESI, I86_ESI);
+        i86_jcc(I86_CC_E, dn);
+        i86_cmp_ri(I86_ECX, 0);
+        i86_jcc(I86_CC_LE, dn);
+        i86_cld();
+        i86_rep_movsb();
+        i86_bind_label(dn);
+        i86_pop(I86_EDI); i86_pop(I86_ESI); i86_pop(I86_EBP); i86_ret();
+    }
+
+    // str_from_parts(sret@8, ptr@12, len_lo@16, len_hi@20)
+    {
+        i86_bind_label(r86_str_from_parts);
+        i86_mov_rm32(I86_EAX, I86_ESP, 4);  // sret
+        i86_mov_rm32(I86_ECX, I86_ESP, 8);  // ptr
+        i86_mov_mr32(I86_EAX, 0, I86_ECX);
+        i86_mov_mi32(I86_EAX, 4, 0);
+        i86_mov_rm32(I86_ECX, I86_ESP, 12); // len lo
+        i86_mov_rm32(I86_EDX, I86_ESP, 16); // len hi
+        i86_mov_mr32(I86_EAX, 8, I86_ECX);
+        i86_mov_mr32(I86_EAX, 12, I86_EDX);
+        i86_ret();
+    }
+
+    // str_free(ptr@4, pad@8, len_lo@12, len_hi@16) -> free(ptr)
+    {
+        i86_bind_label(r86_str_free);
+        i86_mov_rm32(I86_EAX, I86_ESP, 4);
+        i86_push(I86_EAX);
+        i86_call_label(r86_free);
+        i86_add_ri(I86_ESP, 4);
+        i86_ret();
+    }
+
+    // str_eq(a_ptr@4..len@12, b_ptr@20..len@28) -> AL (bool)
+    {
+        int lp = i86_new_label();
+        int neq = i86_new_label();
+        int eq = i86_new_label();
+        i86_bind_label(r86_str_eq);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_push(I86_ESI); i86_push(I86_EDI);
+        // a is at [ebp+8] (16B inline), b is at [ebp+24] (16B inline)
+        i86_mov_rm32(I86_ECX, I86_EBP, 16); // a.len lo
+        i86_mov_rm32(I86_EAX, I86_EBP, 32); // b.len lo
+        i86_cmp_rr(I86_ECX, I86_EAX);
+        i86_jcc(I86_CC_NE, neq);
+        i86_mov_rm32(I86_ESI, I86_EBP, 8);
+        i86_mov_rm32(I86_EDI, I86_EBP, 24);
+        i86_test_rr(I86_ECX, I86_ECX);
+        i86_jcc(I86_CC_E, eq);
+        i86_bind_label(lp);
+        i86_movzx_rm8(I86_EAX, I86_ESI, 0);
+        i86_movzx_rm8(I86_EDX, I86_EDI, 0);
+        i86_cmp_rr(I86_EAX, I86_EDX);
+        i86_jcc(I86_CC_NE, neq);
+        i86_add_ri(I86_ESI, 1); i86_add_ri(I86_EDI, 1);
+        i86_sub_ri(I86_ECX, 1);
+        i86_jcc(I86_CC_NE, lp);
+        i86_bind_label(eq);
+        i86_mov_ri(I86_EAX, 1);
+        int dn = i86_new_label();
+        i86_jmp_label(dn);
+        i86_bind_label(neq);
+        i86_mov_ri(I86_EAX, 0);
+        i86_bind_label(dn);
+        i86_pop(I86_EDI); i86_pop(I86_ESI); i86_pop(I86_EBP); i86_ret();
+    }
+
+    // str_cmp(a@8..23, b@24..39) -> EAX (-1, 0, +1 or diff)
+    {
+        int lp = i86_new_label();
+        int diff = i86_new_label();
+        int tail = i86_new_label();
+        int dn = i86_new_label();
+        i86_bind_label(r86_str_cmp);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_push(I86_ESI); i86_push(I86_EDI); i86_push(I86_EBX);
+        i86_mov_rm32(I86_ESI, I86_EBP, 8);
+        i86_mov_rm32(I86_EDI, I86_EBP, 24);
+        i86_mov_rm32(I86_ECX, I86_EBP, 16); // la
+        i86_mov_rm32(I86_EBX, I86_EBP, 32); // lb
+        i86_cmp_rr(I86_ECX, I86_EBX);
+        int use_a = i86_new_label();
+        i86_jcc(I86_CC_LE, use_a);
+        i86_mov_rr(I86_ECX, I86_EBX);
+        i86_bind_label(use_a);
+        i86_bind_label(lp);
+        i86_test_rr(I86_ECX, I86_ECX);
+        i86_jcc(I86_CC_E, tail);
+        i86_movzx_rm8(I86_EAX, I86_ESI, 0);
+        i86_movzx_rm8(I86_EDX, I86_EDI, 0);
+        i86_sub_rr(I86_EAX, I86_EDX);
+        i86_jcc(I86_CC_NE, diff);
+        i86_add_ri(I86_ESI, 1); i86_add_ri(I86_EDI, 1);
+        i86_sub_ri(I86_ECX, 1);
+        i86_jmp_label(lp);
+        i86_bind_label(tail);
+        i86_mov_rm32(I86_EAX, I86_EBP, 16);
+        i86_sub_rr(I86_EAX, I86_EBX);
+        i86_bind_label(diff);
+        i86_bind_label(dn);
+        i86_pop(I86_EBX); i86_pop(I86_EDI); i86_pop(I86_ESI); i86_pop(I86_EBP); i86_ret();
+    }
+
+    // str_concat(sret@8, a@12..27, b@28..43)
+    {
+        i86_bind_label(r86_str_concat);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_push(I86_EBX); i86_push(I86_ESI); i86_push(I86_EDI);
+        i86_mov_rm32(I86_EBX, I86_EBP, 20); // la
+        i86_mov_rm32(I86_EAX, I86_EBP, 36); // lb
+        i86_add_rr(I86_EBX, I86_EAX);       // total
+        i86_mov_rr(I86_EAX, I86_EBX);
+        i86_add_ri(I86_EAX, 1);
+        i86_push_imm(0);
+        i86_push(I86_EAX);
+        i86_call_label(r86_alloc);
+        i86_add_ri(I86_ESP, 8);
+        i86_mov_rr(I86_EDI, I86_EAX); // buf
+        i86_mov_rm32(I86_ECX, I86_EBP, 20); // la
+        i86_mov_rm32(I86_ESI, I86_EBP, 12); // a.ptr
+        i86_test_rr(I86_ECX, I86_ECX);
+        int sk1 = i86_new_label();
+        i86_jcc(I86_CC_E, sk1);
+        i86_push(I86_EDI); i86_cld(); i86_rep_movsb(); i86_pop(I86_EDI);
+        i86_bind_label(sk1);
+        i86_mov_rm32(I86_ECX, I86_EBP, 36); // lb
+        i86_mov_rm32(I86_ESI, I86_EBP, 28); // b.ptr
+        i86_test_rr(I86_ECX, I86_ECX);
+        int sk2 = i86_new_label();
+        i86_jcc(I86_CC_E, sk2);
+        i86_push(I86_EDI);
+        i86_mov_rm32(I86_EAX, I86_EBP, 20);
+        i86_add_rr(I86_EDI, I86_EAX);
+        i86_cld(); i86_rep_movsb();
+        i86_pop(I86_EDI);
+        i86_bind_label(sk2);
+        i86_mov_rr(I86_EAX, I86_EDI);
+        i86_add_rr(I86_EAX, I86_EBX);
+        i86_mov_mi8(I86_EAX, 0, 0);
+        i86_mov_rm32(I86_EAX, I86_EBP, 8);
+        i86_mov_mr32(I86_EAX, 0, I86_EDI);
+        i86_mov_mi32(I86_EAX, 4, 0);
+        i86_mov_mr32(I86_EAX, 8, I86_EBX);
+        i86_mov_mi32(I86_EAX, 12, 0);
+        i86_pop(I86_EDI); i86_pop(I86_ESI); i86_pop(I86_EBX); i86_pop(I86_EBP); i86_ret();
+    }
+
+    // atomic_add(ptr@4, dlo@8, dhi@12) -> EDX:EAX (old value; uses 32-bit xadd for lo or cmpxchg8b loop)
+    {
+        int retry = i86_new_label();
+        i86_bind_label(r86_atomic_add);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_push(I86_EBX); i86_push(I86_ESI);
+        i86_mov_rm32(I86_ESI, I86_EBP, 8);
+        i86_mov_rm32(I86_EAX, I86_ESI, 0);
+        i86_mov_rm32(I86_EDX, I86_ESI, 4);
+        i86_bind_label(retry);
+        i86_mov_rr(I86_EBX, I86_EAX);
+        i86_mov_rr(I86_ECX, I86_EDX);
+        i86_alu_rm(0, I86_EBX, I86_EBP, 12);
+        i86_alu_rm(2, I86_ECX, I86_EBP, 16);
+        i86_lock_cmpxchg8b(I86_ESI);
+        i86_jcc(I86_CC_NE, retry);
+        i86_pop(I86_ESI); i86_pop(I86_EBX); i86_pop(I86_EBP); i86_ret();
+    }
+
+    // atomic_cas(ptr@4, elo@8, ehi@12, nlo@16, nhi@20) -> AL (bool)
+    {
+        i86_bind_label(r86_atomic_cas);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_push(I86_EBX); i86_push(I86_ESI);
+        i86_mov_rm32(I86_ESI, I86_EBP, 8);
+        i86_mov_rm32(I86_EAX, I86_EBP, 12);
+        i86_mov_rm32(I86_EDX, I86_EBP, 16);
+        i86_mov_rm32(I86_EBX, I86_EBP, 20);
+        i86_mov_rm32(I86_ECX, I86_EBP, 24);
+        i86_lock_cmpxchg8b(I86_ESI);
+        i86_setcc_al(I86_CC_E);
+        i86_pop(I86_ESI); i86_pop(I86_EBX); i86_pop(I86_EBP); i86_ret();
+    }
+
+    // closure_retain(env@4) / closure_release(env@4)
+    {
+        i86_bind_label(r86_closure_retain);
+        i86_mov_rm32(I86_EAX, I86_ESP, 4);
+        i86_test_rr(I86_EAX, I86_EAX);
+        int dn = i86_new_label();
+        i86_jcc(I86_CC_E, dn);
+        i86_push_imm(0); i86_push_imm(1); i86_push(I86_EAX);
+        i86_call_label(r86_atomic_add);
+        i86_add_ri(I86_ESP, 12);
+        i86_bind_label(dn);
+        i86_ret();
+    }
+    {
+        i86_bind_label(r86_closure_release);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_push(I86_EBX);
+        i86_mov_rm32(I86_EBX, I86_EBP, 8);
+        i86_test_rr(I86_EBX, I86_EBX);
+        int dn = i86_new_label();
+        i86_jcc(I86_CC_E, dn);
+        i86_push_imm(-1); i86_push_imm(-1); i86_push(I86_EBX);
+        i86_call_label(r86_atomic_add);
+        i86_add_ri(I86_ESP, 12);
+        i86_cmp_ri(I86_EAX, 1);
+        i86_jcc(I86_CC_NE, dn);
+        i86_test_rr(I86_EDX, I86_EDX);
+        i86_jcc(I86_CC_NE, dn);
+        i86_mov_rm32(I86_EAX, I86_EBX, 8); // drop_fn @ 8
+        i86_test_rr(I86_EAX, I86_EAX);
+        int nd = i86_new_label();
+        i86_jcc(I86_CC_E, nd);
+        i86_push(I86_EBX);
+        i86_call_reg(I86_EAX);
+        i86_add_ri(I86_ESP, 4);
+        i86_bind_label(nd);
+        i86_push(I86_EBX);
+        i86_call_label(r86_free);
+        i86_add_ri(I86_ESP, 4);
+        i86_bind_label(dn);
+        i86_pop(I86_EBX); i86_pop(I86_EBP); i86_ret();
+    }
+
+    // panic_loc(reason_lo@8, reason_hi@12, file_ptr@16, file_len_lo@20, file_len_hi@24, line_lo@28, line_hi@32)
+    {
+        int r0 = i86_alloc_rodata("panic: index out of bounds at ");
+        int r1 = i86_alloc_rodata("panic: division by zero at ");
+        int r2 = i86_alloc_rodata("panic: integer overflow at ");
+        int r3 = i86_alloc_rodata("panic: unwrap on null pointer or slice at ");
+        int r4 = i86_alloc_rodata("panic: unwrap on None at ");
+        int col = i86_alloc_rodata(":");
+        int nl = i86_alloc_rodata("\n");
+        i86_bind_label(r86_panic_loc);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_sub_ri(I86_ESP, 32);
+        i86_mov_rm32(I86_EAX, I86_EBP, 8);
+        i86_mov_ri_reloc(I86_ECX, I86_REL_RODATA, r0);
+        i86_mov_ri(I86_EDX, 30);
+        i86_cmp_ri(I86_EAX, 1); int s1 = i86_new_label(); i86_jcc(I86_CC_NE, s1);
+        i86_mov_ri_reloc(I86_ECX, I86_REL_RODATA, r1); i86_mov_ri(I86_EDX, 27); i86_bind_label(s1);
+        i86_cmp_ri(I86_EAX, 2); int s2 = i86_new_label(); i86_jcc(I86_CC_NE, s2);
+        i86_mov_ri_reloc(I86_ECX, I86_REL_RODATA, r2); i86_mov_ri(I86_EDX, 27); i86_bind_label(s2);
+        i86_cmp_ri(I86_EAX, 3); int s3 = i86_new_label(); i86_jcc(I86_CC_NE, s3);
+        i86_mov_ri_reloc(I86_ECX, I86_REL_RODATA, r3); i86_mov_ri(I86_EDX, 42); i86_bind_label(s3);
+        i86_cmp_ri(I86_EAX, 4); int s4 = i86_new_label(); i86_jcc(I86_CC_NE, s4);
+        i86_mov_ri_reloc(I86_ECX, I86_REL_RODATA, r4); i86_mov_ri(I86_EDX, 25); i86_bind_label(s4);
+        i86_push_imm(0); i86_push(I86_EDX); i86_push_imm(0); i86_push(I86_ECX);
+        i86_call_label(r86_eprint); i86_add_ri(I86_ESP, 16);
+        i86_push_imm(0); i86_mov_rm32(I86_EAX, I86_EBP, 20); i86_push(I86_EAX);
+        i86_push_imm(0); i86_mov_rm32(I86_EAX, I86_EBP, 16); i86_push(I86_EAX);
+        i86_call_label(r86_eprint); i86_add_ri(I86_ESP, 16);
+        i86_push_imm(0); i86_push_imm(1); i86_push_imm(0); i86_push_reloc(I86_REL_RODATA, col);
+        i86_call_label(r86_eprint); i86_add_ri(I86_ESP, 16);
+        // Format decimal line into [ebp-32..ebp-1].
+        i86_lea(I86_ECX, I86_EBP, -1);
+        i86_mov_rm32(I86_EAX, I86_EBP, 28);
+        i86_cmp_ri(I86_EAX, 0);
+        int lp_pos = i86_new_label();
+        int lp_done = i86_new_label();
+        i86_jcc(I86_CC_G, lp_pos);
+        i86_sub_ri(I86_ECX, 1); i86_mov_mi8(I86_ECX, 0, 48);
+        i86_jmp_label(lp_done);
+        i86_bind_label(lp_pos);
+        i86_mov_ri(I86_EDX, 0);
+        i86_push(I86_ESI); i86_mov_ri(I86_ESI, 10); i86_div_r(I86_ESI); i86_pop(I86_ESI);
+        i86_add_ri(I86_EDX, 48);
+        i86_sub_ri(I86_ECX, 1);
+        i86_mov_mr8(I86_ECX, 0, I86_EDX);
+        i86_test_rr(I86_EAX, I86_EAX);
+        i86_jcc(I86_CC_NE, lp_pos);
+        i86_bind_label(lp_done);
+        i86_lea(I86_EDX, I86_EBP, -1);
+        i86_sub_rr(I86_EDX, I86_ECX);
+        i86_push_imm(0); i86_push(I86_EDX); i86_push_imm(0); i86_push(I86_ECX);
+        i86_call_label(r86_eprint); i86_add_ri(I86_ESP, 16);
+        i86_push_imm(0); i86_push_imm(1); i86_push_imm(0); i86_push_reloc(I86_REL_RODATA, nl);
+        i86_call_label(r86_eprint); i86_add_ri(I86_ESP, 16);
+        i86_push_imm(0); i86_push_imm(101);
+        i86_call_label(r86_exit_proc);
+        i86_ud2();
+    }
+
+    // Common arg_count() -> EDX:EAX
+    {
+        i86_bind_label(r86_arg_count);
+        i86_mov_r_abs(I86_EAX, I86_REL_DATA, r86_argc_off);
+        i86_mov_ri(I86_EDX, 0);
+        i86_ret();
+    }
+
+    // Common arg_get(sret@4, idx_lo@8, idx_hi@12)
+    {
+        i86_bind_label(r86_arg_get);
+        i86_push(I86_EBP); i86_mov_rr(I86_EBP, I86_ESP);
+        i86_mov_rm32(I86_EAX, I86_EBP, 8);
+        i86_mov_mi32(I86_EAX, 0, 0); i86_mov_mi32(I86_EAX, 4, 0);
+        i86_mov_mi32(I86_EAX, 8, 0); i86_mov_mi32(I86_EAX, 12, 0);
+        i86_mov_rm32(I86_ECX, I86_EBP, 12);
+        i86_mov_r_abs(I86_EDX, I86_REL_DATA, r86_argc_off);
+        i86_cmp_rr(I86_ECX, I86_EDX);
+        int dn = i86_new_label();
+        i86_jcc(I86_CC_AE, dn);
+        i86_mov_ri_reloc(I86_EDX, I86_REL_DATA, r86_ptrs_off);
+        i86_shl_imm(I86_ECX, 2);
+        i86_add_rr(I86_EDX, I86_ECX);
+        i86_mov_rm32(I86_EDX, I86_EDX, 0);
+        i86_mov_mr32(I86_EAX, 0, I86_EDX);
+        i86_mov_ri_reloc(I86_EDX, I86_REL_DATA, r86_lens_off);
+        i86_add_rr(I86_EDX, I86_ECX);
+        i86_mov_rm32(I86_EDX, I86_EDX, 0);
+        i86_mov_mr32(I86_EAX, 8, I86_EDX);
+        i86_bind_label(dn);
+        i86_pop(I86_EBP); i86_ret();
+    }
+}

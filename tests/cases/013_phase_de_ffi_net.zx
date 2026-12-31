@@ -1,17 +1,18 @@
-import "std/console";
-import "std/ffi";
-import "std/mem";
-import "std/net";
-import "std/os";
-import "std/result";
-import "std/sync";
-import "std/thread";
+import "std/io/console";
+import "std/sys/ffi";
+import "std/core/mem";
+import "std/net/net";
+import "std/sys/os";
+import "std/core/result";
+import "std/sync/sync";
+import "std/sync/thread";
 
 struct ServerState {
     int port;
     int ready;
     int echoed;
     int boundOk;
+    int done;
 }
 
 fn echoServer(*u8 arg) => void {
@@ -33,7 +34,16 @@ fn echoServer(*u8 arg) => void {
     st.port = p;
     st.boundOk = 1;
     atomic_add(&st.ready, 1);
-    int cfd = listener.acceptFd();
+    int waited = 0;
+    int prc = 0;
+    while waited < 100 && atomic_add(&st.done, 0) == 0 {
+        prc = pollOne(listener.rawFd(), POLL_IN, 50);
+        if prc != 0 {
+            break;
+        }
+        waited += 1;
+    }
+    int cfd = if prc > 0 { listener.acceptFd() } else { -1 };
     if cfd >= 0 {
         TcpStream conn = TcpStream(cfd);
         *u8 buf = allocZeroed<u8>(64);
@@ -65,7 +75,7 @@ fn main() => int {
     }
 
     // Phase E: real loopback TCP echo across Windows (`ws2_32.dll`), Linux (direct syscalls), and macOS (`libSystem`)
-    ServerState st = ServerState { port: 49173, ready: 0, echoed: 0, boundOk: 0 };
+    ServerState st = ServerState { port: 49173, ready: 0, echoed: 0, boundOk: 0, done: 0 };
     Thread srv = spawn_thread(echoServer, (&st) as *u8);
     int spins = 0;
     while atomic_add(&st.ready, 0) == 0 && spins < 500 {
@@ -87,6 +97,7 @@ fn main() => int {
             Err(e) => {},
         };
     }
+    atomic_add(&st.done, 1);
     join_thread(srv);
     netOk = netOk && st.echoed == 5;
 

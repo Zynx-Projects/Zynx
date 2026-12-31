@@ -1,0 +1,112 @@
+// Zynx Standard Library: Isolated Debugger Support Module (`import "std/diag/dbg";`).
+// Only imported by `tools/zxdb`; never linked into ordinary user binaries.
+// All target memory reads/writes perform explicit bounds & null validation.
+
+import "std/io/fs";
+import "std/core/mem";
+import "std/sys/os";
+import "std/sys/process";
+
+pub val int DBG_MAX_MEM_IO = 65536;
+
+pub struct DbgRunResult {
+    bool ok;
+    int exit_code;
+    str stdout_text;
+    str stderr_text;
+}
+
+// Validate target address and length before any memory read/write.
+pub fn dbg_validate_range(int addr, int len) => bool {
+    if addr <= 0 { return false; }
+    if len <= 0 || len > DBG_MAX_MEM_IO { return false; }
+    return true;
+}
+
+// Checked read from an in-memory binary/image buffer (returns false instead of crashing).
+pub fn dbg_read_checked(*u8 base, int base_len, int off, *u8 dst, int len) => bool {
+    if base == null || dst == null { return false; }
+    if off < 0 || len <= 0 || len > DBG_MAX_MEM_IO { return false; }
+    if off + len > base_len { return false; }
+    copy_bytes(dst, &base[off], len);
+    return true;
+}
+
+// Checked write to a target buffer (returns false instead of crashing).
+pub fn dbg_write_checked(*u8 base, int base_len, int off, *u8 src, int len) => bool {
+    if base == null || src == null { return false; }
+    if off < 0 || len <= 0 || len > DBG_MAX_MEM_IO { return false; }
+    if off + len > base_len { return false; }
+    copy_bytes(&base[off], src, len);
+    return true;
+}
+
+// Launch target executable under controlled child execution with stdout/stderr capture.
+pub fn dbg_launch_child(str binary_path) => DbgRunResult {
+    if !file_exists(binary_path) {
+        return DbgRunResult { ok: false, exit_code: -1, stdout_text: "", stderr_text: "binary not found" };
+    }
+    int rc = -1;
+    str out = "";
+    str err = "";
+    rc, out, err = run_capture(binary_path);
+    return DbgRunResult { ok: rc >= 0, exit_code: rc, stdout_text: out, stderr_text: err };
+}
+
+pub fn dbg_platform_backend_name() => str {
+    int os = os_id();
+    int arch = arch_id();
+    if os == OS_LINUX {
+        if arch == ARCH_X86 { return "linux-i386-ptrace"; }
+        if arch == ARCH_ARM { return "linux-arm32-ptrace"; }
+        if arch == ARCH_ARM64 { return "linux-arm64-ptrace"; }
+        return "linux-ptrace";
+    }
+    if os == OS_WINDOWS {
+        if arch == ARCH_X86 { return "windows-x86-debug-api"; }
+        if arch == ARCH_ARM { return "windows-arm-debug-api"; }
+        return "windows-debug-api";
+    }
+    if os == OS_MACOS { return "macos-posix-spawn"; }
+    return "unknown";
+}
+
+/// Platform register context layout descriptor (supports 64-bit and 32-bit Win32 CONTEXT / Linux ptrace).
+pub struct DbgRegLayout {
+    str name;
+    int ptr_size;
+    int struct_size;
+    int pc_off;
+    int sp_off;
+    int fp_off;
+    int flags_off;
+}
+
+/// Returns the canonical register context layout for the current OS and architecture.
+/// Covers Win32 `CONTEXT` (x64, i386, ARMv7 Thumb-2) and Linux `user_regs_struct` (`ptrace`).
+pub fn dbg_reg_layout() => DbgRegLayout {
+    int os = os_id();
+    int arch = arch_id();
+    if os == OS_WINDOWS {
+        if arch == ARCH_X86 {
+            return DbgRegLayout { name: "win32-x86-context", ptr_size: 4, struct_size: 716, pc_off: 184, sp_off: 196, fp_off: 180, flags_off: 192 };
+        }
+        if arch == ARCH_ARM {
+            return DbgRegLayout { name: "win32-arm-context", ptr_size: 4, struct_size: 416, pc_off: 64, sp_off: 56, fp_off: 48, flags_off: 68 };
+        }
+        return DbgRegLayout { name: "win64-x64-context", ptr_size: 8, struct_size: 1232, pc_off: 248, sp_off: 152, fp_off: 160, flags_off: 68 };
+    }
+    if os == OS_LINUX {
+        if arch == ARCH_X86 {
+            return DbgRegLayout { name: "linux-i386-ptrace", ptr_size: 4, struct_size: 68, pc_off: 48, sp_off: 60, fp_off: 20, flags_off: 56 };
+        }
+        if arch == ARCH_ARM {
+            return DbgRegLayout { name: "linux-arm32-ptrace", ptr_size: 4, struct_size: 72, pc_off: 60, sp_off: 52, fp_off: 44, flags_off: 64 };
+        }
+        if arch == ARCH_ARM64 {
+            return DbgRegLayout { name: "linux-arm64-ptrace", ptr_size: 8, struct_size: 272, pc_off: 256, sp_off: 248, fp_off: 232, flags_off: 264 };
+        }
+        return DbgRegLayout { name: "linux-x64-ptrace", ptr_size: 8, struct_size: 216, pc_off: 128, sp_off: 152, fp_off: 32, flags_off: 144 };
+    }
+    return DbgRegLayout { name: "darwin-arm64-thread-state", ptr_size: 8, struct_size: 272, pc_off: 256, sp_off: 248, fp_off: 232, flags_off: 264 };
+}

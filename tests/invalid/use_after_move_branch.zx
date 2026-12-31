@@ -1,0 +1,14 @@
+class Res {
+    pub int x;
+    pub Res(int x) { this.x = x; }
+    ~Res() {}
+}
+fn foo(bool cond) => int {
+    Res a = Res(1);
+    if cond {
+        Res b = a;
+        if b.x == 0 { return 0; }
+    }
+    return a.x;
+}
+fn main() => int => foo(true);

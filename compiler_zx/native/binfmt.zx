@@ -1,4 +1,8 @@
 import "./x64_asm";
+import "./arm64_asm";
+import "./x86_asm";
+import "./arm32_asm";
+import "./thumb2_asm";
 import "./layout";
 import "./dwarf";
 
@@ -86,6 +90,7 @@ fn xp_write_section_header(*XByteBuf b, int off, str name, int vsize, int rva, i
 }
 
 fn xpe_emit(int entry_offset) => XByteBuf {
+    xin_gc_rodata();
     XByteBuf code = xb_new();
     xb_append(&code, xa_code, xa_code_len);
     if code.len == 0 {
@@ -118,9 +123,9 @@ fn xpe_emit(int entry_offset) => XByteBuf {
     xb_zeros(&rdata, import_dir_size);
     int dll_name_off = rdata.len;
     int dll_name_rva = rdata_rva + dll_name_off;
-    // Direct PE32+ executable emission currently synthesizes a single import
-    // descriptor for kernel32.dll only; arbitrary @extern("c") DLL imports
-    // (such as ws2_32.dll for std/net) require extending this table in Phase D/E.
+    // Direct PE32+ executable emission synthesizes a single import descriptor
+    // for kernel32.dll only; arbitrary @extern("c") DLLs (such as ws2_32.dll
+    // for std/net/net) are loaded dynamically at runtime.
     xb_append_cstr(&rdata, "kernel32.dll");
 
     IntBuf hn = ib_new();
@@ -162,10 +167,20 @@ fn xpe_emit(int entry_offset) => XByteBuf {
     if data.len == 0 {
         xb_zeros(&data, 8);
     }
+    bool data_all_zero = true;
+    int dzi = 0;
+    while dzi < data.len {
+        if data.data[dzi] != 0 {
+            data_all_zero = false;
+            break;
+        }
+        dzi += 1;
+    }
     int data_rva = x_align_up(rdata_rva + rdata_vsize, XPE_SECTION_ALIGN);
     int data_vsize = data.len;
-    int data_raw_size = x_align_up(data_vsize, XPE_FILE_ALIGN);
-    int data_raw_off = rdata_raw_off + rdata_raw_size;
+    int data_raw_size = if data_all_zero { 0 } else { x_align_up(data_vsize, XPE_FILE_ALIGN) };
+    int data_raw_off = if data_all_zero { 0 } else { rdata_raw_off + rdata_raw_size };
+    int data_chars = if data_all_zero { 0xC0000080 } else { 0xC0000040 };
 
     // Patch RIP-relative relocations inside the copied `.text`.
     int r = 0;
@@ -197,7 +212,7 @@ fn xpe_emit(int entry_offset) => XByteBuf {
     int reloc_rva = x_align_up(data_rva + data_vsize, XPE_SECTION_ALIGN);
     int reloc_vsize = reloc_sec.len;
     int reloc_raw_size = x_align_up(reloc_vsize, XPE_FILE_ALIGN);
-    int reloc_raw_off = data_raw_off + data_raw_size;
+    int reloc_raw_off = rdata_raw_off + rdata_raw_size + data_raw_size;
 
     // Optional DWARF-in-PE sections + COFF symtab/strtab
     XByteBuf coff_strtab = xb_new();
@@ -281,6 +296,7 @@ fn xpe_emit(int entry_offset) => XByteBuf {
 
     int num_sections = if g_dwarf_enabled { 8 } else { 4 };
     int init_data_size = rdata_raw_size + data_raw_size + reloc_raw_size + (if g_dwarf_enabled { d_rsz_0 + d_rsz_1 + d_rsz_2 + d_rsz_3 } else { 0 });
+    int uninit_data_size = if data_all_zero { x_align_up(data_vsize, XPE_FILE_ALIGN) } else { 0 };
     int symtab_off = if g_dwarf_enabled { next_raw_off } else { 0 };
     int num_symbols = if g_dwarf_enabled { g_dw_funcs_len } else { 0 };
     int size_of_image = next_rva;
@@ -308,7 +324,7 @@ fn xpe_emit(int entry_offset) => XByteBuf {
     // COFF header.
     xb_put_u16(&out, 0x84, 0x8664);
     xb_put_u16(&out, 0x86, num_sections);
-    xb_put_u32(&out, 0x88, 0);
+    xb_put_u32(&out, 0x88, g_cli_pe_timestamp);
     xb_put_u32(&out, 0x8C, symtab_off);
     xb_put_u32(&out, 0x90, num_symbols);
     xb_put_u16(&out, 0x94, 0x00F0);
@@ -321,7 +337,7 @@ fn xpe_emit(int entry_offset) => XByteBuf {
     out.data[opt + 3] = 0;
     xb_put_u32(&out, opt + 4, text_raw_size);
     xb_put_u32(&out, opt + 8, init_data_size);
-    xb_put_u32(&out, opt + 12, 0);
+    xb_put_u32(&out, opt + 12, uninit_data_size);
     xb_put_u32(&out, opt + 16, text_rva + entry_offset);
     xb_put_u32(&out, opt + 20, text_rva);
     xb_put_u64(&out, opt + 24, XPE_IMAGE_BASE);
@@ -357,7 +373,7 @@ fn xpe_emit(int entry_offset) => XByteBuf {
     // Section headers.
     xp_write_section_header(&out, 0x188, ".text", text_vsize, text_rva, text_raw_size, text_raw_off, 0x60000020);
     xp_write_section_header(&out, 0x188 + 40, ".rdata", rdata_vsize, rdata_rva, rdata_raw_size, rdata_raw_off, 0x40000040);
-    xp_write_section_header(&out, 0x188 + 80, ".data", data_vsize, data_rva, data_raw_size, data_raw_off, 0xC0000040);
+    xp_write_section_header(&out, 0x188 + 80, ".data", data_vsize, data_rva, data_raw_size, data_raw_off, data_chars);
     xp_write_section_header(&out, 0x188 + 120, ".reloc", reloc_vsize, reloc_rva, reloc_raw_size, reloc_raw_off, 0x42000040);
     if g_dwarf_enabled {
         xp_write_section_header(&out, 0x188 + 160, d_nm_0, d_vsz_0, d_rva_0, d_rsz_0, d_roff_0, 0x42000040);
@@ -369,7 +385,7 @@ fn xpe_emit(int entry_offset) => XByteBuf {
     // Payloads.
     if code.len > 0 { copy_bytes(&out.data[text_raw_off], code.data, code.len); }
     if rdata.len > 0 { copy_bytes(&out.data[rdata_raw_off], rdata.data, rdata.len); }
-    if data.len > 0 { copy_bytes(&out.data[data_raw_off], data.data, data.len); }
+    if data_raw_size > 0 && data.len > 0 { copy_bytes(&out.data[data_raw_off], data.data, data.len); }
     if reloc_sec.len > 0 { copy_bytes(&out.data[reloc_raw_off], reloc_sec.data, reloc_sec.len); }
     if g_dwarf_enabled {
         if g_dw_sec_info.len > 0 { copy_bytes(&out.data[d_roff_0], g_dw_sec_info.data, g_dw_sec_info.len); }
@@ -424,6 +440,7 @@ fn xelf_write_shdr(*XByteBuf b, int off, int sh_name, int sh_type, int sh_flags,
 }
 
 fn xelf_emit(int entry_offset) => XByteBuf {
+    xin_gc_rodata();
     XByteBuf code = xb_new();
     xb_append(&code, xa_code, xa_code_len);
     if code.len == 0 {
@@ -624,6 +641,1233 @@ fn xelf_emit(int entry_offset) => XByteBuf {
     sb_free_xb(&rodata);
     sb_free_xb(&data);
     out.len = total_size;
+    return out;
+}
+
+// -------------------------------------------------------------------------
+// Linux ARM64 static ELF64 emitter (EM_AARCH64 = 183, default p_align = 0x10000 via --page-size)
+// -------------------------------------------------------------------------
+
+val int XELF_ARM64_VADDR_BASE = 0x400000;
+val int XELF_ARM64_ALIGN = 0x10000;
+
+fn xelf_arm64_emit(int unused_opt) => XByteBuf {
+    if aa_code_len == 0 {
+        aa_ret();
+    }
+
+    XByteBuf code = xb_new();
+    xb_append(&code, aa_code, aa_code_len);
+
+    XByteBuf rodata = xb_new();
+    if aa_rodata_len == 0 {
+        xb_push(&rodata, 0);
+    } else {
+        xb_append(&rodata, aa_rodata, aa_rodata_len);
+    }
+
+    XByteBuf data = xb_new();
+    int data_sz = if aa_data_size < 8 { 8 } else { aa_data_size };
+    xb_zeros(&data, data_sz);
+    aa_apply_data_inits(data.data, 0, data_sz);
+
+    int page_align = g_cli_page_size;
+    int text_file_off = XELF_TEXT_FILE_OFF;
+    int text_vaddr = XELF_ARM64_VADDR_BASE + text_file_off;
+    // Merge .rodata into PT_LOAD[0] (R E) like Mach-O __TEXT to eliminate one full page_align gap.
+    int rodata_off = x_align_up(text_file_off + code.len, 16);
+    int rodata_vaddr = XELF_ARM64_VADDR_BASE + rodata_off;
+    int rx_end = rodata_off + rodata.len;
+
+    // Emit only initialized .data bytes on disk; zero-init tail stays in SHT_NOBITS (.bss).
+    int data_filesz = 0;
+    int di = 0;
+    while di < aa_data_inits_len {
+        int end = aa_data_inits[di] + aa_data_inits[di + 2];
+        if end > data_filesz { data_filesz = end; }
+        di += 3;
+    }
+    if data_filesz > data.len { data_filesz = data.len; }
+    int data_vaddr_off = x_align_up(rx_end, page_align);
+    int data_off = if data_filesz > 0 { data_vaddr_off } else { 0 };
+    int data_vaddr = XELF_ARM64_VADDR_BASE + data_vaddr_off;
+    int data_file_end = if data_filesz > 0 { data_off + data_filesz } else { rx_end };
+
+    // Patch ADRP / ADD12 / LDR12_8 relocations against final ELF64 virtual addresses.
+    int ri = 0;
+    while ri < aa_relocs_len {
+        int roff = aa_relocs[ri];
+        int tkind = aa_relocs[ri + 1];
+        int toff = aa_relocs[ri + 2];
+        int rkind = aa_relocs[ri + 3];
+
+        int pc_vaddr = text_vaddr + roff;
+        int target_vaddr = text_vaddr;
+        if tkind == AREL_CODE {
+            target_vaddr = text_vaddr + toff;
+        } else if tkind == AREL_RODATA {
+            target_vaddr = rodata_vaddr + toff;
+        } else if tkind == AREL_DATA {
+            target_vaddr = data_vaddr + toff;
+        }
+
+        int b0 = code.data[roff] as int;
+        int b1 = code.data[roff + 1] as int;
+        int b2 = code.data[roff + 2] as int;
+        int b3 = code.data[roff + 3] as int;
+        int insn = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+
+        if rkind == ARK_ADRP {
+            int rd = insn % 32;
+            int tpage = (target_vaddr - (target_vaddr % 4096)) / 4096;
+            int ppage = (pc_vaddr - (pc_vaddr % 4096)) / 4096;
+            int diff = tpage - ppage;
+            if diff < -1048576 || diff > 1048575 {
+                aa_range_err += 1;
+            }
+            int lo2 = aa_mask(diff, 4);
+            int dhi = (diff - lo2) / 4;
+            int hi19 = aa_mask(dhi, 524288);
+            int patched = 0x90000000 + lo2 * 536870912 + hi19 * 32 + rd;
+            xb_put_u32(&code, roff, patched & 0xFFFFFFFF);
+        } else if rkind == ARK_ADD12 {
+            int rd_rn = insn % 1024;
+            int pageoff = target_vaddr % 4096;
+            xb_put_u32(&code, roff, (0x91000000 + pageoff * 1024 + rd_rn) & 0xFFFFFFFF);
+        } else {
+            int rd_rn = insn % 1024;
+            int pageoff = target_vaddr % 4096;
+            if (pageoff % 8) != 0 {
+                aa_range_err += 1;
+            }
+            int scaled = (pageoff - (pageoff % 8)) / 8;
+            xb_put_u32(&code, roff, (0xF9400000 + scaled * 1024 + rd_rn) & 0xFFFFFFFF);
+        }
+        ri += 4;
+    }
+
+    if g_dwarf_enabled {
+        dw_encode(text_vaddr, code.len, false);
+
+        XByteBuf strtab = xb_new();
+        xb_push(&strtab, 0);
+        XByteBuf symtab = xb_new();
+        xb_zeros(&symtab, 24);
+        int fi = 0;
+        while fi < g_dw_funcs_len {
+            DbgFunc df = g_dw_funcs[fi];
+            int noff = strtab.len;
+            xb_append_cstr(&strtab, df.name);
+            int sb = symtab.len;
+            xb_zeros(&symtab, 24);
+            xb_put_u32(&symtab, sb, noff);
+            symtab.data[sb + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+            xb_put_u16(&symtab, sb + 6, 1);
+            xb_put_u64(&symtab, sb + 8, text_vaddr + df.code_start);
+            int fsz = df.code_end - df.code_start;
+            if fsz < 0 { fsz = 0; }
+            xb_put_u64(&symtab, sb + 16, fsz);
+            fi += 1;
+        }
+
+        str shstrtab = "\0.text\0.rodata\0.data\0.bss\0.symtab\0.strtab\0.debug_info\0.debug_abbrev\0.debug_line\0.debug_str\0.shstrtab\0";
+        int symtab_off = x_align_up(data_file_end, 8);
+        int strtab_off = symtab_off + symtab.len;
+        int d_info_off = x_align_up(strtab_off + strtab.len, 4);
+        int d_abbrev_off = d_info_off + g_dw_sec_info.len;
+        int d_line_off = d_abbrev_off + g_dw_sec_abbrev.len;
+        int d_str_off = d_line_off + g_dw_sec_line.len;
+        int shstr_off = d_str_off + g_dw_sec_str.len;
+        int shdr_off = x_align_up(shstr_off + shstrtab.len, 8);
+        int total_size = shdr_off + 12 * XELF_SHDR_SIZE;
+
+        XByteBuf out = xb_new();
+        xb_zeros(&out, total_size);
+
+        out.data[0] = 0x7F; out.data[1] = 69; out.data[2] = 76; out.data[3] = 70;
+        out.data[4] = 2; out.data[5] = 1; out.data[6] = 1; out.data[7] = 0;
+        xb_put_u16(&out, 16, 2);   // ET_EXEC
+        xb_put_u16(&out, 18, 183); // EM_AARCH64
+        xb_put_u32(&out, 20, 1);
+        xb_put_u64(&out, 24, text_vaddr + aa_entry_off);
+        xb_put_u64(&out, 32, XELF_EHDR_SIZE);
+        xb_put_u64(&out, 40, shdr_off);
+        xb_put_u32(&out, 48, 0);
+        xb_put_u16(&out, 52, XELF_EHDR_SIZE);
+        xb_put_u16(&out, 54, XELF_PHDR_SIZE);
+        xb_put_u16(&out, 56, 3);
+        xb_put_u16(&out, 58, XELF_SHDR_SIZE);
+        xb_put_u16(&out, 60, 12);
+        xb_put_u16(&out, 62, 11);
+
+        xelf_write_phdr(&out, XELF_EHDR_SIZE, 1, 5, 0, XELF_ARM64_VADDR_BASE, rx_end, rx_end, page_align);
+        xelf_write_phdr(&out, XELF_EHDR_SIZE + XELF_PHDR_SIZE, 1, 6, data_off, data_vaddr, data_filesz, data.len, page_align);
+        xelf_write_phdr(&out, XELF_EHDR_SIZE + 2 * XELF_PHDR_SIZE, XELF_PT_GNU_STACK, 6, 0, 0, 0, 0, 0x10);
+
+        if code.len > 0 { copy_bytes(&out.data[text_file_off], code.data, code.len); }
+        if rodata.len > 0 { copy_bytes(&out.data[rodata_off], rodata.data, rodata.len); }
+        if data_filesz > 0 { copy_bytes(&out.data[data_off], data.data, data_filesz); }
+        if symtab.len > 0 { copy_bytes(&out.data[symtab_off], symtab.data, symtab.len); }
+        if strtab.len > 0 { copy_bytes(&out.data[strtab_off], strtab.data, strtab.len); }
+        if g_dw_sec_info.len > 0 { copy_bytes(&out.data[d_info_off], g_dw_sec_info.data, g_dw_sec_info.len); }
+        if g_dw_sec_abbrev.len > 0 { copy_bytes(&out.data[d_abbrev_off], g_dw_sec_abbrev.data, g_dw_sec_abbrev.len); }
+        if g_dw_sec_line.len > 0 { copy_bytes(&out.data[d_line_off], g_dw_sec_line.data, g_dw_sec_line.len); }
+        if g_dw_sec_str.len > 0 { copy_bytes(&out.data[d_str_off], g_dw_sec_str.data, g_dw_sec_str.len); }
+        copy_bytes(&out.data[shstr_off], shstrtab.ptr, shstrtab.len);
+
+        xelf_write_shdr(&out, shdr_off + XELF_SHDR_SIZE, 1, 1, 6, text_vaddr, text_file_off, code.len, 16);
+        xelf_write_shdr(&out, shdr_off + 2 * XELF_SHDR_SIZE, 7, 1, 2, rodata_vaddr, rodata_off, rodata.len, 8);
+        xelf_write_shdr(&out, shdr_off + 3 * XELF_SHDR_SIZE, 15, 1, 3, data_vaddr, data_off, data_filesz, 8);
+        xelf_write_shdr(&out, shdr_off + 4 * XELF_SHDR_SIZE, 21, 8, 3, data_vaddr + data_filesz, data_file_end, data.len - data_filesz, 8);
+        int sym_sh = shdr_off + 5 * XELF_SHDR_SIZE;
+        xelf_write_shdr(&out, sym_sh, 26, 2, 0, 0, symtab_off, symtab.len, 8);
+        xb_put_u32(&out, sym_sh + 40, 6);
+        xb_put_u32(&out, sym_sh + 44, 1);
+        xb_put_u64(&out, sym_sh + 56, 24);
+        xelf_write_shdr(&out, shdr_off + 6 * XELF_SHDR_SIZE, 34, 3, 0, 0, strtab_off, strtab.len, 1);
+        xelf_write_shdr(&out, shdr_off + 7 * XELF_SHDR_SIZE, 42, 1, 0, 0, d_info_off, g_dw_sec_info.len, 1);
+        xelf_write_shdr(&out, shdr_off + 8 * XELF_SHDR_SIZE, 54, 1, 0, 0, d_abbrev_off, g_dw_sec_abbrev.len, 1);
+        xelf_write_shdr(&out, shdr_off + 9 * XELF_SHDR_SIZE, 68, 1, 0, 0, d_line_off, g_dw_sec_line.len, 1);
+        xelf_write_shdr(&out, shdr_off + 10 * XELF_SHDR_SIZE, 80, 1, 0, 0, d_str_off, g_dw_sec_str.len, 1);
+        xelf_write_shdr(&out, shdr_off + 11 * XELF_SHDR_SIZE, 91, 3, 0, 0, shstr_off, shstrtab.len, 1);
+
+        sb_free_xb(&symtab);
+        sb_free_xb(&strtab);
+        sb_free_xb(&code);
+        sb_free_xb(&rodata);
+        sb_free_xb(&data);
+        out.len = total_size;
+        return out;
+    }
+
+    str shstrtab = "\0.text\0.rodata\0.data\0.bss\0.shstrtab\0";
+    int shstr_off = x_align_up(data_file_end, 8);
+    int shdr_off = x_align_up(shstr_off + shstrtab.len, 8);
+    int total_size = shdr_off + 6 * XELF_SHDR_SIZE;
+
+    XByteBuf out = xb_new();
+    xb_zeros(&out, total_size);
+
+    out.data[0] = 0x7F;
+    out.data[1] = 69;
+    out.data[2] = 76;
+    out.data[3] = 70;
+    out.data[4] = 2;
+    out.data[5] = 1;
+    out.data[6] = 1;
+    out.data[7] = 0;
+    xb_put_u16(&out, 16, 2);   // ET_EXEC
+    xb_put_u16(&out, 18, 183); // EM_AARCH64
+    xb_put_u32(&out, 20, 1);
+    xb_put_u64(&out, 24, text_vaddr + aa_entry_off);
+    xb_put_u64(&out, 32, XELF_EHDR_SIZE);
+    xb_put_u64(&out, 40, shdr_off);
+    xb_put_u32(&out, 48, 0);
+    xb_put_u16(&out, 52, XELF_EHDR_SIZE);
+    xb_put_u16(&out, 54, XELF_PHDR_SIZE);
+    xb_put_u16(&out, 56, 3);
+    xb_put_u16(&out, 58, XELF_SHDR_SIZE);
+    xb_put_u16(&out, 60, 6);
+    xb_put_u16(&out, 62, 5);
+
+    xelf_write_phdr(&out, XELF_EHDR_SIZE, 1, 5, 0, XELF_ARM64_VADDR_BASE, rx_end, rx_end, page_align);
+    xelf_write_phdr(&out, XELF_EHDR_SIZE + XELF_PHDR_SIZE, 1, 6, data_off, data_vaddr, data_filesz, data.len, page_align);
+    xelf_write_phdr(&out, XELF_EHDR_SIZE + 2 * XELF_PHDR_SIZE, XELF_PT_GNU_STACK, 6, 0, 0, 0, 0, 0x10);
+
+    if code.len > 0 { copy_bytes(&out.data[text_file_off], code.data, code.len); }
+    if rodata.len > 0 { copy_bytes(&out.data[rodata_off], rodata.data, rodata.len); }
+    if data_filesz > 0 { copy_bytes(&out.data[data_off], data.data, data_filesz); }
+    copy_bytes(&out.data[shstr_off], shstrtab.ptr, shstrtab.len);
+
+    xelf_write_shdr(&out, shdr_off + XELF_SHDR_SIZE, 1, 1, 6, text_vaddr, text_file_off, code.len, 16);
+    xelf_write_shdr(&out, shdr_off + 2 * XELF_SHDR_SIZE, 7, 1, 2, rodata_vaddr, rodata_off, rodata.len, 8);
+    xelf_write_shdr(&out, shdr_off + 3 * XELF_SHDR_SIZE, 15, 1, 3, data_vaddr, data_off, data_filesz, 8);
+    xelf_write_shdr(&out, shdr_off + 4 * XELF_SHDR_SIZE, 21, 8, 3, data_vaddr + data_filesz, data_file_end, data.len - data_filesz, 8);
+    xelf_write_shdr(&out, shdr_off + 5 * XELF_SHDR_SIZE, 26, 3, 0, 0, shstr_off, shstrtab.len, 1);
+
+    sb_free_xb(&code);
+    sb_free_xb(&rodata);
+    sb_free_xb(&data);
+    out.len = total_size;
+    return out;
+}
+
+// -------------------------------------------------------------------------
+// 32-bit ELF32 (EM_386 / EM_ARM) & PE32 (0x014C / 0x01C4) emitters
+// -------------------------------------------------------------------------
+
+val int XELF32_VADDR_BASE = 0x08048000;
+val int XELF32_EHDR_SIZE = 52;
+val int XELF32_PHDR_SIZE = 32;
+val int XELF32_SHDR_SIZE = 40;
+val int XELF32_TEXT_FILE_OFF = 0x200;
+
+fn xelf32_write_phdr(*XByteBuf b, int off, int p_type, int p_offset, int p_vaddr, int p_filesz, int p_memsz, int p_flags, int p_align) => void {
+    xb_put_u32(b, off, p_type);
+    xb_put_u32(b, off + 4, p_offset);
+    xb_put_u32(b, off + 8, p_vaddr);
+    xb_put_u32(b, off + 12, p_vaddr);
+    xb_put_u32(b, off + 16, p_filesz);
+    xb_put_u32(b, off + 20, p_memsz);
+    xb_put_u32(b, off + 24, p_flags);
+    xb_put_u32(b, off + 28, p_align);
+}
+
+fn xelf32_write_shdr(*XByteBuf b, int off, int sh_name, int sh_type, int sh_flags, int sh_addr, int sh_offset, int sh_size, int sh_addralign) => void {
+    xb_put_u32(b, off, sh_name);
+    xb_put_u32(b, off + 4, sh_type);
+    xb_put_u32(b, off + 8, sh_flags);
+    xb_put_u32(b, off + 12, sh_addr);
+    xb_put_u32(b, off + 16, sh_offset);
+    xb_put_u32(b, off + 20, sh_size);
+    xb_put_u32(b, off + 32, sh_addralign);
+}
+
+fn xelf32_emit(int entry_offset) => XByteBuf {
+    XByteBuf code = xb_new();
+    xb_append(&code, i86_code, i86_code_len);
+    if code.len == 0 { xb_push(&code, 0xC3); }
+    XByteBuf rodata = xb_new();
+    xb_append(&rodata, i86_rodata, i86_rodata_len);
+    if rodata.len == 0 { xb_push(&rodata, 0); }
+    XByteBuf data = xb_new();
+    xb_append(&data, i86_data, i86_data_len);
+    if data.len == 0 { xb_zeros(&data, 8); }
+
+    int text_vaddr = XELF32_VADDR_BASE + XELF32_TEXT_FILE_OFF;
+    int text_end = XELF32_TEXT_FILE_OFF + code.len;
+    int rodata_off = x_align_up(text_end, XELF_PAGE_SIZE);
+    int rodata_vaddr = XELF32_VADDR_BASE + rodata_off;
+    int rodata_end = rodata_off + rodata.len;
+    int data_off = x_align_up(rodata_end, XELF_PAGE_SIZE);
+    int data_vaddr = XELF32_VADDR_BASE + data_off;
+    int data_end = data_off + data.len;
+
+    // Patch absolute 32-bit VA relocations inside `.text` and `.data`.
+    int r = 0;
+    while r < i86_relocs_len {
+        int off = i86_relocs[r];
+        int kind = i86_relocs[r + 1];
+        int toff = i86_relocs[r + 2];
+        if kind == I86_REL_RODATA { xb_put_u32(&code, off, rodata_vaddr + toff); }
+        else if kind == I86_REL_DATA { xb_put_u32(&code, off, data_vaddr + toff); }
+        else if kind == I86_REL_CODE { xb_put_u32(&code, off, text_vaddr + toff); }
+        else if kind == I86_REL_DATA_TO_CODE { xb_put_u32(&data, off, text_vaddr + toff); }
+        else if kind == I86_REL_DATA_TO_RODATA { xb_put_u32(&data, off, rodata_vaddr + toff); }
+        else if kind == I86_REL_DATA_TO_DATA { xb_put_u32(&data, off, data_vaddr + toff); }
+        r += 3;
+    }
+
+    if g_dwarf_enabled {
+        dw_encode(text_vaddr, code.len, false);
+
+        XByteBuf strtab = xb_new();
+        xb_push(&strtab, 0);
+        XByteBuf symtab = xb_new();
+        xb_zeros(&symtab, 16); // STN_UNDEF
+        int fi = 0;
+        while fi < g_dw_funcs_len {
+            DbgFunc df = g_dw_funcs[fi];
+            int noff = strtab.len;
+            xb_append_cstr(&strtab, df.name);
+            int sb = symtab.len;
+            xb_zeros(&symtab, 16);
+            xb_put_u32(&symtab, sb, noff);
+            xb_put_u32(&symtab, sb + 4, text_vaddr + df.code_start);
+            int fsz = df.code_end - df.code_start;
+            if fsz < 0 { fsz = 0; }
+            xb_put_u32(&symtab, sb + 8, fsz);
+            symtab.data[sb + 12] = 0x12; // STB_GLOBAL | STT_FUNC
+            xb_put_u16(&symtab, sb + 14, 1); // .text
+            fi += 1;
+        }
+
+        str shstrtab = "\0.text\0.rodata\0.data\0.symtab\0.strtab\0.debug_info\0.debug_abbrev\0.debug_line\0.debug_str\0.shstrtab\0";
+        int symtab_off = x_align_up(data_end, 4);
+        int strtab_off = symtab_off + symtab.len;
+        int d_info_off = x_align_up(strtab_off + strtab.len, 4);
+        int d_abbrev_off = d_info_off + g_dw_sec_info.len;
+        int d_line_off = d_abbrev_off + g_dw_sec_abbrev.len;
+        int d_str_off = d_line_off + g_dw_sec_line.len;
+        int shstr_off = d_str_off + g_dw_sec_str.len;
+        int shdr_off = x_align_up(shstr_off + shstrtab.len, 4);
+        int total_size = shdr_off + 11 * XELF32_SHDR_SIZE;
+
+        XByteBuf out = xb_new();
+        xb_zeros(&out, total_size);
+        out.data[0] = 0x7F; out.data[1] = 69; out.data[2] = 76; out.data[3] = 70;
+        out.data[4] = 1; out.data[5] = 1; out.data[6] = 1; out.data[7] = 0;
+        xb_put_u16(&out, 16, 2); // ET_EXEC
+        xb_put_u16(&out, 18, 3); // EM_386
+        xb_put_u32(&out, 20, 1);
+        xb_put_u32(&out, 24, text_vaddr + entry_offset);
+        xb_put_u32(&out, 28, XELF32_EHDR_SIZE);
+        xb_put_u32(&out, 32, shdr_off);
+        xb_put_u32(&out, 36, 0);
+        xb_put_u16(&out, 40, XELF32_EHDR_SIZE);
+        xb_put_u16(&out, 42, XELF32_PHDR_SIZE);
+        xb_put_u16(&out, 44, 4);
+        xb_put_u16(&out, 46, XELF32_SHDR_SIZE);
+        xb_put_u16(&out, 48, 11);
+        xb_put_u16(&out, 50, 10);
+
+        xelf32_write_phdr(&out, XELF32_EHDR_SIZE, 1, 0, XELF32_VADDR_BASE, text_end, text_end, 5, XELF_PAGE_SIZE);
+        xelf32_write_phdr(&out, XELF32_EHDR_SIZE + XELF32_PHDR_SIZE, 1, rodata_off, rodata_vaddr, rodata.len, rodata.len, 4, XELF_PAGE_SIZE);
+        xelf32_write_phdr(&out, XELF32_EHDR_SIZE + 2 * XELF32_PHDR_SIZE, 1, data_off, data_vaddr, data.len, data.len, 6, XELF_PAGE_SIZE);
+        xelf32_write_phdr(&out, XELF32_EHDR_SIZE + 3 * XELF32_PHDR_SIZE, XELF_PT_GNU_STACK, 0, 0, 0, 0, 6, 0x10);
+
+        if code.len > 0 { copy_bytes(&out.data[XELF32_TEXT_FILE_OFF], code.data, code.len); }
+        if rodata.len > 0 { copy_bytes(&out.data[rodata_off], rodata.data, rodata.len); }
+        if data.len > 0 { copy_bytes(&out.data[data_off], data.data, data.len); }
+        if symtab.len > 0 { copy_bytes(&out.data[symtab_off], symtab.data, symtab.len); }
+        if strtab.len > 0 { copy_bytes(&out.data[strtab_off], strtab.data, strtab.len); }
+        if g_dw_sec_info.len > 0 { copy_bytes(&out.data[d_info_off], g_dw_sec_info.data, g_dw_sec_info.len); }
+        if g_dw_sec_abbrev.len > 0 { copy_bytes(&out.data[d_abbrev_off], g_dw_sec_abbrev.data, g_dw_sec_abbrev.len); }
+        if g_dw_sec_line.len > 0 { copy_bytes(&out.data[d_line_off], g_dw_sec_line.data, g_dw_sec_line.len); }
+        if g_dw_sec_str.len > 0 { copy_bytes(&out.data[d_str_off], g_dw_sec_str.data, g_dw_sec_str.len); }
+        copy_bytes(&out.data[shstr_off], shstrtab.ptr, shstrtab.len);
+
+        xelf32_write_shdr(&out, shdr_off + XELF32_SHDR_SIZE, 1, 1, 6, text_vaddr, XELF32_TEXT_FILE_OFF, code.len, 16);
+        xelf32_write_shdr(&out, shdr_off + 2 * XELF32_SHDR_SIZE, 7, 1, 2, rodata_vaddr, rodata_off, rodata.len, 8);
+        xelf32_write_shdr(&out, shdr_off + 3 * XELF32_SHDR_SIZE, 15, 1, 3, data_vaddr, data_off, data.len, 8);
+        int sym_sh = shdr_off + 4 * XELF32_SHDR_SIZE;
+        xelf32_write_shdr(&out, sym_sh, 21, 2, 0, 0, symtab_off, symtab.len, 4);
+        xb_put_u32(&out, sym_sh + 24, 5);  // sh_link = .strtab
+        xb_put_u32(&out, sym_sh + 28, 1);  // sh_info = first non-local
+        xb_put_u32(&out, sym_sh + 36, 16); // sh_entsize = sizeof(Elf32_Sym)
+        xelf32_write_shdr(&out, shdr_off + 5 * XELF32_SHDR_SIZE, 29, 3, 0, 0, strtab_off, strtab.len, 1);
+        xelf32_write_shdr(&out, shdr_off + 6 * XELF32_SHDR_SIZE, 37, 1, 0, 0, d_info_off, g_dw_sec_info.len, 1);
+        xelf32_write_shdr(&out, shdr_off + 7 * XELF32_SHDR_SIZE, 49, 1, 0, 0, d_abbrev_off, g_dw_sec_abbrev.len, 1);
+        xelf32_write_shdr(&out, shdr_off + 8 * XELF32_SHDR_SIZE, 63, 1, 0, 0, d_line_off, g_dw_sec_line.len, 1);
+        xelf32_write_shdr(&out, shdr_off + 9 * XELF32_SHDR_SIZE, 75, 1, 0, 0, d_str_off, g_dw_sec_str.len, 1);
+        xelf32_write_shdr(&out, shdr_off + 10 * XELF32_SHDR_SIZE, 86, 3, 0, 0, shstr_off, shstrtab.len, 1);
+
+        sb_free_xb(&symtab); sb_free_xb(&strtab);
+        sb_free_xb(&code); sb_free_xb(&rodata); sb_free_xb(&data);
+        out.len = total_size;
+        return out;
+    }
+
+    str shstrtab = "\0.text\0.rodata\0.data\0.shstrtab\0";
+    int shstr_off = x_align_up(data_end, 4);
+    int shdr_off = x_align_up(shstr_off + shstrtab.len, 4);
+    int total_size = shdr_off + 5 * XELF32_SHDR_SIZE;
+
+    XByteBuf out = xb_new();
+    xb_zeros(&out, total_size);
+    out.data[0] = 0x7F; out.data[1] = 69; out.data[2] = 76; out.data[3] = 70;
+    out.data[4] = 1; // ELFCLASS32
+    out.data[5] = 1; // ELFDATA2LSB
+    out.data[6] = 1; // EV_CURRENT
+    out.data[7] = 0; // ELFOSABI_NONE
+    xb_put_u16(&out, 16, 2); // ET_EXEC
+    xb_put_u16(&out, 18, 3); // EM_386
+    xb_put_u32(&out, 20, 1);
+    xb_put_u32(&out, 24, text_vaddr + entry_offset);
+    xb_put_u32(&out, 28, XELF32_EHDR_SIZE);
+    xb_put_u32(&out, 32, shdr_off);
+    xb_put_u32(&out, 36, 0);
+    xb_put_u16(&out, 40, XELF32_EHDR_SIZE);
+    xb_put_u16(&out, 42, XELF32_PHDR_SIZE);
+    xb_put_u16(&out, 44, 4);
+    xb_put_u16(&out, 46, XELF32_SHDR_SIZE);
+    xb_put_u16(&out, 48, 5);
+    xb_put_u16(&out, 50, 4);
+
+    xelf32_write_phdr(&out, XELF32_EHDR_SIZE, 1, 0, XELF32_VADDR_BASE, text_end, text_end, 5, XELF_PAGE_SIZE);
+    xelf32_write_phdr(&out, XELF32_EHDR_SIZE + XELF32_PHDR_SIZE, 1, rodata_off, rodata_vaddr, rodata.len, rodata.len, 4, XELF_PAGE_SIZE);
+    xelf32_write_phdr(&out, XELF32_EHDR_SIZE + 2 * XELF32_PHDR_SIZE, 1, data_off, data_vaddr, data.len, data.len, 6, XELF_PAGE_SIZE);
+    xelf32_write_phdr(&out, XELF32_EHDR_SIZE + 3 * XELF32_PHDR_SIZE, XELF_PT_GNU_STACK, 0, 0, 0, 0, 6, 0x10);
+
+    if code.len > 0 { copy_bytes(&out.data[XELF32_TEXT_FILE_OFF], code.data, code.len); }
+    if rodata.len > 0 { copy_bytes(&out.data[rodata_off], rodata.data, rodata.len); }
+    if data.len > 0 { copy_bytes(&out.data[data_off], data.data, data.len); }
+    copy_bytes(&out.data[shstr_off], shstrtab.ptr, shstrtab.len);
+
+    xelf32_write_shdr(&out, shdr_off + XELF32_SHDR_SIZE, 1, 1, 6, text_vaddr, XELF32_TEXT_FILE_OFF, code.len, 16);
+    xelf32_write_shdr(&out, shdr_off + 2 * XELF32_SHDR_SIZE, 7, 1, 2, rodata_vaddr, rodata_off, rodata.len, 8);
+    xelf32_write_shdr(&out, shdr_off + 3 * XELF32_SHDR_SIZE, 15, 1, 3, data_vaddr, data_off, data.len, 8);
+    xelf32_write_shdr(&out, shdr_off + 4 * XELF32_SHDR_SIZE, 21, 3, 0, 0, shstr_off, shstrtab.len, 1);
+
+    sb_free_xb(&code); sb_free_xb(&rodata); sb_free_xb(&data);
+    out.len = total_size;
+    return out;
+}
+
+val int XPE32_IMAGE_BASE = 0x00400000;
+
+fn xpe32_build_reloc_sec(*IntBuf fix_rvas, int rel_type) => XByteBuf {
+    XByteBuf sec = xb_new();
+    // Insertion sort RVAs.
+    int i = 1;
+    while i < fix_rvas.len {
+        int key = fix_rvas.data[i];
+        int j = i - 1;
+        while j >= 0 && fix_rvas.data[j] > key {
+            fix_rvas.data[j + 1] = fix_rvas.data[j];
+            j -= 1;
+        }
+        fix_rvas.data[j + 1] = key;
+        i += 1;
+    }
+    int pos = 0;
+    while pos < fix_rvas.len {
+        int page = fix_rvas.data[pos] & 0xFFFFF000;
+        int end = pos;
+        while end < fix_rvas.len && (fix_rvas.data[end] & 0xFFFFF000) == page {
+            end += 1;
+        }
+        int cnt = end - pos;
+        int pad = if (cnt & 1) != 0 { 1 } else { 0 };
+        xb_push_u32(&sec, page);
+        xb_push_u32(&sec, 8 + (cnt + pad) * 2);
+        int k = pos;
+        while k < end {
+            int off = fix_rvas.data[k] & 0xFFF;
+            xb_push_u16(&sec, (rel_type << 12) | off);
+            k += 1;
+        }
+        if pad != 0 { xb_push_u16(&sec, 0); }
+        pos = end;
+    }
+    if sec.len == 0 {
+        xb_push_u32(&sec, XPE_SECTION_ALIGN);
+        xb_push_u32(&sec, 12);
+        xb_push_u16(&sec, 0);
+        xb_push_u16(&sec, 0);
+    }
+    return sec;
+}
+
+fn xpe32_emit(int entry_offset) => XByteBuf {
+    XByteBuf code = xb_new();
+    xb_append(&code, i86_code, i86_code_len);
+    if code.len == 0 { xb_push(&code, 0xC3); }
+
+    int headers_raw_size = XPE_HEADERS_RAW_SIZE;
+    int text_rva = XPE_SECTION_ALIGN;
+    int text_vsize = code.len;
+    int text_raw_size = x_align_up(text_vsize, XPE_FILE_ALIGN);
+    int text_raw_off = headers_raw_size;
+    int rdata_rva = x_align_up(text_rva + text_vsize, XPE_SECTION_ALIGN);
+
+    XByteBuf rdata = xb_new();
+    xb_append(&rdata, i86_rodata, i86_rodata_len);
+    xb_pad_to(&rdata, 4);
+
+    int import_count = xp_import_count();
+    int iat_off = rdata.len;
+    int iat_rva = rdata_rva + iat_off;
+    int iat_size = (import_count + 1) * 4;
+    xb_zeros(&rdata, iat_size);
+    int ilt_off = rdata.len;
+    int ilt_rva = rdata_rva + ilt_off;
+    xb_zeros(&rdata, iat_size);
+    xb_pad_to(&rdata, 4);
+    int import_dir_off = rdata.len;
+    int import_dir_rva = rdata_rva + import_dir_off;
+    int import_dir_size = 40;
+    xb_zeros(&rdata, import_dir_size);
+    int dll_name_off = rdata.len;
+    int dll_name_rva = rdata_rva + dll_name_off;
+    xb_append_cstr(&rdata, "kernel32.dll");
+
+    IntBuf hn = ib_new();
+    int k = 0;
+    while k < import_count {
+        xb_pad_to(&rdata, 2);
+        ib_push(&hn, rdata_rva + rdata.len);
+        xb_push_u16(&rdata, 0);
+        str fname = xp_import_name(k);
+        int fi = 0;
+        while fi < fname.len { xb_push(&rdata, fname[fi]); fi += 1; }
+        xb_push(&rdata, 0);
+        k += 1;
+    }
+    int j = 0;
+    while j < import_count {
+        xb_put_u32(&rdata, iat_off + j * 4, hn.data[j]);
+        xb_put_u32(&rdata, ilt_off + j * 4, hn.data[j]);
+        j += 1;
+    }
+    ib_free(&hn);
+    xb_put_u32(&rdata, import_dir_off, ilt_rva);
+    xb_put_u32(&rdata, import_dir_off + 12, dll_name_rva);
+    xb_put_u32(&rdata, import_dir_off + 16, iat_rva);
+
+    int rdata_vsize = if rdata.len < 1 { 1 } else { rdata.len };
+    int rdata_raw_size = x_align_up(rdata_vsize, XPE_FILE_ALIGN);
+    int rdata_raw_off = text_raw_off + text_raw_size;
+
+    XByteBuf data = xb_new();
+    xb_append(&data, i86_data, i86_data_len);
+    if data.len == 0 { xb_zeros(&data, 8); }
+    int data_rva = x_align_up(rdata_rva + rdata_vsize, XPE_SECTION_ALIGN);
+    int data_vsize = data.len;
+
+    // Patch absolute 32-bit VAs & collect HIGHLOW (type 3) base relocations for ASLR.
+    IntBuf fix_rvas = ib_new();
+    int r = 0;
+    while r < i86_relocs_len {
+        int off = i86_relocs[r];
+        int kind = i86_relocs[r + 1];
+        int toff = i86_relocs[r + 2];
+        if kind == I86_REL_RODATA {
+            xb_put_u32(&code, off, XPE32_IMAGE_BASE + rdata_rva + toff);
+            ib_push(&fix_rvas, text_rva + off);
+        } else if kind == I86_REL_DATA {
+            xb_put_u32(&code, off, XPE32_IMAGE_BASE + data_rva + toff);
+            ib_push(&fix_rvas, text_rva + off);
+        } else if kind == I86_REL_IAT {
+            xb_put_u32(&code, off, XPE32_IMAGE_BASE + iat_rva + toff * 4);
+            ib_push(&fix_rvas, text_rva + off);
+        } else if kind == I86_REL_CODE {
+            xb_put_u32(&code, off, XPE32_IMAGE_BASE + text_rva + toff);
+            ib_push(&fix_rvas, text_rva + off);
+        } else if kind == I86_REL_DATA_TO_CODE {
+            xb_put_u32(&data, off, XPE32_IMAGE_BASE + text_rva + toff);
+            ib_push(&fix_rvas, data_rva + off);
+        } else if kind == I86_REL_DATA_TO_RODATA {
+            xb_put_u32(&data, off, XPE32_IMAGE_BASE + rdata_rva + toff);
+            ib_push(&fix_rvas, data_rva + off);
+        } else if kind == I86_REL_DATA_TO_DATA {
+            xb_put_u32(&data, off, XPE32_IMAGE_BASE + data_rva + toff);
+            ib_push(&fix_rvas, data_rva + off);
+        }
+        r += 3;
+    }
+
+    bool data_all_zero = true;
+    int dzi = 0;
+    while dzi < data.len {
+        if data.data[dzi] != 0 { data_all_zero = false; break; }
+        dzi += 1;
+    }
+    int data_raw_size = if data_all_zero { 0 } else { x_align_up(data_vsize, XPE_FILE_ALIGN) };
+    int data_raw_off = if data_all_zero { 0 } else { rdata_raw_off + rdata_raw_size };
+    int data_chars = if data_all_zero { 0xC0000080 } else { 0xC0000040 };
+
+    XByteBuf reloc_sec = xpe32_build_reloc_sec(&fix_rvas, 3); // IMAGE_REL_BASED_HIGHLOW
+    ib_free(&fix_rvas);
+    int reloc_rva = x_align_up(data_rva + data_vsize, XPE_SECTION_ALIGN);
+    int reloc_vsize = reloc_sec.len;
+    int reloc_raw_size = x_align_up(reloc_vsize, XPE_FILE_ALIGN);
+    int reloc_raw_off = rdata_raw_off + rdata_raw_size + data_raw_size;
+
+    XByteBuf coff_strtab = xb_new();
+    XByteBuf coff_symtab = xb_new();
+    int d_rva_0 = 0; int d_vsz_0 = 0; int d_rsz_0 = 0; int d_roff_0 = 0; str d_nm_0 = "";
+    int d_rva_1 = 0; int d_vsz_1 = 0; int d_rsz_1 = 0; int d_roff_1 = 0; str d_nm_1 = "";
+    int d_rva_2 = 0; int d_vsz_2 = 0; int d_rsz_2 = 0; int d_roff_2 = 0; str d_nm_2 = "";
+    int d_rva_3 = 0; int d_vsz_3 = 0; int d_rsz_3 = 0; int d_roff_3 = 0; str d_nm_3 = "";
+    int next_rva = x_align_up(reloc_rva + reloc_vsize, XPE_SECTION_ALIGN);
+    int next_raw_off = reloc_raw_off + reloc_raw_size;
+    int n_secs = 4;
+    int sym_ptr = 0;
+    int n_syms = 0;
+    if g_dwarf_enabled {
+        dw_encode(XPE32_IMAGE_BASE + text_rva, code.len, false);
+        xb_push_u32(&coff_strtab, 0);
+        d_nm_0 = "/4"; xb_append_cstr(&coff_strtab, ".debug_info");
+        d_vsz_0 = if g_dw_sec_info.len < 1 { 1 } else { g_dw_sec_info.len };
+        d_rsz_0 = x_align_up(d_vsz_0, XPE_FILE_ALIGN);
+        d_rva_0 = next_rva; d_roff_0 = next_raw_off;
+        next_rva = x_align_up(d_rva_0 + d_vsz_0, XPE_SECTION_ALIGN); next_raw_off = d_roff_0 + d_rsz_0;
+
+        d_nm_1 = "/16"; xb_append_cstr(&coff_strtab, ".debug_abbrev");
+        d_vsz_1 = if g_dw_sec_abbrev.len < 1 { 1 } else { g_dw_sec_abbrev.len };
+        d_rsz_1 = x_align_up(d_vsz_1, XPE_FILE_ALIGN);
+        d_rva_1 = next_rva; d_roff_1 = next_raw_off;
+        next_rva = x_align_up(d_rva_1 + d_vsz_1, XPE_SECTION_ALIGN); next_raw_off = d_roff_1 + d_rsz_1;
+
+        d_nm_2 = "/30"; xb_append_cstr(&coff_strtab, ".debug_line");
+        d_vsz_2 = if g_dw_sec_line.len < 1 { 1 } else { g_dw_sec_line.len };
+        d_rsz_2 = x_align_up(d_vsz_2, XPE_FILE_ALIGN);
+        d_rva_2 = next_rva; d_roff_2 = next_raw_off;
+        next_rva = x_align_up(d_rva_2 + d_vsz_2, XPE_SECTION_ALIGN); next_raw_off = d_roff_2 + d_rsz_2;
+
+        d_nm_3 = "/42"; xb_append_cstr(&coff_strtab, ".debug_str");
+        d_vsz_3 = if g_dw_sec_str.len < 1 { 1 } else { g_dw_sec_str.len };
+        d_rsz_3 = x_align_up(d_vsz_3, XPE_FILE_ALIGN);
+        d_rva_3 = next_rva; d_roff_3 = next_raw_off;
+        next_rva = x_align_up(d_rva_3 + d_vsz_3, XPE_SECTION_ALIGN); next_raw_off = d_roff_3 + d_rsz_3;
+
+        int fi = 0;
+        while fi < g_dw_funcs_len {
+            DbgFunc df = g_dw_funcs[fi];
+            int sb = coff_symtab.len;
+            xb_zeros(&coff_symtab, 18);
+            if df.name.len <= 8 {
+                int ni = 0;
+                while ni < df.name.len { coff_symtab.data[sb + ni] = df.name[ni]; ni += 1; }
+            } else {
+                xb_put_u32(&coff_symtab, sb + 4, coff_strtab.len);
+                xb_append_cstr(&coff_strtab, df.name);
+            }
+            xb_put_u32(&coff_symtab, sb + 8, df.code_start);
+            xb_put_u16(&coff_symtab, sb + 12, 1); // .text
+            xb_put_u16(&coff_symtab, sb + 14, 0x20); // DT_FUNCTION
+            coff_symtab.data[sb + 16] = 2; // IMAGE_SYM_CLASS_EXTERNAL
+            n_syms += 1;
+            fi += 1;
+        }
+        xb_put_u32(&coff_strtab, 0, coff_strtab.len);
+        sym_ptr = next_raw_off;
+        next_raw_off = sym_ptr + coff_symtab.len + coff_strtab.len;
+        n_secs = 8;
+    }
+
+    int size_of_image = x_align_up(next_rva, XPE_SECTION_ALIGN);
+    int total_file_size = next_raw_off;
+    int init_data_size = rdata_raw_size + data_raw_size + reloc_raw_size + d_rsz_0 + d_rsz_1 + d_rsz_2 + d_rsz_3;
+    int uninit_data_size = if data_all_zero { x_align_up(data_vsize, XPE_FILE_ALIGN) } else { 0 };
+
+    XByteBuf out = xb_new();
+    xb_zeros(&out, total_file_size);
+    // DOS header.
+    out.data[0] = 77; out.data[1] = 90;
+    xb_put_u16(&out, 0x02, 0x0090); xb_put_u16(&out, 0x04, 0x0003);
+    xb_put_u16(&out, 0x08, 0x0004); xb_put_u16(&out, 0x0C, 0xFFFF);
+    xb_put_u16(&out, 0x10, 0x00B8); xb_put_u16(&out, 0x18, 0x0040);
+    xb_put_u32(&out, 0x3C, 0x80);
+    // PE signature & COFF header (IMAGE_FILE_MACHINE_I386 = 0x014C).
+    out.data[0x80] = 80; out.data[0x81] = 69;
+    xb_put_u16(&out, 0x84, 0x014C);
+    xb_put_u16(&out, 0x86, n_secs);
+    xb_put_u32(&out, 0x88, g_cli_pe_timestamp);
+    xb_put_u32(&out, 0x8C, sym_ptr);
+    xb_put_u32(&out, 0x90, n_syms);
+    xb_put_u16(&out, 0x94, 0x00E0); // PE32 optional header size = 224
+    xb_put_u16(&out, 0x96, 0x0122); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | 32BIT_MACHINE (0x0100|0x0020|0x0002)
+
+    int opt = 0x98;
+    xb_put_u16(&out, opt, 0x010B); // PE32 magic
+    out.data[opt + 2] = 14;
+    xb_put_u32(&out, opt + 4, text_raw_size);
+    xb_put_u32(&out, opt + 8, init_data_size);
+    xb_put_u32(&out, opt + 12, uninit_data_size);
+    xb_put_u32(&out, opt + 16, text_rva + entry_offset);
+    xb_put_u32(&out, opt + 20, text_rva);
+    xb_put_u32(&out, opt + 24, rdata_rva); // BaseOfData
+    xb_put_u32(&out, opt + 28, XPE32_IMAGE_BASE);
+    xb_put_u32(&out, opt + 32, XPE_SECTION_ALIGN);
+    xb_put_u32(&out, opt + 36, XPE_FILE_ALIGN);
+    xb_put_u16(&out, opt + 40, 6);
+    xb_put_u16(&out, opt + 48, 6);
+    xb_put_u32(&out, opt + 56, size_of_image);
+    xb_put_u32(&out, opt + 60, headers_raw_size);
+    xb_put_u16(&out, opt + 68, 3);      // CONSOLE
+    xb_put_u16(&out, opt + 70, 0x8140); // DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+    xb_put_u32(&out, opt + 72, 0x01000000); // StackReserve 16 MiB (handles deep sema/syn_lex recursion without _chkstk)
+    xb_put_u32(&out, opt + 76, 0x00800000); // StackCommit 8 MiB
+    xb_put_u32(&out, opt + 80, 0x100000);
+    xb_put_u32(&out, opt + 84, 0x10000);
+    xb_put_u32(&out, opt + 92, 16);
+
+    int dd = opt + 96;
+    xb_put_u32(&out, dd + 8, import_dir_rva);
+    xb_put_u32(&out, dd + 12, import_dir_size);
+    xb_put_u32(&out, dd + 5 * 8, reloc_rva);
+    xb_put_u32(&out, dd + 5 * 8 + 4, reloc_vsize);
+    xb_put_u32(&out, dd + 12 * 8, iat_rva);
+    xb_put_u32(&out, dd + 12 * 8 + 4, iat_size);
+
+    int sh_base = opt + 0xE0;
+    xp_write_section_header(&out, sh_base, ".text", text_vsize, text_rva, text_raw_size, text_raw_off, 0x60000020);
+    xp_write_section_header(&out, sh_base + 40, ".rdata", rdata_vsize, rdata_rva, rdata_raw_size, rdata_raw_off, 0x40000040);
+    xp_write_section_header(&out, sh_base + 80, ".data", data_vsize, data_rva, data_raw_size, data_raw_off, data_chars);
+    xp_write_section_header(&out, sh_base + 120, ".reloc", reloc_vsize, reloc_rva, reloc_raw_size, reloc_raw_off, 0x42000040);
+    if g_dwarf_enabled {
+        xp_write_section_header(&out, sh_base + 160, d_nm_0, d_vsz_0, d_rva_0, d_rsz_0, d_roff_0, 0x42000040);
+        xp_write_section_header(&out, sh_base + 200, d_nm_1, d_vsz_1, d_rva_1, d_rsz_1, d_roff_1, 0x42000040);
+        xp_write_section_header(&out, sh_base + 240, d_nm_2, d_vsz_2, d_rva_2, d_rsz_2, d_roff_2, 0x42000040);
+        xp_write_section_header(&out, sh_base + 280, d_nm_3, d_vsz_3, d_rva_3, d_rsz_3, d_roff_3, 0x42000040);
+    }
+
+    if code.len > 0 { copy_bytes(&out.data[text_raw_off], code.data, code.len); }
+    if rdata.len > 0 { copy_bytes(&out.data[rdata_raw_off], rdata.data, rdata.len); }
+    if data_raw_size > 0 && data.len > 0 { copy_bytes(&out.data[data_raw_off], data.data, data.len); }
+    if reloc_sec.len > 0 { copy_bytes(&out.data[reloc_raw_off], reloc_sec.data, reloc_sec.len); }
+    if g_dwarf_enabled {
+        if g_dw_sec_info.len > 0 { copy_bytes(&out.data[d_roff_0], g_dw_sec_info.data, g_dw_sec_info.len); }
+        if g_dw_sec_abbrev.len > 0 { copy_bytes(&out.data[d_roff_1], g_dw_sec_abbrev.data, g_dw_sec_abbrev.len); }
+        if g_dw_sec_line.len > 0 { copy_bytes(&out.data[d_roff_2], g_dw_sec_line.data, g_dw_sec_line.len); }
+        if g_dw_sec_str.len > 0 { copy_bytes(&out.data[d_roff_3], g_dw_sec_str.data, g_dw_sec_str.len); }
+        if coff_symtab.len > 0 { copy_bytes(&out.data[sym_ptr], coff_symtab.data, coff_symtab.len); }
+        if coff_strtab.len > 0 { copy_bytes(&out.data[sym_ptr + coff_symtab.len], coff_strtab.data, coff_strtab.len); }
+    }
+
+    sb_free_xb(&coff_symtab); sb_free_xb(&coff_strtab);
+    sb_free_xb(&reloc_sec);
+    sb_free_xb(&code); sb_free_xb(&rdata); sb_free_xb(&data);
+    out.len = total_file_size;
+    return out;
+}
+
+// -------------------------------------------------------------------------
+// Linux ARMv7-A (EABI5 hard-float) static ELF32 emitter (EM_ARM = 40)
+// -------------------------------------------------------------------------
+
+val int XELF32_ARM_VADDR_BASE = 0x00010000;
+val int XELF32_ARM_FLAGS = 0x05000400; // EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD
+
+fn xelf32_arm_emit(int entry_offset) => XByteBuf {
+    XByteBuf code = xb_new();
+    xb_append(&code, a32_code, a32_code_len);
+    if code.len == 0 { xb_push_u32(&code, 0xE12FFF1E); } // bx lr
+    XByteBuf rodata = xb_new();
+    xb_append(&rodata, a32_rodata, a32_rodata_len);
+    if rodata.len == 0 { xb_push(&rodata, 0); }
+    XByteBuf data = xb_new();
+    xb_append(&data, a32_data, a32_data_len);
+    if data.len == 0 { xb_zeros(&data, 8); }
+
+    int text_vaddr = XELF32_ARM_VADDR_BASE + XELF32_TEXT_FILE_OFF;
+    int text_end = XELF32_TEXT_FILE_OFF + code.len;
+    int rodata_off = x_align_up(text_end, XELF_PAGE_SIZE);
+    int rodata_vaddr = XELF32_ARM_VADDR_BASE + rodata_off;
+    int rodata_end = rodata_off + rodata.len;
+    int data_off = x_align_up(rodata_end, XELF_PAGE_SIZE);
+    int data_vaddr = XELF32_ARM_VADDR_BASE + data_off;
+    int data_end = data_off + data.len;
+
+    // Patch MOVW+MOVT pairs in `.text` and 32-bit VA slots in `.data`.
+    int r = 0;
+    while r < a32_relocs_len {
+        int off = a32_relocs[r];
+        int kind = a32_relocs[r + 1];
+        int toff = a32_relocs[r + 2];
+        if kind == A32_REL_RODATA { a32_patch_movw_movt(code.data, off, rodata_vaddr + toff); }
+        else if kind == A32_REL_DATA { a32_patch_movw_movt(code.data, off, data_vaddr + toff); }
+        else if kind == A32_REL_CODE { a32_patch_movw_movt(code.data, off, text_vaddr + toff); }
+        else if kind == A32_REL_DATA_TO_CODE { xb_put_u32(&data, off, text_vaddr + toff); }
+        else if kind == A32_REL_DATA_TO_RODATA { xb_put_u32(&data, off, rodata_vaddr + toff); }
+        else if kind == A32_REL_DATA_TO_DATA { xb_put_u32(&data, off, data_vaddr + toff); }
+        r += 3;
+    }
+
+    if g_dwarf_enabled {
+        dw_encode(text_vaddr, code.len, false);
+        XByteBuf strtab = xb_new(); xb_push(&strtab, 0);
+        XByteBuf symtab = xb_new(); xb_zeros(&symtab, 16);
+        int fi = 0;
+        while fi < g_dw_funcs_len {
+            DbgFunc df = g_dw_funcs[fi];
+            int noff = strtab.len; xb_append_cstr(&strtab, df.name);
+            int sb = symtab.len; xb_zeros(&symtab, 16);
+            xb_put_u32(&symtab, sb, noff);
+            xb_put_u32(&symtab, sb + 4, text_vaddr + df.code_start);
+            int fsz = df.code_end - df.code_start; if fsz < 0 { fsz = 0; }
+            xb_put_u32(&symtab, sb + 8, fsz);
+            symtab.data[sb + 12] = 0x12; xb_put_u16(&symtab, sb + 14, 1);
+            fi += 1;
+        }
+        str shstrtab = "\0.text\0.rodata\0.data\0.symtab\0.strtab\0.debug_info\0.debug_abbrev\0.debug_line\0.debug_str\0.shstrtab\0";
+        int symtab_off = x_align_up(data_end, 4);
+        int strtab_off = symtab_off + symtab.len;
+        int d_info_off = x_align_up(strtab_off + strtab.len, 4);
+        int d_abbrev_off = d_info_off + g_dw_sec_info.len;
+        int d_line_off = d_abbrev_off + g_dw_sec_abbrev.len;
+        int d_str_off = d_line_off + g_dw_sec_line.len;
+        int shstr_off = d_str_off + g_dw_sec_str.len;
+        int shdr_off = x_align_up(shstr_off + shstrtab.len, 4);
+        int total_size = shdr_off + 11 * XELF32_SHDR_SIZE;
+        XByteBuf out = xb_new(); xb_zeros(&out, total_size);
+        out.data[0] = 0x7F; out.data[1] = 69; out.data[2] = 76; out.data[3] = 70;
+        out.data[4] = 1; out.data[5] = 1; out.data[6] = 1; out.data[7] = 0;
+        xb_put_u16(&out, 16, 2); xb_put_u16(&out, 18, 40); // EM_ARM
+        xb_put_u32(&out, 20, 1);
+        xb_put_u32(&out, 24, text_vaddr + entry_offset);
+        xb_put_u32(&out, 28, XELF32_EHDR_SIZE);
+        xb_put_u32(&out, 32, shdr_off);
+        xb_put_u32(&out, 36, XELF32_ARM_FLAGS);
+        xb_put_u16(&out, 40, XELF32_EHDR_SIZE); xb_put_u16(&out, 42, XELF32_PHDR_SIZE); xb_put_u16(&out, 44, 4);
+        xb_put_u16(&out, 46, XELF32_SHDR_SIZE); xb_put_u16(&out, 48, 11); xb_put_u16(&out, 50, 10);
+        xelf32_write_phdr(&out, XELF32_EHDR_SIZE, 1, 0, XELF32_ARM_VADDR_BASE, text_end, text_end, 5, XELF_PAGE_SIZE);
+        xelf32_write_phdr(&out, XELF32_EHDR_SIZE + XELF32_PHDR_SIZE, 1, rodata_off, rodata_vaddr, rodata.len, rodata.len, 4, XELF_PAGE_SIZE);
+        xelf32_write_phdr(&out, XELF32_EHDR_SIZE + 2 * XELF32_PHDR_SIZE, 1, data_off, data_vaddr, data.len, data.len, 6, XELF_PAGE_SIZE);
+        xelf32_write_phdr(&out, XELF32_EHDR_SIZE + 3 * XELF32_PHDR_SIZE, XELF_PT_GNU_STACK, 0, 0, 0, 0, 6, 0x10);
+        if code.len > 0 { copy_bytes(&out.data[XELF32_TEXT_FILE_OFF], code.data, code.len); }
+        if rodata.len > 0 { copy_bytes(&out.data[rodata_off], rodata.data, rodata.len); }
+        if data.len > 0 { copy_bytes(&out.data[data_off], data.data, data.len); }
+        if symtab.len > 0 { copy_bytes(&out.data[symtab_off], symtab.data, symtab.len); }
+        if strtab.len > 0 { copy_bytes(&out.data[strtab_off], strtab.data, strtab.len); }
+        if g_dw_sec_info.len > 0 { copy_bytes(&out.data[d_info_off], g_dw_sec_info.data, g_dw_sec_info.len); }
+        if g_dw_sec_abbrev.len > 0 { copy_bytes(&out.data[d_abbrev_off], g_dw_sec_abbrev.data, g_dw_sec_abbrev.len); }
+        if g_dw_sec_line.len > 0 { copy_bytes(&out.data[d_line_off], g_dw_sec_line.data, g_dw_sec_line.len); }
+        if g_dw_sec_str.len > 0 { copy_bytes(&out.data[d_str_off], g_dw_sec_str.data, g_dw_sec_str.len); }
+        copy_bytes(&out.data[shstr_off], shstrtab.ptr, shstrtab.len);
+        xelf32_write_shdr(&out, shdr_off + XELF32_SHDR_SIZE, 1, 1, 6, text_vaddr, XELF32_TEXT_FILE_OFF, code.len, 4);
+        xelf32_write_shdr(&out, shdr_off + 2 * XELF32_SHDR_SIZE, 7, 1, 2, rodata_vaddr, rodata_off, rodata.len, 8);
+        xelf32_write_shdr(&out, shdr_off + 3 * XELF32_SHDR_SIZE, 15, 1, 3, data_vaddr, data_off, data.len, 8);
+        int sym_sh = shdr_off + 4 * XELF32_SHDR_SIZE;
+        xelf32_write_shdr(&out, sym_sh, 21, 2, 0, 0, symtab_off, symtab.len, 4);
+        xb_put_u32(&out, sym_sh + 24, 5); xb_put_u32(&out, sym_sh + 28, 1); xb_put_u32(&out, sym_sh + 36, 16);
+        xelf32_write_shdr(&out, shdr_off + 5 * XELF32_SHDR_SIZE, 29, 3, 0, 0, strtab_off, strtab.len, 1);
+        xelf32_write_shdr(&out, shdr_off + 6 * XELF32_SHDR_SIZE, 37, 1, 0, 0, d_info_off, g_dw_sec_info.len, 1);
+        xelf32_write_shdr(&out, shdr_off + 7 * XELF32_SHDR_SIZE, 49, 1, 0, 0, d_abbrev_off, g_dw_sec_abbrev.len, 1);
+        xelf32_write_shdr(&out, shdr_off + 8 * XELF32_SHDR_SIZE, 63, 1, 0, 0, d_line_off, g_dw_sec_line.len, 1);
+        xelf32_write_shdr(&out, shdr_off + 9 * XELF32_SHDR_SIZE, 75, 1, 0, 0, d_str_off, g_dw_sec_str.len, 1);
+        xelf32_write_shdr(&out, shdr_off + 10 * XELF32_SHDR_SIZE, 86, 3, 0, 0, shstr_off, shstrtab.len, 1);
+        sb_free_xb(&symtab); sb_free_xb(&strtab);
+        sb_free_xb(&code); sb_free_xb(&rodata); sb_free_xb(&data);
+        out.len = total_size; return out;
+    }
+
+    str shstrtab = "\0.text\0.rodata\0.data\0.shstrtab\0";
+    int shstr_off = x_align_up(data_end, 4);
+    int shdr_off = x_align_up(shstr_off + shstrtab.len, 4);
+    int total_size = shdr_off + 5 * XELF32_SHDR_SIZE;
+    XByteBuf out = xb_new(); xb_zeros(&out, total_size);
+    out.data[0] = 0x7F; out.data[1] = 69; out.data[2] = 76; out.data[3] = 70;
+    out.data[4] = 1; out.data[5] = 1; out.data[6] = 1; out.data[7] = 0;
+    xb_put_u16(&out, 16, 2); xb_put_u16(&out, 18, 40);
+    xb_put_u32(&out, 20, 1);
+    xb_put_u32(&out, 24, text_vaddr + entry_offset);
+    xb_put_u32(&out, 28, XELF32_EHDR_SIZE);
+    xb_put_u32(&out, 32, shdr_off);
+    xb_put_u32(&out, 36, XELF32_ARM_FLAGS);
+    xb_put_u16(&out, 40, XELF32_EHDR_SIZE); xb_put_u16(&out, 42, XELF32_PHDR_SIZE); xb_put_u16(&out, 44, 4);
+    xb_put_u16(&out, 46, XELF32_SHDR_SIZE); xb_put_u16(&out, 48, 5); xb_put_u16(&out, 50, 4);
+    xelf32_write_phdr(&out, XELF32_EHDR_SIZE, 1, 0, XELF32_ARM_VADDR_BASE, text_end, text_end, 5, XELF_PAGE_SIZE);
+    xelf32_write_phdr(&out, XELF32_EHDR_SIZE + XELF32_PHDR_SIZE, 1, rodata_off, rodata_vaddr, rodata.len, rodata.len, 4, XELF_PAGE_SIZE);
+    xelf32_write_phdr(&out, XELF32_EHDR_SIZE + 2 * XELF32_PHDR_SIZE, 1, data_off, data_vaddr, data.len, data.len, 6, XELF_PAGE_SIZE);
+    xelf32_write_phdr(&out, XELF32_EHDR_SIZE + 3 * XELF32_PHDR_SIZE, XELF_PT_GNU_STACK, 0, 0, 0, 0, 6, 0x10);
+    if code.len > 0 { copy_bytes(&out.data[XELF32_TEXT_FILE_OFF], code.data, code.len); }
+    if rodata.len > 0 { copy_bytes(&out.data[rodata_off], rodata.data, rodata.len); }
+    if data.len > 0 { copy_bytes(&out.data[data_off], data.data, data.len); }
+    copy_bytes(&out.data[shstr_off], shstrtab.ptr, shstrtab.len);
+    xelf32_write_shdr(&out, shdr_off + XELF32_SHDR_SIZE, 1, 1, 6, text_vaddr, XELF32_TEXT_FILE_OFF, code.len, 4);
+    xelf32_write_shdr(&out, shdr_off + 2 * XELF32_SHDR_SIZE, 7, 1, 2, rodata_vaddr, rodata_off, rodata.len, 8);
+    xelf32_write_shdr(&out, shdr_off + 3 * XELF32_SHDR_SIZE, 15, 1, 3, data_vaddr, data_off, data.len, 8);
+    xelf32_write_shdr(&out, shdr_off + 4 * XELF32_SHDR_SIZE, 21, 3, 0, 0, shstr_off, shstrtab.len, 1);
+    sb_free_xb(&code); sb_free_xb(&rodata); sb_free_xb(&data);
+    out.len = total_size;
+    return out;
+}
+
+// -------------------------------------------------------------------------
+// Windows ARMv7 Thumb-2 PE32 emitter (IMAGE_FILE_MACHINE_ARMNT = 0x01C4)
+// -------------------------------------------------------------------------
+
+fn xpe32_build_reloc_sec_mixed(*IntBuf fix_rvas, *IntBuf fix_types) => XByteBuf {
+    XByteBuf sec = xb_new();
+    int i = 1;
+    while i < fix_rvas.len {
+        int key_rva = fix_rvas.data[i];
+        int key_ty = fix_types.data[i];
+        int j = i - 1;
+        while j >= 0 && fix_rvas.data[j] > key_rva {
+            fix_rvas.data[j + 1] = fix_rvas.data[j];
+            fix_types.data[j + 1] = fix_types.data[j];
+            j -= 1;
+        }
+        fix_rvas.data[j + 1] = key_rva;
+        fix_types.data[j + 1] = key_ty;
+        i += 1;
+    }
+    int pos = 0;
+    while pos < fix_rvas.len {
+        int page = fix_rvas.data[pos] & 0xFFFFF000;
+        int end = pos;
+        while end < fix_rvas.len && (fix_rvas.data[end] & 0xFFFFF000) == page {
+            end += 1;
+        }
+        int cnt = end - pos;
+        int pad = if (cnt & 1) != 0 { 1 } else { 0 };
+        xb_push_u32(&sec, page);
+        xb_push_u32(&sec, 8 + (cnt + pad) * 2);
+        int k = pos;
+        while k < end {
+            int off = fix_rvas.data[k] & 0xFFF;
+            int rtype = fix_types.data[k] & 15;
+            xb_push_u16(&sec, (rtype << 12) | off);
+            k += 1;
+        }
+        if pad != 0 { xb_push_u16(&sec, 0); }
+        pos = end;
+    }
+    if sec.len == 0 {
+        xb_push_u32(&sec, XPE_SECTION_ALIGN);
+        xb_push_u32(&sec, 12);
+        xb_push_u16(&sec, 0);
+        xb_push_u16(&sec, 0);
+    }
+    return sec;
+}
+
+fn xpe32_arm_emit(int entry_offset) => XByteBuf {
+    XByteBuf code = xb_new();
+    xb_append(&code, t2_code, t2_code_len);
+    if code.len == 0 { xb_push_u16(&code, 0x4770); } // bx lr
+
+    int headers_raw_size = XPE_HEADERS_RAW_SIZE;
+    int text_rva = XPE_SECTION_ALIGN;
+    int text_vsize = code.len;
+    int text_raw_size = x_align_up(text_vsize, XPE_FILE_ALIGN);
+    int text_raw_off = headers_raw_size;
+    int rdata_rva = x_align_up(text_rva + text_vsize, XPE_SECTION_ALIGN);
+
+    XByteBuf rdata = xb_new();
+    xb_append(&rdata, t2_rodata, t2_rodata_len);
+    xb_pad_to(&rdata, 4);
+
+    int import_count = xp_import_count();
+    int iat_off = rdata.len;
+    int iat_rva = rdata_rva + iat_off;
+    int iat_size = (import_count + 1) * 4;
+    xb_zeros(&rdata, iat_size);
+    int ilt_off = rdata.len;
+    int ilt_rva = rdata_rva + ilt_off;
+    xb_zeros(&rdata, iat_size);
+    xb_pad_to(&rdata, 4);
+    int import_dir_off = rdata.len;
+    int import_dir_rva = rdata_rva + import_dir_off;
+    int import_dir_size = 40;
+    xb_zeros(&rdata, import_dir_size);
+    int dll_name_off = rdata.len;
+    int dll_name_rva = rdata_rva + dll_name_off;
+    xb_append_cstr(&rdata, "kernel32.dll");
+
+    IntBuf hn = ib_new();
+    int k = 0;
+    while k < import_count {
+        xb_pad_to(&rdata, 2);
+        ib_push(&hn, rdata_rva + rdata.len);
+        xb_push_u16(&rdata, 0);
+        str fname = xp_import_name(k);
+        int fi = 0;
+        while fi < fname.len { xb_push(&rdata, fname[fi]); fi += 1; }
+        xb_push(&rdata, 0);
+        k += 1;
+    }
+    int j = 0;
+    while j < import_count {
+        xb_put_u32(&rdata, iat_off + j * 4, hn.data[j]);
+        xb_put_u32(&rdata, ilt_off + j * 4, hn.data[j]);
+        j += 1;
+    }
+    ib_free(&hn);
+    xb_put_u32(&rdata, import_dir_off, ilt_rva);
+    xb_put_u32(&rdata, import_dir_off + 12, dll_name_rva);
+    xb_put_u32(&rdata, import_dir_off + 16, iat_rva);
+
+    int rdata_vsize = if rdata.len < 1 { 1 } else { rdata.len };
+    int rdata_raw_size = x_align_up(rdata_vsize, XPE_FILE_ALIGN);
+    int rdata_raw_off = text_raw_off + text_raw_size;
+
+    XByteBuf data = xb_new();
+    xb_append(&data, t2_data, t2_data_len);
+    if data.len == 0 { xb_zeros(&data, 8); }
+    int data_rva = x_align_up(rdata_rva + rdata_vsize, XPE_SECTION_ALIGN);
+    int data_vsize = data.len;
+
+    // Patch MOVW+MOVT pairs (THUMB_MOV32=7) and `.data` 32-bit VA slots (HIGHLOW=3).
+    // Thumb interworking: code targets (`T2_REL_CODE`, `T2_REL_DATA_TO_CODE`) set LSB=1.
+    IntBuf fix_rvas = ib_new();
+    IntBuf fix_types = ib_new();
+    int r = 0;
+    while r < t2_relocs_len {
+        int off = t2_relocs[r];
+        int kind = t2_relocs[r + 1];
+        int toff = t2_relocs[r + 2];
+        if kind == T2_REL_RODATA {
+            t2_patch_movw_movt(code.data, off, XPE32_IMAGE_BASE + rdata_rva + toff);
+            ib_push(&fix_rvas, text_rva + off);
+            ib_push(&fix_types, 7); // IMAGE_REL_BASED_THUMB_MOV32
+        } else if kind == T2_REL_DATA {
+            t2_patch_movw_movt(code.data, off, XPE32_IMAGE_BASE + data_rva + toff);
+            ib_push(&fix_rvas, text_rva + off);
+            ib_push(&fix_types, 7);
+        } else if kind == T2_REL_IAT {
+            t2_patch_movw_movt(code.data, off, XPE32_IMAGE_BASE + iat_rva + toff * 4);
+            ib_push(&fix_rvas, text_rva + off);
+            ib_push(&fix_types, 7);
+        } else if kind == T2_REL_CODE {
+            t2_patch_movw_movt(code.data, off, (XPE32_IMAGE_BASE + text_rva + toff) | 1);
+            ib_push(&fix_rvas, text_rva + off);
+            ib_push(&fix_types, 7);
+        } else if kind == T2_REL_DATA_TO_CODE {
+            xb_put_u32(&data, off, (XPE32_IMAGE_BASE + text_rva + toff) | 1);
+            ib_push(&fix_rvas, data_rva + off);
+            ib_push(&fix_types, 3); // IMAGE_REL_BASED_HIGHLOW
+        } else if kind == T2_REL_DATA_TO_RODATA {
+            xb_put_u32(&data, off, XPE32_IMAGE_BASE + rdata_rva + toff);
+            ib_push(&fix_rvas, data_rva + off);
+            ib_push(&fix_types, 3);
+        } else if kind == T2_REL_DATA_TO_DATA {
+            xb_put_u32(&data, off, XPE32_IMAGE_BASE + data_rva + toff);
+            ib_push(&fix_rvas, data_rva + off);
+            ib_push(&fix_types, 3);
+        }
+        r += 3;
+    }
+
+    bool data_all_zero = true;
+    int dzi = 0;
+    while dzi < data.len {
+        if data.data[dzi] != 0 { data_all_zero = false; break; }
+        dzi += 1;
+    }
+    int data_raw_size = if data_all_zero { 0 } else { x_align_up(data_vsize, XPE_FILE_ALIGN) };
+    int data_raw_off = if data_all_zero { 0 } else { rdata_raw_off + rdata_raw_size };
+    int data_chars = if data_all_zero { 0xC0000080 } else { 0xC0000040 };
+
+    XByteBuf reloc_sec = xpe32_build_reloc_sec_mixed(&fix_rvas, &fix_types);
+    ib_free(&fix_rvas);
+    ib_free(&fix_types);
+    int reloc_rva = x_align_up(data_rva + data_vsize, XPE_SECTION_ALIGN);
+    int reloc_vsize = reloc_sec.len;
+    int reloc_raw_size = x_align_up(reloc_vsize, XPE_FILE_ALIGN);
+    int reloc_raw_off = rdata_raw_off + rdata_raw_size + data_raw_size;
+
+    XByteBuf coff_strtab = xb_new();
+    XByteBuf coff_symtab = xb_new();
+    int d_rva_0 = 0; int d_vsz_0 = 0; int d_rsz_0 = 0; int d_roff_0 = 0; str d_nm_0 = "";
+    int d_rva_1 = 0; int d_vsz_1 = 0; int d_rsz_1 = 0; int d_roff_1 = 0; str d_nm_1 = "";
+    int d_rva_2 = 0; int d_vsz_2 = 0; int d_rsz_2 = 0; int d_roff_2 = 0; str d_nm_2 = "";
+    int d_rva_3 = 0; int d_vsz_3 = 0; int d_rsz_3 = 0; int d_roff_3 = 0; str d_nm_3 = "";
+    int next_rva = x_align_up(reloc_rva + reloc_vsize, XPE_SECTION_ALIGN);
+    int next_raw_off = reloc_raw_off + reloc_raw_size;
+    int n_secs = 4;
+    int sym_ptr = 0;
+    int n_syms = 0;
+    if g_dwarf_enabled {
+        dw_encode(XPE32_IMAGE_BASE + text_rva, code.len, false);
+        xb_push_u32(&coff_strtab, 0);
+        d_nm_0 = "/4"; xb_append_cstr(&coff_strtab, ".debug_info");
+        d_vsz_0 = if g_dw_sec_info.len < 1 { 1 } else { g_dw_sec_info.len };
+        d_rsz_0 = x_align_up(d_vsz_0, XPE_FILE_ALIGN);
+        d_rva_0 = next_rva; d_roff_0 = next_raw_off;
+        next_rva = x_align_up(d_rva_0 + d_vsz_0, XPE_SECTION_ALIGN); next_raw_off = d_roff_0 + d_rsz_0;
+
+        d_nm_1 = "/16"; xb_append_cstr(&coff_strtab, ".debug_abbrev");
+        d_vsz_1 = if g_dw_sec_abbrev.len < 1 { 1 } else { g_dw_sec_abbrev.len };
+        d_rsz_1 = x_align_up(d_vsz_1, XPE_FILE_ALIGN);
+        d_rva_1 = next_rva; d_roff_1 = next_raw_off;
+        next_rva = x_align_up(d_rva_1 + d_vsz_1, XPE_SECTION_ALIGN); next_raw_off = d_roff_1 + d_rsz_1;
+
+        d_nm_2 = "/30"; xb_append_cstr(&coff_strtab, ".debug_line");
+        d_vsz_2 = if g_dw_sec_line.len < 1 { 1 } else { g_dw_sec_line.len };
+        d_rsz_2 = x_align_up(d_vsz_2, XPE_FILE_ALIGN);
+        d_rva_2 = next_rva; d_roff_2 = next_raw_off;
+        next_rva = x_align_up(d_rva_2 + d_vsz_2, XPE_SECTION_ALIGN); next_raw_off = d_roff_2 + d_rsz_2;
+
+        d_nm_3 = "/42"; xb_append_cstr(&coff_strtab, ".debug_str");
+        d_vsz_3 = if g_dw_sec_str.len < 1 { 1 } else { g_dw_sec_str.len };
+        d_rsz_3 = x_align_up(d_vsz_3, XPE_FILE_ALIGN);
+        d_rva_3 = next_rva; d_roff_3 = next_raw_off;
+        next_rva = x_align_up(d_rva_3 + d_vsz_3, XPE_SECTION_ALIGN); next_raw_off = d_roff_3 + d_rsz_3;
+
+        int fi = 0;
+        while fi < g_dw_funcs_len {
+            DbgFunc df = g_dw_funcs[fi];
+            int sb = coff_symtab.len;
+            xb_zeros(&coff_symtab, 18);
+            if df.name.len <= 8 {
+                int ni = 0;
+                while ni < df.name.len { coff_symtab.data[sb + ni] = df.name[ni]; ni += 1; }
+            } else {
+                xb_put_u32(&coff_symtab, sb + 4, coff_strtab.len);
+                xb_append_cstr(&coff_strtab, df.name);
+            }
+            xb_put_u32(&coff_symtab, sb + 8, df.code_start);
+            xb_put_u16(&coff_symtab, sb + 12, 1); // .text
+            xb_put_u16(&coff_symtab, sb + 14, 0x20); // DT_FUNCTION
+            coff_symtab.data[sb + 16] = 2; // IMAGE_SYM_CLASS_EXTERNAL
+            n_syms += 1;
+            fi += 1;
+        }
+        xb_put_u32(&coff_strtab, 0, coff_strtab.len);
+        sym_ptr = next_raw_off;
+        next_raw_off = sym_ptr + coff_symtab.len + coff_strtab.len;
+        n_secs = 8;
+    }
+
+    int size_of_image = x_align_up(next_rva, XPE_SECTION_ALIGN);
+    int total_file_size = next_raw_off;
+    int init_data_size = rdata_raw_size + data_raw_size + reloc_raw_size + d_rsz_0 + d_rsz_1 + d_rsz_2 + d_rsz_3;
+    int uninit_data_size = if data_all_zero { x_align_up(data_vsize, XPE_FILE_ALIGN) } else { 0 };
+
+    XByteBuf out = xb_new();
+    xb_zeros(&out, total_file_size);
+    // DOS header.
+    out.data[0] = 77; out.data[1] = 90;
+    xb_put_u16(&out, 0x02, 0x0090); xb_put_u16(&out, 0x04, 0x0003);
+    xb_put_u16(&out, 0x08, 0x0004); xb_put_u16(&out, 0x0C, 0xFFFF);
+    xb_put_u16(&out, 0x10, 0x00B8); xb_put_u16(&out, 0x18, 0x0040);
+    xb_put_u32(&out, 0x3C, 0x80);
+    // PE signature & COFF header (IMAGE_FILE_MACHINE_ARMNT = 0x01C4).
+    out.data[0x80] = 80; out.data[0x81] = 69;
+    xb_put_u16(&out, 0x84, 0x01C4);
+    xb_put_u16(&out, 0x86, n_secs);
+    xb_put_u32(&out, 0x88, g_cli_pe_timestamp);
+    xb_put_u32(&out, 0x8C, sym_ptr);
+    xb_put_u32(&out, 0x90, n_syms);
+    xb_put_u16(&out, 0x94, 0x00E0); // PE32 optional header size = 224
+    xb_put_u16(&out, 0x96, 0x0122); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | 32BIT_MACHINE
+
+    int opt = 0x98;
+    xb_put_u16(&out, opt, 0x010B); // PE32 magic
+    out.data[opt + 2] = 14;
+    xb_put_u32(&out, opt + 4, text_raw_size);
+    xb_put_u32(&out, opt + 8, init_data_size);
+    xb_put_u32(&out, opt + 12, uninit_data_size);
+    xb_put_u32(&out, opt + 16, (text_rva + entry_offset) | 1); // Thumb LSB=1
+    xb_put_u32(&out, opt + 20, text_rva);
+    xb_put_u32(&out, opt + 24, rdata_rva);
+    xb_put_u32(&out, opt + 28, XPE32_IMAGE_BASE);
+    xb_put_u32(&out, opt + 32, XPE_SECTION_ALIGN);
+    xb_put_u32(&out, opt + 36, XPE_FILE_ALIGN);
+    xb_put_u16(&out, opt + 40, 6);
+    xb_put_u16(&out, opt + 48, 6);
+    xb_put_u32(&out, opt + 56, size_of_image);
+    xb_put_u32(&out, opt + 60, headers_raw_size);
+    xb_put_u16(&out, opt + 68, 3);      // CONSOLE
+    xb_put_u16(&out, opt + 70, 0x8140); // DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+    xb_put_u32(&out, opt + 72, 0x01000000); // StackReserve 16 MiB
+    xb_put_u32(&out, opt + 76, 0x00800000); // StackCommit 8 MiB
+    xb_put_u32(&out, opt + 80, 0x100000);
+    xb_put_u32(&out, opt + 84, 0x10000);
+    xb_put_u32(&out, opt + 92, 16);
+
+    int dd = opt + 96;
+    xb_put_u32(&out, dd + 8, import_dir_rva);
+    xb_put_u32(&out, dd + 12, import_dir_size);
+    xb_put_u32(&out, dd + 5 * 8, reloc_rva);
+    xb_put_u32(&out, dd + 5 * 8 + 4, reloc_vsize);
+    xb_put_u32(&out, dd + 12 * 8, iat_rva);
+    xb_put_u32(&out, dd + 12 * 8 + 4, iat_size);
+
+    int sh_base = opt + 0xE0;
+    xp_write_section_header(&out, sh_base, ".text", text_vsize, text_rva, text_raw_size, text_raw_off, 0x60000020);
+    xp_write_section_header(&out, sh_base + 40, ".rdata", rdata_vsize, rdata_rva, rdata_raw_size, rdata_raw_off, 0x40000040);
+    xp_write_section_header(&out, sh_base + 80, ".data", data_vsize, data_rva, data_raw_size, data_raw_off, data_chars);
+    xp_write_section_header(&out, sh_base + 120, ".reloc", reloc_vsize, reloc_rva, reloc_raw_size, reloc_raw_off, 0x42000040);
+    if g_dwarf_enabled {
+        xp_write_section_header(&out, sh_base + 160, d_nm_0, d_vsz_0, d_rva_0, d_rsz_0, d_roff_0, 0x42000040);
+        xp_write_section_header(&out, sh_base + 200, d_nm_1, d_vsz_1, d_rva_1, d_rsz_1, d_roff_1, 0x42000040);
+        xp_write_section_header(&out, sh_base + 240, d_nm_2, d_vsz_2, d_rva_2, d_rsz_2, d_roff_2, 0x42000040);
+        xp_write_section_header(&out, sh_base + 280, d_nm_3, d_vsz_3, d_rva_3, d_rsz_3, d_roff_3, 0x42000040);
+    }
+
+    if code.len > 0 { copy_bytes(&out.data[text_raw_off], code.data, code.len); }
+    if rdata.len > 0 { copy_bytes(&out.data[rdata_raw_off], rdata.data, rdata.len); }
+    if data_raw_size > 0 && data.len > 0 { copy_bytes(&out.data[data_raw_off], data.data, data.len); }
+    if reloc_sec.len > 0 { copy_bytes(&out.data[reloc_raw_off], reloc_sec.data, reloc_sec.len); }
+    if g_dwarf_enabled {
+        if g_dw_sec_info.len > 0 { copy_bytes(&out.data[d_roff_0], g_dw_sec_info.data, g_dw_sec_info.len); }
+        if g_dw_sec_abbrev.len > 0 { copy_bytes(&out.data[d_roff_1], g_dw_sec_abbrev.data, g_dw_sec_abbrev.len); }
+        if g_dw_sec_line.len > 0 { copy_bytes(&out.data[d_roff_2], g_dw_sec_line.data, g_dw_sec_line.len); }
+        if g_dw_sec_str.len > 0 { copy_bytes(&out.data[d_roff_3], g_dw_sec_str.data, g_dw_sec_str.len); }
+        if coff_symtab.len > 0 { copy_bytes(&out.data[sym_ptr], coff_symtab.data, coff_symtab.len); }
+        if coff_strtab.len > 0 { copy_bytes(&out.data[sym_ptr + coff_symtab.len], coff_strtab.data, coff_strtab.len); }
+    }
+
+    sb_free_xb(&coff_symtab); sb_free_xb(&coff_strtab);
+    sb_free_xb(&reloc_sec);
+    sb_free_xb(&code); sb_free_xb(&rdata); sb_free_xb(&data);
+    out.len = total_file_size;
     return out;
 }
 

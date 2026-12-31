@@ -1,6 +1,6 @@
-import "std/console";
-import "std/option";
-import "std/scope";
+import "std/io/console";
+import "std/core/option";
+import "std/core/scope";
 
 struct Vec2 {
     float x;
@@ -36,7 +36,7 @@ fn main() => int {
     *int ptr = &num;
     bool unwrapOk = (someV!!) == 42 && *(ptr!!) == 99;
 
-    // Scope helpers (`std/scope`: let / also / run)
+    // Scope helpers (`std/core/scope`: let / also / run)
     int side = 0;
     int lv = let(5, (int x) => int => x * 3);
     int av = also(10, (int x) => void { side = x; });

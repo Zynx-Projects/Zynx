@@ -38,10 +38,20 @@ fn xb_push(*XByteBuf b, u8 v) => void {
 }
 
 fn xb_zeros(*XByteBuf b, int count) => void {
+    if count <= 0 {
+        return;
+    }
     xb_reserve(b, count);
+    *u8 dst = &b.data[b.len];
     int i = 0;
+    if (((dst as int) & 7) == 0) {
+        while i + 8 <= count {
+            *((&dst[i]) as *int) = 0;
+            i += 8;
+        }
+    }
     while i < count {
-        b.data[b.len + i] = 0;
+        dst[i] = 0;
         i += 1;
     }
     b.len += count;
@@ -834,9 +844,10 @@ fn dw_encode(int text_vaddr, int code_len, bool is_arm64) => void {
     xb_push_u32(&g_dw_sec_info, 0); // unit_length patched at end
     xb_push_u16(&g_dw_sec_info, 4); // DWARF v4
     xb_push_u32(&g_dw_sec_info, 0); // abbrev_offset
-    xb_push(&g_dw_sec_info, 8);     // address_size
+    int addr_sz = if g_ptr_size == 4 { 4 } else { 8 };
+    xb_push(&g_dw_sec_info, addr_sz as u8);     // address_size
 
-    int prod = dw_strtab_intern("zynxc 0.6.0");
+    int prod = dw_strtab_intern("zynxc 0.7.0");
     str cu_fname = if g_dw_files_len > 0 { g_dw_files[0] } else { "main.zx" };
     int cu_name = dw_strtab_intern(cu_fname);
     int comp_dir = dw_strtab_intern(".");
@@ -845,7 +856,7 @@ fn dw_encode(int text_vaddr, int code_len, bool is_arm64) => void {
     xb_push_u16(&g_dw_sec_info, 0x000c); // DW_LANG_C99
     xb_push_u32(&g_dw_sec_info, cu_name);
     xb_push_u32(&g_dw_sec_info, comp_dir);
-    xb_push_u64(&g_dw_sec_info, text_vaddr);
+    if addr_sz == 4 { xb_push_u32(&g_dw_sec_info, text_vaddr); } else { xb_push_u64(&g_dw_sec_info, text_vaddr); }
     xb_push_u32(&g_dw_sec_info, if code_len < 1 { 1 } else { code_len });
     xb_push_u32(&g_dw_sec_info, 0); // stmt_list
 
@@ -869,13 +880,13 @@ fn dw_encode(int text_vaddr, int code_len, bool is_arm64) => void {
         } else if dt.kind == DTY_PTR {
             if dt.target_ty >= 0 && dt.target_ty < g_dw_types_len {
                 dw_push_uleb(&g_dw_sec_info, 3);
-                xb_push(&g_dw_sec_info, 8);
+                xb_push(&g_dw_sec_info, addr_sz as u8);
                 ib_push(&patch_pos, g_dw_sec_info.len);
                 ib_push(&patch_ty, dt.target_ty);
                 xb_push_u32(&g_dw_sec_info, 0);
             } else {
                 dw_push_uleb(&g_dw_sec_info, 4);
-                xb_push(&g_dw_sec_info, 8);
+                xb_push(&g_dw_sec_info, addr_sz as u8);
             }
         } else {
             int nm = dw_strtab_intern(dt.name);
@@ -942,7 +953,7 @@ fn dw_encode(int text_vaddr, int code_len, bool is_arm64) => void {
             dw_push_uleb(&g_dw_sec_info, fidx);
             dw_push_uleb(&g_dw_sec_info, fline);
         }
-        xb_push_u64(&g_dw_sec_info, low_pc);
+        if addr_sz == 4 { xb_push_u32(&g_dw_sec_info, low_pc); } else { xb_push_u64(&g_dw_sec_info, low_pc); }
         xb_push_u32(&g_dw_sec_info, fsz);
         dw_push_uleb(&g_dw_sec_info, 1);
         xb_push(&g_dw_sec_info, fp_op);
@@ -1042,9 +1053,9 @@ fn dw_encode(int text_vaddr, int code_len, bool is_arm64) => void {
 
         // DW_LNE_set_address
         xb_push(&g_dw_sec_line, 0);
-        dw_push_uleb(&g_dw_sec_line, 9);
+        dw_push_uleb(&g_dw_sec_line, 1 + addr_sz);
         xb_push(&g_dw_sec_line, 2);
-        xb_push_u64(&g_dw_sec_line, cur_addr);
+        if addr_sz == 4 { xb_push_u32(&g_dw_sec_line, cur_addr); } else { xb_push_u64(&g_dw_sec_line, cur_addr); }
 
         int li = 0;
         while li < g_dw_lines_len {

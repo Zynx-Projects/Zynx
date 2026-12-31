@@ -1,0 +1,15 @@
+class Res {
+    pub int x;
+    pub Res(int x) { this.x = x; }
+    ~Res() {}
+}
+fn consume(Res r) => int => r.x;
+fn main() => int {
+    Res a = Res(1);
+    int i = 0;
+    while i < 2 {
+        consume(a);
+        i += 1;
+    }
+    return 0;
+}

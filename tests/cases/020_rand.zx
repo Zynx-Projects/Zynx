@@ -1,7 +1,7 @@
-import "std/console";
-import "std/mem";
-import "std/option";
-import "std/rand";
+import "std/io/console";
+import "std/core/mem";
+import "std/core/option";
+import "std/math/rand";
 
 fn main() => int {
     // 1. SplitMix64 reference vectors (seed = 0)

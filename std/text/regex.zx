@@ -1,0 +1,938 @@
+//! Zynx Standard Library: Linear-Time Regular Expressions (`import "std/text/regex";`).
+//! Pure-Zynx Thompson NFA / Pike VM engine with guaranteed `O(len(text) * len(prog))`
+//! worst-case execution time (immune to catastrophic backtracking / ReDoS).
+//!
+//! Supported syntax:
+//! - Literals, `.` (matches any byte except `\n`, or all bytes with `REGEX_DOTALL`).
+//! - Character classes: `[abc]`, `[^a-z0-9]`, `\d`, `\D`, `\w`, `\W`, `\s`, `\S`.
+//! - Quantifiers: `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}` (and lazy `*?`, `+?`, `??`, `{m,n}?`).
+//! - Alternation `|`, capturing groups `(...)` (up to 15 groups), non-capturing `(?:...)`.
+//! - Anchors: `^`, `$` (line-aware with `REGEX_MULTILINE`), `\b`, `\B`.
+//! - Escapes: `\\`, `\.`, `\n`, `\r`, `\t`, `\xHH`, and escaped metacharacters.
+//! - Flags: `REGEX_ICASE` (ASCII case-insensitive), `REGEX_MULTILINE`, `REGEX_DOTALL`.
+//!
+//! Explicitly unsupported (to preserve linear-time guarantee): backreferences (`\1`)
+//! and lookaround assertions (`(?=...)`, `(?<=...)`).
+
+import "std/core/mem";
+import "std/core/option";
+import "std/core/result";
+import "std/text/string";
+import "std/collections/vec";
+
+pub val int REGEX_ICASE = 1;
+pub val int REGEX_MULTILINE = 2;
+pub val int REGEX_DOTALL = 4;
+pub val int REGEX_MAX_GROUPS = 16; // Group 0 = full match, groups 1..15 = captures
+pub val int REGEX_MAX_REPEAT = 128;
+
+val int RI_LIT = 1;
+val int RI_ANY = 2;
+val int RI_CLASS = 3;
+val int RI_SPLIT = 4;
+val int RI_JMP = 5;
+val int RI_SAVE = 6;
+val int RI_ASSERT = 7;
+val int RI_MATCH = 8;
+
+val int RN_EMPTY = 0;
+val int RN_LIT = 1;
+val int RN_ANY = 2;
+val int RN_CLASS = 3;
+val int RN_ASSERT = 4;
+val int RN_CAT = 5;
+val int RN_ALT = 6;
+val int RN_REP = 7;
+val int RN_GROUP = 8;
+
+/// Syntax error returned by `compileRegex` / `compileRegexWithFlags`.
+pub struct RegexError {
+    int pos;
+    str message;
+}
+
+/// Byte offset span `[start, end)` (`-1, -1` denotes an unmatched optional group).
+pub struct RegexSpan {
+    int start;
+    int end;
+}
+
+/// Full match span plus capture group spans (`groups[0]` equals the whole match).
+/// Release `groups` with `regexMatchFree(&m)`.
+pub struct RegexMatch {
+    int start;
+    int end;
+    *RegexSpan groups;
+    int groupCount;
+}
+
+/// Releases heap storage held by a `RegexMatch`.
+pub fn regexMatchFree(*RegexMatch m) => void {
+    if m == null { return; }
+    if m.groups != null {
+        free(m.groups as *u8);
+        m.groups = null;
+    }
+    m.groupCount = 0;
+}
+
+struct RxInst {
+    int op;
+    int arg; // byte, classIdx, save slot, or assert kind
+    int out;
+    int out1;
+}
+
+struct RxNode {
+    int kind;
+    int a;
+    int b;
+    int c;
+    int d;
+}
+
+/// Compiled NFA program. Release heap storage with `regexFree(&re)`.
+pub struct Regex {
+    *RxInst insts;
+    int instCount;
+    *u8 classBits; // 32 bytes per character class
+    int classCount;
+    int groupCount; // includes group 0
+    int flags;
+}
+
+/// Releases heap storage held by a compiled `Regex` (safe to call on zeroed/already-freed).
+pub fn regexFree(*Regex re) => void {
+    if re == null { return; }
+    if re.insts != null { free(re.insts as *u8); re.insts = null; }
+    if re.classBits != null { free(re.classBits); re.classBits = null; }
+    re.instCount = 0;
+    re.classCount = 0;
+}
+
+fn rxToLowerAscii(int ch) => int {
+    if ch >= 65 && ch <= 90 { return ch + 32; }
+    return ch;
+}
+
+fn rxIsWordByte(int ch) => bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95;
+}
+
+fn rxIsDigit(int ch) => bool => ch >= 48 && ch <= 57;
+fn rxIsSpace(int ch) => bool => ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 11 || ch == 12;
+
+fn rxHexVal(u8 ch) => int {
+    if ch >= 48 && ch <= 57 { return (ch - 48) as int; }
+    if ch >= 65 && ch <= 70 { return (ch - 55) as int; }
+    if ch >= 97 && ch <= 102 { return (ch - 87) as int; }
+    return -1;
+}
+
+fn rxClassSetBit(*u8 bits, int b) => void {
+    if b < 0 || b > 255 { return; }
+    bits[b >> 3] = (bits[b >> 3] | (1 << (b & 7))) as u8;
+}
+
+fn rxClassTestBit(*u8 bits, int b) => bool {
+    if b < 0 || b > 255 { return false; }
+    return ((bits[b >> 3] as int) & (1 << (b & 7))) != 0;
+}
+
+fn rxClassAddByte(*u8 bits, int b, int flags) => void {
+    rxClassSetBit(bits, b);
+    if (flags & REGEX_ICASE) != 0 {
+        if b >= 65 && b <= 90 { rxClassSetBit(bits, b + 32); }
+        else if b >= 97 && b <= 122 { rxClassSetBit(bits, b - 32); }
+    }
+}
+
+fn rxClassAddRange(*u8 bits, int lo, int hi, int flags) => void {
+    int c = lo;
+    while c <= hi {
+        rxClassAddByte(bits, c, flags);
+        c += 1;
+    }
+}
+
+fn rxClassAddShorthand(*u8 bits, u8 code) => void {
+    int c = 0;
+    while c < 256 {
+        bool hit = false;
+        if code == 100 { hit = rxIsDigit(c); } // \d
+        else if code == 68 { hit = !rxIsDigit(c); } // \D
+        else if code == 119 { hit = rxIsWordByte(c); } // \w
+        else if code == 87 { hit = !rxIsWordByte(c); } // \W
+        else if code == 115 { hit = rxIsSpace(c); } // \s
+        else if code == 83 { hit = !rxIsSpace(c); } // \S
+        if hit { rxClassSetBit(bits, c); }
+        c += 1;
+    }
+}
+
+struct RxParser {
+    str pat;
+    int pos;
+    int flags;
+    int groupCount;
+    *RxNode nodes;
+    int nodeLen;
+    int nodeCap;
+    *u8 classBits;
+    int classLen;
+    int classCap;
+    bool hasErr;
+    int errPos;
+    str errMsg;
+}
+
+fn rxSetErr(*RxParser p, str msg) => void {
+    if !p.hasErr {
+        p.hasErr = true;
+        p.errPos = p.pos;
+        p.errMsg = msg;
+    }
+}
+
+fn rxAddNode(*RxParser p, int kind, int a, int b, int c, int d) => int {
+    if p.nodeLen >= p.nodeCap {
+        int ncap = if p.nodeCap == 0 { 64 } else { p.nodeCap * 2 };
+        p.nodes = realloc_bytes(p.nodes as *u8, ncap * sizeof(RxNode)) as *RxNode;
+        p.nodeCap = ncap;
+    }
+    int id = p.nodeLen;
+    p.nodes[id] = RxNode { kind: kind, a: a, b: b, c: c, d: d };
+    p.nodeLen += 1;
+    return id;
+}
+
+fn rxAddClass(*RxParser p) => int {
+    if p.classLen >= p.classCap {
+        int ncap = if p.classCap == 0 { 8 } else { p.classCap * 2 };
+        p.classBits = realloc_bytes(p.classBits, ncap * 32);
+        p.classCap = ncap;
+    }
+    int id = p.classLen;
+    zeroBytes(&p.classBits[id * 32], 32);
+    p.classLen += 1;
+    return id;
+}
+
+fn rxParseEscapeByte(*RxParser p) => int {
+    if p.pos >= p.pat.len {
+        rxSetErr(p, "trailing backslash");
+        return 0;
+    }
+    u8 ch = p.pat[p.pos];
+    p.pos += 1;
+    if ch == 110 { return 10; }
+    if ch == 114 { return 13; }
+    if ch == 116 { return 9; }
+    if ch == 120 {
+        if p.pos + 2 > p.pat.len {
+            rxSetErr(p, "truncated \\xHH escape");
+            return 0;
+        }
+        int hi = rxHexVal(p.pat[p.pos]);
+        int lo = rxHexVal(p.pat[p.pos + 1]);
+        if hi < 0 || lo < 0 {
+            rxSetErr(p, "invalid hex digit in \\xHH escape");
+            return 0;
+        }
+        p.pos += 2;
+        return (hi << 4) | lo;
+    }
+    return ch as int;
+}
+
+fn rxParseClass(*RxParser p) => int {
+    p.pos += 1; // skip '['
+    bool neg = false;
+    if p.pos < p.pat.len && p.pat[p.pos] == 94 {
+        neg = true;
+        p.pos += 1;
+    }
+    int cid = rxAddClass(p);
+    *u8 bits =&p.classBits[cid * 32];
+    bool first = true;
+    while p.pos < p.pat.len {
+        u8 ch = p.pat[p.pos];
+        if ch == 93 && !first {
+            p.pos += 1;
+            if neg {
+                int i = 0;
+                while i < 32 {
+                    bits[i] = ((bits[i] as int) ^ 0xFF) as u8;
+                    i += 1;
+                }
+            }
+            return rxAddNode(p, RN_CLASS, cid, 0, 0, 0);
+        }
+        first = false;
+        int c1 = 0;
+        bool isShorthand = false;
+        if ch == 92 {
+            p.pos += 1;
+            if p.pos >= p.pat.len { rxSetErr(p, "unterminated escape in character class"); return 0; }
+            u8 esc = p.pat[p.pos];
+            if esc == 100 || esc == 68 || esc == 119 || esc == 87 || esc == 115 || esc == 83 {
+                rxClassAddShorthand(bits, esc);
+                p.pos += 1;
+                isShorthand = true;
+            } else {
+                c1 = rxParseEscapeByte(p);
+            }
+        } else {
+            c1 = ch as int;
+            p.pos += 1;
+        }
+        if isShorthand { continue; }
+        if p.pos + 1 < p.pat.len && p.pat[p.pos] == 45 && p.pat[p.pos + 1] != 93 {
+            p.pos += 1;
+            int c2 = 0;
+            if p.pat[p.pos] == 92 {
+                p.pos += 1;
+                c2 = rxParseEscapeByte(p);
+            } else {
+                c2 = p.pat[p.pos] as int;
+                p.pos += 1;
+            }
+            if c2 < c1 {
+                rxSetErr(p, "character range out of order");
+                return 0;
+            }
+            rxClassAddRange(bits, c1, c2, p.flags);
+        } else {
+            rxClassAddByte(bits, c1, p.flags);
+        }
+    }
+    rxSetErr(p, "unterminated character class");
+    return 0;
+}
+
+fn rxParseUint(*RxParser p) => (bool, int) {
+    int v = 0;
+    bool got = false;
+    while p.pos < p.pat.len && p.pat[p.pos] >= 48 && p.pat[p.pos] <= 57 {
+        v = v * 10 + ((p.pat[p.pos] - 48) as int);
+        if v > REGEX_MAX_REPEAT {
+            v = REGEX_MAX_REPEAT;
+        }
+        got = true;
+        p.pos += 1;
+    }
+    return (got, v);
+}
+
+fn rxParseAtom(*RxParser p) => int {
+    if p.hasErr || p.pos >= p.pat.len { return rxAddNode(p, RN_EMPTY, 0, 0, 0, 0); }
+    u8 ch = p.pat[p.pos];
+    if ch == 46 { p.pos += 1; return rxAddNode(p, RN_ANY, 0, 0, 0, 0); }
+    if ch == 94 { p.pos += 1; return rxAddNode(p, RN_ASSERT, 0, 0, 0, 0); }
+    if ch == 36 { p.pos += 1; return rxAddNode(p, RN_ASSERT, 1, 0, 0, 0); }
+    if ch == 91 { return rxParseClass(p); }
+    if ch == 40 {
+        p.pos += 1;
+        int gid = -1;
+        if p.pos + 1 < p.pat.len && p.pat[p.pos] == 63 && p.pat[p.pos + 1] == 58 {
+            p.pos += 2;
+        } else if p.pos < p.pat.len && p.pat[p.pos] == 63 {
+            rxSetErr(p, "unsupported group syntax");
+            return 0;
+        } else if p.groupCount < REGEX_MAX_GROUPS {
+            gid = p.groupCount;
+            p.groupCount += 1;
+        }
+        int inner = rxParseAlt(p);
+        if p.pos >= p.pat.len || p.pat[p.pos] != 41 {
+            rxSetErr(p, "unclosed '('");
+            return 0;
+        }
+        p.pos += 1;
+        if gid >= 0 {
+            return rxAddNode(p, RN_GROUP, inner, gid, 0, 0);
+        }
+        return inner;
+    }
+    if ch == 92 {
+        p.pos += 1;
+        if p.pos >= p.pat.len { rxSetErr(p, "trailing backslash"); return 0; }
+        u8 esc = p.pat[p.pos];
+        if esc == 100 || esc == 68 || esc == 119 || esc == 87 || esc == 115 || esc == 83 {
+            int cid = rxAddClass(p);
+            rxClassAddShorthand(&p.classBits[cid * 32], esc);
+            p.pos += 1;
+            return rxAddNode(p, RN_CLASS, cid, 0, 0, 0);
+        }
+        if esc == 98 { p.pos += 1; return rxAddNode(p, RN_ASSERT, 2, 0, 0, 0); }
+        if esc == 66 { p.pos += 1; return rxAddNode(p, RN_ASSERT, 3, 0, 0, 0); }
+        int b = rxParseEscapeByte(p);
+        return rxAddNode(p, RN_LIT, b, 0, 0, 0);
+    }
+    if ch == 42 || ch == 43 || ch == 63 {
+        rxSetErr(p, "unexpected quantifier");
+        return 0;
+    }
+    p.pos += 1;
+    return rxAddNode(p, RN_LIT, ch as int, 0, 0, 0);
+}
+
+fn rxParseQuant(*RxParser p) => int {
+    int node = rxParseAtom(p);
+    if p.hasErr || p.pos >= p.pat.len { return node; }
+    u8 ch = p.pat[p.pos];
+    int minR = -1;
+    int maxR = -1;
+    bool hasQ = false;
+    if ch == 42 { minR = 0; maxR = -1; hasQ = true; p.pos += 1; }
+    else if ch == 43 { minR = 1; maxR = -1; hasQ = true; p.pos += 1; }
+    else if ch == 63 { minR = 0; maxR = 1; hasQ = true; p.pos += 1; }
+    else if ch == 123 {
+        int save = p.pos;
+        p.pos += 1;
+        hasMin, mv = rxParseUint(p);
+        if hasMin {
+            if p.pos < p.pat.len && p.pat[p.pos] == 125 {
+                minR = mv; maxR = mv; hasQ = true; p.pos += 1;
+            } else if p.pos < p.pat.len && p.pat[p.pos] == 44 {
+                p.pos += 1;
+                if p.pos < p.pat.len && p.pat[p.pos] == 125 {
+                    minR = mv; maxR = -1; hasQ = true; p.pos += 1;
+                } else {
+                    hasMax, xv = rxParseUint(p);
+                    if hasMax && p.pos < p.pat.len && p.pat[p.pos] == 125 {
+                        if xv < mv { rxSetErr(p, "invalid quantifier range"); return 0; }
+                        minR = mv; maxR = xv; hasQ = true; p.pos += 1;
+                    } else {
+                        p.pos = save;
+                    }
+                }
+            } else {
+                p.pos = save;
+            }
+        } else {
+            p.pos = save;
+        }
+    }
+    if !hasQ { return node; }
+    int greedy = 1;
+    if p.pos < p.pat.len && p.pat[p.pos] == 63 {
+        greedy = 0;
+        p.pos += 1;
+    }
+    return rxAddNode(p, RN_REP, node, minR, maxR, greedy);
+}
+
+fn rxParseConcat(*RxParser p) => int {
+    int cur = -1;
+    while !p.hasErr && p.pos < p.pat.len {
+        u8 ch = p.pat[p.pos];
+        if ch == 124 || ch == 41 { break; }
+        int part = rxParseQuant(p);
+        if cur < 0 { cur = part; }
+        else { cur = rxAddNode(p, RN_CAT, cur, part, 0, 0); }
+    }
+    if cur < 0 { return rxAddNode(p, RN_EMPTY, 0, 0, 0, 0); }
+    return cur;
+}
+
+fn rxParseAlt(*RxParser p) => int {
+    int left = rxParseConcat(p);
+    while !p.hasErr && p.pos < p.pat.len && p.pat[p.pos] == 124 {
+        p.pos += 1;
+        int right = rxParseConcat(p);
+        left = rxAddNode(p, RN_ALT, left, right, 0, 0);
+    }
+    return left;
+}
+
+struct RxEmitter {
+    *RxInst insts;
+    int len;
+    int cap;
+    *RxNode nodes;
+}
+
+fn rxEmitInst(*RxEmitter em, int op, int arg, int out, int out1) => int {
+    if em.len >= em.cap {
+        int ncap = if em.cap == 0 { 64 } else { em.cap * 2 };
+        em.insts = realloc_bytes(em.insts as *u8, ncap * sizeof(RxInst)) as *RxInst;
+        em.cap = ncap;
+    }
+    int id = em.len;
+    em.insts[id] = RxInst { op: op, arg: arg, out: out, out1: out1 };
+    em.len += 1;
+    return id;
+}
+
+fn rxEmitOpt(*RxEmitter em, int nodeId, int greedy) => void {
+    int sp = rxEmitInst(em, RI_SPLIT, 0, 0, 0);
+    int bodyStart = em.len;
+    rxEmitNode(em, nodeId);
+    int after = em.len;
+    if greedy != 0 {
+        em.insts[sp].out = bodyStart;
+        em.insts[sp].out1 = after;
+    } else {
+        em.insts[sp].out = after;
+        em.insts[sp].out1 = bodyStart;
+    }
+}
+
+fn rxEmitStar(*RxEmitter em, int nodeId, int greedy) => void {
+    int sp = rxEmitInst(em, RI_SPLIT, 0, 0, 0);
+    int bodyStart = em.len;
+    rxEmitNode(em, nodeId);
+    rxEmitInst(em, RI_JMP, 0, sp, 0);
+    int after = em.len;
+    if greedy != 0 {
+        em.insts[sp].out = bodyStart;
+        em.insts[sp].out1 = after;
+    } else {
+        em.insts[sp].out = after;
+        em.insts[sp].out1 = bodyStart;
+    }
+}
+
+fn rxEmitNode(*RxEmitter em, int id) => void {
+    RxNode nd = em.nodes[id];
+    if nd.kind == RN_EMPTY { return; }
+    if nd.kind == RN_LIT { rxEmitInst(em, RI_LIT, nd.a, em.len + 1, -1); return; }
+    if nd.kind == RN_ANY { rxEmitInst(em, RI_ANY, 0, em.len + 1, -1); return; }
+    if nd.kind == RN_CLASS { rxEmitInst(em, RI_CLASS, nd.a, em.len + 1, -1); return; }
+    if nd.kind == RN_ASSERT { rxEmitInst(em, RI_ASSERT, nd.a, em.len + 1, -1); return; }
+    if nd.kind == RN_CAT {
+        rxEmitNode(em, nd.a);
+        rxEmitNode(em, nd.b);
+        return;
+    }
+    if nd.kind == RN_ALT {
+        int sp = rxEmitInst(em, RI_SPLIT, 0, 0, 0);
+        int lStart = em.len;
+        rxEmitNode(em, nd.a);
+        int jmpEnd = rxEmitInst(em, RI_JMP, 0, 0, 0);
+        int rStart = em.len;
+        rxEmitNode(em, nd.b);
+        int endPos = em.len;
+        em.insts[sp].out = lStart;
+        em.insts[sp].out1 = rStart;
+        em.insts[jmpEnd].out = endPos;
+        return;
+    }
+    if nd.kind == RN_GROUP {
+        rxEmitInst(em, RI_SAVE, nd.b * 2, em.len + 1, -1);
+        rxEmitNode(em, nd.a);
+        rxEmitInst(em, RI_SAVE, nd.b * 2 + 1, em.len + 1, -1);
+        return;
+    }
+    if nd.kind == RN_REP {
+        int minR = nd.b;
+        int maxR = nd.c;
+        int greedy = nd.d;
+        int k = 0;
+        while k < minR {
+            rxEmitNode(em, nd.a);
+            k += 1;
+        }
+        if maxR < 0 {
+            rxEmitStar(em, nd.a, greedy);
+        } else {
+            int opt = maxR - minR;
+            int j = 0;
+            while j < opt {
+                rxEmitOpt(em, nd.a, greedy);
+                j += 1;
+            }
+        }
+        return;
+    }
+}
+
+/// Compiles `pattern` with flags (`REGEX_ICASE | REGEX_MULTILINE | REGEX_DOTALL`).
+pub fn compileRegexWithFlags(str pattern, int flags) => Result<Regex, RegexError> {
+    RxParser p = RxParser {
+        pat: pattern, pos: 0, flags: flags, groupCount: 1,
+        nodes: null, nodeLen: 0, nodeCap: 0,
+        classBits: null, classLen: 0, classCap: 0,
+        hasErr: false, errPos: 0, errMsg: "",
+    };
+    int root = rxParseAlt(&p);
+    if !p.hasErr && p.pos < p.pat.len {
+        rxSetErr(&p, "unexpected trailing ')'");
+    }
+    if p.hasErr {
+        if p.nodes != null { free(p.nodes as *u8); }
+        if p.classBits != null { free(p.classBits); }
+        return Result::Err(RegexError { pos: p.errPos, message: p.errMsg });
+    }
+    RxEmitter em = RxEmitter { insts: null, len: 0, cap: 0, nodes: p.nodes };
+    rxEmitInst(&em, RI_SAVE, 0, em.len + 1, -1);
+    rxEmitNode(&em, root);
+    rxEmitInst(&em, RI_SAVE, 1, em.len + 1, -1);
+    rxEmitInst(&em, RI_MATCH, 0, -1, -1);
+    if p.nodes != null { free(p.nodes as *u8); }
+    return Result::Ok(Regex {
+        insts: em.insts, instCount: em.len,
+        classBits: p.classBits, classCount: p.classLen,
+        groupCount: p.groupCount, flags: flags,
+    });
+}
+
+/// Compiles `pattern` with default flags (`0`).
+pub fn compileRegex(str pattern) => Result<Regex, RegexError> => compileRegexWithFlags(pattern, 0);
+
+fn rxAssertOk(int kind, str text, int pos, int flags) => bool {
+    if kind == 0 {
+        if pos == 0 { return true; }
+        return (flags & REGEX_MULTILINE) != 0 && text[pos - 1] == 10;
+    }
+    if kind == 1 {
+        if pos == text.len { return true; }
+        return (flags & REGEX_MULTILINE) != 0 && text[pos] == 10;
+    }
+    bool prevW = pos > 0 && rxIsWordByte(text[pos - 1] as int);
+    bool curW = pos < text.len && rxIsWordByte(text[pos] as int);
+    bool isBound = prevW != curW;
+    return if kind == 2 { isBound } else { !isBound };
+}
+
+struct RxVm {
+    *Regex re;
+    str text;
+    int slotCount;
+    *int curPc;
+    *int curSlots;
+    int curLen;
+    *int nextPc;
+    *int nextSlots;
+    int nextLen;
+    *int seenGen;
+    int gen;
+    bool matched;
+    *int bestSlots;
+}
+
+fn rxAddThread(*RxVm vm, *int listPc, *int listSlots, *int listLen, int pc, *int slots, int pos) => void {
+    if pc < 0 || pc >= vm.re.instCount { return; }
+    if vm.seenGen[pc] == vm.gen { return; }
+    vm.seenGen[pc] = vm.gen;
+    RxInst ins = vm.re.insts[pc];
+    if ins.op == RI_JMP {
+        rxAddThread(vm, listPc, listSlots, listLen, ins.out, slots, pos);
+        return;
+    }
+    if ins.op == RI_SPLIT {
+        rxAddThread(vm, listPc, listSlots, listLen, ins.out, slots, pos);
+        rxAddThread(vm, listPc, listSlots, listLen, ins.out1, slots, pos);
+        return;
+    }
+    if ins.op == RI_ASSERT {
+        if rxAssertOk(ins.arg, vm.text, pos, vm.re.flags) {
+            rxAddThread(vm, listPc, listSlots, listLen, ins.out, slots, pos);
+        }
+        return;
+    }
+    if ins.op == RI_SAVE {
+        *int tmp = alloc(vm.slotCount * 8) as *int;
+        if tmp == null { return; }
+        copy_bytes(tmp as *u8, slots as *u8, vm.slotCount * 8);
+        if ins.arg >= 0 && ins.arg < vm.slotCount {
+            tmp[ins.arg] = pos;
+        }
+        rxAddThread(vm, listPc, listSlots, listLen, ins.out, tmp, pos);
+        free(tmp as *u8);
+        return;
+    }
+    int idx = *listLen;
+    listPc[idx] = pc;
+    copy_bytes((&listSlots[idx * vm.slotCount]) as *u8, slots as *u8, vm.slotCount * 8);
+    *listLen = idx + 1;
+}
+
+fn rxExecFrom(*Regex re, str text, int startPos, *int outSlots) => bool {
+    if re == null || re.instCount <= 0 { return false; }
+    int nStates = re.instCount;
+    int slotCount = re.groupCount * 2;
+    *int curPc = alloc(nStates * 8) as *int;
+    *int nextPc = alloc(nStates * 8) as *int;
+    *int curSlots = alloc(nStates * slotCount * 8) as *int;
+    *int nextSlots = alloc(nStates * slotCount * 8) as *int;
+    *int seenGen = allocZeroed<int>(nStates);
+    *int initSlots = alloc(slotCount * 8) as *int;
+    *int bestSlots = alloc(slotCount * 8) as *int;
+    if curPc == null || nextPc == null || curSlots == null || nextSlots == null
+    || seenGen == null || initSlots == null || bestSlots == null {
+        if curPc != null { free(curPc as *u8); }
+        if nextPc != null { free(nextPc as *u8); }
+        if curSlots != null { free(curSlots as *u8); }
+        if nextSlots != null { free(nextSlots as *u8); }
+        if seenGen != null { free(seenGen as *u8); }
+        if initSlots != null { free(initSlots as *u8); }
+        if bestSlots != null { free(bestSlots as *u8); }
+        return false;
+    }
+    int k = 0;
+    while k < slotCount { initSlots[k] = -1; bestSlots[k] = -1; k += 1; }
+
+    RxVm vm = RxVm {
+        re: re, text: text, slotCount: slotCount,
+        curPc: curPc, curSlots: curSlots, curLen: 0,
+        nextPc: nextPc, nextSlots: nextSlots, nextLen: 0,
+        seenGen: seenGen, gen: 1, matched: false, bestSlots: bestSlots,
+    };
+
+    int pos = startPos;
+    while pos <= text.len {
+        if !vm.matched {
+            vm.gen += 1;
+            int seedLen = vm.curLen;
+            // Mark pc already present in cur so newly injected lower-priority start doesn't duplicate.
+            int ci = 0;
+            while ci < seedLen { vm.seenGen[vm.curPc[ci]] = vm.gen; ci += 1; }
+            rxAddThread(&vm, vm.curPc, vm.curSlots, &vm.curLen, 0, initSlots, pos);
+        }
+        if vm.curLen == 0 {
+            if vm.matched { break; }
+            pos += 1;
+            continue;
+        }
+        vm.gen += 1;
+        vm.nextLen = 0;
+        int ti = 0;
+        while ti < vm.curLen {
+            int pc = vm.curPc[ti];
+            *int ts =&vm.curSlots[ti * slotCount];
+            RxInst ins = re.insts[pc];
+            if ins.op == RI_MATCH {
+                copy_bytes(vm.bestSlots as *u8, ts as *u8, slotCount * 8);
+                vm.matched = true;
+                break; // Leftmost-first: discard lower-priority threads at this position.
+            }
+            if pos < text.len {
+                int ch = text[pos] as int;
+                bool ok = false;
+                if ins.op == RI_LIT {
+                    if (re.flags & REGEX_ICASE) != 0 {
+                        ok = rxToLowerAscii(ch) == rxToLowerAscii(ins.arg);
+                    } else {
+                        ok = ch == ins.arg;
+                    }
+                } else if ins.op == RI_ANY {
+                    ok = (re.flags & REGEX_DOTALL) != 0 || ch != 10;
+                } else if ins.op == RI_CLASS {
+                    ok = rxClassTestBit(&re.classBits[ins.arg * 32], ch);
+                }
+                if ok {
+                    rxAddThread(&vm, vm.nextPc, vm.nextSlots, &vm.nextLen, ins.out, ts, pos + 1);
+                }
+            }
+            ti += 1;
+        }
+        *int tp = vm.curPc; vm.curPc = vm.nextPc; vm.nextPc = tp;
+        *int tsSwap = vm.curSlots; vm.curSlots = vm.nextSlots; vm.nextSlots = tsSwap;
+        vm.curLen = vm.nextLen;
+        if vm.matched && vm.curLen == 0 {
+            break;
+        }
+        pos += 1;
+    }
+
+    bool hit = vm.matched;
+    if hit && outSlots != null {
+        copy_bytes(outSlots as *u8, vm.bestSlots as *u8, slotCount * 8);
+    }
+    free(curPc as *u8);
+    free(nextPc as *u8);
+    free(curSlots as *u8);
+    free(nextSlots as *u8);
+    free(seenGen as *u8);
+    free(initSlots as *u8);
+    free(bestSlots as *u8);
+    return hit;
+}
+
+/// Returns `true` if `re` matches anywhere inside `text`.
+pub fn regexIsMatch(*Regex re, str text) => bool {
+    return rxExecFrom(re, text, 0, null);
+}
+
+/// Finds the leftmost-first match span in `text`, or `Option::None`.
+pub fn regexFind(*Regex re, str text) => Option<RegexSpan> {
+    if re == null || re.groupCount <= 0 { return Option::None; }
+    *int slots = alloc(re.groupCount * 2 * 8) as *int;
+    if slots == null { return Option::None; }
+    bool ok = rxExecFrom(re, text, 0, slots);
+    RegexSpan sp = RegexSpan { start: slots[0], end: slots[1] };
+    free(slots as *u8);
+    if !ok { return Option::None; }
+    return Option::Some(sp);
+}
+
+/// Finds the leftmost-first match and all capture groups. Call `regexMatchFree(&m)` when done.
+pub fn regexFindCaptures(*Regex re, str text) => Option<RegexMatch> {
+    if re == null || re.groupCount <= 0 { return Option::None; }
+    int gc = re.groupCount;
+    *int slots = alloc(gc * 2 * 8) as *int;
+    if slots == null { return Option::None; }
+    bool ok = rxExecFrom(re, text, 0, slots);
+    if !ok {
+        free(slots as *u8);
+        return Option::None;
+    }
+    *RegexSpan groups = alloc(gc * sizeof(RegexSpan)) as *RegexSpan;
+    if groups == null {
+        free(slots as *u8);
+        return Option::None;
+    }
+    int i = 0;
+    while i < gc {
+        groups[i] = RegexSpan { start: slots[i * 2], end: slots[i * 2 + 1] };
+        i += 1;
+    }
+    RegexMatch m = RegexMatch { start: slots[0], end: slots[1], groups: groups, groupCount: gc };
+    free(slots as *u8);
+    return Option::Some(m);
+}
+
+/// Appends all non-overlapping match spans in `text` to `out`. Returns number of matches.
+pub fn regexFindAll(*Regex re, str text, *Vec<RegexSpan> out) => int {
+    if re == null || out == null || re.groupCount <= 0 { return 0; }
+    *int slots = alloc(re.groupCount * 2 * 8) as *int;
+    if slots == null { return 0; }
+    int pos = 0;
+    int count = 0;
+    while pos <= text.len {
+        if !rxExecFrom(re, text, pos, slots) { break; }
+        int s = slots[0];
+        int e = slots[1];
+        out.push(RegexSpan { start: s, end: e });
+        count += 1;
+        if e > pos { pos = e; }
+        else { pos += 1; }
+    }
+    free(slots as *u8);
+    return count;
+}
+
+fn rxAppendReplacement(*StringBuilder sb, str text, *int slots, int gc, str repl) => void {
+    int i = 0;
+    while i < repl.len {
+        if repl[i] == 36 && i + 1 < repl.len {
+            u8 next = repl[i + 1];
+            if next == 36 {
+                sb.append_byte(36);
+                i += 2;
+                continue;
+            }
+            if next >= 48 && next <= 57 {
+                int gi = (next - 48) as int;
+                if gi < gc {
+                    int gs = slots[gi * 2];
+                    int ge = slots[gi * 2 + 1];
+                    if gs >= 0 && ge >= gs {
+                        sb.append(str_from_parts(&text.ptr[gs], ge - gs));
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        }
+        sb.append_byte(repl[i]);
+        i += 1;
+    }
+}
+
+/// Replaces the first match in `text` using `repl` (supports `$0`..`$9` and `$$`).
+/// Caller owns returned `str` (`str_free`).
+pub fn regexReplaceFirst(*Regex re, str text, str repl) => str {
+    if re == null || re.groupCount <= 0 { return strDup(text); }
+    int gc = re.groupCount;
+    *int slots = alloc(gc * 2 * 8) as *int;
+    if slots == null { return strDup(text); }
+    if !rxExecFrom(re, text, 0, slots) {
+        free(slots as *u8);
+        return strDup(text);
+    }
+    StringBuilder sb = StringBuilder();
+    if slots[0] > 0 { sb.append(str_from_parts(text.ptr, slots[0])); }
+    rxAppendReplacement(&sb, text, slots, gc, repl);
+    if slots[1] < text.len { sb.append(str_from_parts(&text.ptr[slots[1]], text.len - slots[1])); }
+    free(slots as *u8);
+    return strDup(sb.view());
+}
+
+/// Replaces all non-overlapping matches in `text` using `repl` (supports `$0`..`$9` and `$$`).
+/// Caller owns returned `str` (`str_free`).
+pub fn regexReplaceAll(*Regex re, str text, str repl) => str {
+    if re == null || re.groupCount <= 0 { return strDup(text); }
+    int gc = re.groupCount;
+    *int slots = alloc(gc * 2 * 8) as *int;
+    if slots == null { return strDup(text); }
+    StringBuilder sb = StringBuilder();
+    int emitPos = 0;
+    int searchPos = 0;
+    while searchPos <= text.len {
+        if !rxExecFrom(re, text, searchPos, slots) { break; }
+        int ms = slots[0];
+        int me = slots[1];
+        if ms > emitPos {
+            sb.append(str_from_parts(&text.ptr[emitPos], ms - emitPos));
+        }
+        rxAppendReplacement(&sb, text, slots, gc, repl);
+        emitPos = me;
+        if me > searchPos { searchPos = me; }
+        else if me < text.len {
+            sb.append_byte(text[me]);
+            emitPos = me + 1;
+            searchPos = me + 1;
+        } else {
+            break;
+        }
+    }
+    if emitPos < text.len {
+        sb.append(str_from_parts(&text.ptr[emitPos], text.len - emitPos));
+    }
+    free(slots as *u8);
+    return strDup(sb.view());
+}
+
+/// Splits `text` on matches of `re`, appending borrowed substrings into `out`.
+pub fn regexSplit(*Regex re, str text, *Vec<str> out) => int {
+    if re == null || out == null || re.groupCount <= 0 { return 0; }
+    *int slots = alloc(re.groupCount * 2 * 8) as *int;
+    if slots == null { return 0; }
+    int last = 0;
+    int searchPos = 0;
+    int parts = 0;
+    while searchPos <= text.len {
+        if !rxExecFrom(re, text, searchPos, slots) { break; }
+        int ms = slots[0];
+        int me = slots[1];
+        out.push(if ms > last { str_from_parts(&text.ptr[last], ms - last) } else { "" });
+        parts += 1;
+        last = me;
+        if me > searchPos { searchPos = me; }
+        else { searchPos += 1; }
+    }
+    out.push(if text.len > last { str_from_parts(&text.ptr[last], text.len - last) } else { "" });
+    parts += 1;
+    free(slots as *u8);
+    return parts;
+}
+
+/// Escapes all regex metacharacters in `literal` so it matches verbatim.
+/// Caller owns returned `str` (`str_free`).
+pub fn escapeRegex(str literal) => str {
+    StringBuilder sb = StringBuilder();
+    int i = 0;
+    while i < literal.len {
+        u8 ch = literal[i];
+        if ch == 92 || ch == 46 || ch == 42 || ch == 43 || ch == 63 || ch == 94 || ch == 36
+        || ch == 124 || ch == 40 || ch == 41 || ch == 91 || ch == 93 || ch == 123 || ch == 125 {
+            sb.append_byte(92);
+        }
+        sb.append_byte(ch);
+        i += 1;
+    }
+    return strDup(sb.view());
+}

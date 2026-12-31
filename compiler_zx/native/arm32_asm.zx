@@ -1,0 +1,427 @@
+//! Pure-Zynx ARMv7-A (ARM mode) + VFPv3-D16 machine code encoder (`linux-arm`).
+//!
+//! Uses separate code/rodata/data/label/reloc buffers so x86, x86-64, and ARM64
+//! backends remain completely decoupled. 32-bit addresses use `MOVW`+`MOVT` pairs
+//! so there are zero literal-pool range limits.
+
+import "../core";
+
+// ARMv7 general-purpose registers.
+val int A32_R0 = 0;
+val int A32_R1 = 1;
+val int A32_R2 = 2;
+val int A32_R3 = 3;
+val int A32_R4 = 4;
+val int A32_R5 = 5;
+val int A32_R6 = 6;
+val int A32_R7 = 7;
+val int A32_R8 = 8;
+val int A32_R9 = 9;
+val int A32_R10 = 10;
+val int A32_FP = 11;
+val int A32_IP = 12;
+val int A32_SP = 13;
+val int A32_LR = 14;
+val int A32_PC = 15;
+
+// ARM condition codes.
+val int A32_CC_EQ = 0;
+val int A32_CC_NE = 1;
+val int A32_CC_CS = 2; // HS / unsigned >=
+val int A32_CC_CC = 3; // LO / unsigned <
+val int A32_CC_MI = 4; // negative
+val int A32_CC_PL = 5; // non-negative
+val int A32_CC_HI = 8; // unsigned >
+val int A32_CC_LS = 9; // unsigned <=
+val int A32_CC_GE = 10;
+val int A32_CC_LT = 11;
+val int A32_CC_GT = 12;
+val int A32_CC_LE = 13;
+val int A32_CC_AL = 14;
+
+// Absolute 32-bit VA relocation kinds (`MOVW`+`MOVT` pair at `off` in code, or 32-bit word in data).
+val int A32_REL_RODATA = 0;
+val int A32_REL_DATA = 1;
+val int A32_REL_CODE = 2;
+val int A32_REL_DATA_TO_CODE = 3;
+val int A32_REL_DATA_TO_RODATA = 4;
+val int A32_REL_DATA_TO_DATA = 5;
+
+// Buffers.
+*u8 a32_code = null;
+int a32_code_len = 0;
+int a32_code_cap = 0;
+
+*u8 a32_rodata = null;
+int a32_rodata_len = 0;
+int a32_rodata_cap = 0;
+
+*u8 a32_data = null;
+int a32_data_len = 0;
+int a32_data_cap = 0;
+
+*int a32_labels = null;
+int a32_labels_len = 0;
+int a32_labels_cap = 0;
+
+// Branch fixups: triples (patch_off, label_id, is_link: 0=B, 1=BL, 2=Bcc).
+*int a32_fixups = null;
+int a32_fixups_len = 0;
+int a32_fixups_cap = 0;
+
+// Relocations: triples (off, kind, target_or_label).
+*int a32_relocs = null;
+int a32_relocs_len = 0;
+int a32_relocs_cap = 0;
+
+int a32_unbound = 0;
+int a32_first_unbound = -1;
+
+fn a32_align_up(int v, int a) => int {
+    if a <= 1 { return v; }
+    int r = v % a;
+    return if r == 0 { v } else { v + (a - r) };
+}
+
+fn a32_new() => void {
+    a32_code_len = 0;
+    a32_rodata_len = 0;
+    a32_data_len = 0;
+    a32_labels_len = 0;
+    a32_fixups_len = 0;
+    a32_relocs_len = 0;
+    a32_unbound = 0;
+    a32_first_unbound = -1;
+}
+
+fn a32_grow_u8(*u8 p, int cap, int need) => (*u8, int) {
+    if need <= cap { return (p, cap); }
+    int nc = if cap == 0 { 4096 } else { cap };
+    while nc < need { nc = nc * 2; }
+    return (realloc_bytes(p, nc), nc);
+}
+
+fn a32_grow_int(*int p, int cap, int need) => (*int, int) {
+    if need <= cap { return (p, cap); }
+    int nc = if cap == 0 { 256 } else { cap };
+    while nc < need { nc = nc * 2; }
+    return (realloc_bytes(p as *u8, nc * 8) as *int, nc);
+}
+
+fn a32_put_u32(*u8 buf, int off, int v) => void {
+    buf[off] = (v & 255) as u8;
+    buf[off + 1] = ((v >> 8) & 255) as u8;
+    buf[off + 2] = ((v >> 16) & 255) as u8;
+    buf[off + 3] = ((v >> 24) & 255) as u8;
+}
+
+fn a32_insn(int w) => void {
+    a32_code, a32_code_cap = a32_grow_u8(a32_code, a32_code_cap, a32_code_len + 4);
+    a32_put_u32(a32_code, a32_code_len, w);
+    a32_code_len += 4;
+}
+
+fn a32_alloc_rodata(str s) => int {
+    int off = a32_rodata_len;
+    int need = off + s.len + 1;
+    a32_rodata, a32_rodata_cap = a32_grow_u8(a32_rodata, a32_rodata_cap, need);
+    if s.len > 0 && s.ptr != null { copy_bytes(&a32_rodata[off], s.ptr, s.len); }
+    a32_rodata[off + s.len] = 0;
+    a32_rodata_len = need;
+    return off;
+}
+
+fn a32_alloc_rodata_bytes(*u8 src, int len, int align) => int {
+    int off = a32_align_up(a32_rodata_len, align);
+    int sz = if len < 1 { 1 } else { len };
+    a32_rodata, a32_rodata_cap = a32_grow_u8(a32_rodata, a32_rodata_cap, off + sz);
+    int i = a32_rodata_len;
+    while i < off + sz { a32_rodata[i] = 0; i += 1; }
+    if len > 0 && src != null { copy_bytes(&a32_rodata[off], src, len); }
+    a32_rodata_len = off + sz;
+    return off;
+}
+
+fn a32_alloc_data(int size, int align) => int {
+    int off = a32_align_up(a32_data_len, align);
+    int sz = if size < 1 { 1 } else { size };
+    a32_data, a32_data_cap = a32_grow_u8(a32_data, a32_data_cap, off + sz);
+    int i = a32_data_len;
+    while i < off + sz { a32_data[i] = 0; i += 1; }
+    a32_data_len = off + sz;
+    return off;
+}
+
+fn a32_new_label() => int {
+    a32_labels, a32_labels_cap = a32_grow_int(a32_labels, a32_labels_cap, a32_labels_len + 1);
+    int id = a32_labels_len;
+    a32_labels[id] = -1;
+    a32_labels_len += 1;
+    return id;
+}
+
+fn a32_bind_label(int id) => void {
+    a32_labels[id] = a32_code_len;
+}
+
+fn a32_add_fixup(int off, int lbl, int kind) => void {
+    a32_fixups, a32_fixups_cap = a32_grow_int(a32_fixups, a32_fixups_cap, a32_fixups_len + 3);
+    a32_fixups[a32_fixups_len] = off;
+    a32_fixups[a32_fixups_len + 1] = lbl;
+    a32_fixups[a32_fixups_len + 2] = kind;
+    a32_fixups_len += 3;
+}
+
+fn a32_add_reloc(int off, int kind, int target_or_lbl) => void {
+    a32_relocs, a32_relocs_cap = a32_grow_int(a32_relocs, a32_relocs_cap, a32_relocs_len + 3);
+    a32_relocs[a32_relocs_len] = off;
+    a32_relocs[a32_relocs_len + 1] = kind;
+    a32_relocs[a32_relocs_len + 2] = target_or_lbl;
+    a32_relocs_len += 3;
+}
+
+fn a32_read_u32(*u8 buf, int off) => int {
+    return (buf[off] as int)
+        | ((buf[off + 1] as int) << 8)
+        | ((buf[off + 2] as int) << 16)
+        | ((buf[off + 3] as int) << 24);
+}
+
+fn a32_patch_movw_movt(*u8 buf, int off, int val32) => void {
+    int lo = val32 & 0xFFFF;
+    int hi = (val32 >> 16) & 0xFFFF;
+    int w0 = a32_read_u32(buf, off) & 0xFFF0F000;
+    int w1 = a32_read_u32(buf, off + 4) & 0xFFF0F000;
+    a32_put_u32(buf, off, w0 | ((lo >> 12) << 16) | (lo & 0xFFF));
+    a32_put_u32(buf, off + 4, w1 | ((hi >> 12) << 16) | (hi & 0xFFF));
+}
+
+fn a32_finalize_labels() => void {
+    int i = 0;
+    while i < a32_fixups_len {
+        int off = a32_fixups[i];
+        int lbl = a32_fixups[i + 1];
+        if lbl < 0 || lbl >= a32_labels_len || a32_labels[lbl] < 0 {
+            if a32_unbound == 0 { a32_first_unbound = lbl; }
+            a32_unbound += 1;
+        } else {
+            int disp = (a32_labels[lbl] - (off + 8)) >> 2;
+            int w = a32_read_u32(a32_code, off) & 0xFF000000;
+            a32_put_u32(a32_code, off, w | (disp & 0x00FFFFFF));
+        }
+        i += 3;
+    }
+    i = 0;
+    while i < a32_relocs_len {
+        int kind = a32_relocs[i + 1];
+        if kind == A32_REL_CODE || kind == A32_REL_DATA_TO_CODE {
+            int lbl = a32_relocs[i + 2];
+            if lbl < 0 || lbl >= a32_labels_len || a32_labels[lbl] < 0 {
+                if a32_unbound == 0 { a32_first_unbound = lbl; }
+                a32_unbound += 1;
+            } else {
+                a32_relocs[i + 2] = a32_labels[lbl];
+            }
+        }
+        i += 3;
+    }
+}
+
+// Immediate moves (`MOVW` / `MOVT` always succeed for any 32-bit value).
+fn a32_movw(int rd, int imm16) => void {
+    int lo = imm16 & 0xFFFF;
+    a32_insn(0xE3000000 | ((lo >> 12) << 16) | ((rd & 15) << 12) | (lo & 0xFFF));
+}
+fn a32_movt(int rd, int imm16) => void {
+    int hi = imm16 & 0xFFFF;
+    a32_insn(0xE3400000 | ((hi >> 12) << 16) | ((rd & 15) << 12) | (hi & 0xFFF));
+}
+fn a32_mov_imm(int rd, int val32) => void {
+    int v = val32 & 0xFFFFFFFF;
+    a32_movw(rd, v);
+    if (v & 0xFFFF0000) != 0 {
+        a32_movt(rd, (v >> 16) & 0xFFFF);
+    }
+}
+fn a32_mov_reloc(int rd, int kind, int target_or_lbl) => void {
+    int off = a32_code_len;
+    a32_add_reloc(off, kind, target_or_lbl);
+    a32_movw(rd, 0);
+    a32_movt(rd, 0);
+}
+
+// Data processing (register-register).
+fn a32_dp_rr(int cond, int op, int s, int rd, int rn, int rm) => void {
+    a32_insn(((cond & 15) << 28) | ((op & 15) << 21) | ((s & 1) << 20) | ((rn & 15) << 16) | ((rd & 15) << 12) | (rm & 15));
+}
+fn a32_dp_imm8(int cond, int op, int s, int rd, int rn, int imm8) => void {
+    a32_insn(((cond & 15) << 28) | (1 << 25) | ((op & 15) << 21) | ((s & 1) << 20) | ((rn & 15) << 16) | ((rd & 15) << 12) | (imm8 & 255));
+}
+
+fn a32_nop() => void { a32_insn(0xE320F000); }
+fn a32_udf() => void { a32_insn(0xE7F000F0); }
+fn a32_svc0() => void { a32_insn(0xEF000000); }
+fn a32_dmb_ish() => void { a32_insn(0xF57FF05B); }
+
+fn a32_mov_rr(int rd, int rm) => void {
+    if rd == rm { return; }
+    a32_dp_rr(A32_CC_AL, 13, 0, rd, 0, rm);
+}
+fn a32_mov_cond_imm8(int cc, int rd, int imm8) => void {
+    a32_dp_imm8(cc, 13, 0, rd, 0, imm8);
+}
+fn a32_mvn_rr(int rd, int rm) => void { a32_dp_rr(A32_CC_AL, 15, 0, rd, 0, rm); }
+fn a32_add_rr(int rd, int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 4, 0, rd, rn, rm); }
+fn a32_adds_rr(int rd, int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 4, 1, rd, rn, rm); }
+fn a32_adc_rr(int rd, int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 5, 0, rd, rn, rm); }
+fn a32_adcs_rr(int rd, int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 5, 1, rd, rn, rm); }
+fn a32_sub_rr(int rd, int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 2, 0, rd, rn, rm); }
+fn a32_subs_rr(int rd, int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 2, 1, rd, rn, rm); }
+fn a32_sbc_rr(int rd, int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 6, 0, rd, rn, rm); }
+fn a32_rsbs_imm0(int rd, int rn) => void { a32_dp_imm8(A32_CC_AL, 3, 1, rd, rn, 0); }
+fn a32_rsc_imm0(int rd, int rn) => void { a32_dp_imm8(A32_CC_AL, 7, 0, rd, rn, 0); }
+fn a32_and_rr(int rd, int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 0, 0, rd, rn, rm); }
+fn a32_orr_rr(int rd, int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 12, 0, rd, rn, rm); }
+fn a32_eor_rr(int rd, int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 1, 0, rd, rn, rm); }
+fn a32_cmp_rr(int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 10, 1, 0, rn, rm); }
+fn a32_cmp_imm8(int rn, int imm8) => void { a32_dp_imm8(A32_CC_AL, 10, 1, 0, rn, imm8); }
+fn a32_tst_rr(int rn, int rm) => void { a32_dp_rr(A32_CC_AL, 8, 1, 0, rn, rm); }
+
+fn a32_add_imm(int rd, int rn, int imm) => void {
+    if imm == 0 { a32_mov_rr(rd, rn); return; }
+    if imm > 0 && imm <= 255 { a32_dp_imm8(A32_CC_AL, 4, 0, rd, rn, imm); return; }
+    if imm < 0 && imm >= -255 { a32_dp_imm8(A32_CC_AL, 2, 0, rd, rn, -imm); return; }
+    int t = if rd != A32_IP && rn != A32_IP { A32_IP } else { A32_R10 };
+    a32_mov_imm(t, imm);
+    a32_add_rr(rd, rn, t);
+}
+fn a32_sub_imm(int rd, int rn, int imm) => void {
+    a32_add_imm(rd, rn, -imm);
+}
+fn a32_sub_imm_patchable(int rd, int rn) => int {
+    int off = a32_code_len;
+    a32_movw(A32_IP, 0);
+    a32_movt(A32_IP, 0);
+    a32_sub_rr(rd, rn, A32_IP);
+    return off;
+}
+fn a32_and_imm8(int rd, int rn, int imm8) => void { a32_dp_imm8(A32_CC_AL, 0, 0, rd, rn, imm8); }
+fn a32_orr_imm8(int rd, int rn, int imm8) => void { a32_dp_imm8(A32_CC_AL, 12, 0, rd, rn, imm8); }
+fn a32_eor_imm8(int rd, int rn, int imm8) => void { a32_dp_imm8(A32_CC_AL, 1, 0, rd, rn, imm8); }
+
+// Shifts (immediate & register).
+fn a32_lsl_imm(int rd, int rm, int n) => void {
+    int s = n & 31;
+    a32_insn(0xE1A00000 | ((rd & 15) << 12) | (s << 7) | (rm & 15));
+}
+fn a32_lsr_imm(int rd, int rm, int n) => void {
+    int s = n & 31;
+    if s == 0 { a32_mov_rr(rd, rm); return; }
+    a32_insn(0xE1A00020 | ((rd & 15) << 12) | (s << 7) | (rm & 15));
+}
+fn a32_asr_imm(int rd, int rm, int n) => void {
+    int s = if n >= 32 { 0 } else { n & 31 }; // imm5=0 encodes ASR #32
+    a32_insn(0xE1A00040 | ((rd & 15) << 12) | (s << 7) | (rm & 15));
+}
+fn a32_lsl_rr(int rd, int rm, int rs) => void {
+    a32_insn(0xE1A00010 | ((rd & 15) << 12) | ((rs & 15) << 8) | (rm & 15));
+}
+fn a32_lsr_rr(int rd, int rm, int rs) => void {
+    a32_insn(0xE1A00030 | ((rd & 15) << 12) | ((rs & 15) << 8) | (rm & 15));
+}
+fn a32_asr_rr(int rd, int rm, int rs) => void {
+    a32_insn(0xE1A00050 | ((rd & 15) << 12) | ((rs & 15) << 8) | (rm & 15));
+}
+
+// Multiply.
+fn a32_mul(int rd, int rn, int rm) => void {
+    a32_insn(0xE0000090 | ((rd & 15) << 16) | ((rm & 15) << 8) | (rn & 15));
+}
+fn a32_mla(int rd, int rn, int rm, int ra) => void {
+    a32_insn(0xE0200090 | ((rd & 15) << 16) | ((ra & 15) << 12) | ((rm & 15) << 8) | (rn & 15));
+}
+fn a32_umull(int rdlo, int rdhi, int rn, int rm) => void {
+    a32_insn(0xE0800090 | ((rdhi & 15) << 16) | ((rdlo & 15) << 12) | ((rm & 15) << 8) | (rn & 15));
+}
+
+// Memory load/store (uses IP when displacement exceeds encoding range).
+fn a32_mem_word(int is_load, int is_byte, int rd, int rn, int off) => void {
+    if off >= -4095 && off <= 4095 {
+        int u = if off >= 0 { 1 } else { 0 };
+        int abs = if off >= 0 { off } else { -off };
+        a32_insn(0xE5000000 | (u << 23) | ((is_byte & 1) << 22) | ((is_load & 1) << 20) | ((rn & 15) << 16) | ((rd & 15) << 12) | (abs & 0xFFF));
+        return;
+    }
+    int t = if rd != A32_IP && rn != A32_IP { A32_IP } else { A32_R10 };
+    a32_mov_imm(t, off);
+    a32_insn(0xE7800000 | ((is_byte & 1) << 22) | ((is_load & 1) << 20) | ((rn & 15) << 16) | ((rd & 15) << 12) | (t & 15));
+}
+fn a32_ldr(int rd, int rn, int off) => void { a32_mem_word(1, 0, rd, rn, off); }
+fn a32_str(int rd, int rn, int off) => void { a32_mem_word(0, 0, rd, rn, off); }
+fn a32_ldrb(int rd, int rn, int off) => void { a32_mem_word(1, 1, rd, rn, off); }
+fn a32_strb(int rd, int rn, int off) => void { a32_mem_word(0, 1, rd, rn, off); }
+
+fn a32_mem_half(int op_bits, int rd, int rn, int off) => void {
+    if off >= -255 && off <= 255 {
+        int u = if off >= 0 { 1 } else { 0 };
+        int abs = if off >= 0 { off } else { -off };
+        a32_insn(0xE1400090 | (u << 23) | op_bits | ((rn & 15) << 16) | ((rd & 15) << 12) | (((abs >> 4) & 15) << 8) | (abs & 15));
+        return;
+    }
+    int t = if rd != A32_IP && rn != A32_IP { A32_IP } else { A32_R10 };
+    a32_mov_imm(t, off);
+    a32_add_rr(t, rn, t);
+    a32_insn(0xE1C00090 | op_bits | ((t & 15) << 16) | ((rd & 15) << 12));
+}
+// op_bits: bit20=L, bit6=S, bit5=H
+fn a32_ldrh(int rd, int rn, int off) => void { a32_mem_half((1 << 20) | (1 << 5), rd, rn, off); }
+fn a32_ldrsh(int rd, int rn, int off) => void { a32_mem_half((1 << 20) | (1 << 6) | (1 << 5), rd, rn, off); }
+fn a32_ldrsb(int rd, int rn, int off) => void { a32_mem_half((1 << 20) | (1 << 6), rd, rn, off); }
+fn a32_strh(int rd, int rn, int off) => void { a32_mem_half(1 << 5, rd, rn, off); }
+
+// Stack helpers.
+fn a32_push_mask(int mask16) => void { a32_insn(0xE92D0000 | (mask16 & 0xFFFF)); }
+fn a32_pop_mask(int mask16) => void { a32_insn(0xE8BD0000 | (mask16 & 0xFFFF)); }
+fn a32_push_r(int r) => void { a32_insn(0xE52D0004 | ((r & 15) << 12)); } // STR r, [sp, #-4]!
+fn a32_pop_r(int r) => void { a32_insn(0xE49D0004 | ((r & 15) << 12)); }  // LDR r, [sp], #4
+
+// Branches.
+fn a32_b(int lbl) => void {
+    a32_add_fixup(a32_code_len, lbl, 0);
+    a32_insn(0xEA000000);
+}
+fn a32_bl(int lbl) => void {
+    a32_add_fixup(a32_code_len, lbl, 1);
+    a32_insn(0xEB000000);
+}
+fn a32_bcc(int cc, int lbl) => void {
+    a32_add_fixup(a32_code_len, lbl, 2);
+    a32_insn(((cc & 15) << 28) | 0x0A000000);
+}
+fn a32_bx(int rm) => void { a32_insn(0xE12FFF10 | (rm & 15)); }
+fn a32_blx(int rm) => void { a32_insn(0xE12FFF30 | (rm & 15)); }
+
+// ARMv7 64-bit atomics (`LDREXD`/`STREXD` require even-odd register pair).
+fn a32_ldrexd(int rt_even, int rn) => void { a32_insn(0xE1B00F9F | ((rn & 15) << 16) | ((rt_even & 15) << 12)); }
+fn a32_strexd(int rd_status, int rt_even, int rn) => void { a32_insn(0xE1A00F90 | ((rn & 15) << 16) | ((rd_status & 15) << 12) | (rt_even & 15)); }
+
+// VFPv3-D16 double/single floating-point instructions (D0..D3, S0..S3).
+fn a32_vmov_d_rr(int d, int rlo, int rhi) => void { a32_insn(0xEC400B10 | ((rhi & 15) << 16) | ((rlo & 15) << 12) | (d & 15)); }
+fn a32_vmov_rr_d(int rlo, int rhi, int d) => void { a32_insn(0xEC500B10 | ((rhi & 15) << 16) | ((rlo & 15) << 12) | (d & 15)); }
+fn a32_vmov_s_r(int s, int rt) => void { a32_insn(0xEE000A10 | (((s >> 1) & 15) << 16) | ((rt & 15) << 12) | ((s & 1) << 7)); }
+fn a32_vmov_r_s(int rt, int s) => void { a32_insn(0xEE100A10 | (((s >> 1) & 15) << 16) | ((rt & 15) << 12) | ((s & 1) << 7)); }
+fn a32_vadd_d(int dd, int dn, int dm) => void { a32_insn(0xEE300B00 | ((dn & 15) << 16) | ((dd & 15) << 12) | (dm & 15)); }
+fn a32_vsub_d(int dd, int dn, int dm) => void { a32_insn(0xEE300B40 | ((dn & 15) << 16) | ((dd & 15) << 12) | (dm & 15)); }
+fn a32_vmul_d(int dd, int dn, int dm) => void { a32_insn(0xEE200B00 | ((dn & 15) << 16) | ((dd & 15) << 12) | (dm & 15)); }
+fn a32_vdiv_d(int dd, int dn, int dm) => void { a32_insn(0xEE800B00 | ((dn & 15) << 16) | ((dd & 15) << 12) | (dm & 15)); }
+fn a32_vadd_s(int sd, int sn, int sm) => void { a32_insn(0xEE300A00 | (((sn >> 1) & 15) << 16) | (((sd >> 1) & 15) << 12) | (((sd & 1) << 22)) | ((sn & 1) << 7) | ((sm & 1) << 5) | ((sm >> 1) & 15)); }
+fn a32_vsub_s(int sd, int sn, int sm) => void { a32_insn(0xEE300A40 | (((sn >> 1) & 15) << 16) | (((sd >> 1) & 15) << 12) | (((sd & 1) << 22)) | ((sn & 1) << 7) | ((sm & 1) << 5) | ((sm >> 1) & 15)); }
+fn a32_vmul_s(int sd, int sn, int sm) => void { a32_insn(0xEE200A00 | (((sn >> 1) & 15) << 16) | (((sd >> 1) & 15) << 12) | (((sd & 1) << 22)) | ((sn & 1) << 7) | ((sm & 1) << 5) | ((sm >> 1) & 15)); }
+fn a32_vdiv_s(int sd, int sn, int sm) => void { a32_insn(0xEE800A00 | (((sn >> 1) & 15) << 16) | (((sd >> 1) & 15) << 12) | (((sd & 1) << 22)) | ((sn & 1) << 7) | ((sm & 1) << 5) | ((sm >> 1) & 15)); }
+fn a32_vcmp_d(int dd, int dm) => void { a32_insn(0xEEB40B40 | ((dd & 15) << 12) | (dm & 15)); }
+fn a32_vcmp_s(int sd, int sm) => void { a32_insn(0xEEB40A40 | ((sd & 1) << 22) | (((sd >> 1) & 15) << 12) | ((sm & 1) << 5) | ((sm >> 1) & 15)); }
+fn a32_vmrs_apsr() => void { a32_insn(0xEEF1FA10); }
+fn a32_vcvt_f64_f32(int dd, int sm) => void { a32_insn(0xEEB70AC0 | ((dd & 15) << 12) | ((sm & 1) << 5) | ((sm >> 1) & 15)); }
+fn a32_vcvt_f32_f64(int sd, int dm) => void { a32_insn(0xEEB70BC0 | ((sd & 1) << 22) | (((sd >> 1) & 15) << 12) | (dm & 15)); }
+fn a32_vcvt_f64_s32(int dd, int sm) => void { a32_insn(0xEEB80BC0 | ((dd & 15) << 12) | ((sm & 1) << 5) | ((sm >> 1) & 15)); }
+fn a32_vcvt_s32_f64(int sd, int dm) => void { a32_insn(0xEEBD0BC0 | ((sd & 1) << 22) | (((sd >> 1) & 15) << 12) | (dm & 15)); }

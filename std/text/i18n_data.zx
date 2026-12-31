@@ -1,0 +1,98 @@
+//! Zynx Standard Library: Hand-Maintained Locale Data Profiles (`import "std/text/i18n_data";`).
+//! Pure-Zynx formatting profiles covering 41 major global locales (number separators,
+//! percent formatting, default currency symbol/placement, and ISO token date/time patterns).
+
+/// Formatting metadata for a single locale.
+pub struct LocaleProfile {
+    str tag;
+    str groupSep;
+    str decimalSep;
+    str percentSuffix;
+    str currencySymbol;
+    bool currencyPrefix;
+    bool currencySpace;
+    str shortDate;
+    str mediumDate;
+    str longDate;
+    str shortTime;
+    str mediumTime;
+}
+
+fn lpMake(str tag, str gSep, str dSep, str pSuf, str cur, bool cPre, bool cSp, str sd, str md, str ld, str st, str mt) => LocaleProfile {
+    return LocaleProfile {
+        tag: tag, groupSep: gSep, decimalSep: dSep, percentSuffix: pSuf,
+        currencySymbol: cur, currencyPrefix: cPre, currencySpace: cSp,
+        shortDate: sd, mediumDate: md, longDate: ld, shortTime: st, mediumTime: mt,
+    };
+}
+
+/// Looks up a locale formatting profile by exact normalized tag (`"en-US"`, `"zh-CN"`, etc.).
+/// Returns `(true, profile)` if found.
+pub fn lookupLocaleProfile(str tag) => (bool, LocaleProfile) {
+    // English
+    if tag == "en-US" { return (true, lpMake("en-US", ",", ".", "%", "$", true, false, "M/D/YY", "YYYY-MM-DD", "YYYY-MM-DD HH:mm", "H:mm", "HH:mm:ss")); }
+    if tag == "en-GB" { return (true, lpMake("en-GB", ",", ".", "%", "£", true, false, "DD/MM/YYYY", "YYYY-MM-DD", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "en-CA" { return (true, lpMake("en-CA", ",", ".", "%", "$", true, false, "YYYY-MM-DD", "YYYY-MM-DD", "YYYY-MM-DD HH:mm", "H:mm", "HH:mm:ss")); }
+    if tag == "en-AU" { return (true, lpMake("en-AU", ",", ".", "%", "$", true, false, "D/M/YY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "H:mm", "HH:mm:ss")); }
+    // Chinese / Japanese / Korean
+    if tag == "zh-CN" { return (true, lpMake("zh-CN", ",", ".", "%", "¥", true, false, "YYYY/M/D", "YYYY-MM-DD", "YYYY'年'MM'月'DD'日'", "HH:mm", "HH:mm:ss")); }
+    if tag == "zh-TW" { return (true, lpMake("zh-TW", ",", ".", "%", "NT$", true, false, "YYYY/M/D", "YYYY-MM-DD", "YYYY'年'MM'月'DD'日'", "HH:mm", "HH:mm:ss")); }
+    if tag == "zh-HK" { return (true, lpMake("zh-HK", ",", ".", "%", "HK$", true, false, "D/M/YYYY", "YYYY-MM-DD", "YYYY'年'MM'月'DD'日'", "HH:mm", "HH:mm:ss")); }
+    if tag == "zh-SG" { return (true, lpMake("zh-SG", ",", ".", "%", "S$", true, false, "D/M/YY", "YYYY-MM-DD", "YYYY'年'MM'月'DD'日'", "HH:mm", "HH:mm:ss")); }
+    if tag == "ja-JP" { return (true, lpMake("ja-JP", ",", ".", "%", "¥", true, false, "YYYY/MM/DD", "YYYY-MM-DD", "YYYY'年'MM'月'DD'日'", "HH:mm", "HH:mm:ss")); }
+    if tag == "ko-KR" { return (true, lpMake("ko-KR", ",", ".", "%", "₩", true, false, "YYYY. M. D.", "YYYY-MM-DD", "YYYY'년' MM'월' DD'일'", "HH:mm", "HH:mm:ss")); }
+    // Western & Central Europe
+    if tag == "de-DE" { return (true, lpMake("de-DE", ".", ",", " %", "€", false, true, "DD.MM.YY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "de-AT" { return (true, lpMake("de-AT", " ", ",", " %", "€", true, true, "DD.MM.YY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "de-CH" { return (true, lpMake("de-CH", "'", ".", " %", "CHF", true, true, "DD.MM.YY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "fr-FR" { return (true, lpMake("fr-FR", " ", ",", " %", "€", false, true, "DD/MM/YYYY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "fr-CA" { return (true, lpMake("fr-CA", " ", ",", " %", "$", false, true, "YYYY-MM-DD", "YYYY-MM-DD", "YYYY-MM-DD HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "fr-CH" { return (true, lpMake("fr-CH", " ", ",", " %", "CHF", false, true, "DD.MM.YY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "es-ES" { return (true, lpMake("es-ES", ".", ",", " %", "€", false, true, "D/M/YY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "H:mm", "HH:mm:ss")); }
+    if tag == "es-MX" { return (true, lpMake("es-MX", ",", ".", "%", "$", true, false, "DD/MM/YY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "pt-BR" { return (true, lpMake("pt-BR", ".", ",", "%", "R$", true, true, "DD/MM/YYYY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "pt-PT" { return (true, lpMake("pt-PT", " ", ",", "%", "€", false, true, "DD/MM/YY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "it-IT" { return (true, lpMake("it-IT", ".", ",", "%", "€", false, true, "DD/MM/YY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "nl-NL" { return (true, lpMake("nl-NL", ".", ",", "%", "€", true, true, "DD-MM-YYYY", "DD-MM-YYYY", "DD-MM-YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    // Eastern Europe & Nordic
+    if tag == "ru-RU" { return (true, lpMake("ru-RU", " ", ",", "%", "₽", false, true, "DD.MM.YYYY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "uk-UA" { return (true, lpMake("uk-UA", " ", ",", "%", "₴", false, true, "DD.MM.YY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "pl-PL" { return (true, lpMake("pl-PL", " ", ",", "%", "zł", false, true, "DD.MM.YYYY", "YYYY-MM-DD", "YYYY-MM-DD HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "cs-CZ" { return (true, lpMake("cs-CZ", " ", ",", " %", "Kč", false, true, "DD.MM.YY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "H:mm", "HH:mm:ss")); }
+    if tag == "sv-SE" { return (true, lpMake("sv-SE", " ", ",", " %", "kr", false, true, "YYYY-MM-DD", "YYYY-MM-DD", "YYYY-MM-DD HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "da-DK" { return (true, lpMake("da-DK", ".", ",", " %", "kr.", false, true, "DD.MM.YYYY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "nb-NO" { return (true, lpMake("nb-NO", " ", ",", " %", "kr", true, true, "DD.MM.YYYY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "fi-FI" { return (true, lpMake("fi-FI", " ", ",", " %", "€", false, true, "D.M.YYYY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "H:mm", "HH:mm:ss")); }
+    if tag == "tr-TR" { return (true, lpMake("tr-TR", ".", ",", "%", "₺", true, false, "D.MM.YYYY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "el-GR" { return (true, lpMake("el-GR", ".", ",", "%", "€", false, true, "D/M/YY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "ro-RO" { return (true, lpMake("ro-RO", ".", ",", " %", "lei", false, true, "DD.MM.YYYY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "hu-HU" { return (true, lpMake("hu-HU", " ", ",", "%", "Ft", false, true, "YYYY. MM. DD.", "YYYY-MM-DD", "YYYY. MM. DD. HH:mm", "H:mm", "HH:mm:ss")); }
+    // Middle East, South & Southeast Asia
+    if tag == "ar-SA" { return (true, lpMake("ar-SA", ",", ".", "%", "SAR", false, true, "DD/MM/YYYY", "YYYY-MM-DD", "YYYY-MM-DD HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "he-IL" { return (true, lpMake("he-IL", ",", ".", "%", "₪", true, false, "D.M.YYYY", "DD.MM.YYYY", "DD.MM.YYYY HH:mm", "H:mm", "HH:mm:ss")); }
+    if tag == "hi-IN" { return (true, lpMake("hi-IN", ",", ".", "%", "₹", true, false, "DD/MM/YY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "th-TH" { return (true, lpMake("th-TH", ",", ".", "%", "฿", true, false, "D/M/YY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "vi-VN" { return (true, lpMake("vi-VN", ".", ",", "%", "₫", false, true, "DD/MM/YYYY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "id-ID" { return (true, lpMake("id-ID", ".", ",", "%", "Rp", true, false, "DD/MM/YY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    if tag == "ms-MY" { return (true, lpMake("ms-MY", ",", ".", "%", "RM", true, false, "D/MM/YY", "DD/MM/YYYY", "DD/MM/YYYY HH:mm", "HH:mm", "HH:mm:ss")); }
+    // Language-only fallbacks
+    if tag == "en" { return lookupLocaleProfile("en-US"); }
+    if tag == "zh" { return lookupLocaleProfile("zh-CN"); }
+    if tag == "ja" { return lookupLocaleProfile("ja-JP"); }
+    if tag == "ko" { return lookupLocaleProfile("ko-KR"); }
+    if tag == "de" { return lookupLocaleProfile("de-DE"); }
+    if tag == "fr" { return lookupLocaleProfile("fr-FR"); }
+    if tag == "es" { return lookupLocaleProfile("es-ES"); }
+    if tag == "pt" { return lookupLocaleProfile("pt-BR"); }
+    if tag == "it" { return lookupLocaleProfile("it-IT"); }
+    if tag == "nl" { return lookupLocaleProfile("nl-NL"); }
+    if tag == "ru" { return lookupLocaleProfile("ru-RU"); }
+    if tag == "uk" { return lookupLocaleProfile("uk-UA"); }
+    if tag == "pl" { return lookupLocaleProfile("pl-PL"); }
+    if tag == "tr" { return lookupLocaleProfile("tr-TR"); }
+    if tag == "ar" { return lookupLocaleProfile("ar-SA"); }
+    return (false, lpMake("en-US", ",", ".", "%", "$", true, false, "YYYY-MM-DD", "YYYY-MM-DD", "YYYY-MM-DD HH:mm", "HH:mm", "HH:mm:ss"));
+}
+
+/// Returns the number of full built-in regional locale profiles.
+pub fn builtInLocaleCount() => int => 41;

@@ -1,0 +1,78 @@
+import "std/text/charset";
+import "std/io/console";
+import "std/core/mem";
+import "std/core/result";
+
+fn main() => int {
+    // 1. UTF-8 validation & codepoint counting
+    if !utf8Validate("hello 世界") || utf8CodepointLen("hello 世界") != 8 { return 1; }
+    *u8 badU8 = alloc(2);
+    badU8[0] = 0xC0; badU8[1] = 0xAF; // overlong '/'
+    bool badOk = !utf8Validate(str_from_parts(badU8, 2));
+    free(badU8);
+    if !badOk { return 2; }
+
+    // 2. BOM detection
+    *u8 bom = alloc(3);
+    bom[0] = 0xEF; bom[1] = 0xBB; bom[2] = 0xBF;
+    bk, bskip = detectBom(bom, 3);
+    free(bom);
+    if bk != BOM_UTF8 || bskip != 3 { return 3; }
+
+    // 3. Windows-1252, ISO-8859-15, ISO-8859-9, ISO-8859-5, Windows-1251 round-trip
+    str euro = "€";
+    ByteBuf b1252 = match encodeFromUtf8(CS_WIN1252, euro, POLICY_STRICT) { Ok(b) => b, Err(_) => { return 4; }, };
+    str d1252 = match decodeToUtf8(CS_WIN1252, b1252.data, b1252.len, POLICY_STRICT) { Ok(s) => s, Err(_) => { return 5; }, };
+    bool ok1252 = b1252.len == 1 && (b1252.data[0] as int) == 0x80 && d1252 == "€";
+    byteBufFree(&b1252);
+    str_free(d1252);
+    if !ok1252 { return 6; }
+
+    ByteBuf b15 = match encodeFromUtf8(CS_ISO8859_15, "€Š", POLICY_STRICT) { Ok(b) => b, Err(_) => { return 7; }, };
+    str d15 = match decodeToUtf8(CS_ISO8859_15, b15.data, b15.len, POLICY_STRICT) { Ok(s) => s, Err(_) => { return 8; }, };
+    bool ok15 = b15.len == 2 && (b15.data[0] as int) == 0xA4 && (b15.data[1] as int) == 0xA6 && d15 == "€Š";
+    byteBufFree(&b15);
+    str_free(d15);
+    if !ok15 { return 9; }
+
+    ByteBuf b1251 = match encodeFromUtf8(CS_WIN1251, "Привет", POLICY_STRICT) { Ok(b) => b, Err(_) => { return 10; }, };
+    str d1251 = match decodeToUtf8(CS_WIN1251, b1251.data, b1251.len, POLICY_STRICT) { Ok(s) => s, Err(_) => { return 11; }, };
+    bool ok1251 = d1251 == "Привет";
+    byteBufFree(&b1251);
+    str_free(d1251);
+    if !ok1251 { return 12; }
+
+    // 4. UTF-16LE / UTF-16BE / UTF-32LE round-trip incl. supplementary plane emoji U+1F600
+    str sample = "A中😀";
+    ByteBuf u16 = match encodeFromUtf8(CS_UTF16LE, sample, POLICY_STRICT) { Ok(b) => b, Err(_) => { return 13; }, };
+    str du16 = match decodeToUtf8(CS_UTF16LE, u16.data, u16.len, POLICY_STRICT) { Ok(s) => s, Err(_) => { return 14; }, };
+    ByteBuf u32 = match transcode(CS_UTF16LE, CS_UTF32BE, u16.data, u16.len, POLICY_STRICT) { Ok(b) => b, Err(_) => { return 15; }, };
+    str du32 = match decodeToUtf8(CS_UTF32BE, u32.data, u32.len, POLICY_STRICT) { Ok(s) => s, Err(_) => { return 16; }, };
+    bool okUtf = u16.len == 8 && du16 == sample && u32.len == 12 && du32 == sample;
+    byteBufFree(&u16);
+    byteBufFree(&u32);
+    str_free(du16);
+    str_free(du32);
+    if !okUtf { return 17; }
+
+    // 5. GB18030 ASCII + 4-byte supplementary plane algorithmic round-trip
+    ByteBuf gb = match encodeFromUtf8(CS_GB18030, "Z😀", POLICY_STRICT) { Ok(b) => b, Err(_) => { return 18; }, };
+    str dgb = match decodeToUtf8(CS_GB18030, gb.data, gb.len, POLICY_STRICT) { Ok(s) => s, Err(_) => { return 19; }, };
+    bool okGb = gb.len == 5 && dgb == "Z😀";
+    byteBufFree(&gb);
+    str_free(dgb);
+    if !okGb { return 20; }
+
+    // 6. Strict rejection & Replace policy
+    *u8 nonAscii = alloc(1);
+    nonAscii[0] = 0xE9;
+    bool strictErr = match decodeToUtf8(CS_ASCII, nonAscii, 1, POLICY_STRICT) { Ok(_) => false, Err(_) => true, };
+    str repl = match decodeToUtf8(CS_ASCII, nonAscii, 1, POLICY_REPLACE) { Ok(s) => s, Err(_) => { return 21; }, };
+    free(nonAscii);
+    bool polOk = strictErr && repl.len == 3 && (repl[0] as int) == 0xEF && (repl[1] as int) == 0xBF && (repl[2] as int) == 0xBD;
+    str_free(repl);
+    if !polOk { return 22; }
+
+    println("charset=OK");
+    return 0;
+}

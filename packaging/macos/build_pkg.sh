@@ -100,8 +100,28 @@ EOF
     chmod 0755 "$ROOT/usr/local/bin/$t"
 done
 
-for f in "$STD_DIR"/*.zx "$STD_DIR/std.zm"; do
-    install -m 0644 "$f" "$ROOT/usr/local/lib/zynx/std/$(basename "$f")"
+install -m 0644 "$STD_DIR/std.zm" "$ROOT/usr/local/lib/zynx/std/std.zm"
+if [ -d "$REPO_ROOT/web" ]; then
+    mkdir -p "$ROOT/usr/local/lib/zynx/web/playground"
+    install -m 0644 "$REPO_ROOT/web/zynx-host.mjs" "$ROOT/usr/local/lib/zynx/web/zynx-host.mjs"
+    install -m 0644 "$REPO_ROOT/web/zynx-run.mjs" "$ROOT/usr/local/lib/zynx/web/zynx-run.mjs"
+    for wf in index.html playground.mjs build-assets.mjs; do
+        if [ -f "$REPO_ROOT/web/playground/$wf" ]; then
+            install -m 0644 "$REPO_ROOT/web/playground/$wf" "$ROOT/usr/local/lib/zynx/web/playground/$wf"
+        fi
+    done
+fi
+for sub in "$STD_DIR"/*/; do
+    [ -d "$sub" ] || continue
+    sub_name="$(basename "$sub")"
+    mkdir -p "$ROOT/usr/local/lib/zynx/std/$sub_name"
+    for f in "$sub"/*.zx; do
+        [ -f "$f" ] || continue
+        install -m 0644 "$f" "$ROOT/usr/local/lib/zynx/std/$sub_name/$(basename "$f")"
+    done
+    if [ -f "$sub/mod.zm" ]; then
+        install -m 0644 "$sub/mod.zm" "$ROOT/usr/local/lib/zynx/std/$sub_name/mod.zm"
+    fi
 done
 
 install -m 0644 "$REPO_ROOT/bootstrap/bootstrap.lock" "$ROOT/usr/local/lib/zynx/bootstrap.lock"

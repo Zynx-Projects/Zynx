@@ -1,0 +1,5 @@
+module sync;
+entry "./sync.zx";
+import "./async";
+import "./thread";
+import "./poll";

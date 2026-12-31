@@ -1,0 +1,101 @@
+// Zynx Standard Library: OS, Process, Environment & Arguments (`import "std/sys/os";`).
+// Cross-platform native runtime bindings (Linux=1, Windows=2, macOS=3, WASM=4, WASI=5).
+
+import "std/io/console";
+import "std/core/mem";
+
+val int OS_LINUX = 1;
+val int OS_WINDOWS = 2;
+val int OS_MACOS = 3;
+val int OS_WASM = 4;
+val int OS_WASI = 5;
+
+val int ARCH_X64 = 1;
+val int ARCH_ARM64 = 2;
+val int ARCH_X86 = 3;
+val int ARCH_ARM = 4;
+val int ARCH_WASM32 = 5;
+
+@extern("native") fn arg_count() => int;
+@extern("native") fn arg_get(int index) => str;
+@extern("native") fn env_get(str name) => str;
+@extern("native") fn os_id() => int;
+@extern("native") fn arch_id() => int;
+@extern("native") fn run_cmd(str cmd) => int;
+@extern("native") fn exit_proc(int code) => void;
+/// Raw Linux x86-64 syscall trampoline (single canonical declaration for `std/`).
+///
+/// # ABI
+/// - Linux x86-64 `syscall` convention (`RAX = num`, `RDI, RSI, RDX, R10, R8, R9`).
+///
+/// # Safety
+/// - Only valid when `os_id() == OS_LINUX`.
+@extern("native") fn linux_syscall6(int num, int a0, int a1, int a2, int a3, int a4, int a5) => int;
+
+/// Terminates the process with `panic: <msg>` and exit code `1`.
+/// Note: compiler-inserted runtime safety traps (bounds, division by zero, integer overflow,
+/// `!!` on null/`None`) print `panic: <reason> at <relative-file>:<line>` (optional hex frame
+/// trace with `ZYNX_BACKTRACE=1`) and exit with code `101`. Neither path executes `defer` or destructors.
+fn panic(str msg) => void {
+    eprint("panic: ");
+    eprintln(msg);
+    exit_proc(1);
+}
+
+/// Prints a user-defined diagnostic code (e.g. `"EU0A3"`) with `msg` to stderr and exits `1`.
+/// Complements the compile-time `@error("EUXXX", ...)` attribute.
+///
+/// # Parameters
+/// - `code`: user diagnostic identifier such as `"EU0A3"`.
+/// - `msg`: human-readable failure message.
+///
+/// # Traps
+/// - Terminates the process immediately with exit code `1` without running `defer` or destructors.
+pub fn panicCode(str code, str msg) => void {
+    eprint("error[");
+    eprint(code);
+    eprint("]: ");
+    eprintln(msg);
+    exit_proc(1);
+}
+
+// Environment/argument helpers return borrowed process-lifetime strings.
+// `env_get` caches per variable name on Windows (and borrows `envp` on Linux) so repeat calls do not leak.
+fn env_or(str name, str fallback) => str {
+    str value = env_get(name);
+    if value.len == 0 {
+        return fallback;
+    }
+    return value;
+}
+
+/// Returns a heap-owned copy of environment variable `name` (empty `""` if unset).
+///
+/// # Ownership
+/// - Non-empty results are heap-allocated; callers must release them with `str_free`.
+pub fn env_get_owned(str name) => str {
+    str v = env_get(name);
+    if v.len == 0 {
+        return "";
+    }
+    *u8 buf = alloc(v.len + 1);
+    if buf == null {
+        return "";
+    }
+    copy_bytes(buf, v.ptr, v.len);
+    buf[v.len] = 0;
+    return str_from_parts(buf, v.len);
+}
+
+/// CamelCase alias for `env_get_owned`.
+pub fn envGetOwned(str name) => str => env_get_owned(name);
+
+fn arg_or(int index, str fallback) => str {
+    if index < 0 {
+        return fallback;
+    }
+    if index >= arg_count() {
+        return fallback;
+    }
+    return arg_get(index);
+}

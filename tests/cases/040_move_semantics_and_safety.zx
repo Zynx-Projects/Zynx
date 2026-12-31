@@ -1,0 +1,105 @@
+import "std/io/console";
+
+class Track {
+    pub int id;
+    *int drops;
+
+    pub Track(int id, *int drops) {
+        this.id = id;
+        this.drops = drops;
+    }
+
+    ~Track() {
+        if this.drops != null {
+            *this.drops = *this.drops + 1;
+        }
+    }
+}
+
+fn consume(Track t) => int {
+    return t.id;
+}
+
+fn makeAndReturn(*int drops) => Track {
+    Track t = Track(7, drops);
+    return t;
+}
+
+fn moveAndBranch(bool takeBranch, *int drops) => int {
+    Track a = Track(3, drops);
+    int v = 0;
+    if takeBranch {
+        v = consume(a);
+    } else {
+        v = 9;
+    }
+    return v;
+}
+
+fn moveThenReassign(bool cond, *int drops) => int {
+    Track a = Track(1, drops);
+    int v = 0;
+    if cond {
+        Track b = a;
+        v = b.id;
+    }
+    a = Track(2, drops);
+    return v + a.id;
+}
+
+fn branchReturnBeforeUse(bool early, *int drops) => int {
+    Track a = Track(5, drops);
+    if early {
+        Track b = a;
+        return b.id;
+    }
+    return a.id + 10;
+}
+
+class HeapBox {
+    *int p;
+
+    pub HeapBox(*int p) {
+        this.p = p;
+    }
+
+    pub fn getPtr() => *int {
+        return &(*this.p);
+    }
+
+    pub fn callLocal(int v) => int {
+        Fn(int) => int add = (int x) => int { return x + *this.p; };
+        return add(v);
+    }
+}
+
+fn main() => int {
+    int d1 = 0;
+    {
+        Track a = Track(1, &d1);
+        Track b = a;
+        if b.id != 1 { return 1; }
+    }
+    int d2 = 0;
+    int r2 = moveAndBranch(true, &d2);
+    int d3 = 0;
+    int r3 = moveAndBranch(false, &d3);
+    int d4 = 0;
+    int r4 = moveThenReassign(true, &d4);
+    int d5 = 0;
+    int r5 = moveThenReassign(false, &d5);
+    int d6 = 0;
+    int r6 = branchReturnBeforeUse(true, &d6);
+    int d7 = 0;
+    int r7 = branchReturnBeforeUse(false, &d7);
+    int d8 = 0;
+    {
+        Track ret = makeAndReturn(&d8);
+        if ret.id != 7 { return 2; }
+    }
+    int hv = 10;
+    HeapBox hb = HeapBox(&hv);
+    int r9 = hb.callLocal(5) + *hb.getPtr();
+    printf("d=%d,%d,%d,%d,%d,%d,%d,%d r=%d,%d,%d,%d,%d,%d,%d\n", d1, d2, d3, d4, d5, d6, d7, d8, r2, r3, r4, r5, r6, r7, r9);
+    return 0;
+}

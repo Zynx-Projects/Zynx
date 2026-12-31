@@ -17,7 +17,7 @@
 | 文件 / 模块名 | `snake_case` | `std/arena`, `lib/zynx_syntax` | 沿用现有仓库约定 |
 | 错误码 / 诊断消息 | `E0xxx` / `E1XXX` / `EUXXX` | `E0202`, `EU0A3` | 英文消息，见 [design.md](./design.md) |
 
-标识符、诊断消息与 `std/` / `compiler_zx/` 代码注释统一使用英文；用户文档使用中文并同步英文版。
+标识符、诊断消息与 `std/` / `compiler_zx/` 代码注释统一使用英文。文档**禁止在同一篇中混写中英文正文与标题**：`docs/` 统一使用纯中文，双语文档拆分为 `*.md`（中文）与 `*.en.md`（英文），详见 [comments.md](./comments.md)。
 
 ## 2. 既有代码迁移策略
 

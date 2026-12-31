@@ -165,6 +165,7 @@ fn lnk_xa_append_rodata(*u8 src, int n) => int {
         copy_bytes(lnk_ptr_add(xa_rodata, xa_rodata_len), src, n);
         xa_rodata_len += n;
     }
+    xin_ro_ent_push(base, n, 8);
     return base;
 }
 
@@ -187,22 +188,58 @@ fn lnk_xa_append_data(*u8 src, int n) => int {
 *int g_lnk_sym_off = null;
 int g_lnk_sym_len = 0;
 int g_lnk_sym_cap = 0;
+*int g_lnk_ht = null;
+int g_lnk_ht_cap = 0;
 
 *str g_lnk_pend_name = null;
 *int g_lnk_pend_off = null;
 int g_lnk_pend_len = 0;
 int g_lnk_pend_cap = 0;
 
+fn lnk_hash_str(str s) => int {
+    int h = 1469598103934665603;
+    int i = 0;
+    while i < s.len {
+        h = (h ^ (s[i] as int)) * 1099511628211;
+        i += 1;
+    }
+    return h & 0x7FFFFFFFFFFFFFFF;
+}
+
+fn lnk_ht_rebuild(int ncap) => void {
+    g_lnk_ht = realloc_bytes(g_lnk_ht as *u8, ncap * 8) as *int;
+    g_lnk_ht_cap = ncap;
+    int i = 0;
+    while i < ncap { g_lnk_ht[i] = -1; i += 1; }
+    int mask = ncap - 1;
+    i = 0;
+    while i < g_lnk_sym_len {
+        int slot = lnk_hash_str(g_lnk_sym_name[i]) & mask;
+        while g_lnk_ht[slot] >= 0 {
+            slot = (slot + 1) & mask;
+        }
+        g_lnk_ht[slot] = i;
+        i += 1;
+    }
+}
+
 fn lnk_reset() => void {
     g_lnk_sym_len = 0;
     g_lnk_pend_len = 0;
+    if g_lnk_ht != null {
+        int i = 0;
+        while i < g_lnk_ht_cap { g_lnk_ht[i] = -1; i += 1; }
+    }
 }
 
 fn lnk_find_sym(str name) => int {
-    int i = 0;
-    while i < g_lnk_sym_len {
-        if g_lnk_sym_name[i] == name { return g_lnk_sym_off[i]; }
-        i += 1;
+    if g_lnk_sym_len == 0 || g_lnk_ht == null { return -1; }
+    int mask = g_lnk_ht_cap - 1;
+    int slot = lnk_hash_str(name) & mask;
+    while g_lnk_ht[slot] >= 0 {
+        int idx = g_lnk_ht[slot];
+        if g_lnk_sym_name[idx] == name { return g_lnk_sym_off[idx]; }
+        slot = (slot + 1) & mask;
     }
     return -1;
 }
@@ -213,14 +250,23 @@ fn lnk_add_sym(str name, int off) => bool {
         return false;
     }
     if g_lnk_sym_len >= g_lnk_sym_cap {
-        int ncap = if g_lnk_sym_cap == 0 { 32 } else { g_lnk_sym_cap * 2 };
+        int ncap = if g_lnk_sym_cap == 0 { 64 } else { g_lnk_sym_cap * 2 };
         g_lnk_sym_name = realloc_bytes(g_lnk_sym_name as *u8, ncap * sizeof(str)) as *str;
         g_lnk_sym_off = realloc_bytes(g_lnk_sym_off as *u8, ncap * 8) as *int;
         g_lnk_sym_cap = ncap;
     }
-    g_lnk_sym_name[g_lnk_sym_len] = name;
-    g_lnk_sym_off[g_lnk_sym_len] = off;
+    if g_lnk_ht_cap == 0 || (g_lnk_sym_len + 1) * 2 > g_lnk_ht_cap {
+        int hcap = if g_lnk_ht_cap == 0 { 128 } else { g_lnk_ht_cap * 2 };
+        lnk_ht_rebuild(hcap);
+    }
+    int idx = g_lnk_sym_len;
+    g_lnk_sym_name[idx] = name;
+    g_lnk_sym_off[idx] = off;
     g_lnk_sym_len += 1;
+    int mask = g_lnk_ht_cap - 1;
+    int slot = lnk_hash_str(name) & mask;
+    while g_lnk_ht[slot] >= 0 { slot = (slot + 1) & mask; }
+    g_lnk_ht[slot] = idx;
     return true;
 }
 
@@ -295,6 +341,9 @@ fn lnk_merge_macho_arm64_obj(*u8 b, int blen) => bool {
     int ro_base = if ro_sz > 0 { lnk_aa_append_rodata(lnk_ptr_add(b, ro_foff), ro_sz) } else { aa_rodata_len };
     int da_base = x_align_up(aa_data_size, 8);
     aa_data_size = da_base + da_sz;
+    if da_sz > 0 && da_foff > 0 && da_foff + da_sz <= blen {
+        aa_add_data_init(da_base, lnk_ptr_add(b, da_foff), da_sz);
+    }
 
     // Parse symbols
     *str s_name = realloc_bytes(null, (nsyms + 1) * sizeof(str)) as *str;
@@ -361,6 +410,120 @@ fn lnk_merge_macho_arm64_obj(*u8 b, int blen) => bool {
     free(s_name as *u8);
     free(s_type as *u8);
     free(s_sect as *u8);
+    free(s_val as *u8);
+    return true;
+}
+
+fn lnk_merge_elf64_arm64_obj(*u8 b, int blen) => bool {
+    if blen < 64 || b[0] != 0x7F || b[1] != 69 || b[2] != 76 || b[3] != 70 || lnk_u16(b, 16) != 1 || lnk_u16(b, 18) != 183 {
+        diag_error("E0400", "invalid ELF64 AArch64 object file", 0, 0);
+        return false;
+    }
+    int shoff = lnk_u64(b, 40);
+    int shent = lnk_u16(b, 58);
+    int shnum = lnk_u16(b, 60);
+    int shstrndx = lnk_u16(b, 62);
+    int shstr_hdr = shoff + shstrndx * shent;
+    int shstr_off = lnk_u64(b, shstr_hdr + 24);
+    int shstr_sz = lnk_u64(b, shstr_hdr + 32);
+
+    int t_off = 0; int t_sz = 0; int t_sh = 0;
+    int r_off = 0; int r_sz = 0; int r_sh = 0;
+    int d_off = 0; int d_sz = 0; int d_sh = 0;
+    int rela_off = 0; int rela_sz = 0;
+    int sym_off = 0; int sym_sz = 0;
+    int str_off = 0; int str_sz = 0;
+
+    int i = 0;
+    while i < shnum {
+        int p = shoff + i * shent;
+        str nm = lnk_cstr(lnk_ptr_add(b, shstr_off), shstr_sz, lnk_u32(b, p));
+        int foff = lnk_u64(b, p + 24);
+        int fsz = lnk_u64(b, p + 32);
+        if nm == ".text" { t_off = foff; t_sz = fsz; t_sh = i; }
+        else if nm == ".rodata" { r_off = foff; r_sz = fsz; r_sh = i; }
+        else if nm == ".data" { d_off = foff; d_sz = fsz; d_sh = i; }
+        else if nm == ".rela.text" { rela_off = foff; rela_sz = fsz; }
+        else if nm == ".symtab" { sym_off = foff; sym_sz = fsz; }
+        else if nm == ".strtab" { str_off = foff; str_sz = fsz; }
+        i += 1;
+    }
+
+    int text_base = lnk_aa_append_code(lnk_ptr_add(b, t_off), t_sz);
+    int ro_base = if r_sz > 0 { lnk_aa_append_rodata(lnk_ptr_add(b, r_off), r_sz) } else { aa_rodata_len };
+    int da_base = x_align_up(aa_data_size, 8);
+    aa_data_size = da_base + d_sz;
+    if d_sz > 0 && d_off > 0 && d_off + d_sz <= blen {
+        aa_add_data_init(da_base, lnk_ptr_add(b, d_off), d_sz);
+    }
+
+    int nsyms = sym_sz / 24;
+    *str s_name = realloc_bytes(null, (nsyms + 1) * sizeof(str)) as *str;
+    *int s_sh = realloc_bytes(null, (nsyms + 1) * 8) as *int;
+    *int s_val = realloc_bytes(null, (nsyms + 1) * 8) as *int;
+    i = 0;
+    while i < nsyms {
+        int p = sym_off + i * 24;
+        str nm = lnk_cstr(lnk_ptr_add(b, str_off), str_sz, lnk_u32(b, p));
+        int info = b[p + 4] as int;
+        int sh = lnk_u16(b, p + 6);
+        int sval = lnk_u64(b, p + 8);
+        s_name[i] = nm;
+        s_sh[i] = sh;
+        s_val[i] = sval;
+        if (info >> 4) == 1 && sh == t_sh && nm.len > 0 {
+            if !lnk_add_sym(nm, text_base + sval) {
+                free(s_name as *u8); free(s_sh as *u8); free(s_val as *u8);
+                return false;
+            }
+        }
+        i += 1;
+    }
+
+    int nrela = rela_sz / 24;
+    i = 0;
+    while i < nrela {
+        int p = rela_off + i * 24;
+        int roff = lnk_u64(b, p);
+        int rinfo = lnk_u64(b, p + 8);
+        int radd = lnk_u64(b, p + 16);
+        int rsym = (rinfo >> 32) & 0xFFFFFFFF;
+        int rtype = rinfo & 0xFFFFFFFF;
+        i += 1;
+        if rsym >= nsyms { continue; }
+        int abs_off = text_base + roff;
+        int sh = s_sh[rsym];
+        if rtype == 283 && sh == 0 {
+            lnk_add_pend(s_name[rsym], abs_off);
+        } else if (rtype == 283 || rtype == 282) && sh == t_sh {
+            int target = text_base + s_val[rsym] + radd;
+            int disp = (target - abs_off) / 4;
+            if disp < -33554432 || disp > 33554431 {
+                diag_error("E0402", "ARM64 branch relocation out of +/-128 MiB range", 0, 0);
+                free(s_name as *u8); free(s_sh as *u8); free(s_val as *u8);
+                return false;
+            }
+            int op_base = if rtype == 282 { 0x14000000 } else { 0x94000000 };
+            int insn = op_base | (disp & 0x03FFFFFF);
+            int x = xu32(insn);
+            aa_code[abs_off] = (x & 255) as u8;
+            aa_code[abs_off + 1] = ((x >> 8) & 255) as u8;
+            aa_code[abs_off + 2] = ((x >> 16) & 255) as u8;
+            aa_code[abs_off + 3] = ((x >> 24) & 255) as u8;
+        } else if rtype == 275 || rtype == 277 || rtype == 286 {
+            int rk = if rtype == 275 { ARK_ADRP } else if rtype == 277 { ARK_ADD12 } else { ARK_LDR12_8 };
+            if sh == t_sh {
+                aa_add_reloc(abs_off, AREL_CODE, text_base + s_val[rsym] + radd, rk);
+            } else if sh == r_sh {
+                aa_add_reloc(abs_off, AREL_RODATA, ro_base + s_val[rsym] + radd, rk);
+            } else if sh == d_sh {
+                aa_add_reloc(abs_off, AREL_DATA, da_base + s_val[rsym] + radd, rk);
+            }
+        }
+    }
+
+    free(s_name as *u8);
+    free(s_sh as *u8);
     free(s_val as *u8);
     return true;
 }
@@ -563,6 +726,7 @@ fn lnk_process_file(str path, int target) => bool {
     bool is_ar = blen >= 8 && str_from_parts(b, 8) == "!<arch>\n";
     if !is_ar {
         if target == XTARGET_MACOS_ARM64 { return lnk_merge_macho_arm64_obj(b, blen); }
+        if target == XTARGET_LINUX_ARM64 { return lnk_merge_elf64_arm64_obj(b, blen); }
         if target == XTARGET_WINDOWS { return lnk_merge_coff_x64_obj(b, blen); }
         return lnk_merge_elf64_x64_obj(b, blen);
     }
@@ -588,6 +752,8 @@ fn lnk_process_file(str path, int target) => bool {
         if !skip && end > payload {
             bool ok = if target == XTARGET_MACOS_ARM64 {
                 lnk_merge_macho_arm64_obj(lnk_ptr_add(b, payload), end - payload)
+            } else if target == XTARGET_LINUX_ARM64 {
+                lnk_merge_elf64_arm64_obj(lnk_ptr_add(b, payload), end - payload)
             } else if target == XTARGET_WINDOWS {
                 lnk_merge_coff_x64_obj(lnk_ptr_add(b, payload), end - payload)
             } else {
@@ -655,8 +821,12 @@ fn lnk_link_static(int target) => bool {
             diag_error("E0401", str_concat("unresolved external symbol ", nm), 0, 0);
             return false;
         }
-        if target == XTARGET_MACOS_ARM64 {
+        if target == XTARGET_MACOS_ARM64 || target == XTARGET_LINUX_ARM64 {
             int disp = (toff - coff) / 4;
+            if disp < -33554432 || disp > 33554431 {
+                diag_error("E0402", str_concat("ARM64 call out of +/-128 MiB range: ", nm), 0, 0);
+                return false;
+            }
             int insn = 0x94000000 | (disp & 0x03FFFFFF);
             int x = xu32(insn);
             aa_code[coff] = (x & 255) as u8;

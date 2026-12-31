@@ -1,7 +1,7 @@
-import "std/async";
-import "std/console";
-import "std/option";
-import "std/thread";
+import "std/sync/async";
+import "std/io/console";
+import "std/core/option";
+import "std/sync/thread";
 
 int g_ch_drops = 0;
 int g_ch_drop_sum = 0;

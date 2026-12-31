@@ -1,0 +1,481 @@
+//! Pure-Zynx i386 (x86-32) + SSE2 machine code encoder (`linux-x86` & `windows-x86`).
+//!
+//! Uses separate code/rodata/data/label/reloc buffers so x86-64 and ARM64 emitters
+//! remain completely decoupled. Supports absolute 32-bit virtual-address relocations
+//! and PE32 `HIGHLOW` base-relocation fixups for ASLR compatibility.
+
+import "../core";
+
+// 32-bit general purpose registers.
+val int I86_EAX = 0;
+val int I86_ECX = 1;
+val int I86_EDX = 2;
+val int I86_EBX = 3;
+val int I86_ESP = 4;
+val int I86_EBP = 5;
+val int I86_ESI = 6;
+val int I86_EDI = 7;
+
+// SSE2 XMM registers.
+val int I86_XMM0 = 0;
+val int I86_XMM1 = 1;
+val int I86_XMM2 = 2;
+val int I86_XMM3 = 3;
+
+// x86 condition codes.
+val int I86_CC_O = 0;
+val int I86_CC_B = 2;
+val int I86_CC_AE = 3;
+val int I86_CC_E = 4;
+val int I86_CC_NE = 5;
+val int I86_CC_BE = 6;
+val int I86_CC_A = 7;
+val int I86_CC_S = 8;
+val int I86_CC_NS = 9;
+val int I86_CC_P = 10;
+val int I86_CC_NP = 11;
+val int I86_CC_L = 12;
+val int I86_CC_GE = 13;
+val int I86_CC_LE = 14;
+val int I86_CC_G = 15;
+
+// Absolute 32-bit VA relocation kinds (code or data -> section VA).
+val int I86_REL_RODATA = 0;
+val int I86_REL_DATA = 1;
+val int I86_REL_IAT = 2;
+val int I86_REL_CODE = 3;
+val int I86_REL_DATA_TO_CODE = 4;
+val int I86_REL_DATA_TO_RODATA = 5;
+val int I86_REL_DATA_TO_DATA = 6;
+
+// Buffers.
+*u8 i86_code = null;
+int i86_code_len = 0;
+int i86_code_cap = 0;
+
+*u8 i86_rodata = null;
+int i86_rodata_len = 0;
+int i86_rodata_cap = 0;
+
+*u8 i86_data = null;
+int i86_data_len = 0;
+int i86_data_cap = 0;
+
+*int i86_labels = null;
+int i86_labels_len = 0;
+int i86_labels_cap = 0;
+
+// Relative rel32 code fixups: pairs (patch_off, label_id).
+*int i86_fixups = null;
+int i86_fixups_len = 0;
+int i86_fixups_cap = 0;
+
+// Absolute VA relocations: triples (off, kind, target_or_label).
+// For I86_REL_CODE / I86_REL_DATA_TO_CODE, `target_or_label` is a label id
+// resolved in `i86_finalize_labels()`.
+*int i86_relocs = null;
+int i86_relocs_len = 0;
+int i86_relocs_cap = 0;
+
+int i86_unbound = 0;
+int i86_first_unbound = -1;
+
+fn i86_align_up(int v, int a) => int {
+    if a <= 1 { return v; }
+    int r = v % a;
+    return if r == 0 { v } else { v + (a - r) };
+}
+
+fn i86_new() => void {
+    i86_code_len = 0;
+    i86_rodata_len = 0;
+    i86_data_len = 0;
+    i86_labels_len = 0;
+    i86_fixups_len = 0;
+    i86_relocs_len = 0;
+    i86_unbound = 0;
+    i86_first_unbound = -1;
+}
+
+fn i86_grow_u8(*u8 p, int cap, int need) => (*u8, int) {
+    if need <= cap { return (p, cap); }
+    int nc = if cap == 0 { 4096 } else { cap };
+    while nc < need { nc = nc * 2; }
+    return (realloc_bytes(p, nc), nc);
+}
+
+fn i86_grow_int(*int p, int cap, int need) => (*int, int) {
+    if need <= cap { return (p, cap); }
+    int nc = if cap == 0 { 256 } else { cap };
+    while nc < need { nc = nc * 2; }
+    return (realloc_bytes(p as *u8, nc * 8) as *int, nc);
+}
+
+fn i86_b(int v) => void {
+    i86_code, i86_code_cap = i86_grow_u8(i86_code, i86_code_cap, i86_code_len + 1);
+    i86_code[i86_code_len] = (v & 255) as u8;
+    i86_code_len += 1;
+}
+
+fn i86_u16(int v) => void {
+    i86_b(v);
+    i86_b(v >> 8);
+}
+
+fn i86_u32(int v) => void {
+    i86_b(v);
+    i86_b(v >> 8);
+    i86_b(v >> 16);
+    i86_b(v >> 24);
+}
+
+fn i86_put_u32(*u8 buf, int off, int v) => void {
+    buf[off] = (v & 255) as u8;
+    buf[off + 1] = ((v >> 8) & 255) as u8;
+    buf[off + 2] = ((v >> 16) & 255) as u8;
+    buf[off + 3] = ((v >> 24) & 255) as u8;
+}
+
+fn i86_alloc_rodata(str s) => int {
+    int off = i86_rodata_len;
+    int need = off + s.len + 1;
+    i86_rodata, i86_rodata_cap = i86_grow_u8(i86_rodata, i86_rodata_cap, need);
+    if s.len > 0 && s.ptr != null {
+        copy_bytes(&i86_rodata[off], s.ptr, s.len);
+    }
+    i86_rodata[off + s.len] = 0;
+    i86_rodata_len = need;
+    return off;
+}
+
+fn i86_alloc_rodata_bytes(*u8 src, int len, int align) => int {
+    int off = i86_align_up(i86_rodata_len, align);
+    int sz = if len < 1 { 1 } else { len };
+    i86_rodata, i86_rodata_cap = i86_grow_u8(i86_rodata, i86_rodata_cap, off + sz);
+    int i = i86_rodata_len;
+    while i < off + sz { i86_rodata[i] = 0; i += 1; }
+    if len > 0 && src != null {
+        copy_bytes(&i86_rodata[off], src, len);
+    }
+    i86_rodata_len = off + sz;
+    return off;
+}
+
+fn i86_alloc_data(int size, int align) => int {
+    int off = i86_align_up(i86_data_len, align);
+    int sz = if size < 1 { 1 } else { size };
+    i86_data, i86_data_cap = i86_grow_u8(i86_data, i86_data_cap, off + sz);
+    int i = i86_data_len;
+    while i < off + sz { i86_data[i] = 0; i += 1; }
+    i86_data_len = off + sz;
+    return off;
+}
+
+fn i86_data_put_u32(int off, int v) => void {
+    i86_put_u32(i86_data, off, v);
+}
+
+fn i86_data_put_u64(int off, int v) => void {
+    i86_put_u32(i86_data, off, v);
+    i86_put_u32(i86_data, off + 4, v >> 32);
+}
+
+fn i86_new_label() => int {
+    i86_labels, i86_labels_cap = i86_grow_int(i86_labels, i86_labels_cap, i86_labels_len + 1);
+    int id = i86_labels_len;
+    i86_labels[id] = -1;
+    i86_labels_len += 1;
+    return id;
+}
+
+fn i86_bind_label(int id) => void {
+    i86_labels[id] = i86_code_len;
+}
+
+fn i86_add_fixup(int patch_off, int label) => void {
+    i86_fixups, i86_fixups_cap = i86_grow_int(i86_fixups, i86_fixups_cap, i86_fixups_len + 2);
+    i86_fixups[i86_fixups_len] = patch_off;
+    i86_fixups[i86_fixups_len + 1] = label;
+    i86_fixups_len += 2;
+}
+
+fn i86_add_reloc(int off, int kind, int target_or_lbl) => void {
+    i86_relocs, i86_relocs_cap = i86_grow_int(i86_relocs, i86_relocs_cap, i86_relocs_len + 3);
+    i86_relocs[i86_relocs_len] = off;
+    i86_relocs[i86_relocs_len + 1] = kind;
+    i86_relocs[i86_relocs_len + 2] = target_or_lbl;
+    i86_relocs_len += 3;
+}
+
+fn i86_finalize_labels() => void {
+    int i = 0;
+    while i < i86_fixups_len {
+        int off = i86_fixups[i];
+        int lbl = i86_fixups[i + 1];
+        if lbl < 0 || lbl >= i86_labels_len || i86_labels[lbl] < 0 {
+            if i86_unbound == 0 { i86_first_unbound = lbl; }
+            i86_unbound += 1;
+        } else {
+            int rel = i86_labels[lbl] - (off + 4);
+            i86_put_u32(i86_code, off, rel);
+        }
+        i += 2;
+    }
+    i = 0;
+    while i < i86_relocs_len {
+        int kind = i86_relocs[i + 1];
+        if kind == I86_REL_CODE || kind == I86_REL_DATA_TO_CODE {
+            int lbl = i86_relocs[i + 2];
+            if lbl < 0 || lbl >= i86_labels_len || i86_labels[lbl] < 0 {
+                if i86_unbound == 0 { i86_first_unbound = lbl; }
+                i86_unbound += 1;
+            } else {
+                i86_relocs[i + 2] = i86_labels[lbl];
+            }
+        }
+        i += 3;
+    }
+}
+
+// ModR/M helpers.
+fn i86_modrm(int mod, int reg, int rm) => int {
+    return ((mod & 3) << 6) | ((reg & 7) << 3) | (rm & 7);
+}
+
+fn i86_emit_mem(int reg, int base, int disp) => void {
+    int b = base & 7;
+    if disp == 0 && b != I86_EBP {
+        i86_b(i86_modrm(0, reg, b));
+        if b == I86_ESP { i86_b(0x24); }
+    } else if disp >= -128 && disp <= 127 {
+        i86_b(i86_modrm(1, reg, b));
+        if b == I86_ESP { i86_b(0x24); }
+        i86_b(disp);
+    } else {
+        i86_b(i86_modrm(2, reg, b));
+        if b == I86_ESP { i86_b(0x24); }
+        i86_u32(disp);
+    }
+}
+
+// Stack & control flow.
+fn i86_push(int r) => void { i86_b(0x50 + (r & 7)); }
+fn i86_pop(int r) => void { i86_b(0x58 + (r & 7)); }
+fn i86_push_imm(int v) => void {
+    if v >= -128 && v <= 127 { i86_b(0x6A); i86_b(v); }
+    else { i86_b(0x68); i86_u32(v); }
+}
+fn i86_push_reloc(int kind, int target_or_lbl) => void {
+    i86_b(0x68);
+    i86_add_reloc(i86_code_len, kind, target_or_lbl);
+    i86_u32(0);
+}
+fn i86_ret() => void { i86_b(0xC3); }
+fn i86_nop() => void { i86_b(0x90); }
+fn i86_ud2() => void { i86_b(0x0F); i86_b(0x0B); }
+fn i86_int80() => void { i86_b(0xCD); i86_b(0x80); }
+fn i86_cld() => void { i86_b(0xFC); }
+fn i86_rep_movsb() => void { i86_b(0xF3); i86_b(0xA4); }
+fn i86_rep_stosb() => void { i86_b(0xF3); i86_b(0xAA); }
+fn i86_cdq() => void { i86_b(0x99); }
+
+fn i86_call_label(int lbl) => void {
+    i86_b(0xE8);
+    i86_add_fixup(i86_code_len, lbl);
+    i86_u32(0);
+}
+fn i86_call_reg(int r) => void { i86_b(0xFF); i86_b(i86_modrm(3, 2, r)); }
+fn i86_call_iat(int imp_idx) => void {
+    i86_b(0xFF);
+    i86_b(0x15);
+    i86_add_reloc(i86_code_len, I86_REL_IAT, imp_idx);
+    i86_u32(0);
+}
+fn i86_jmp_label(int lbl) => void {
+    i86_b(0xE9);
+    i86_add_fixup(i86_code_len, lbl);
+    i86_u32(0);
+}
+fn i86_jmp_reg(int r) => void { i86_b(0xFF); i86_b(i86_modrm(3, 4, r)); }
+fn i86_jcc(int cc, int lbl) => void {
+    i86_b(0x0F);
+    i86_b(0x80 + (cc & 15));
+    i86_add_fixup(i86_code_len, lbl);
+    i86_u32(0);
+}
+
+// Data movement.
+fn i86_mov_rr(int dst, int src) => void {
+    if dst == src { return; }
+    i86_b(0x89);
+    i86_b(i86_modrm(3, src, dst));
+}
+fn i86_mov_ri(int dst, int v) => void {
+    if v == 0 {
+        i86_b(0x31);
+        i86_b(i86_modrm(3, dst, dst));
+        return;
+    }
+    i86_b(0xB8 + (dst & 7));
+    i86_u32(v);
+}
+fn i86_mov_ri_raw(int dst, int v) => void {
+    i86_b(0xB8 + (dst & 7));
+    i86_u32(v);
+}
+fn i86_mov_ri_reloc(int dst, int kind, int target_or_lbl) => void {
+    i86_b(0xB8 + (dst & 7));
+    i86_add_reloc(i86_code_len, kind, target_or_lbl);
+    i86_u32(0);
+}
+fn i86_mov_rm32(int dst, int base, int disp) => void { i86_b(0x8B); i86_emit_mem(dst, base, disp); }
+fn i86_mov_mr32(int base, int disp, int src) => void { i86_b(0x89); i86_emit_mem(src, base, disp); }
+fn i86_mov_mi32(int base, int disp, int v) => void { i86_b(0xC7); i86_emit_mem(0, base, disp); i86_u32(v); }
+fn i86_mov_mi32_reloc(int base, int disp, int kind, int target_or_lbl) => void {
+    i86_b(0xC7);
+    i86_emit_mem(0, base, disp);
+    i86_add_reloc(i86_code_len, kind, target_or_lbl);
+    i86_u32(0);
+}
+fn i86_mov_mr16(int base, int disp, int src) => void { i86_b(0x66); i86_b(0x89); i86_emit_mem(src, base, disp); }
+fn i86_mov_mr8(int base, int disp, int src) => void { i86_b(0x88); i86_emit_mem(src, base, disp); }
+fn i86_mov_mi8(int base, int disp, int v) => void { i86_b(0xC6); i86_emit_mem(0, base, disp); i86_b(v); }
+fn i86_movzx_rm8(int dst, int base, int disp) => void { i86_b(0x0F); i86_b(0xB6); i86_emit_mem(dst, base, disp); }
+fn i86_movsx_rm8(int dst, int base, int disp) => void { i86_b(0x0F); i86_b(0xBE); i86_emit_mem(dst, base, disp); }
+fn i86_movzx_rm16(int dst, int base, int disp) => void { i86_b(0x0F); i86_b(0xB7); i86_emit_mem(dst, base, disp); }
+fn i86_movsx_rm16(int dst, int base, int disp) => void { i86_b(0x0F); i86_b(0xBF); i86_emit_mem(dst, base, disp); }
+fn i86_mov_r_abs(int dst, int kind, int target) => void {
+    i86_b(0x8B);
+    i86_b(i86_modrm(0, dst, 5));
+    i86_add_reloc(i86_code_len, kind, target);
+    i86_u32(0);
+}
+fn i86_mov_abs_r(int kind, int target, int src) => void {
+    i86_b(0x89);
+    i86_b(i86_modrm(0, src, 5));
+    i86_add_reloc(i86_code_len, kind, target);
+    i86_u32(0);
+}
+fn i86_lea(int dst, int base, int disp) => void {
+    if disp == 0 && base != I86_EBP && base != I86_ESP {
+        i86_mov_rr(dst, base);
+        return;
+    }
+    i86_b(0x8D);
+    i86_emit_mem(dst, base, disp);
+}
+
+// ALU helpers (`op`: 0=add,1=or,2=adc,3=sbb,4=and,5=sub,6=xor,7=cmp).
+fn i86_alu_rr(int op, int dst, int src) => void { i86_b(op * 8 + 0x01); i86_b(i86_modrm(3, src, dst)); }
+fn i86_alu_ri(int op, int dst, int v) => void {
+    if v >= -128 && v <= 127 {
+        i86_b(0x83);
+        i86_b(i86_modrm(3, op, dst));
+        i86_b(v);
+    } else {
+        i86_b(0x81);
+        i86_b(i86_modrm(3, op, dst));
+        i86_u32(v);
+    }
+}
+fn i86_alu_rm(int op, int dst, int base, int disp) => void { i86_b(op * 8 + 0x03); i86_emit_mem(dst, base, disp); }
+fn i86_alu_mr(int op, int base, int disp, int src) => void { i86_b(op * 8 + 0x01); i86_emit_mem(src, base, disp); }
+
+fn i86_add_rr(int d, int s) => void { i86_alu_rr(0, d, s); }
+fn i86_add_ri(int d, int v) => void { if v != 0 { i86_alu_ri(0, d, v); } }
+fn i86_adc_rr(int d, int s) => void { i86_alu_rr(2, d, s); }
+fn i86_adc_ri(int d, int v) => void { i86_alu_ri(2, d, v); }
+fn i86_sub_rr(int d, int s) => void { i86_alu_rr(5, d, s); }
+fn i86_sub_ri(int d, int v) => void { if v != 0 { i86_alu_ri(5, d, v); } }
+fn i86_sub_ri_patchable(int d) => int {
+    i86_b(0x81);
+    i86_b(i86_modrm(3, 5, d));
+    int off = i86_code_len;
+    i86_u32(0);
+    return off;
+}
+fn i86_patch_u32(int off, int v) => void {
+    i86_put_u32(i86_code, off, v);
+}
+fn i86_sbb_rr(int d, int s) => void { i86_alu_rr(3, d, s); }
+fn i86_sbb_ri(int d, int v) => void { i86_alu_ri(3, d, v); }
+fn i86_and_rr(int d, int s) => void { i86_alu_rr(4, d, s); }
+fn i86_and_ri(int d, int v) => void { i86_alu_ri(4, d, v); }
+fn i86_or_rr(int d, int s) => void { i86_alu_rr(1, d, s); }
+fn i86_or_ri(int d, int v) => void { i86_alu_ri(1, d, v); }
+fn i86_xor_rr(int d, int s) => void { i86_alu_rr(6, d, s); }
+fn i86_xor_ri(int d, int v) => void { i86_alu_ri(6, d, v); }
+fn i86_cmp_rr(int d, int s) => void { i86_alu_rr(7, d, s); }
+fn i86_cmp_ri(int d, int v) => void { i86_alu_ri(7, d, v); }
+fn i86_test_rr(int a, int b) => void { i86_b(0x85); i86_b(i86_modrm(3, b, a)); }
+fn i86_neg(int r) => void { i86_b(0xF7); i86_b(i86_modrm(3, 3, r)); }
+fn i86_not(int r) => void { i86_b(0xF7); i86_b(i86_modrm(3, 2, r)); }
+fn i86_imul_rr(int d, int s) => void { i86_b(0x0F); i86_b(0xAF); i86_b(i86_modrm(3, d, s)); }
+fn i86_mul_r(int r) => void { i86_b(0xF7); i86_b(i86_modrm(3, 4, r)); }
+fn i86_imul1_r(int r) => void { i86_b(0xF7); i86_b(i86_modrm(3, 5, r)); }
+fn i86_div_r(int r) => void { i86_b(0xF7); i86_b(i86_modrm(3, 6, r)); }
+fn i86_idiv_r(int r) => void { i86_b(0xF7); i86_b(i86_modrm(3, 7, r)); }
+
+fn i86_shift_cl(int ext, int r) => void { i86_b(0xD3); i86_b(i86_modrm(3, ext, r)); }
+fn i86_shift_imm(int ext, int r, int n) => void {
+    if (n & 31) == 0 { return; }
+    i86_b(0xC1); i86_b(i86_modrm(3, ext, r)); i86_b(n & 31);
+}
+fn i86_shl_cl(int r) => void { i86_shift_cl(4, r); }
+fn i86_shr_cl(int r) => void { i86_shift_cl(5, r); }
+fn i86_sar_cl(int r) => void { i86_shift_cl(7, r); }
+fn i86_shl_imm(int r, int n) => void { i86_shift_imm(4, r, n); }
+fn i86_shr_imm(int r, int n) => void { i86_shift_imm(5, r, n); }
+fn i86_sar_imm(int r, int n) => void { i86_shift_imm(7, r, n); }
+fn i86_shld_cl(int dst, int src) => void { i86_b(0x0F); i86_b(0xA5); i86_b(i86_modrm(3, src, dst)); }
+fn i86_shrd_cl(int dst, int src) => void { i86_b(0x0F); i86_b(0xAD); i86_b(i86_modrm(3, src, dst)); }
+
+fn i86_setcc_al(int cc) => void {
+    i86_b(0x0F);
+    i86_b(0x90 + (cc & 15));
+    i86_b(i86_modrm(3, 0, I86_EAX));
+    i86_b(0x0F);
+    i86_b(0xB6);
+    i86_b(i86_modrm(3, I86_EAX, I86_EAX));
+}
+
+// Atomics (i686).
+fn i86_lock_xadd_mr(int ptr_reg, int val_reg) => void {
+    i86_b(0xF0); i86_b(0x0F); i86_b(0xC1); i86_emit_mem(val_reg, ptr_reg, 0);
+}
+fn i86_lock_cmpxchg8b(int ptr_reg) => void {
+    i86_b(0xF0); i86_b(0x0F); i86_b(0xC7); i86_emit_mem(1, ptr_reg, 0);
+}
+
+// SSE2 floating-point instructions.
+fn i86_movsd_xm(int x, int base, int disp) => void { i86_b(0xF2); i86_b(0x0F); i86_b(0x10); i86_emit_mem(x, base, disp); }
+fn i86_movsd_mx(int base, int disp, int x) => void { i86_b(0xF2); i86_b(0x0F); i86_b(0x11); i86_emit_mem(x, base, disp); }
+fn i86_movsd_xx(int d, int s) => void { i86_b(0xF2); i86_b(0x0F); i86_b(0x10); i86_b(i86_modrm(3, d, s)); }
+fn i86_addsd(int d, int s) => void { i86_b(0xF2); i86_b(0x0F); i86_b(0x58); i86_b(i86_modrm(3, d, s)); }
+fn i86_subsd(int d, int s) => void { i86_b(0xF2); i86_b(0x0F); i86_b(0x5C); i86_b(i86_modrm(3, d, s)); }
+fn i86_mulsd(int d, int s) => void { i86_b(0xF2); i86_b(0x0F); i86_b(0x59); i86_b(i86_modrm(3, d, s)); }
+fn i86_divsd(int d, int s) => void { i86_b(0xF2); i86_b(0x0F); i86_b(0x5E); i86_b(i86_modrm(3, d, s)); }
+fn i86_ucomisd(int a, int b) => void { i86_b(0x66); i86_b(0x0F); i86_b(0x2E); i86_b(i86_modrm(3, a, b)); }
+fn i86_xorpd(int d, int s) => void { i86_b(0x66); i86_b(0x0F); i86_b(0x57); i86_b(i86_modrm(3, d, s)); }
+
+fn i86_movss_xm(int x, int base, int disp) => void { i86_b(0xF3); i86_b(0x0F); i86_b(0x10); i86_emit_mem(x, base, disp); }
+fn i86_movss_mx(int base, int disp, int x) => void { i86_b(0xF3); i86_b(0x0F); i86_b(0x11); i86_emit_mem(x, base, disp); }
+fn i86_addss(int d, int s) => void { i86_b(0xF3); i86_b(0x0F); i86_b(0x58); i86_b(i86_modrm(3, d, s)); }
+fn i86_subss(int d, int s) => void { i86_b(0xF3); i86_b(0x0F); i86_b(0x5C); i86_b(i86_modrm(3, d, s)); }
+fn i86_mulss(int d, int s) => void { i86_b(0xF3); i86_b(0x0F); i86_b(0x59); i86_b(i86_modrm(3, d, s)); }
+fn i86_divss(int d, int s) => void { i86_b(0xF3); i86_b(0x0F); i86_b(0x5E); i86_b(i86_modrm(3, d, s)); }
+fn i86_ucomiss(int a, int b) => void { i86_b(0x0F); i86_b(0x2E); i86_b(i86_modrm(3, a, b)); }
+fn i86_xorps(int d, int s) => void { i86_b(0x0F); i86_b(0x57); i86_b(i86_modrm(3, d, s)); }
+fn i86_cvtss2sd(int d, int s) => void { i86_b(0xF3); i86_b(0x0F); i86_b(0x5A); i86_b(i86_modrm(3, d, s)); }
+fn i86_cvtsd2ss(int d, int s) => void { i86_b(0xF2); i86_b(0x0F); i86_b(0x5A); i86_b(i86_modrm(3, d, s)); }
+fn i86_cvtsi2sd(int d, int r) => void { i86_b(0xF2); i86_b(0x0F); i86_b(0x2A); i86_b(i86_modrm(3, d, r)); }
+fn i86_cvttsd2si(int d, int x) => void { i86_b(0xF2); i86_b(0x0F); i86_b(0x2C); i86_b(i86_modrm(3, d, x)); }
+
+// x87 helpers for exact 64-bit int <-> double conversions & cdecl float returns.
+fn i86_fild64(int base, int disp) => void { i86_b(0xDF); i86_emit_mem(5, base, disp); }
+fn i86_fld64(int base, int disp) => void { i86_b(0xDD); i86_emit_mem(0, base, disp); }
+fn i86_fstp64(int base, int disp) => void { i86_b(0xDD); i86_emit_mem(3, base, disp); }
+fn i86_fistp64(int base, int disp) => void { i86_b(0xDF); i86_emit_mem(7, base, disp); }
+fn i86_fstp32(int base, int disp) => void { i86_b(0xD9); i86_emit_mem(3, base, disp); }
+fn i86_fnstcw(int base, int disp) => void { i86_b(0xD9); i86_emit_mem(7, base, disp); }
+fn i86_fldcw(int base, int disp) => void { i86_b(0xD9); i86_emit_mem(5, base, disp); }

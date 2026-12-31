@@ -1,6 +1,6 @@
-import "std/console";
-import "std/os";
-import "std/process";
+import "std/io/console";
+import "std/sys/os";
+import "std/sys/process";
 
 fn main() => int {
     if arg_count() >= 2 {

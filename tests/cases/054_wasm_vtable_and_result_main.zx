@@ -1,0 +1,29 @@
+import "std/io/console";
+import "std/core/result";
+
+class Animal {
+    protected str name;
+    pub Animal(str name) { this.name = name; }
+    pub virtual fn speak() => str { return "..."; }
+}
+
+class Dog : Animal {
+    pub Dog(str name) : super(name) {}
+    pub override fn speak() => str { return this.name + ": woof"; }
+}
+
+fn okZero() => Result<int, str> {
+    return Result::Ok(0);
+}
+
+fn main() => Result<int, str> {
+    Dog d = Dog("Buddy");
+    *Animal a = &d;
+    println(a.speak());
+    printf("is Dog: {}\n", a is Dog);
+    printf("is Animal: {}\n", a is Animal);
+    *Animal n = null;
+    printf("null is Dog: {}\n", n is Dog);
+    val rc = try okZero();
+    return Result::Ok(rc);
+}

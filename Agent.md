@@ -8,22 +8,24 @@
 > | 模块加载、`.zm` 清单、`std/` 查找路径与 `std_hash` | [docs/module-loader.md](docs/module-loader.md) |
 > | 标准库 API、所有权与平台差异 | [docs/stdlib.md](docs/stdlib.md) |
 > | 运行时安全语义 | [docs/runtime-semantics.md](docs/runtime-semantics.md) |
-> | ABI、对象模型、泛型布局 | [docs/adr-abi-v1.md](docs/adr-abi-v1.md)、[docs/adr-object-model.md](docs/adr-object-model.md)、[docs/adr-generic-types.md](docs/adr-generic-types.md) |
+> | ABI、对象模型、泛型布局 | [docs/adr-abi-v2.md](docs/adr-abi-v2.md)（当前生效）、[docs/adr-abi-v1.md](docs/adr-abi-v1.md)、[docs/adr-object-model.md](docs/adr-object-model.md)、[docs/adr-generic-types.md](docs/adr-generic-types.md) |
 > | 架构、错误码与测试策略 | [docs/design.md](docs/design.md) |
 > | 命名规范、原语封装分层与 C 式写法红线 | [docs/style.md](docs/style.md) |
 > | 注释规范、`///` 文档结构与 `zxdoc` 规划 | [docs/comments.md](docs/comments.md) |
 > | 版本号（SemVer 2.0.0）、五阶段发布与 `Zynx-Seed` 兼容 | [docs/release.md](docs/release.md) |
 > | 性能测量记录 | [docs/performance.md](docs/performance.md) |
 >
-> 最后更新：2026-12-27；当前版本：**Zynx v0.6.0**。
+> 最后更新：2026-12-31；当前版本：**Zynx v0.7.0**。
 
 ## 1. 项目概览
 
 Zynx 是面向系统底层开发、独立原生工具链与可复现自举构建的静态编译型语言。主仓库是**纯 Zynx 实现**：`compiler_zx/` 中的原生编译器直接产出
 
 - Windows x86-64 的 PE32+ 可执行文件；
-- Linux x86-64 的静态 ELF64 可执行文件；
+- Linux x86-64 与 ARM64 的静态 ELF64 可执行文件；
 - macOS Apple Silicon（ARM64）的 Mach-O 可执行文件（内置确定性 SHA-256 ad-hoc 签名）；
+- WebAssembly（`wasm32-browser` / `wasm32-wasi`）的 `.wasm` 模块（配套 `web/` 宿主运行时与自托管 `zynxc.wasm`）；
+- 32 位原生可执行文件：`windows-x86`（PE32 `0x014C`，已通过 WOW64 实机自举与工具链验证）、`linux-x86`（ELF32 `EM_386`）、`linux-arm`（ELF32 `EM_ARM`）、`windows-arm`（PE32 `0x01C4` Thumb-2）（后三者已完成产物结构与 DWARF 校验，待原生宿主/CI 实机验证）；
 - 以及 `.o`/`.obj`、`.a`/`.lib`、`.so`/`.dylib`/`.dll` 与 `.zp` 原生包。
 
 整个过程不调用外部 C 编译器、汇编器、链接器或 `codesign`。
@@ -40,12 +42,13 @@ CLI 严格要求源码参数带 `.zx` 或 `.zm` 后缀；不带后缀且不是�
 .
 ├── Agent.md              # 本手册（AI / 贡献者入口）
 ├── README.md             # 中文用户文档（主 README）
-├── README.en.md          # English README（与中文版同步维护）
+├── README.en.md          # 英文用户文档（与中文版同步维护）
 ├── bootstrap/            # stage0 信任锚锁文件与再生说明
 ├── compiler_zx/          # 纯 Zynx 自举编译器
 │   ├── main.zx           # CLI、目标分派、编译流程
 │   ├── core.zx           # 字符串/缓冲区等基础工具
-│   ├── diag.zx           # 诊断输出
+│   ├── explain.zx        # 诊断码说明表与默认修正建议（`zynxc explain`）
+│   ├── diag.zx           # 诊断输出、源码片段、关联 `note:` 与汇总
 │   ├── lexer.zx          # 编译器侧词法封装
 │   ├── ast.zx            # Arena AST 定义
 │   ├── parser.zx         # 递归下降 + Pratt 解析器
@@ -56,8 +59,8 @@ CLI 严格要求源码参数带 `.zx` 或 `.zm` 后缀；不带后缀且不是�
 │   ├── inline_asm_scan.zx # @asm 裸块共享词法扫描与寄存器表
 │   ├── module.zx         # .zm 清单、import 解析、ZXA1 虚拟归档与外部 std/ 加载
 │   └── native/           # 布局、x64/ARM64 代码生成、inline_asm_{x64,arm64}.zx、运行时桩、PE/ELF/Mach-O、对象/库等
-├── lib/                  # 工具共享纯 Zynx 库：zynx_syntax、zynx_binfmt（含 DWARF 读取与纯 Zynx 格式校验器 verify.zx）
-├── std/                  # 外置纯 Zynx 标准库（29 个模块，见 std/std.zm）
+├── lib/                  # 工具共享纯 Zynx 库：zynx_syntax、zynx_binfmt（含 DWARF 读取与纯 Zynx 格式校验器 verify.zx）、zynx_compress、zynx_pkg
+├── std/                  # 外置纯 Zynx 标准库（38 个模块，按 10 大类组织，见 std/std.zm）
 ├── tools/                # zxtest / zxfmt / zxdoc / zxdb / zxprof / zxpkg
 ├── benchmarks/           # matmul_1024.zx / tcp_echo.zx / poll_echo.zx
 ├── scripts/              # bootstrap_selfhosted.{sh,ps1}、ddc_check.sh 等
@@ -111,8 +114,8 @@ entry (.zx/.zm)
                       └─ opt.zx（仅 -O1/-O2/-O3）→ zir.zx（可选 --zir/--emit=zir）
                            └─ native/*：
                       layout.zx        → 类型大小/对齐/字段偏移（str 16B，slice 24B，any 24B）
-                      codegen_x64.zx   → Windows/Linux x86-64 + runtime_x64.zx（约 40 个原生原语）
-                      codegen_arm64.zx → macOS ARM64 + runtime_arm64.zx
+                      codegen_x64.zx   → Windows/Linux x86-64 + runtime_x64.zx + runtime_linux_x64.zx + runtime_windows_x64.zx（约 40 个原生原语）
+                      codegen_arm64.zx → ARM64 + runtime_arm64.zx / runtime_macos_arm64.zx / runtime_linux_arm64.zx
                       binfmt.zx        → PE32+ / ELF64 封装
                       macho.zx+sha256  → Mach-O 与 ad-hoc 签名
                       obj_writer.zx / linker.zx / dynlib.zx → 对象、静态/动态库、链接
@@ -124,9 +127,9 @@ entry (.zx/.zm)
 
 - 共享词法器在 `lib/zynx_syntax/lexer.zx`，`compiler_zx` 与 `zxfmt` 共用同一份词法/CST 定义。
 - AST/类型/符号是全局 arena + 整数索引；Sema 把解析结果写回节点与侧表，不依赖对象图或指针归属。
-- 符号/名字查找可用开放寻址索引，但**遍历顺序必须保持数组/注册顺序**；禁止依赖哈希遍历顺序、时间戳、随机数、进程 id 或绝对路径生成输出。
-- 运行时检查默认开启：切片/字符串越界、除零/取余零、`INT_MIN / -1` 溢出陷阱，失败写 stderr 并以 **101** 退出；`zynxc build --unchecked` 可关闭。`std/os::panic` 是库函数，按 `std/os` 契约以 1 退出——两者不要混淆。
-- 优化等级支持 `-O0`（**默认永久关闭**）、`-O1`（单轮折叠+窥孔）、`-O`/`-O2`（2 轮折叠+DCE+可执行产物函数裁剪+扩展 LSRA/叶子寄存器提升）、`-O3`（纯标量单表达式叶子内联+不可变局部常量传播+最多 6 轮不动点收敛）；`-g` 自动降级为 `-O0`，库输出默认保留全部 `pub` 符号。二进制产物格式由纯 Zynx 校验器 `lib/zynx_binfmt/verify.zx` 校验（已接入 `zxtest --opt --binfmt-verify` 与 `bootstrap_selfhosted.{sh,ps1}`；`scripts/verify_binfmt.py` 仅作可选跨语言 CI 对照脚本）；任何涉及 `binfmt.zx`/`dynlib.zx`/`x64_asm.zx`/`arm64_asm.zx` 或寄存器分配的改动合入前均须重跑格式校验。
+- 符号/名字查找可用开放寻址索引，但**遍历顺序必须保持数组/注册顺序**；禁止依赖哈希遍历顺序、随机数、进程 id 或绝对路径生成输出。ELF64 与 Mach-O 默认确定性输出；PE32+/COFF 的 `TimeDateStamp` 默认写入当前 Unix 墙钟秒数，需要字节一致的可复现构建时须传 `--reproducible` 将其归零。
+- 运行时检查默认开启：切片/字符串越界、除零/取余零、`INT_MIN / -1` 陷阱，失败写 stderr 并以 **101** 退出；`zynxc build --unchecked` 可关闭。`std/sys/os::panic` 是库函数，按 `std/sys/os` 契约以 1 退出——两者不要混淆。
+- 优化等级支持 `-O0`（**默认永久关闭**）、`-O1`（单轮折叠+窥孔）、`-O`/`-O2`（`os_id()`/`arch_id()` 目标检查折叠与前置常量传播分支裁剪、2 轮折叠+DCE+可执行产物函数裁剪与未引用 `@export("c")` 裁剪+扩展 LSRA/叶子寄存器提升）、`-O3`（纯标量单表达式叶子内联+不可变局部常量传播+最多 6 轮不动点收敛）；`-g` 自动降级为 `-O0`，库输出默认保留全部 `pub` 符号。PE32+ 全零 `.data` 按 BSS 输出（不占磁盘字节），`xpe_emit`/`xelf_emit` 调用 `xin_gc_rodata()` 回收未引用 `.rodata`。二进制产物格式由纯 Zynx 校验器 `lib/zynx_binfmt/verify.zx` 校验（已接入 `zxtest --opt --binfmt-verify` 与 `bootstrap_selfhosted.{sh,ps1}`；`scripts/verify_binfmt.py` 仅作可选跨语言 CI 对照脚本）；任何涉及 `binfmt.zx`/`dynlib.zx`/`x64_asm.zx`/`arm64_asm.zx` 或寄存器分配的改动合入前均须重跑格式校验。
 - `--strict` 禁止隐式变量声明（`E0243`）。CLI 细节、退出码与完整错误码表见 [docs/design.md](docs/design.md)。
 - 标准库搜索顺序与 `std_hash` 信任边界**只在** [docs/module-loader.md](docs/module-loader.md) 维护；不要在 README/其它文档重复另一套顺序。
 - `compiler_zx/` 不允许循环 import（会报 `E0107`）；模块依赖保持 DAG。
@@ -136,9 +139,9 @@ entry (.zx/.zm)
 - 关键字 43 个（28 个基础 + 15 个 OOP/链接/错误传播），完整清单见 [docs/grammar.md](docs/grammar.md)。
 - 诊断格式：`error[E0xxx]: message` 加可选源码位置，无颜色、无时间戳；错误码不得复用。
 - 三段制错误码规划（详见 [docs/design.md](docs/design.md)）：
-  - `E0XXX`（十进制）：编译器诊断；现有 `E0001`–`E0410` 全部冻结不重编号；
+  - `E0XXX`（十进制）：编译器诊断；现有 `E0001`–`E0410` 全部冻结不重编号（新增内联汇编检查码 `E0411`）；
   - `E1XXX`（十进制）：规划用于新增的环境/系统类诊断；
-  - `EUXXX`（`EU` + 3 位大写十六进制）：**已实施**，用于用户自定义诊断（编译期 `@error("EUXXX", "message");` / 运行时 `std/os::panicCode`）。
+  - `EUXXX`（`EU` + 3 位大写十六进制）：**已实施**，用于用户自定义诊断（编译期 `@error("EUXXX", "message");` / 运行时 `std/sys/os::panicCode`）。
 - 现行编译器错误码分区：
 
 | 区间 | 用途 |
@@ -146,8 +149,8 @@ entry (.zx/.zm)
 | `E0001`–`E0005` | 词法 |
 | `E0100`–`E0106` | 语法 |
 | `E0107`–`E0108` | 模块/清单加载、`.zp` 包 |
-| `E0200`–`E0250` | 语义、类型、OOP、`try`、`--strict`、`delete`、`@dep`/`@bind`、`E0248`、`where`、`async`/`await` |
-| `E0400`–`E0410` | 原生后端、对象读取与链接 |
+| `E0200`–`E0254` | 语义、类型、OOP、`try`、`--strict`、`delete`、`@dep`/`@bind`、`E0248`、`where`、`async`/`await`、`@asm`、移动检查、返回局部地址、逃逸 `this` |
+| `E0400`–`E0416` | 原生/WASM/32 位后端、对象读取、链接与内联汇编检查器 |
 
 新增诊断前先查 `docs/design.md` 的完整表，选同区间未占用的码并同步文档与测试。
 
@@ -155,13 +158,13 @@ entry (.zx/.zm)
 - `defer`：词法作用域、编译期展开、LIFO；禁止在 `if`/`while`/`match` 体内注册（`E0218`）。修改语义前先改文法/运行时文档与测试。
 - 结构体字面量在 `if`/`while`/`match` 的 scrutinee 中必须加括号。
 - Lambda 捕获检查在 Sema；`fn(...)` 是无捕获函数指针，`Fn(...)` 是捕获闭包。
-- 词法/语法/语义限制（如暂不支持 raw string、Unicode `'\u{...}'` 字符字面量）以 `docs/grammar.md` 为准。
+- 词法/语法/语义限制（如双引号字符串已支持 `\uXXXX`/`\u{H...}` 与 Rust 风格跨行 raw 字符串，而单引号字符字面量仍为单字节 `u8`、不支持 `'\u{...}'`）以 `docs/grammar.md` 为准。
 
 ## 6. 代码与协作约定
 
-- 源码语言：主仓库只提交纯 Zynx 代码；不要重新引入 Rust/C 编译器、外部工具链或第三方依赖。
+- 源码语言：主仓库编译器、标准库、共享库与工具只提交纯 Zynx 代码；仅允许在根目录 `web/` 中存放用于 WASM 宿主运行时、Node 测试运行器与浏览器 Playground 的零依赖 JS/HTML 文件（`.mjs`/`.html`）。不要重新引入 Rust/C 编译器、外部工具链或第三方依赖。
 - 命名与风格：新增代码遵循 [docs/style.md](docs/style.md)（变量/参数/字段/函数 `camelCase`，常量 `UPPER_SNAKE`，类型 `PascalCase`）。风格仅为约定与可选 lint，不得让编译器因命名或排版风格拒绝合法代码；保留裸指针、`goto`、隐式声明（非 `--strict`）、`--unchecked` 等 C 式写法自由。
-- 注释与语言：`std/` 与 `compiler_zx/` 内 `//!` / `///` 文档注释与小节标题统一用英文（详见 [docs/comments.md](docs/comments.md)）；用户文档以中文为主并同步 `README.en.md`。
+- 注释与语言：`std/` 与 `compiler_zx/` 内 `//!` / `///` 文档注释与小节标题统一用英文（详见 [docs/comments.md](docs/comments.md)）；**禁止在同一篇文档内混写中英文正文与标题**，`docs/` 全员使用纯中文，双语文档拆分为 `*.md`（中文）与 `*.en.md`（英文），如 `README.md`/`README.en.md`、`TRADEMARK.md`/`TRADEMARK.en.md`。中文文档避免生硬直译词：**禁止使用“发射”直译英文 `emit`**，按语境改为自然中文表达——警告/诊断用“发出”，代码/指令/机器码/产物用“生成”，代码 `emitter` 用“生成器”。
 - **Stage0 纪律**：`compiler_zx/` 的源码必须始终能被 `bootstrap/bootstrap.lock` 锁定的 `stage0` 编译。当前 `stage0` 已轮换至 **`0.2.2`**（三平台哈希与 `std_hash` 均已在三端原生 CI 逐字节复现一致，见 `bootstrap/README.md`）。后续新增语法仍须先在编译器中实现，待下一次 `stage0` 轮换并更新锁文件后再在 `compiler_zx/` 自身源码中使用。
 - **版本号与发布纪律**：遵循 [docs/release.md](docs/release.md) 与 SemVer 2.0.0；`0.y.z` 阶段破坏性变更与兼容新功能升 `MINOR`，缺陷修复/性能优化升 `PATCH`。开发完成后如满足升版条件须主动提醒建议版本；自定义版本号须经 `.agents/skills/zynx-versioning/scripts/check_version.{ps1,sh}` 校验。
 - **项目级 Skills**（`.agents/skills/`）：
@@ -188,12 +191,13 @@ entry (.zx/.zm)
 - 相关测试通过，`bash scripts/bootstrap_selfhosted.sh` 通过（或说明为何只跑了局部验证及结果）。
 - 无调试残留、无裸 `TODO`/`FIXME`、无已完成阶段的过期标签；错误码在分区内且文档一致。
 - 公开 API 有契约说明；诊断仍保持 `error[E0xxx]: ...` 格式。
+- **诊断消息规范**：小写开头、无句末句号、简洁（建议 ≤ 80 字符）；标识符与类型一律使用单引号（`'x'`、`'int'`）；给出期望/实际值与相关位置 `note:`（单条最多 10 行代码片段）；提供可执行的 1 行 `help:` 并同步 `compiler_zx/explain.zx`；工具统一 `<tool>: error: <msg>` 前缀。
 - 用户文档/权威文档状态与代码一致；涉及版本变更时已跑 `check_version.{ps1,sh}` 并提醒下一建议版本号；工作树干净并形成可回滚提交。
 - 涉及跨模块接口的改动经过非作者复核。
 
 ## 8. 已知边界与后续方向
 
-- `std/net` 已支持三平台 TCP/UDP（线程每连接）：Windows x64（`ws2_32.dll`）、Linux x64 静态 ELF64（直接经 `linux_syscall6` 调用内核 syscall，无需动态链接器）与 macOS ARM64（`libSystem`）。
-- 仅 Windows x64、Linux x64、macOS ARM64 有默认目标；其它主机/组合必须显式 `--target`，`run` 只执行本机目标。`run` 当前不转发用户参数，需要 argv 时先 `build` 再直接运行产物。
-- Phase F 已用脏列表追踪替换 `codegen_x64`/`codegen_arm64` 的全量清零循环（Windows x64 `codegen` -51.6%）；随后在 `codegen_x64.zx`/`x64_asm.zx` 加入内层标量 `while` 寄存器提升（mini-LSRA + SIB + SSE2 `movsd`）并优化 `std/math::Matrix.mulInto` 4 行分块外提，使 `matmul_1024` 由 `105,163 ms` 降至 **`1.35–1.56 s`**（约 **70–78×**）；尚无通用 IR/SSA 优化器与跨平台峰值内存基线，见 [docs/performance.md](docs/performance.md)。
+- `std/net/net` 已支持三平台 TCP/UDP（线程每连接）：Windows x64（`ws2_32.dll`）、Linux x64 / ARM64 静态 ELF64（直接经 `linux_syscall6` 调用内核 syscall，无需动态链接器）与 macOS ARM64（`libSystem`）。
+- 仅 Windows x64、Linux x64、Linux ARM64、macOS ARM64 有默认目标；其它主机/组合必须显式 `--target`，`run` 只执行本机目标，并通过 `-- <args...>` 转发用户程序参数（`--strict`/`--unchecked` 仅限 `build`）。
+- Phase F 已用脏列表追踪替换 `codegen_x64`/`codegen_arm64` 的全量清零循环（Windows x64 `codegen` -51.6%）；随后在 `codegen_x64.zx`/`x64_asm.zx` 加入内层标量 `while` 寄存器提升（mini-LSRA + SIB + SSE2 `movsd`）并优化 `Matrix.mulInto`（现已迁至独立包 `zx-matrix`）4 行分块外提，使 `matmul_1024` 由 `105,163 ms` 降至 **`1.35–1.56 s`**（约 **70–78×**）；已实现可选标量 `ZIR` 原型（`--zir` / `--emit=zir`），但尚无聚合体 IR/SSA 优化器与跨平台峰值内存基线，见 [docs/performance.md](docs/performance.md)。
 - 后续工作（网络、优化器等）先更新 `docs/design.md` 与相关 ADR，再实现；不要把规划写成已完成事实。

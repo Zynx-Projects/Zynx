@@ -1,4 +1,8 @@
 @extern("native") fn clock_monotonic_ns() => int;
+@extern("native") fn dl_open(str path) => *u8;
+@extern("native") fn dl_sym(*u8 handle, str name) => *u8;
+@extern("native") fn dl_close(*u8 handle) => bool;
+@extern("native") fn ffi_call6(*u8 fn_ptr, int a0, int a1, int a2, int a3, int a4, int a5) => int;
 import "./async_lower";
 import "./sema";
 import "./module";
@@ -9,20 +13,201 @@ bool g_cli_timings = false;
 str g_cli_profile_out = "";
 int g_cli_emit_kind = 0; // 0=exe, 1=obj, 2=static-lib, 3=zp, 4=dynamic-lib
 str g_cli_emit_header = "";
+bool g_cli_opt_explicit = false;
+bool g_cli_with_source = false;
+int g_cli_zp_recovery = 5; // RS-GF256 recovery percentage (1..10)
+str g_cli_zp_name = "";
+str g_cli_zp_ver = "";
+str g_cli_zp_root = "";
 
 // =========================================================================
 // Section 8: Pure Native CLI Driver (lex / parse / build / run)
 // =========================================================================
 
+fn cli_wall_clock_unix_sec() => int {
+    int os = os_id();
+    if os == OS_WINDOWS {
+        *u8 lib = dl_open("kernel32.dll");
+        if lib == null { return 0; }
+        *u8 fn_ptr = dl_sym(lib, "GetSystemTimeAsFileTime");
+        if fn_ptr == null {
+            dl_close(lib);
+            return 0;
+        }
+        *u8 ft = alloc(8);
+        if ft == null {
+            dl_close(lib);
+            return 0;
+        }
+        int z = 0;
+        while z < 8 { ft[z] = 0; z += 1; }
+        ffi_call6(fn_ptr, ft as int, 0, 0, 0, 0, 0);
+        int ticks = *(ft as *int);
+        free(ft);
+        dl_close(lib);
+        int sec = (ticks - 116444736000000000) / 10000000;
+        if sec < 0 { return 0; }
+        if sec > 4294967295 { return 4294967295; }
+        return sec;
+    }
+    if os == OS_LINUX {
+        *u8 ts = alloc(16);
+        if ts == null { return 0; }
+        int z = 0;
+        while z < 16 { ts[z] = 0; z += 1; }
+        int sys_nr = if arch_id() == ARCH_ARM64 { 113 } else { 228 };
+        int rc = linux_syscall6(sys_nr, 0, ts as int, 0, 0, 0, 0);
+        int sec = if rc == 0 { *(ts as *int) } else { 0 };
+        free(ts);
+        if sec < 0 { return 0; }
+        if sec > 4294967295 { return 4294967295; }
+        return sec;
+    }
+    if os == OS_MACOS {
+        *u8 lib = dl_open("/usr/lib/libSystem.B.dylib");
+        if lib == null { return 0; }
+        *u8 fn_ptr = dl_sym(lib, "clock_gettime");
+        if fn_ptr == null {
+            dl_close(lib);
+            return 0;
+        }
+        *u8 ts = alloc(16);
+        if ts == null {
+            dl_close(lib);
+            return 0;
+        }
+        int z = 0;
+        while z < 16 { ts[z] = 0; z += 1; }
+        int rc = ffi_call6(fn_ptr, 0, ts as int, 0, 0, 0, 0);
+        int sec = if rc == 0 { *(ts as *int) } else { 0 };
+        free(ts);
+        dl_close(lib);
+        if sec < 0 { return 0; }
+        if sec > 4294967295 { return 4294967295; }
+        return sec;
+    }
+    return 0;
+}
+
 fn print_usage() => void {
-    print("zynxc 0.6.0 - Zynx native compiler\n\n");
-    print("Usage:\n");
-    print("  zynxc lex <file.zx>\n");
-    print("  zynxc parse <file.zx>\n");
-    print("  zynxc build <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [--zir] [--emit=zir] [--strict] [--no-dep-lock] [-g|--debug] [--timings] [-o <exe>]\n");
-    print("  zynxc run <file.zx|file.zm> [--std-dir <dir>] [--target windows-x64|linux-x64|macos-arm64] [-O|-O0|-O1|-O2|-O3] [--zir] [--no-dep-lock] [-g|--debug] [--timings]\n");
-    print("  zynxc --help\n");
-    print("  zynxc --version\n");
+    print("zynxc 0.7.0 - Zynx native compiler\n\n");
+    print("Commands:\n");
+    print("  build <file.zx|file.zm> [options]    Compile to executable, library, or wasm\n");
+    print("  run <file.zx|file.zm> [options] --   Compile and run locally\n");
+    print("  lex <file.zx>                        Print token stream\n");
+    print("  parse <file.zx>                      Parse and list top-level items\n");
+    print("  explain <code>                       Explain a diagnostic code (e.g. E0202)\n\n");
+    print("Options:\n");
+    print("  -o <path>                            Output path\n");
+    print("  --target <name>                      Target triple (see 'zynxc build --help')\n");
+    print("  -O, -O0..-O3                         Optimization level (default -O0)\n");
+    print("  -g, --debug                          Emit debug info (forces -O0)\n");
+    print("  --strict                             Forbid implicit variable declarations\n");
+    print("  --unchecked                          Disable runtime safety checks\n");
+    print("  --diag=short                         Compact 2-line diagnostics (no snippets)\n");
+    print("  --std-dir <dir>                      Override standard library directory\n");
+    print("  --help, --version                    Show help or version\n\n");
+    print("Examples:\n");
+    print("  zynxc build main.zx -O -o app\n");
+    print("  zynxc build main.zx --target wasm32-browser -o app.wasm\n");
+    print("  zynxc run main.zx -- arg1 arg2\n");
+}
+
+fn print_build_usage() => void {
+    print("Usage: zynxc build <file.zx|file.zm> [options]\n\n");
+    print("Targets:\n");
+    print("  windows-x64, linux-x64, linux-arm64, macos-arm64\n");
+    print("  linux-x86, windows-x86, linux-arm, windows-arm\n");
+    print("  wasm32-browser, wasm32-wasi\n\n");
+    print("Output & Optimization:\n");
+    print("  -o <path>                 Output file path\n");
+    print("  --emit=obj|zir|zp         Emit object file, ZIR dump, or .zp package\n");
+    print("  --lib=static|dynamic|zp   Emit static/shared library or .zp package\n");
+    print("  --emit-header <path>      Generate C header alongside library output\n");
+    print("  -O, -O0..-O3              Optimization level (default -O0)\n");
+    print("  -g, --debug               Emit DWARF debug info (forces -O0)\n");
+    print("  --zir                     Lower via ZIR backend\n");
+    print("  --reproducible            Deterministic timestamps and metadata\n");
+    print("  --strict                  Forbid implicit variable declarations\n");
+    print("  --unchecked               Disable bounds/divzero/overflow traps\n");
+    print("  --diag=short              Compact 2-line diagnostics (no snippets)\n\n");
+    print("Target & Package Tuning:\n");
+    print("  --std-dir <dir>           Override std/ path\n");
+    print("  -L <dir>, -l <lib>        Library/package search path and link lib\n");
+    print("  --page-size <n>           Linux ARM64 page align (4096|16384|65536)\n");
+    print("  --target-cpu <name>       generic|apple-m1|neoverse-n1\n");
+    print("  --target-feature <flags>  Comma-separated +/-lse, +/-crc, +/-sha2\n");
+    print("  --fp-contract=off|fast    IEEE-754 FMA contraction mode\n");
+    print("  --wasm-stack-size <n>     WASM shadow stack size in bytes\n");
+    print("  --wasm-initial-memory <p> WASM initial memory pages (64 KiB each)\n");
+    print("  --wasm-max-memory <p>     WASM max memory pages\n");
+    print("  --wasm-reactor            Emit WASM reactor (_initialize)\n");
+    print("  --with-source             Embed source in .zp package\n");
+    print("  --recovery <1..10>        RS-GF256 recovery percentage for .zp\n");
+    print("  --pkg-name <n>            Override .zp package name\n");
+    print("  --pkg-version <v>         Override .zp package version\n");
+    print("  --pkg-root <dir>          Override .zp package root\n");
+    print("  --no-dep-lock             Skip @dep lock hash check\n");
+    print("  --no-system-pkgs          Skip system package search\n");
+    print("  --no-prelude              Skip implicit prelude\n");
+    print("  --timings                 Print phase timings to stderr\n");
+    print("  --profile <path>          Write ZPROF1 compiler trace\n");
+}
+
+fn print_run_usage() => void {
+    print("Usage: zynxc run <file.zx|file.zm> [options] [-- <args...>]\n\n");
+    print("Options:\n");
+    print("  --target <name>           Host target, wasm32-browser, or compat 32-bit\n");
+    print("  -O, -O0..-O3              Optimization level (default -O0)\n");
+    print("  -g, --debug               Emit debug info (forces -O0)\n");
+    print("  --diag=short              Compact 2-line diagnostics (no snippets)\n");
+    print("  --std-dir <dir>           Override std/ path\n");
+    print("  -L <dir>, -l <lib>        Library/package search path and link lib\n");
+    print("  --zir                     Lower via ZIR backend\n");
+    print("  --timings                 Print phase timings to stderr\n");
+}
+
+fn cli_eprint_read_err(str path) => void {
+    eprint("error: cannot read '");
+    eprint(path);
+    if !file_exists(path) {
+        eprint("': file not found\n");
+    } else {
+        eprint("': read failed\n");
+    }
+}
+
+fn cli_suggest_target(str name) => str {
+    str best = "";
+    int best_d = 3;
+    int ti = 1;
+    while ti <= 10 {
+        str cand = target_canonical_name(ti);
+        int d = str_edit_dist_le2(name, cand);
+        if d > 0 && d < best_d {
+            best_d = d;
+            best = cand;
+        }
+        ti += 1;
+    }
+    return best;
+}
+
+fn cli_report_target_err(str target_name) => void {
+    if target_name.len == 0 {
+        eprint("error: unsupported host architecture\n");
+    } else {
+        eprint("error: unknown target '");
+        eprint(target_name);
+        eprint("'\n");
+        str sug = cli_suggest_target(target_name);
+        if sug.len > 0 {
+            eprint("  help: did you mean '");
+            eprint(sug);
+            eprint("'?\n");
+        }
+    }
+    eprint("  available: windows-x64, linux-x64, linux-arm64, macos-arm64, linux-x86, windows-x86, linux-arm, windows-arm, wasm32-browser, wasm32-wasi\n");
 }
 
 fn cli_validate_input_suffix(str path, bool allow_zm) => bool {
@@ -39,17 +224,15 @@ fn cli_validate_input_suffix(str path, bool allow_zm) => bool {
     if !has_dot {
         eprint("error: unknown command '");
         eprint(path);
-        eprint("'\n\n");
-        print_usage();
+        eprint("'\n  help: run 'zynxc --help'\n");
         return false;
     }
     if str_has_suffix(base, ".zx") || (allow_zm && str_has_suffix(base, ".zm")) {
         return true;
     }
-    eprint("error: unsupported source file suffix for '");
+    eprint("error: unsupported source file '");
     eprint(path);
-    eprint("'\n\n");
-    print_usage();
+    eprint(if allow_zm { "' (expected .zx or .zm)\n" } else { "' (expected .zx)\n" });
     return false;
 }
 
@@ -73,21 +256,17 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
     bool want_clock = g_cli_timings || g_cli_profile_out.len > 0;
     int t0 = if want_clock { clock_monotonic_ns() } else { 0 };
     mod_reset_state();
-    g_had_error = 0;
+    diag_reset_run();
     rc_entry, entry_path = mod_resolve_cli_entry(input_path);
     if rc_entry == 3 {
-        eprint("error: failed to read '");
-        eprint(entry_path);
-        eprint("'\n");
+        cli_eprint_read_err(entry_path);
         return (3, xb_new());
     }
     if rc_entry != 0 {
         return (1, xb_new());
     }
     if !file_exists(entry_path) {
-        eprint("error: failed to read '");
-        eprint(entry_path);
-        eprint("'\n");
+        cli_eprint_read_err(entry_path);
         return (3, xb_new());
     }
     g_cur_file = entry_path;
@@ -98,12 +277,17 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
     if !async_lower_program() {
         return (1, xb_new());
     }
+    if g_cli_emit_kind == 3 {
+        ab_snapshot_pre_sema();
+    }
     int t1 = if want_clock { clock_monotonic_ns() } else { 0 };
     g_require_main = g_cli_emit_kind == 0;
     g_compile_target = target;
+    g_ptr_size = target_ptr_size(target);
     if !sema_analyze() {
         return (1, xb_new());
     }
+    diag_set_mod(-1);
     if g_cli_emit_header.len > 0 {
         str hname = path_basename(g_cli_emit_header);
         str hdr = ow_emit_c_header(hname);
@@ -116,12 +300,191 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
     }
     int t2 = if want_clock { clock_monotonic_ns() } else { 0 };
     g_fn_live_len = 0;
-    if g_cli_opt >= 1 && g_cli_emit_kind != 3 {
+
+    if g_cli_emit_kind == 3 {
+        // Offline 8-section ZPX1 package pipeline:
+        //   parse + async_lower + sema -> opt.zx (pkg-scoped, default -O2, prune_fns=false)
+        //   -> ZXI1 (explicit interface table) + ZXB1 (optimized precompiled AST) [+ optional ZXA1]
+        //   -> ZHF1 Canonical Huffman -> ZXC1 (triple SHA-256 + RS-GF256 1..10%) -> ZPE1 footer.
+        str pkg_root = if g_cli_zp_root.len > 0 {
+            mod_normalize_path(g_cli_zp_root)
+        } else if g_proj_root_dir.len > 0 {
+            mod_normalize_path(g_proj_root_dir)
+        } else {
+            mod_normalize_path(path_dir(entry_path))
+        };
+        *int pkg_mask = alloc((g_mods_len + 1) * 8) as *int;
+        int mi = 0;
+        while mi < g_mods_len {
+            pkg_mask[mi] = 0;
+            str mk = g_mods_key[mi];
+            bool is_std = str_has_prefix(g_mods_rel[mi], "std/");
+            if !is_std {
+                if mi == g_entry_mod_id {
+                    pkg_mask[mi] = 1;
+                } else if pkg_root.len > 0 && mod_strip_dir_prefix(mk, pkg_root).len > 0 {
+                    pkg_mask[mi] = 1;
+                }
+            }
+            mi += 1;
+        }
+        // Run package-scoped AST optimization (default -O2; respects -O0..-O3).
+        int pkg_opt = if g_cli_opt_explicit { g_cli_opt } else { 2 };
+        g_opt_pkg_mode = true;
+        g_opt_pkg_mod_mask = pkg_mask;
+        g_opt_pkg_mod_len = g_mods_len;
+        if pkg_opt >= 1 {
+            opt_run(pkg_opt, false);
+        }
+        g_opt_pkg_mode = false;
+        g_opt_pkg_mod_mask = null;
+        g_opt_pkg_mod_len = 0;
+
+        int t_opt = if want_clock { clock_monotonic_ns() } else { 0 };
+        int t3 = t_opt;
+
+        // Normalize module rel paths relative to pkg_root for clean deterministic ZXI1/ZXB1.
+        mi = 0;
+        while mi < g_mods_len {
+            if pkg_mask[mi] != 0 {
+                str r = mod_strip_dir_prefix(g_mods_key[mi], pkg_root);
+                if r.len > 0 { g_mods_rel[mi] = r; }
+                else { g_mods_rel[mi] = path_basename(g_mods_key[mi]); }
+            }
+            mi += 1;
+        }
+
+        // Restore pre-sema TypeNodes (keeps opt.zx folded exprs/stmts/blocks intact!).
+        ab_restore_pre_sema_types();
+        ZcBuf zxi1 = zxi1_emit_pkg(pkg_mask, g_mods_len, g_ab_snap_items_len);
+        ZcBuf zxb1 = zxb1_emit_pkg(pkg_mask, g_mods_len, g_entry_mod_id, g_ab_snap_items_len);
+
+        // Optional `--with-source` compressed ZXA1 chunk containing package source files.
+        ZcBuf zxa1 = zc_buf_new();
+        if g_cli_with_source {
+            // Collect sorted package module rels (plus manifest.zm if present).
+            int max_e = g_mods_len + 2;
+            *str erels = alloc(max_e * sizeof(str)) as *str;
+            *str econts = alloc(max_e * sizeof(str)) as *str;
+            int ecnt = 0;
+            str mf_path = mod_join(pkg_root, "manifest.zm");
+            if file_exists(mf_path) {
+                erels[ecnt] = "manifest.zm";
+                econts[ecnt] = read_file(mf_path);
+                ecnt += 1;
+            }
+            mi = 0;
+            while mi < g_mods_len {
+                if pkg_mask[mi] != 0 && file_exists(g_mods_key[mi]) {
+                    erels[ecnt] = g_mods_rel[mi];
+                    econts[ecnt] = read_file(g_mods_key[mi]);
+                    ecnt += 1;
+                }
+                mi += 1;
+            }
+            // Insertion sort by rel for byte-level determinism.
+            int si = 1;
+            while si < ecnt {
+                str kr = erels[si];
+                str kc = econts[si];
+                int sj = si - 1;
+                while sj >= 0 && mod_str_lt(kr, erels[sj]) {
+                    erels[sj + 1] = erels[sj];
+                    econts[sj + 1] = econts[sj];
+                    sj -= 1;
+                }
+                erels[sj + 1] = kr;
+                econts[sj + 1] = kc;
+                si += 1;
+            }
+            // Build CHECKSUMS entry.
+            StrBuf cs = sb_new();
+            str digits = "0123456789abcdef";
+            *u8 dig = alloc(32);
+            int ci = 0;
+            while ci < ecnt {
+                xsha256_slice(econts[ci].ptr, 0, econts[ci].len, dig, 0);
+                int hi = 0;
+                while hi < 32 {
+                    int bv = dig[hi] as int;
+                    sb_push_byte(&cs, digits[(bv >> 4) & 15]);
+                    sb_push_byte(&cs, digits[bv & 15]);
+                    hi += 1;
+                }
+                sb_push(&cs, "  ");
+                sb_push(&cs, erels[ci]);
+                sb_push_byte(&cs, 10);
+                ci += 1;
+            }
+            free(dig);
+            erels[ecnt] = "CHECKSUMS";
+            econts[ecnt] = sb_clone_str(&cs);
+            sb_free(&cs);
+            ecnt += 1;
+
+            // Emit ZXA1 archive bytes.
+            zc_buf_push(&zxa1, 90); zc_buf_push(&zxa1, 88); zc_buf_push(&zxa1, 65); zc_buf_push(&zxa1, 49);
+            zc_buf_push_u32(&zxa1, 1);
+            zc_buf_push_u32(&zxa1, ecnt);
+            ci = 0;
+            while ci < ecnt {
+                zc_buf_push_u32(&zxa1, erels[ci].len);
+                zc_buf_push_bytes(&zxa1, erels[ci].ptr, erels[ci].len);
+                zc_buf_push_u32(&zxa1, 420); // mode 0o644
+                zc_buf_push_u32(&zxa1, 0);   // mtime = 0
+                zc_buf_push_u32(&zxa1, econts[ci].len);
+                if econts[ci].len > 0 {
+                    zc_buf_push_bytes(&zxa1, econts[ci].ptr, econts[ci].len);
+                }
+                ci += 1;
+            }
+            free(erels as *u8);
+            free(econts as *u8);
+        }
+
+        str mstem = path_basename(path_stem(input_path));
+        str pname = if g_cli_zp_name.len > 0 { g_cli_zp_name } else { mstem };
+        str pver = if g_cli_zp_ver.len > 0 { g_cli_zp_ver } else { "0.1.0" };
+        XByteBuf zp_out = zp_emit_v1_huff(pname, pver, pkg_opt, g_cli_zp_recovery, &zxi1, &zxb1, g_cli_with_source, &zxa1);
+        zc_buf_free(&zxi1);
+        zc_buf_free(&zxb1);
+        zc_buf_free(&zxa1);
+        free(pkg_mask as *u8);
+        int t4 = if want_clock { clock_monotonic_ns() } else { 0 };
+        if g_cli_timings {
+            eprint("timings:\n");
+            print_timing_line("load+parse", t1 - t0);
+            print_timing_line("sema      ", t2 - t1);
+            print_timing_line("opt       ", t_opt - t2);
+            print_timing_line("emit      ", t4 - t3);
+            print_timing_line("total     ", t4 - t0);
+        }
+        return (0, zp_out);
+    }
+
+    if g_cli_opt >= 1 {
         opt_run(g_cli_opt, g_cli_emit_kind == 0);
     }
+    if g_cli_emit_kind == 1 || g_cli_emit_kind == 2 || g_cli_emit_kind == 4 {
+        opt_compute_live_fns_lib();
+    }
     int t_opt = if want_clock { clock_monotonic_ns() } else { 0 };
+    if target_is_wasm(target) {
+        if g_cli_emit_kind == 1 || g_cli_emit_kind == 2 || g_cli_emit_kind == 4 {
+            diag_error("E0412", "object and library outputs are not supported on wasm32", 0, 0);
+            return (1, xb_new());
+        }
+        if g_dwarf_enabled {
+            diag_error("E0412", "'-g' debug info is not supported on wasm32", 0, 0);
+            return (1, xb_new());
+        }
+        if g_cli_zir || g_cli_emit_zir {
+            diag_error("E0412", "'--zir'/'--emit=zir' is not supported on wasm32 yet", 0, 0);
+            return (1, xb_new());
+        }
+    }
     if (g_cli_zir || g_cli_emit_zir) && g_cli_emit_kind != 3 {
-        int zir_lvl = if g_dwarf_enabled { 0 } else if g_cli_opt >= 2 { 2 } else { 1 };
+        int zir_lvl = if g_dwarf_enabled { 0 } else if g_cli_opt >= 2 { 2 } else { g_cli_opt };
         if !zir_build_program(zir_lvl, target) {
             return (1, xb_new());
         }
@@ -138,56 +501,91 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
     }
     g_lib_mode = g_cli_emit_kind != 0;
     g_allow_ext_c = g_lib_mode || g_link_libs_len > 0 || g_cli_link_libs_len > 0;
+    g_cli_pe_timestamp = if g_cli_reproducible { 0 } else { cli_wall_clock_unix_sec() };
     XByteBuf out = xb_new();
     int t3 = 0;
     int t4 = 0;
     str mstem = path_basename(path_stem(input_path));
-    if g_cli_emit_kind == 3 {
-        // Offline lib `.zp` mode: all `std/*` modules are toolchain-implicit dependencies
-        // and are not compiled into an object payload (avoids unbound runtime E0402).
-        t3 = if want_clock { clock_monotonic_ns() } else { 0 };
-        str raw_src = read_file(entry_path);
-        StrBuf norm = sb_new();
-        int ri = 0;
-        while ri < raw_src.len {
-            if raw_src[ri] == 13 && ri + 1 < raw_src.len && raw_src[ri + 1] == 10 {
-                ri += 1;
-                continue;
-            }
-            sb_push_byte(&norm, raw_src[ri]);
-            ri += 1;
+    if target == XTARGET_LINUX_X86 || target == XTARGET_WINDOWS_X86 {
+        if g_cli_emit_kind != 0 {
+            diag_error("E0412", "'--emit=obj'/'--lib=static|dynamic' is not supported on x86-32 yet", 0, 0);
+            return (1, xb_new());
         }
-        XByteBuf empty_obj = xb_new();
-        out = zp_emit(mstem, 0, sb_as_str(&norm), &empty_obj);
-        sb_free_xb(&empty_obj);
-        sb_free(&norm);
-        t4 = if want_clock { clock_monotonic_ns() } else { 0 };
-    } else if target == XTARGET_MACOS_ARM64 {
-        if !ag_compile() {
+        if g_cli_zir || g_cli_emit_zir {
+            diag_error("E0412", "'--zir'/'--emit=zir' is not supported on x86-32 yet", 0, 0);
             return (1, xb_new());
         }
         t3 = if want_clock { clock_monotonic_ns() } else { 0 };
+        if !x86_compile(target) {
+            return (1, xb_new());
+        }
+        out = if target == XTARGET_WINDOWS_X86 { xpe32_emit(0) } else { xelf32_emit(0) };
+        t4 = if want_clock { clock_monotonic_ns() } else { 0 };
+    } else if target == XTARGET_LINUX_ARM {
+        if g_cli_emit_kind != 0 {
+            diag_error("E0412", "'--emit=obj'/'--lib=static|dynamic' is not supported on linux-arm yet", 0, 0);
+            return (1, xb_new());
+        }
+        if g_cli_zir || g_cli_emit_zir {
+            diag_error("E0412", "'--zir'/'--emit=zir' is not supported on linux-arm yet", 0, 0);
+            return (1, xb_new());
+        }
+        t3 = if want_clock { clock_monotonic_ns() } else { 0 };
+        if !a32_compile() {
+            return (1, xb_new());
+        }
+        out = xelf32_arm_emit(0);
+        t4 = if want_clock { clock_monotonic_ns() } else { 0 };
+    } else if target == XTARGET_WINDOWS_ARM {
+        if g_cli_emit_kind != 0 {
+            diag_error("E0412", "'--emit=obj'/'--lib=static|dynamic' is not supported on windows-arm yet", 0, 0);
+            return (1, xb_new());
+        }
+        if g_cli_zir || g_cli_emit_zir {
+            diag_error("E0412", "'--zir'/'--emit=zir' is not supported on windows-arm yet", 0, 0);
+            return (1, xb_new());
+        }
+        t3 = if want_clock { clock_monotonic_ns() } else { 0 };
+        if !t2g_compile() {
+            return (1, xb_new());
+        }
+        out = xpe32_arm_emit(0);
+        t4 = if want_clock { clock_monotonic_ns() } else { 0 };
+    } else if target_is_wasm(target) {
+        t3 = if want_clock { clock_monotonic_ns() } else { 0 };
+        ok_w, wout = wg_compile(target, g_lib_mode);
+        t4 = if want_clock { clock_monotonic_ns() } else { 0 };
+        if !ok_w {
+            sb_free_xb(&wout);
+            return (1, xb_new());
+        }
+        out = wout;
+    } else if target == XTARGET_MACOS_ARM64 || target == XTARGET_LINUX_ARM64 {
+        if !ag_compile(target) {
+            return (1, xb_new());
+        }
+        t3 = if want_clock { clock_monotonic_ns() } else { 0 };
+        bool is_mac = target == XTARGET_MACOS_ARM64;
         if g_cli_emit_kind == 0 {
             if !lnk_link_static(target) {
                 return (1, xb_new());
             }
-            out = xmacho_emit(0);
+            out = if is_mac { xmacho_emit(0) } else { xelf_arm64_emit(0) };
         } else if g_cli_emit_kind == 1 {
-            out = ow_emit_macho_arm64_obj();
+            out = if is_mac { ow_emit_macho_arm64_obj() } else { ow_emit_elf64_arm64_obj() };
         } else if g_cli_emit_kind == 2 {
-            XByteBuf obj = ow_emit_macho_arm64_obj();
-            out = ow_emit_static_archive(str_concat(mstem, ".o"), &obj, true);
+            XByteBuf obj = if is_mac { ow_emit_macho_arm64_obj() } else { ow_emit_elf64_arm64_obj() };
+            out = ow_emit_static_archive(str_concat(mstem, ".o"), &obj, is_mac);
             sb_free_xb(&obj);
-        } else if g_cli_emit_kind == 4 {
+        } else {
             if !lnk_link_static(target) {
                 return (1, xb_new());
             }
-            out = dl_emit_macho_arm64_dylib(str_concat(str_concat("lib", mstem), ".dylib"));
-        } else {
-            XByteBuf obj = ow_emit_macho_arm64_obj();
-            str src_text = read_file(entry_path);
-            out = zp_emit(mstem, 3, src_text, &obj);
-            sb_free_xb(&obj);
+            out = if is_mac {
+                dl_emit_macho_arm64_dylib(str_concat(str_concat("lib", mstem), ".dylib"))
+            } else {
+                dl_emit_elf64_arm64_so(str_concat(str_concat("lib", mstem), ".so"))
+            };
         }
         t4 = if want_clock { clock_monotonic_ns() } else { 0 };
     } else {
@@ -220,7 +618,7 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
                 out = ow_emit_static_archive(str_concat(mstem, ".o"), &obj, false);
                 sb_free_xb(&obj);
             }
-        } else if g_cli_emit_kind == 4 {
+        } else {
             if !lnk_link_static(target) {
                 return (1, xb_new());
             }
@@ -229,12 +627,6 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
             } else {
                 out = dl_emit_elf64_x64_so(str_concat(str_concat("lib", mstem), ".so"));
             }
-        } else {
-            int tid = if target == XTARGET_WINDOWS { 1 } else { 2 };
-            XByteBuf obj = if target == XTARGET_WINDOWS { ow_emit_coff_x64_obj() } else { ow_emit_elf64_x64_obj() };
-            str src_text = read_file(entry_path);
-            out = zp_emit(mstem, tid, src_text, &obj);
-            sb_free_xb(&obj);
         }
         t4 = if want_clock { clock_monotonic_ns() } else { 0 };
     }
@@ -248,7 +640,7 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
         print_timing_line("total     ", t4 - t0);
     }
     if g_cli_profile_out.len > 0 {
-        str tname = if target == XTARGET_WINDOWS { "windows-x64" } else if target == XTARGET_LINUX { "linux-x64" } else { "macos-arm64" };
+        str tname = target_canonical_name(target);
         StrBuf tr = sb_new();
         sb_push(&tr, "ZPROF1\nMETA target=");
         sb_push(&tr, tname);
@@ -292,7 +684,14 @@ fn host_native_target() => int {
     int arch = arch_id();
     if os == OS_WINDOWS && arch == ARCH_X64 { return XTARGET_WINDOWS; }
     if os == OS_LINUX && arch == ARCH_X64 { return XTARGET_LINUX; }
+    if os == OS_LINUX && arch == ARCH_ARM64 { return XTARGET_LINUX_ARM64; }
     if os == OS_MACOS && arch == ARCH_ARM64 { return XTARGET_MACOS_ARM64; }
+    if os == OS_WASM { return XTARGET_WASM32; }
+    if os == OS_WASI { return XTARGET_WASI; }
+    if os == OS_LINUX && arch == ARCH_X86 { return XTARGET_LINUX_X86; }
+    if os == OS_WINDOWS && arch == ARCH_X86 { return XTARGET_WINDOWS_X86; }
+    if os == OS_LINUX && arch == ARCH_ARM { return XTARGET_LINUX_ARM; }
+    if os == OS_WINDOWS && arch == ARCH_ARM { return XTARGET_WINDOWS_ARM; }
     return -1;
 }
 
@@ -302,18 +701,155 @@ fn resolve_native_target(str target_name) => int {
     }
     if target_name == "windows-x64" || target_name == "win64" { return XTARGET_WINDOWS; }
     if target_name == "linux-x64" || target_name == "linux" { return XTARGET_LINUX; }
+    if target_name == "linux-arm64" || target_name == "linux-aarch64" || target_name == "aarch64-linux" {
+        return XTARGET_LINUX_ARM64;
+    }
     if target_name == "macos-arm64" || target_name == "darwin-arm64" || target_name == "macos" {
         return XTARGET_MACOS_ARM64;
     }
+    if target_name == "wasm32-browser" || target_name == "wasm32" || target_name == "wasm" {
+        return XTARGET_WASM32;
+    }
+    if target_name == "wasm32-wasi" || target_name == "wasi" {
+        return XTARGET_WASI;
+    }
+    if target_name == "linux-x86" || target_name == "linux-i386" || target_name == "i686-linux" {
+        return XTARGET_LINUX_X86;
+    }
+    if target_name == "windows-x86" || target_name == "win32" || target_name == "i686-windows" {
+        return XTARGET_WINDOWS_X86;
+    }
+    if target_name == "linux-arm" || target_name == "linux-arm32" || target_name == "armv7-linux" {
+        return XTARGET_LINUX_ARM;
+    }
+    if target_name == "windows-arm" || target_name == "win-arm32" {
+        return XTARGET_WINDOWS_ARM;
+    }
     return -1;
+}
+
+fn cli_parse_pos_int(str s) => int {
+    if s.len == 0 { return -1; }
+    int n = 0;
+    int i = 0;
+    while i < s.len {
+        u8 ch = s[i];
+        if ch < 48 || ch > 57 { return -1; }
+        int d = (ch - 48) as int;
+        if n > (0x7FFFFFFFFFFFFFFF - d) / 10 { return -1; }
+        n = n * 10 + d;
+        i += 1;
+    }
+    return n;
+}
+
+fn cli_find_wasm_runner() => str {
+    if arg_count() > 0 {
+        str cur = path_dir(arg_get(0));
+        int step = 0;
+        while step < 5 && cur.len > 0 {
+            str cand = mod_join(mod_join(cur, "web"), "zynx-run.mjs");
+            if file_exists(cand) { return cand; }
+            str parent = path_dir(cur);
+            if parent == cur { break; }
+            cur = parent;
+            step += 1;
+        }
+    }
+    if file_exists("web/zynx-run.mjs") { return "web/zynx-run.mjs"; }
+    return "";
+}
+
+fn cli_append_quoted_arg(*StrBuf sb, str arg) => void {
+    if os_id() == OS_WINDOWS {
+        bool need_quote = arg.len == 0;
+        int k = 0;
+        while k < arg.len && !need_quote {
+            int ch = arg[k] as int;
+            if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 34 {
+                need_quote = true;
+            }
+            k += 1;
+        }
+        if !need_quote {
+            sb_push(sb, arg);
+            return;
+        }
+        sb_push_byte(sb, 34);
+        int bs = 0;
+        k = 0;
+        while k < arg.len {
+            int ch = arg[k] as int;
+            if ch == 92 {
+                bs += 1;
+            } else if ch == 34 {
+                int j = 0;
+                while j < bs * 2 + 1 {
+                    sb_push_byte(sb, 92);
+                    j += 1;
+                }
+                sb_push_byte(sb, 34);
+                bs = 0;
+            } else {
+                int j = 0;
+                while j < bs {
+                    sb_push_byte(sb, 92);
+                    j += 1;
+                }
+                sb_push_byte(sb, ch as u8);
+                bs = 0;
+            }
+            k += 1;
+        }
+        int j = 0;
+        while j < bs * 2 {
+            sb_push_byte(sb, 92);
+            j += 1;
+        }
+        sb_push_byte(sb, 34);
+        return;
+    }
+    // POSIX `/bin/sh -c`: leave simple paths/tokens unquoted so `xrt_run_cmd`
+    // can execve single-token commands directly without literal quotes.
+    bool need_sh_quote = arg.len == 0;
+    int qk = 0;
+    while qk < arg.len && !need_sh_quote {
+        int ch = arg[qk] as int;
+        bool safe = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+            || ch == 47 || ch == 46 || ch == 95 || ch == 45 || ch == 43 || ch == 61 || ch == 58 || ch == 64;
+        if !safe {
+            need_sh_quote = true;
+        }
+        qk += 1;
+    }
+    if !need_sh_quote {
+        sb_push(sb, arg);
+        return;
+    }
+    sb_push_byte(sb, 39);
+    int k = 0;
+    while k < arg.len {
+        int ch = arg[k] as int;
+        if ch == 39 {
+            sb_push(sb, "'\\''");
+        } else {
+            sb_push_byte(sb, ch as u8);
+        }
+        k += 1;
+    }
+    sb_push_byte(sb, 39);
 }
 
 fn main() => int {
     int argc = arg_count();
     if argc < 2 {
-        eprint("error: missing command\n");
-        print_usage();
+        eprint("error: missing command\n  help: run 'zynxc --help'\n");
         return 2;
+    }
+    cwd_ok, cwd_val = getcwd();
+    if cwd_ok && cwd_val.len > 0 {
+        diag_set_cwd(cwd_val);
+        str_free(cwd_val);
     }
 
     str cmd = arg_get(1);
@@ -322,13 +858,20 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zynxc 0.6.0\n");
+        print("zynxc 0.7.0\n");
         return 0;
+    }
+    if cmd == "explain" {
+        if argc != 3 {
+            eprint("error: 'explain' expects one diagnostic code\n  help: e.g. 'zynxc explain E0202'\n");
+            return 2;
+        }
+        return explain_print(arg_get(2));
     }
 
     if cmd == "lex" {
         if argc != 3 {
-            eprint("error: 'lex' expects exactly one source file\n");
+            eprint("error: 'lex' expects one source file\n");
             return 2;
         }
         str path = arg_get(2);
@@ -336,13 +879,14 @@ fn main() => int {
             return 2;
         }
         if !file_exists(path) {
-            eprint("error: failed to read file\n");
+            cli_eprint_read_err(path);
             return 3;
         }
-        g_cur_file = path;
-        g_had_error = 0;
+        diag_reset_run();
         str src = read_file(path);
+        diag_set_src(path, src);
         if !lex_source(src) {
+            diag_finish();
             return 1;
         }
         int i = 0;
@@ -366,7 +910,7 @@ fn main() => int {
 
     if cmd == "parse" {
         if argc != 3 {
-            eprint("error: 'parse' expects exactly one source file\n");
+            eprint("error: 'parse' expects one source file\n");
             return 2;
         }
         str path = arg_get(2);
@@ -374,13 +918,14 @@ fn main() => int {
             return 2;
         }
         if !file_exists(path) {
-            eprint("error: failed to read file\n");
+            cli_eprint_read_err(path);
             return 3;
         }
-        g_cur_file = path;
-        g_had_error = 0;
+        diag_reset_run();
         str src = read_file(path);
+        diag_set_src(path, src);
         if !lex_source(src) || !parse_program() {
+            diag_finish();
             return 1;
         }
         print("parsed ");
@@ -404,13 +949,22 @@ fn main() => int {
         str output = "";
         str target_name = "";
         g_cli_std_dir = "";
+        g_cli_no_system_pkgs = false;
+        g_cli_no_prelude = false;
         g_cli_timings = false;
         g_cli_profile_out = "";
         g_cli_unchecked = false;
         g_cli_zir = false;
         g_cli_emit_zir = false;
         g_cli_strict = false;
+        g_cli_reproducible = false;
         g_cli_opt = 0;
+        g_cli_opt_explicit = false;
+        g_cli_with_source = false;
+        g_cli_zp_recovery = 5;
+        g_cli_zp_name = "";
+        g_cli_zp_ver = "";
+        g_cli_zp_root = "";
         g_dwarf_enabled = false;
         g_cli_emit_kind = 0;
         g_cli_emit_header = "";
@@ -418,10 +972,16 @@ fn main() => int {
         g_cli_link_libs_len = 0;
         g_mod_pkg_dirs_len = 0;
 
+        int fwd_start = -1;
         int i = 2;
         while i < argc {
             str a = arg_get(i);
-            if a == "-o" {
+            if a == "--help" || a == "-h" {
+                print_build_usage();
+                return 0;
+            } else if a == "--diag=short" {
+                g_diag_short = true;
+            } else if a == "-o" {
                 i += 1;
                 if i >= argc { eprint("error: '-o' requires a path\n"); return 2; }
                 output = arg_get(i);
@@ -431,20 +991,129 @@ fn main() => int {
                 g_cli_std_dir = arg_get(i);
             } else if a == "--target" {
                 i += 1;
-                if i >= argc { eprint("error: '--target' requires windows-x64, linux-x64, or macos-arm64\n"); return 2; }
+                if i >= argc { eprint("error: '--target' requires a value\n  help: run 'zynxc build --help' to list targets\n"); return 2; }
                 target_name = arg_get(i);
+            } else if a == "--page-size" {
+                i += 1;
+                if i >= argc { eprint("error: '--page-size' requires 4096, 16384, or 65536\n"); return 2; }
+                str ps = arg_get(i);
+                if ps == "4096" { g_cli_page_size = 4096; }
+                else if ps == "16384" { g_cli_page_size = 16384; }
+                else if ps == "65536" { g_cli_page_size = 65536; }
+                else { eprint("error: '--page-size' must be 4096, 16384, or 65536\n"); return 2; }
+            } else if a == "--fp-contract=off" {
+                g_cli_fp_contract = 0;
+            } else if a == "--fp-contract=fast" {
+                g_cli_fp_contract = 1;
+            } else if a == "--target-cpu" {
+                i += 1;
+                if i >= argc { eprint("error: '--target-cpu' requires generic, apple-m1, or neoverse-n1\n"); return 2; }
+                str cpu = arg_get(i);
+                if cpu == "generic" {
+                    g_cli_target_cpu = 0;
+                } else if cpu == "apple-m1" || cpu == "apple-m2" || cpu == "apple-m3" || cpu == "apple-m4" {
+                    g_cli_target_cpu = 1;
+                    g_cli_feat_lse = true;
+                    g_cli_feat_crc = true;
+                    g_cli_feat_sha2 = true;
+                } else if cpu == "neoverse-n1" || cpu == "neoverse-n2" {
+                    g_cli_target_cpu = 2;
+                    g_cli_feat_lse = true;
+                    g_cli_feat_crc = true;
+                } else {
+                    eprint("error: unknown '--target-cpu' (expected generic, apple-m1, or neoverse-n1)\n");
+                    return 2;
+                }
+            } else if a == "--target-feature" {
+                i += 1;
+                if i >= argc { eprint("error: '--target-feature' requires comma-separated flags (+lse,+crc,+sha2)\n"); return 2; }
+                str fs = arg_get(i);
+                int fpos = 0;
+                while fpos < fs.len {
+                    int fend = fpos;
+                    while fend < fs.len && fs[fend] != 44 { fend += 1; }
+                    str tok = str_slice(fs, fpos, fend);
+                    if tok == "+lse" { g_cli_feat_lse = true; }
+                    else if tok == "-lse" { g_cli_feat_lse = false; }
+                    else if tok == "+crc" { g_cli_feat_crc = true; }
+                    else if tok == "-crc" { g_cli_feat_crc = false; }
+                    else if tok == "+sha2" { g_cli_feat_sha2 = true; }
+                    else if tok == "-sha2" { g_cli_feat_sha2 = false; }
+                    else if tok.len > 0 {
+                        eprint("error: unknown '--target-feature' flag (expected +/-lse, +/-crc, +/-sha2)\n");
+                        return 2;
+                    }
+                    fpos = fend + 1;
+                }
             } else if a == "--timings" {
                 g_cli_timings = true;
             } else if a == "--unchecked" {
                 g_cli_unchecked = true;
             } else if a == "-O0" {
                 g_cli_opt = 0;
+                g_cli_opt_explicit = true;
             } else if a == "-O1" {
                 g_cli_opt = 1;
+                g_cli_opt_explicit = true;
             } else if a == "-O" || a == "-O2" {
                 g_cli_opt = 2;
+                g_cli_opt_explicit = true;
             } else if a == "-O3" {
                 g_cli_opt = 3;
+                g_cli_opt_explicit = true;
+            } else if a == "--wasm-stack-size" {
+                i += 1;
+                if i >= argc { eprint("error: '--wasm-stack-size' requires bytes\n"); return 2; }
+                int v = cli_parse_pos_int(arg_get(i));
+                if v <= 0 { eprint("error: '--wasm-stack-size' must be a positive integer\n"); return 2; }
+                g_cli_wasm_stack_size = v;
+            } else if a == "--wasm-initial-memory" {
+                i += 1;
+                if i >= argc { eprint("error: '--wasm-initial-memory' requires page count\n"); return 2; }
+                int v = cli_parse_pos_int(arg_get(i));
+                if v <= 0 { eprint("error: '--wasm-initial-memory' must be a positive integer\n"); return 2; }
+                g_cli_wasm_init_mem = v;
+            } else if a == "--wasm-max-memory" {
+                i += 1;
+                if i >= argc { eprint("error: '--wasm-max-memory' requires page count\n"); return 2; }
+                int v = cli_parse_pos_int(arg_get(i));
+                if v <= 0 { eprint("error: '--wasm-max-memory' must be a positive integer\n"); return 2; }
+                g_cli_wasm_max_mem = v;
+            } else if a == "--wasm-reactor" {
+                g_cli_wasm_reactor = true;
+            } else if a == "--with-source" {
+                g_cli_with_source = true;
+            } else if a == "--recovery" {
+                i += 1;
+                if i >= argc { eprint("error: '--recovery' requires an integer in 1..10\n"); return 2; }
+                str rv = arg_get(i);
+                int rn = 0;
+                bool rok = rv.len > 0;
+                int ri = 0;
+                while ri < rv.len {
+                    u8 ch = rv[ri];
+                    if ch < 48 || ch > 57 { rok = false; break; }
+                    rn = rn * 10 + ((ch - 48) as int);
+                    if rn > 10 { rok = false; break; }
+                    ri += 1;
+                }
+                if !rok || rn < 1 || rn > 10 {
+                    eprint("error: '--recovery' must be an integer in 1..10\n");
+                    return 2;
+                }
+                g_cli_zp_recovery = rn;
+            } else if a == "--pkg-name" {
+                i += 1;
+                if i >= argc { eprint("error: '--pkg-name' requires a value\n"); return 2; }
+                g_cli_zp_name = arg_get(i);
+            } else if a == "--pkg-version" {
+                i += 1;
+                if i >= argc { eprint("error: '--pkg-version' requires a value\n"); return 2; }
+                g_cli_zp_ver = arg_get(i);
+            } else if a == "--pkg-root" {
+                i += 1;
+                if i >= argc { eprint("error: '--pkg-root' requires a directory\n"); return 2; }
+                g_cli_zp_root = arg_get(i);
             } else if a == "--zir" {
                 g_cli_zir = true;
             } else if a == "--emit=zir" {
@@ -452,9 +1121,15 @@ fn main() => int {
                 g_cli_emit_kind = 5;
             } else if a == "--strict" {
                 g_cli_strict = true;
+            } else if a == "--reproducible" {
+                g_cli_reproducible = true;
             } else if a == "--no-dep-lock" {
                 g_cli_no_dep_lock = true;
                 eprint("warning: --no-dep-lock disables @dep identity hash verification; never use in CI or release builds\n");
+            } else if a == "--no-system-pkgs" {
+                g_cli_no_system_pkgs = true;
+            } else if a == "--no-prelude" {
+                g_cli_no_prelude = true;
             } else if a == "--profile" {
                 i += 1;
                 if i >= argc { eprint("error: '--profile' requires a trace path\n"); return 2; }
@@ -505,6 +1180,9 @@ fn main() => int {
         }
 
         if g_dwarf_enabled {
+            if g_cli_opt > 0 {
+                eprint("warning: -g overrides optimization level to -O0\n");
+            }
             g_cli_opt = 0;
         }
         if input.len == 0 {
@@ -517,11 +1195,7 @@ fn main() => int {
 
         int ntarget = resolve_native_target(target_name);
         if ntarget < 0 {
-            if target_name.len == 0 {
-                eprint("error: unsupported host; pass --target windows-x64|linux-x64|macos-arm64\n");
-            } else {
-                eprint("error: unknown --target (expected windows-x64, linux-x64, or macos-arm64)\n");
-            }
+            cli_report_target_err(target_name);
             return 2;
         }
 
@@ -537,12 +1211,14 @@ fn main() => int {
             } else if g_cli_emit_kind == 4 {
                 if ntarget == XTARGET_WINDOWS {
                     output = str_concat(path_stem(input), ".dll");
-                } else if ntarget == XTARGET_LINUX {
+                } else if ntarget == XTARGET_LINUX || ntarget == XTARGET_LINUX_ARM64 {
                     output = str_concat(path_stem(input), ".so");
                 } else {
                     output = str_concat(path_stem(input), ".dylib");
                 }
-            } else if ntarget == XTARGET_WINDOWS {
+            } else if target_is_wasm(ntarget) {
+                output = str_concat(path_stem(input), ".wasm");
+            } else if ntarget == XTARGET_WINDOWS || ntarget == XTARGET_WINDOWS_X86 || ntarget == XTARGET_WINDOWS_ARM {
                 output = str_concat(path_stem(input), ".exe");
             } else {
                 output = path_stem(input);
@@ -550,6 +1226,7 @@ fn main() => int {
         }
 
         rc, bin = compile_file_to_native(input, ntarget);
+        diag_finish();
         if rc != 0 {
             return rc;
         }
@@ -576,44 +1253,174 @@ fn main() => int {
         str input = "";
         str target_name = "";
         g_cli_std_dir = "";
+        g_cli_no_system_pkgs = false;
+        g_cli_no_prelude = false;
         g_cli_timings = false;
         g_cli_profile_out = "";
         g_cli_unchecked = false;
         g_cli_zir = false;
         g_cli_emit_zir = false;
         g_cli_strict = false;
+        g_cli_reproducible = false;
         g_cli_no_dep_lock = false;
         g_cli_opt = 0;
+        g_cli_opt_explicit = false;
+        g_cli_with_source = false;
+        g_cli_zp_recovery = 5;
+        g_cli_zp_name = "";
+        g_cli_zp_ver = "";
+        g_cli_zp_root = "";
         g_dwarf_enabled = false;
         g_cli_emit_kind = 0;
         g_cli_emit_header = "";
         g_cli_lib_dirs_len = 0;
         g_cli_link_libs_len = 0;
         g_mod_pkg_dirs_len = 0;
+        int fwd_start = -1;
         int i = 2;
         while i < argc {
             str a = arg_get(i);
-            if a == "--std-dir" {
+            if a == "--help" || a == "-h" {
+                print_run_usage();
+                return 0;
+            } else if a == "--diag=short" {
+                g_diag_short = true;
+            } else if a == "--std-dir" {
                 i += 1;
                 if i >= argc { eprint("error: '--std-dir' requires a directory path\n"); return 2; }
                 g_cli_std_dir = arg_get(i);
             } else if a == "--target" {
                 i += 1;
-                if i >= argc { eprint("error: '--target' requires windows-x64, linux-x64, or macos-arm64\n"); return 2; }
+                if i >= argc { eprint("error: '--target' requires a value\n  help: run 'zynxc build --help' to list targets\n"); return 2; }
                 target_name = arg_get(i);
+            } else if a == "--page-size" {
+                i += 1;
+                if i >= argc { eprint("error: '--page-size' requires 4096, 16384, or 65536\n"); return 2; }
+                str ps = arg_get(i);
+                if ps == "4096" { g_cli_page_size = 4096; }
+                else if ps == "16384" { g_cli_page_size = 16384; }
+                else if ps == "65536" { g_cli_page_size = 65536; }
+                else { eprint("error: '--page-size' must be 4096, 16384, or 65536\n"); return 2; }
+            } else if a == "--fp-contract=off" {
+                g_cli_fp_contract = 0;
+            } else if a == "--fp-contract=fast" {
+                g_cli_fp_contract = 1;
+            } else if a == "--target-cpu" {
+                i += 1;
+                if i >= argc { eprint("error: '--target-cpu' requires generic, apple-m1, or neoverse-n1\n"); return 2; }
+                str cpu = arg_get(i);
+                if cpu == "generic" {
+                    g_cli_target_cpu = 0;
+                } else if cpu == "apple-m1" || cpu == "apple-m2" || cpu == "apple-m3" || cpu == "apple-m4" {
+                    g_cli_target_cpu = 1;
+                    g_cli_feat_lse = true;
+                    g_cli_feat_crc = true;
+                    g_cli_feat_sha2 = true;
+                } else if cpu == "neoverse-n1" || cpu == "neoverse-n2" {
+                    g_cli_target_cpu = 2;
+                    g_cli_feat_lse = true;
+                    g_cli_feat_crc = true;
+                } else {
+                    eprint("error: unknown '--target-cpu' (expected generic, apple-m1, or neoverse-n1)\n");
+                    return 2;
+                }
+            } else if a == "--target-feature" {
+                i += 1;
+                if i >= argc { eprint("error: '--target-feature' requires comma-separated flags (+lse,+crc,+sha2)\n"); return 2; }
+                str fs = arg_get(i);
+                int fpos = 0;
+                while fpos < fs.len {
+                    int fend = fpos;
+                    while fend < fs.len && fs[fend] != 44 { fend += 1; }
+                    str tok = str_slice(fs, fpos, fend);
+                    if tok == "+lse" { g_cli_feat_lse = true; }
+                    else if tok == "-lse" { g_cli_feat_lse = false; }
+                    else if tok == "+crc" { g_cli_feat_crc = true; }
+                    else if tok == "-crc" { g_cli_feat_crc = false; }
+                    else if tok == "+sha2" { g_cli_feat_sha2 = true; }
+                    else if tok == "-sha2" { g_cli_feat_sha2 = false; }
+                    else if tok.len > 0 {
+                        eprint("error: unknown '--target-feature' flag (expected +/-lse, +/-crc, +/-sha2)\n");
+                        return 2;
+                    }
+                    fpos = fend + 1;
+                }
             } else if a == "--timings" {
                 g_cli_timings = true;
             } else if a == "-O0" {
                 g_cli_opt = 0;
+                g_cli_opt_explicit = true;
             } else if a == "-O1" {
                 g_cli_opt = 1;
+                g_cli_opt_explicit = true;
             } else if a == "-O" || a == "-O2" {
                 g_cli_opt = 2;
+                g_cli_opt_explicit = true;
             } else if a == "-O3" {
                 g_cli_opt = 3;
+                g_cli_opt_explicit = true;
+            } else if a == "--wasm-stack-size" {
+                i += 1;
+                if i >= argc { eprint("error: '--wasm-stack-size' requires bytes\n"); return 2; }
+                int v = cli_parse_pos_int(arg_get(i));
+                if v <= 0 { eprint("error: '--wasm-stack-size' must be a positive integer\n"); return 2; }
+                g_cli_wasm_stack_size = v;
+            } else if a == "--wasm-initial-memory" {
+                i += 1;
+                if i >= argc { eprint("error: '--wasm-initial-memory' requires page count\n"); return 2; }
+                int v = cli_parse_pos_int(arg_get(i));
+                if v <= 0 { eprint("error: '--wasm-initial-memory' must be a positive integer\n"); return 2; }
+                g_cli_wasm_init_mem = v;
+            } else if a == "--wasm-max-memory" {
+                i += 1;
+                if i >= argc { eprint("error: '--wasm-max-memory' requires page count\n"); return 2; }
+                int v = cli_parse_pos_int(arg_get(i));
+                if v <= 0 { eprint("error: '--wasm-max-memory' must be a positive integer\n"); return 2; }
+                g_cli_wasm_max_mem = v;
+            } else if a == "--wasm-reactor" {
+                g_cli_wasm_reactor = true;
+            } else if a == "--with-source" {
+                g_cli_with_source = true;
+            } else if a == "--recovery" {
+                i += 1;
+                if i >= argc { eprint("error: '--recovery' requires an integer in 1..10\n"); return 2; }
+                str rv = arg_get(i);
+                int rn = 0;
+                bool rok = rv.len > 0;
+                int ri = 0;
+                while ri < rv.len {
+                    u8 ch = rv[ri];
+                    if ch < 48 || ch > 57 { rok = false; break; }
+                    rn = rn * 10 + ((ch - 48) as int);
+                    if rn > 10 { rok = false; break; }
+                    ri += 1;
+                }
+                if !rok || rn < 1 || rn > 10 {
+                    eprint("error: '--recovery' must be an integer in 1..10\n");
+                    return 2;
+                }
+                g_cli_zp_recovery = rn;
+            } else if a == "--pkg-name" {
+                i += 1;
+                if i >= argc { eprint("error: '--pkg-name' requires a value\n"); return 2; }
+                g_cli_zp_name = arg_get(i);
+            } else if a == "--pkg-version" {
+                i += 1;
+                if i >= argc { eprint("error: '--pkg-version' requires a value\n"); return 2; }
+                g_cli_zp_ver = arg_get(i);
+            } else if a == "--pkg-root" {
+                i += 1;
+                if i >= argc { eprint("error: '--pkg-root' requires a directory\n"); return 2; }
+                g_cli_zp_root = arg_get(i);
             } else if a == "--no-dep-lock" {
                 g_cli_no_dep_lock = true;
                 eprint("warning: --no-dep-lock disables @dep identity hash verification; never use in CI or release builds\n");
+            } else if a == "--no-system-pkgs" {
+                g_cli_no_system_pkgs = true;
+            } else if a == "--no-prelude" {
+                g_cli_no_prelude = true;
+            } else if a == "--reproducible" {
+                g_cli_reproducible = true;
             } else if a == "-g" || a == "--debug" {
                 g_dwarf_enabled = true;
             } else if a == "--zir" {
@@ -635,6 +1442,7 @@ fn main() => int {
             } else if str_has_prefix(a, "-l") && a.len > 2 {
                 cli_add_link_lib(str_from_parts(lnk_ptr_add(a.ptr, 2), a.len - 2));
             } else if a == "--" {
+                fwd_start = i + 1;
                 break;
             } else if str_has_prefix(a, "-") {
                 eprint("error: unknown option '");
@@ -651,6 +1459,9 @@ fn main() => int {
             i += 1;
         }
         if g_dwarf_enabled {
+            if g_cli_opt > 0 {
+                eprint("warning: -g overrides optimization level to -O0\n");
+            }
             g_cli_opt = 0;
         }
         if input.len == 0 {
@@ -661,23 +1472,60 @@ fn main() => int {
             return 2;
         }
 
-        int ntarget = resolve_native_target(target_name);
-        if ntarget < 0 {
-            if target_name.len == 0 {
-                eprint("error: unsupported host; pass --target windows-x64|linux-x64|macos-arm64\n");
-            } else {
-                eprint("error: unknown --target (expected windows-x64, linux-x64, or macos-arm64)\n");
-            }
+        if os_id() == OS_WASM || os_id() == OS_WASI {
+            eprint("error: 'zynxc run' is not available inside wasm; use 'zynxc build' and execute via the host runtime\n");
             return 2;
         }
-        if ntarget != host_native_target() {
+        int ntarget = resolve_native_target(target_name);
+        if ntarget < 0 {
+            cli_report_target_err(target_name);
+            return 2;
+        }
+        bool is_wasm_run = target_is_wasm(ntarget);
+        bool is_wow64_run = os_id() == OS_WINDOWS && arch_id() == ARCH_X64 && ntarget == XTARGET_WINDOWS_X86;
+        bool is_x86_compat_linux = os_id() == OS_LINUX && arch_id() == ARCH_X64 && ntarget == XTARGET_LINUX_X86;
+        if ntarget != host_native_target() && !is_wasm_run && !is_wow64_run && !is_x86_compat_linux {
             eprint("error: cannot run a cross-target binary on this host; use 'zynxc build --target <target>' to cross-compile\n");
             return 2;
         }
 
         rc, bin = compile_file_to_native(input, ntarget);
+        diag_finish();
         if rc != 0 {
             return rc;
+        }
+        if is_wasm_run {
+            str runner = cli_find_wasm_runner();
+            if runner.len == 0 {
+                sb_free_xb(&bin);
+                eprint("error: web/zynx-run.mjs not found; cannot execute wasm target\n");
+                return 2;
+            }
+            str wasm_path = "_zynxc_run_tmp.wasm";
+            if !write_file(wasm_path, str_from_parts(bin.data, bin.len)) {
+                sb_free_xb(&bin);
+                eprint("error: failed to write temporary wasm module\n");
+                return 3;
+            }
+            sb_free_xb(&bin);
+            StrBuf wcmd = sb_new();
+            cli_append_quoted_arg(&wcmd, "node");
+            sb_push_byte(&wcmd, 32);
+            cli_append_quoted_arg(&wcmd, runner);
+            sb_push_byte(&wcmd, 32);
+            cli_append_quoted_arg(&wcmd, wasm_path);
+            if fwd_start >= 0 {
+                int fi = fwd_start;
+                while fi < argc {
+                    sb_push_byte(&wcmd, 32);
+                    cli_append_quoted_arg(&wcmd, arg_get(fi));
+                    fi += 1;
+                }
+            }
+            int run_rc = run_cmd(sb_as_str(&wcmd));
+            sb_free(&wcmd);
+            remove_file(wasm_path);
+            return run_rc;
         }
         str exe_path = if os_id() == 2 { "_zynxc_run_tmp.exe" } else { "./_zynxc_run_tmp" };
         if !write_file(exe_path, str_from_parts(bin.data, bin.len)) {
@@ -688,14 +1536,24 @@ fn main() => int {
             return 3;
         }
         sb_free_xb(&bin);
-        int run_rc = run_cmd(exe_path);
+        StrBuf cmd_sb = sb_new();
+        cli_append_quoted_arg(&cmd_sb, exe_path);
+        if fwd_start >= 0 {
+            int fi = fwd_start;
+            while fi < argc {
+                sb_push_byte(&cmd_sb, 32);
+                cli_append_quoted_arg(&cmd_sb, arg_get(fi));
+                fi += 1;
+            }
+        }
+        int run_rc = run_cmd(sb_as_str(&cmd_sb));
+        sb_free(&cmd_sb);
         remove_file(exe_path);
         return run_rc;
     }
 
     eprint("error: unknown command '");
     eprint(cmd);
-    eprint("'\n");
-    print_usage();
+    eprint("'\n  help: run 'zynxc --help'\n");
     return 2;
 }

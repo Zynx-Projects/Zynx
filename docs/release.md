@@ -47,6 +47,7 @@ MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]
   `README.md`、`README.en.md`、`Agent.md`（顶部当前版本行）、
   `docs/{design,grammar,module-loader,runtime-semantics}.md`
   （`bootstrap/README.md`、`bootstrap/bootstrap.lock` 中的历史 `stage0` 来源记录与 `docs/performance.md` 历史基准记录保持原样，仅在 `stage0` 实际轮换时更新。）
+- **文档语言约定**：`docs/` 下所有文档统一使用纯中文；双语文档拆分为 `*.md` 与 `*.en.md`，禁止在同一篇中混写中英文正文与标题（见 [comments.md](./comments.md)）。
 
 ---
 
@@ -67,6 +68,21 @@ MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]
 - **`Beta`**：`X.Y.Z-beta.N`（`N >= 1`）。进入 **Feature Freeze**：拒绝 `MINOR`/`MAJOR` 新特性合入，仅允许 Bug 修复与性能优化。
 - **`RC`**：`X.Y.Z-rc.N`（`N >= 1`）。进入 **Code Freeze**：**强制**三端（`windows-x64` / `linux-x64` / `macos-arm64`）自举固定点、`bootstrap/bootstrap.lock`（`stage0` 与 `std_hash`）校验、`SHA256SUMS.txt` 与 Git tag `vX.Y.Z-rc.N`。
 - **`R`（正式版）**：`X.Y.Z`（无预发布后缀）。必须与最后一个通过验证的 RC 代码完全一致（通常仅变更版本号），**强制**三端锁校验、`zxtest --fixed-point`、三端产物与 `SHA256SUMS.txt`，打 Git tag `vX.Y.Z`。
+
+### 2.1.1 Windows NSIS 安装包静默参数与升级行为
+
+`packaging/windows/zynx.nsi` 默认按当前用户（无 UAC）安装全部 7 个工具、`std/`、`docs/*.md`、`CHANGELOG.md`、`README*.md` 与双许可；选“所有用户”触发 UAC 后会通过 `/SKIPINTRO` 直达目录页。
+
+| 参数 | 说明 |
+| --- | --- |
+| `/S` | 静默安装或卸载 |
+| `/CurrentUser` / `/AllUsers` | 安装范围（静默 `/AllUsers` 无管理员权限返回退出码 `740`） |
+| `/PATH` / `/NOPATH` | 是否将 `$INSTDIR\bin` 加入 `PATH`（默认开启） |
+| `/STDDIR` / `/NOSTDDIR` | 是否写入 `ZYNX_STD_DIR`（默认关闭；`zynxc` 已支持 `<exe_dir>/../std` 自动定位） |
+| `/SHORTCUTS` / `/NOSHORTCUTS` | 是否创建开始菜单快捷方式（默认开启，含开发者命令行、README、docs 与卸载） |
+| `/D=<目录>` | 自定义安装目录（须置于命令行末尾且不加引号） |
+
+覆盖升级会先检测运行中工具占用、清理旧 `std/` 文件（及已有安装目录下的 `docs/*.md`），并在更换目录时自动迁移旧目录受管理的 `PATH` / `ZYNX_STD_DIR`；重装取消勾选原受管环境变量选项时也会主动撤回。
 
 ### 2.2 隐藏开发历史的发布分支（孤儿分支）
 

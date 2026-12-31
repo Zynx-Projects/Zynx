@@ -1,0 +1,78 @@
+import "std/io/console";
+import "std/core/mem";
+import "std/core/option";
+import "std/text/regex";
+import "std/core/result";
+import "std/time/time";
+import "std/collections/vec";
+
+fn main() => int {
+    // 1. Capture groups (date extraction)
+    Regex rDate = match compileRegex("(\\d{4})-(\\d{2})-(\\d{2})") { Ok(r) => r, Err(_) => { return 1; }, };
+    RegexMatch dm = match regexFindCaptures(&rDate, "today=2026-12-28!") { Some(m) => m, None => { return 2; }, };
+    bool dateOk = dm.groupCount == 4 && dm.start == 6 && dm.end == 16
+        && dm.groups[1].start == 6 && dm.groups[1].end == 10
+        && dm.groups[2].start == 11 && dm.groups[2].end == 13
+        && dm.groups[3].start == 14 && dm.groups[3].end == 16;
+    regexMatchFree(&dm);
+    str repDate = regexReplaceFirst(&rDate, "d=2026-12-28", "$2/$3/$1");
+    bool repOk = repDate == "d=12/28/2026";
+    str_free(repDate);
+    regexFree(&rDate);
+    if !dateOk || !repOk { return 3; }
+
+    // 2. Non-greedy quantifier + alternation + anchors + word boundary
+    Regex rLazy = match compileRegex("a.*?b") { Ok(r) => r, Err(_) => { return 4; }, };
+    RegexSpan spLazy = match regexFind(&rLazy, "axxxbyyyb") { Some(s) => s, None => { return 5; }, };
+    regexFree(&rLazy);
+    if spLazy.start != 0 || spLazy.end != 5 { return 6; }
+
+    Regex rWb = match compileRegex("\\bcat\\b") { Ok(r) => r, Err(_) => { return 7; }, };
+    bool wbOk = !regexIsMatch(&rWb, "scatter") && regexIsMatch(&rWb, "a cat naps");
+    regexFree(&rWb);
+    if !wbOk { return 8; }
+
+    // 3. Flags: icase, multiline, dotall
+    Regex rFlag = match compileRegexWithFlags("^hello", REGEX_ICASE | REGEX_MULTILINE) { Ok(r) => r, Err(_) => { return 9; }, };
+    bool fOk = regexIsMatch(&rFlag, "line1\nHeLLo");
+    regexFree(&rFlag);
+    if !fOk { return 10; }
+
+    Regex rDot = match compileRegexWithFlags("a.b", REGEX_DOTALL) { Ok(r) => r, Err(_) => { return 11; }, };
+    bool dOk = regexIsMatch(&rDot, "a\nb");
+    regexFree(&rDot);
+    if !dOk { return 12; }
+
+    // 4. replaceAll, split, escapeRegex
+    Regex rNum = match compileRegex("[0-9]+") { Ok(r) => r, Err(_) => { return 13; }, };
+    str replaced = regexReplaceAll(&rNum, "a12b345c", "#");
+    bool raOk = replaced == "a#b#c";
+    str_free(replaced);
+    Vec<str> parts = Vec<str>();
+    int pc = regexSplit(&rNum, "x1y22z", &parts);
+    bool spOk = pc == 3 && parts.asSlice()[0] == "x" && parts.asSlice()[1] == "y" && parts.asSlice()[2] == "z";
+    regexFree(&rNum);
+    if !raOk || !spOk { return 14; }
+
+    str esc = escapeRegex("a+b*(c)?[0]");
+    Regex rEsc = match compileRegex(esc) { Ok(r) => r, Err(_) => { str_free(esc); return 15; }, };
+    bool escOk = regexIsMatch(&rEsc, "xxa+b*(c)?[0]yy");
+    regexFree(&rEsc);
+    str_free(esc);
+    if !escOk { return 16; }
+
+    // 5. Invalid pattern rejected cleanly
+    bool badRe = match compileRegex("([unclosed") { Ok(_) => false, Err(_) => true, };
+    if !badRe { return 17; }
+
+    // 6. ReDoS immunity test: (a+)+b against 30 'a's + 'c' must finish immediately (< 500ms)
+    Regex rDos = match compileRegex("(a+)+b") { Ok(r) => r, Err(_) => { return 18; }, };
+    int t0 = monotonicNs();
+    bool dosHit = regexIsMatch(&rDos, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac");
+    int elapsedMs = (monotonicNs() - t0) / 1000000;
+    regexFree(&rDos);
+    if dosHit || elapsedMs > 500 { return 19; }
+
+    println("regex=OK");
+    return 0;
+}

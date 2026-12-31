@@ -3,7 +3,7 @@ import "./obj_writer";
 // =========================================================================
 // Deterministic dynamic shared library emitters (pure Zynx, zero external linkers):
 // - macOS ARM64 `.dylib` (`MH_DYLIB`, `LC_DYLD_EXPORTS_TRIE`, ad-hoc SHA-256 signed)
-// - Linux x86-64 `.so` (`ET_DYN`, `.dynsym`, `.dynstr`, SysV `.hash`, `PT_DYNAMIC`)
+// - Linux x86-64 & ARM64 `.so` (`ET_DYN`, `.dynsym`, `.dynstr`, SysV `.hash`, `PT_DYNAMIC`)
 // - Windows x86-64 `.dll` (PE32+ `IMAGE_FILE_DLL` + `DllMain` + `.edata`)
 // =========================================================================
 
@@ -23,10 +23,8 @@ fn dl_push_uleb128(*XByteBuf b, int v0) => void {
 }
 
 fn dl_push_str(*XByteBuf b, str s) => void {
-    int i = 0;
-    while i < s.len {
-        xb_push(b, s[i]);
-        i += 1;
+    if s.len > 0 {
+        xb_append(b, s.ptr, s.len);
     }
 }
 
@@ -82,7 +80,7 @@ fn dl_build_dyld_exports_trie(int text_vmaddr) => XByteBuf {
     while pass < 4 {
         XByteBuf root = xb_new();
         xb_push(&root, 0);
-        xb_push(&root, nexp as u8);
+        dl_push_uleb128(&root, nexp);
         i = 0;
         while i < nexp {
             xb_push(&root, 95); // '_'
@@ -143,6 +141,10 @@ fn dl_patch_arm64_reloc(*u8 code, int coff, int pc, int target, int rk) => void 
         int pc_page = pc & (-4096);
         int tgt_page = target & (-4096);
         int delta = (tgt_page - pc_page) >> 12;
+        if delta < -1048576 || delta > 1048575 {
+            aa_range_err += 1;
+            return;
+        }
         int immlo = (delta & 3) << 29;
         int immhi = ((delta >> 2) & 0x7FFFF) << 5;
         patched = (word & 0x9F00001F) | immlo | immhi;
@@ -150,6 +152,10 @@ fn dl_patch_arm64_reloc(*u8 code, int coff, int pc, int target, int rk) => void 
         int imm12 = (target & 0xFFF) << 10;
         patched = (word & 0xFFC003FF) | imm12;
     } else if rk == ARK_LDR12_8 {
+        if (target & 7) != 0 {
+            aa_range_err += 1;
+            return;
+        }
         int imm12 = ((target & 0xFFF) >> 3) << 10;
         patched = (word & 0xFFC003FF) | imm12;
     }
@@ -235,7 +241,7 @@ fn dl_emit_macho_arm64_dylib(str lib_name) => XByteBuf {
     int str_off = sym_off + nlists.len;
     int cs_off = x_align_up(str_off + strtab.len, 16);
 
-    int n_code_slots = (cs_off + cs_page_sz - 1) / cs_page_sz;
+    int n_code_slots = cs_off / cs_page_sz + (if cs_off % cs_page_sz != 0 { 1 } else { 0 });
     str ident = "zynx_dylib";
     int ident_len = ident.len + 1;
     int cd_hdr_size = 88;
@@ -384,12 +390,12 @@ fn dl_emit_macho_arm64_dylib(str lib_name) => XByteBuf {
     xb_push(&out, 0);
     ow_pad_to(&out, x_align_up(out.len, 8));
 
-    // 9. LC_BUILD_VERSION
+    // 9. LC_BUILD_VERSION (macOS 13.0, matching macho.zx)
     xb_push_u32(&out, 0x32);
     xb_push_u32(&out, 24);
     xb_push_u32(&out, 1);
-    xb_push_u32(&out, 0x000B0000);
-    xb_push_u32(&out, 0x000B0000);
+    xb_push_u32(&out, 0x000D0000);
+    xb_push_u32(&out, 0x000D0000);
     xb_push_u32(&out, 0);
 
     // 10. LC_CODE_SIGNATURE
@@ -404,6 +410,7 @@ fn dl_emit_macho_arm64_dylib(str lib_name) => XByteBuf {
     ow_push_raw(&out, rodata.data, rodata.len);
     ow_pad_to(&out, data_file_off);
     ow_push_zeros(&out, data_len);
+    aa_apply_data_inits(out.data, data_file_off, data_len);
     ow_pad_to(&out, exports_off);
     ow_push_raw(&out, exports_trie.data, exports_trie.len);
     ow_pad_to(&out, sym_off);
@@ -647,6 +654,163 @@ fn dl_emit_elf64_x64_so(str soname) => XByteBuf {
     return out;
 }
 
+fn dl_emit_elf64_arm64_so(str soname) => XByteBuf {
+    XByteBuf code = xb_new();
+    if aa_code_len == 0 {
+        xb_push_u32(&code, 0xD65F03C0);
+    } else {
+        ow_push_raw(&code, aa_code, aa_code_len);
+    }
+
+    XByteBuf dynstr = xb_new();
+    xb_push(&dynstr, 0);
+    int soname_off = dynstr.len;
+    dl_push_str(&dynstr, soname);
+    xb_push(&dynstr, 0);
+
+    int phnum = 4;
+    int headers_end = 64 + phnum * 56;
+    int hash_off = x_align_up(headers_end, 8);
+    int nexp = g_obj_exp_len;
+    int nsyms = 1 + nexp;
+    int nbuckets = if nexp > 0 { nexp } else { 1 };
+    int hash_sz = (2 + nbuckets + nsyms) * 4;
+    int dynsym_off = x_align_up(hash_off + hash_sz, 8);
+    int dynsym_sz = nsyms * 24;
+    int dynstr_off = dynsym_off + dynsym_sz;
+
+    *int sym_name_offs = realloc_bytes(null, (nexp + 1) * 8) as *int;
+    int i = 0;
+    while i < nexp {
+        sym_name_offs[i] = dynstr.len;
+        dl_push_str(&dynstr, g_obj_exp_name[i]);
+        xb_push(&dynstr, 0);
+        i += 1;
+    }
+    int text_off = x_align_up(dynstr_off + dynstr.len, 16);
+    int rodata_off = x_align_up(text_off + code.len, 8);
+    int rx_end = rodata_off + aa_rodata_len;
+
+    int page_align = 0x10000;
+    int rw_file_off = x_align_up(rx_end, page_align);
+    int rw_vaddr = rw_file_off;
+    int dynamic_off = rw_file_off;
+    int dynamic_sz = 9 * 16;
+    int data_off = x_align_up(dynamic_off + dynamic_sz, 8);
+    int rw_end = data_off + aa_data_size;
+
+    i = 0;
+    while i < aa_relocs_len {
+        int coff = aa_relocs[i];
+        int tk = aa_relocs[i + 1];
+        int toff = aa_relocs[i + 2];
+        int rk = aa_relocs[i + 3];
+        i += 4;
+        int target_vaddr = -1;
+        if tk == AREL_CODE { target_vaddr = text_off + toff; }
+        else if tk == AREL_RODATA { target_vaddr = rodata_off + toff; }
+        else if tk == AREL_DATA { target_vaddr = data_off + toff; }
+        else { continue; }
+        dl_patch_arm64_reloc(code.data, coff, text_off + coff, target_vaddr, rk);
+    }
+
+    *int buckets = realloc_bytes(null, nbuckets * 8) as *int;
+    *int chains = realloc_bytes(null, nsyms * 8) as *int;
+    i = 0;
+    while i < nbuckets { buckets[i] = 0; i += 1; }
+    i = 0;
+    while i < nsyms { chains[i] = 0; i += 1; }
+    i = 0;
+    while i < nexp {
+        int sym_idx = i + 1;
+        int b = dl_elf_sysv_hash(g_obj_exp_name[i]) % nbuckets;
+        chains[sym_idx] = buckets[b];
+        buckets[b] = sym_idx;
+        i += 1;
+    }
+
+    XByteBuf out = xb_new();
+    xb_push(&out, 0x7F); xb_push(&out, 69); xb_push(&out, 76); xb_push(&out, 70);
+    xb_push(&out, 2); xb_push(&out, 1); xb_push(&out, 1); xb_push(&out, 0);
+    ow_push_zeros(&out, 8);
+    xb_push_u16(&out, 3);   // ET_DYN
+    xb_push_u16(&out, 183); // EM_AARCH64
+    xb_push_u32(&out, 1);
+    xb_push_u64(&out, 0);
+    xb_push_u64(&out, 64);
+    xb_push_u64(&out, 0);
+    xb_push_u32(&out, 0);
+    xb_push_u16(&out, 64);
+    xb_push_u16(&out, 56);
+    xb_push_u16(&out, phnum);
+    xb_push_u16(&out, 0);
+    xb_push_u16(&out, 0);
+    xb_push_u16(&out, 0);
+
+    // Phdr 0: PT_LOAD RX
+    xb_push_u32(&out, 1); xb_push_u32(&out, 5);
+    xb_push_u64(&out, 0); xb_push_u64(&out, 0); xb_push_u64(&out, 0);
+    xb_push_u64(&out, rx_end); xb_push_u64(&out, rx_end); xb_push_u64(&out, page_align);
+    // Phdr 1: PT_LOAD RW
+    xb_push_u32(&out, 1); xb_push_u32(&out, 6);
+    xb_push_u64(&out, rw_file_off); xb_push_u64(&out, rw_vaddr); xb_push_u64(&out, rw_vaddr);
+    xb_push_u64(&out, rw_end - rw_file_off); xb_push_u64(&out, rw_end - rw_file_off); xb_push_u64(&out, page_align);
+    // Phdr 2: PT_DYNAMIC
+    xb_push_u32(&out, 2); xb_push_u32(&out, 6);
+    xb_push_u64(&out, dynamic_off); xb_push_u64(&out, dynamic_off); xb_push_u64(&out, dynamic_off);
+    xb_push_u64(&out, dynamic_sz); xb_push_u64(&out, dynamic_sz); xb_push_u64(&out, 8);
+    // Phdr 3: PT_GNU_STACK (RW, non-executable)
+    xb_push_u32(&out, 0x6474E551); xb_push_u32(&out, 6);
+    xb_push_u64(&out, 0); xb_push_u64(&out, 0); xb_push_u64(&out, 0);
+    xb_push_u64(&out, 0); xb_push_u64(&out, 0); xb_push_u64(&out, 0x10);
+
+    ow_pad_to(&out, hash_off);
+    xb_push_u32(&out, nbuckets);
+    xb_push_u32(&out, nsyms);
+    i = 0; while i < nbuckets { xb_push_u32(&out, buckets[i]); i += 1; }
+    i = 0; while i < nsyms { xb_push_u32(&out, chains[i]); i += 1; }
+
+    ow_pad_to(&out, dynsym_off);
+    ow_push_zeros(&out, 24);
+    i = 0;
+    while i < nexp {
+        xb_push_u32(&out, sym_name_offs[i]);
+        xb_push(&out, 18); // STB_GLOBAL | STT_FUNC
+        xb_push(&out, 0);
+        xb_push_u16(&out, 1);
+        xb_push_u64(&out, text_off + g_obj_exp_off[i]);
+        xb_push_u64(&out, 0);
+        i += 1;
+    }
+
+    ow_push_raw(&out, dynstr.data, dynstr.len);
+    ow_pad_to(&out, text_off);
+    ow_push_raw(&out, code.data, code.len);
+    ow_pad_to(&out, rodata_off);
+    if aa_rodata_len > 0 { ow_push_raw(&out, aa_rodata, aa_rodata_len); }
+
+    ow_pad_to(&out, dynamic_off);
+    dl_push_dyn(&out, 14, soname_off);
+    dl_push_dyn(&out, 4, hash_off);
+    dl_push_dyn(&out, 5, dynstr_off);
+    dl_push_dyn(&out, 6, dynsym_off);
+    dl_push_dyn(&out, 10, dynstr.len);
+    dl_push_dyn(&out, 11, 24);
+    dl_push_dyn(&out, 0, 0);
+    dl_push_dyn(&out, 0, 0);
+    dl_push_dyn(&out, 0, 0);
+
+    ow_pad_to(&out, data_off);
+    if aa_data_size > 0 { ow_push_zeros(&out, aa_data_size); }
+
+    free(sym_name_offs as *u8);
+    free(buckets as *u8);
+    free(chains as *u8);
+    sb_free_xb(&code);
+    sb_free_xb(&dynstr);
+    return out;
+}
+
 // =========================================================================
 // 3. Windows x86-64 Dynamic Library (`.dll`, PE32+ with `.edata`)
 // =========================================================================
@@ -802,7 +966,7 @@ fn dl_emit_pe32_plus_dll(str dll_name) => XByteBuf {
     xb_push(&out, 80); xb_push(&out, 69); xb_push(&out, 0); xb_push(&out, 0);
     xb_push_u16(&out, 0x8664);
     xb_push_u16(&out, 5);
-    xb_push_u32(&out, 0);
+    xb_push_u32(&out, g_cli_pe_timestamp);
     xb_push_u32(&out, 0);
     xb_push_u32(&out, 0);
     xb_push_u16(&out, 240);

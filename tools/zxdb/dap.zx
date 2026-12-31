@@ -2,10 +2,10 @@
 // Speaks Content-Length framed JSON-RPC over stdin/stdout, backed by standard
 // DWARF v4 & symbol tables via `lib/zynx_binfmt`.
 
-import "std/console";
-import "std/fs";
-import "std/json";
-import "std/mem";
+import "std/io/console";
+import "std/io/fs";
+import "std/text/json";
+import "std/core/mem";
 import "../../lib/zynx_binfmt/dwarf_reader";
 
 struct DapBreakpoint {
@@ -116,11 +116,14 @@ fn dap_read_frame() => (bool, str) {
             int p = 15;
             while p < ls.len && (ls[p] == 32 || ls[p] == 9) { p += 1; }
             int v = 0;
+            bool ov = false;
             while p < ls.len && ls[p] >= 48 && ls[p] <= 57 {
-                v = v * 10 + ((ls[p] as int) - 48);
+                int d = (ls[p] as int) - 48;
+                if v > 16777216 { ov = true; }
+                else { v = v * 10 + d; }
                 p += 1;
             }
-            content_len = v;
+            content_len = if ov { -1 } else { v };
         }
         jb_free(&line);
     }

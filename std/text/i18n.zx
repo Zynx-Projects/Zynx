@@ -1,0 +1,445 @@
+//! Zynx Standard Library: Internationalization & Localization (`import "std/text/i18n";`).
+//! Pure-Zynx BCP 47 `Locale` parsing/fallback, `systemLocale()`, RAII `MessageCatalog`,
+//! `{name}` message formatting, CLDR plural rules, and locale-aware number, currency,
+//! percent, and ISO-token date/time formatting (41 built-in profiles in `std/text/i18n_data.zx`).
+
+import "std/collections/collections";
+import "std/text/i18n_data";
+import "std/core/mem";
+import "std/core/option";
+import "std/sys/os";
+import "std/text/string";
+import "std/time/time";
+import "std/collections/vec";
+
+pub val int PLURAL_ZERO = 0;
+pub val int PLURAL_ONE = 1;
+pub val int PLURAL_TWO = 2;
+pub val int PLURAL_FEW = 3;
+pub val int PLURAL_MANY = 4;
+pub val int PLURAL_OTHER = 5;
+
+pub val int DATE_SHORT = 0;
+pub val int DATE_MEDIUM = 1;
+pub val int DATE_LONG = 2;
+
+/// Parsed BCP 47 locale identifier (`lang[-Script][-REGION]`).
+pub struct Locale {
+    str lang;
+    str script;
+    str region;
+}
+
+fn i18nLowerAscii(u8 ch) => u8 {
+    if ch >= 65 && ch <= 90 { return (ch + 32) as u8; }
+    return ch;
+}
+
+fn i18nUpperAscii(u8 ch) => u8 {
+    if ch >= 97 && ch <= 122 { return (ch - 32) as u8; }
+    return ch;
+}
+
+fn i18nDupCase(str s, int mode) => str {
+    // mode: 0 = lower, 1 = upper, 2 = Title
+    if s.len == 0 { return ""; }
+    *u8 buf = alloc(s.len + 1);
+    if buf == null { return ""; }
+    int i = 0;
+    while i < s.len {
+        if mode == 0 { buf[i] = i18nLowerAscii(s[i]); }
+        else if mode == 1 { buf[i] = i18nUpperAscii(s[i]); }
+        else { buf[i] = if i == 0 { i18nUpperAscii(s[i]) } else { i18nLowerAscii(s[i]) }; }
+        i += 1;
+    }
+    buf[s.len] = 0;
+    return str_from_parts(buf, s.len);
+}
+
+/// Parses a BCP 47 or POSIX locale tag (e.g. `"zh_hans_cn.UTF-8"`, `"en-US"`).
+/// Caller owns heap fields returned in `Locale` (release via `localeFree(&loc)`).
+pub fn parseLocale(str raw) => Locale {
+    int end = raw.len;
+    int i = 0;
+    while i < raw.len {
+        if raw[i] == 46 || raw[i] == 64 { end = i; break; } // strip .UTF-8 or @euro
+        i += 1;
+    }
+    str lang = "";
+    str script = "";
+    str region = "";
+    int p = 0;
+    int part = 0;
+    while p < end {
+        int s = p;
+        while p < end && raw[p] != 45 && raw[p] != 95 { p += 1; }
+        str tok = str_from_parts(&raw.ptr[s], p - s);
+        if tok.len > 0 {
+            if part == 0 {
+                lang = i18nDupCase(tok, 0);
+            } else if tok.len == 4 && script.len == 0 {
+                script = i18nDupCase(tok, 2);
+            } else if (tok.len == 2 || tok.len == 3) && region.len == 0 {
+                region = i18nDupCase(tok, 1);
+            }
+            part += 1;
+        }
+        p += 1;
+    }
+    if lang.len == 0 {
+        lang = strDup("en");
+    }
+    return Locale { lang: lang, script: script, region: region };
+}
+
+/// Releases heap-allocated fields inside a `Locale`.
+pub fn localeFree(*Locale loc) => void {
+    if loc == null { return; }
+    if loc.lang.len > 0 { str_free(loc.lang); loc.lang = ""; }
+    if loc.script.len > 0 { str_free(loc.script); loc.script = ""; }
+    if loc.region.len > 0 { str_free(loc.region); loc.region = ""; }
+}
+
+/// Formats a normalized BCP 47 tag (`"zh-Hans-CN"`, `"en-US"`). Caller owns `str` (`str_free`).
+pub fn formatLocale(Locale loc) => str {
+    StringBuilder sb = StringBuilder();
+    sb.append(loc.lang);
+    if loc.script.len > 0 { sb.append_byte(45); sb.append(loc.script); }
+    if loc.region.len > 0 { sb.append_byte(45); sb.append(loc.region); }
+    return strDup(sb.view());
+}
+
+/// Appends fallback tags (e.g. `["zh-Hans-CN", "zh-CN", "zh", "en-US"]`) into `out`.
+/// Caller owns every pushed `str` (`str_free`).
+pub fn localeFallbackChain(Locale loc, *Vec<str> out) => int {
+    if out == null { return 0; }
+    int n = 0;
+    str full = formatLocale(loc);
+    out.push(full); n += 1;
+    if loc.script.len > 0 && loc.region.len > 0 {
+        StringBuilder lr = StringBuilder();
+        lr.append(loc.lang); lr.append_byte(45); lr.append(loc.region);
+        out.push(strDup(lr.view())); n += 1;
+    }
+    if loc.script.len > 0 || loc.region.len > 0 {
+        out.push(strDup(loc.lang)); n += 1;
+    }
+    out.push(strDup("en-US")); n += 1;
+    return n;
+}
+
+/// Detects the current process locale from `LC_ALL`, `LC_MESSAGES`, `LANG`, defaulting to `"en-US"`.
+pub fn systemLocale() => Locale {
+    str tag = env_get("LC_ALL");
+    if tag.len == 0 { tag = env_get("LC_MESSAGES"); }
+    if tag.len == 0 { tag = env_get("LANG"); }
+    if tag.len == 0 || tag == "C" || tag == "POSIX" {
+        return parseLocale("en-US");
+    }
+    return parseLocale(tag);
+}
+
+/// Resolves the best matching `LocaleProfile` for `loc` along its fallback chain.
+pub fn resolveLocaleProfile(Locale loc) => LocaleProfile {
+    Vec<str> chain = Vec<str>();
+    localeFallbackChain(loc, &chain);
+    []str tags = chain.asSlice();
+    bool hit = false;
+    LocaleProfile prof = LocaleProfile {
+        tag: "en-US", groupSep: ",", decimalSep: ".", percentSuffix: "%",
+        currencySymbol: "$", currencyPrefix: true, currencySpace: false,
+        shortDate: "YYYY-MM-DD", mediumDate: "YYYY-MM-DD", longDate: "YYYY-MM-DD HH:mm",
+        shortTime: "HH:mm", mediumTime: "HH:mm:ss",
+    };
+    int i = 0;
+    while i < tags.len {
+        if !hit {
+            ok, cand = lookupLocaleProfile(tags[i]);
+            if ok {
+                prof = cand;
+                hit = true;
+            }
+        }
+        str_free(tags[i]);
+        i += 1;
+    }
+    return prof;
+}
+
+/// RAII message catalog keyed by `"<locale>:<key>"` with automatic locale fallback lookup.
+pub class MessageCatalog {
+    private HashMap<str, str> entries;
+
+    pub MessageCatalog() {
+        this.entries = HashMap<str, str>(hashStr, eqStr);
+    }
+
+    pub fn put(str localeTag, str key, str message) => void {
+        StringBuilder ck = StringBuilder();
+        ck.append(localeTag);
+        ck.append_byte(58);
+        ck.append(key);
+        this.entries.put(strDup(ck.view()), message);
+    }
+
+    pub fn get(Locale loc, str key) => Option<str> {
+        Vec<str> chain = Vec<str>();
+        localeFallbackChain(loc, &chain);
+        []str tags = chain.asSlice();
+        Option<str> found = Option::None;
+        bool done = false;
+        int i = 0;
+        while i < tags.len {
+            if !done {
+                StringBuilder ck = StringBuilder();
+                ck.append(tags[i]);
+                ck.append_byte(58);
+                ck.append(key);
+                match this.entries.get(ck.view()) {
+                    Some(v) => { found = Option::Some(v); done = true; },
+                    None => {},
+                }
+            }
+            str_free(tags[i]);
+            i += 1;
+        }
+        return found;
+    }
+}
+
+/// Substitutes `{name}` placeholders in `tpl` using parallel `names`/`vals` slices.
+/// Supports `{{` and `}}` literal brace escapes. Caller owns returned `str` (`str_free`).
+pub fn formatMessage(str tpl, []str names, []str vals) => str {
+    StringBuilder sb = StringBuilder();
+    int count = if names.len < vals.len { names.len } else { vals.len };
+    int i = 0;
+    while i < tpl.len {
+        u8 ch = tpl[i];
+        if ch == 123 {
+            if i + 1 < tpl.len && tpl[i + 1] == 123 {
+                sb.append_byte(123); i += 2; continue;
+            }
+            int close = i + 1;
+            while close < tpl.len && tpl[close] != 125 { close += 1; }
+            if close < tpl.len {
+                str key = str_from_parts(&tpl.ptr[i + 1], close - i - 1);
+                bool matched = false;
+                int k = 0;
+                while k < count {
+                    if names[k] == key {
+                        sb.append(vals[k]);
+                        matched = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !matched {
+                    sb.append_byte(123); sb.append(key); sb.append_byte(125);
+                }
+                i = close + 1;
+                continue;
+            }
+        } else if ch == 125 && i + 1 < tpl.len && tpl[i + 1] == 125 {
+            sb.append_byte(125); i += 2; continue;
+        }
+        sb.append_byte(ch);
+        i += 1;
+    }
+    return strDup(sb.view());
+}
+
+/// Returns the CLDR cardinal plural category (`PLURAL_*`) for integer `n` in `loc`.
+pub fn pluralCategory(Locale loc, int n0) => int {
+    // Store magnitude as non-positive so INT_MIN never overflows `0 - n0`.
+    int n = if n0 < 0 { n0 } else { 0 - n0 };
+    str l = loc.lang;
+    // East/Southeast Asian invariant languages
+    if l == "zh" || l == "ja" || l == "ko" || l == "th" || l == "vi" || l == "id" || l == "ms" {
+        return PLURAL_OTHER;
+    }
+    // French / Portuguese (0 and 1 are singular)
+    if l == "fr" || l == "hi" {
+        return if n == 0 || n == -1 { PLURAL_ONE } else { PLURAL_OTHER };
+    }
+    // Russian / Ukrainian (East Slavic)
+    if l == "ru" || l == "uk" {
+        int m10 = 0 - (n % 10);
+        int m100 = 0 - (n % 100);
+        if m10 == 1 && m100 != 11 { return PLURAL_ONE; }
+        if m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) { return PLURAL_FEW; }
+        return PLURAL_MANY;
+    }
+    // Polish
+    if l == "pl" {
+        int m10 = 0 - (n % 10);
+        int m100 = 0 - (n % 100);
+        if n == -1 { return PLURAL_ONE; }
+        if m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) { return PLURAL_FEW; }
+        return PLURAL_MANY;
+    }
+    // Czech / Slovak
+    if l == "cs" || l == "sk" {
+        if n == -1 { return PLURAL_ONE; }
+        if n <= -2 && n >= -4 { return PLURAL_FEW; }
+        return PLURAL_OTHER;
+    }
+    // Arabic
+    if l == "ar" {
+        int m100 = 0 - (n % 100);
+        if n == 0 { return PLURAL_ZERO; }
+        if n == -1 { return PLURAL_ONE; }
+        if n == -2 { return PLURAL_TWO; }
+        if m100 >= 3 && m100 <= 10 { return PLURAL_FEW; }
+        if m100 >= 11 && m100 <= 99 { return PLURAL_MANY; }
+        return PLURAL_OTHER;
+    }
+    // Default (English, German, Spanish, Italian, Dutch, Nordic, Turkish, Greek, etc.)
+    return if n == -1 { PLURAL_ONE } else { PLURAL_OTHER };
+}
+
+/// Selects between `one` and `other` forms according to `loc`.
+pub fn selectPlural(Locale loc, int n, str oneForm, str otherForm) => str {
+    return if pluralCategory(loc, n) == PLURAL_ONE { oneForm } else { otherForm };
+}
+
+/// Selects among full CLDR plural forms according to `loc`.
+pub fn selectPluralFull(Locale loc, int n, str zeroF, str oneF, str twoF, str fewF, str manyF, str otherF) => str {
+    int cat = pluralCategory(loc, n);
+    if cat == PLURAL_ZERO && zeroF.len > 0 { return zeroF; }
+    if cat == PLURAL_ONE && oneF.len > 0 { return oneF; }
+    if cat == PLURAL_TWO && twoF.len > 0 { return twoF; }
+    if cat == PLURAL_FEW && fewF.len > 0 { return fewF; }
+    if cat == PLURAL_MANY && manyF.len > 0 { return manyF; }
+    return otherF;
+}
+
+fn i18nAppendGroupedInt(*StringBuilder sb, int absVal, str groupSep) => void {
+    *u8 tmp = alloc(32);
+    if tmp == null { sb.append_int(absVal); return; }
+    int k = 0;
+    int v = absVal;
+    if v == 0 {
+        tmp[0] = 48; k = 1;
+    } else {
+        while v > 0 {
+            tmp[k] = (48 + (v % 10)) as u8;
+            v = v / 10;
+            k += 1;
+        }
+    }
+    int i = k - 1;
+    while i >= 0 {
+        sb.append_byte(tmp[i]);
+        if i > 0 && (i % 3) == 0 && groupSep.len > 0 {
+            sb.append(groupSep);
+        }
+        i -= 1;
+    }
+    free(tmp);
+}
+
+/// Formats an integer with locale grouping separators. Caller owns `str` (`str_free`).
+pub fn formatIntLocalized(Locale loc, int value) => str {
+    LocaleProfile prof = resolveLocaleProfile(loc);
+    StringBuilder sb = StringBuilder();
+    if value < 0 {
+        sb.append_byte(45);
+        i18nAppendGroupedInt(&sb, 0 - value, prof.groupSep);
+    } else {
+        i18nAppendGroupedInt(&sb, value, prof.groupSep);
+    }
+    return strDup(sb.view());
+}
+
+/// Formats a floating-point number with `decimals` fractional digits using locale separators.
+/// Caller owns returned `str` (`str_free`).
+pub fn formatNumber(Locale loc, float value, int decimals) => str {
+    LocaleProfile prof = resolveLocaleProfile(loc);
+    int p = if decimals < 0 { 0 } else if decimals > 9 { 9 } else { decimals };
+    bool neg = value < 0.0;
+    float av = if neg { 0.0 - value } else { value };
+    int scale = 1;
+    int k = 0;
+    while k < p { scale = scale * 10; k += 1; }
+    int intPart = av as int;
+    float frac = av - (intPart as float);
+    int fracInt = (frac * (scale as float) + 0.5) as int;
+    if p > 0 && fracInt >= scale {
+        fracInt -= scale;
+        intPart += 1;
+    }
+    if p == 0 && frac >= 0.5 {
+        intPart += 1;
+    }
+    StringBuilder sb = StringBuilder();
+    if neg { sb.append_byte(45); }
+    i18nAppendGroupedInt(&sb, intPart, prof.groupSep);
+    if p > 0 {
+        sb.append(prof.decimalSep);
+        *u8 ftmp = alloc(16);
+        if ftmp != null {
+            int fv = fracInt;
+            k = 0;
+            while k < p {
+                ftmp[p - 1 - k] = (48 + (fv % 10)) as u8;
+                fv = fv / 10;
+                k += 1;
+            }
+            sb.append(str_from_parts(ftmp, p));
+            free(ftmp);
+        }
+    }
+    return strDup(sb.view());
+}
+
+/// Formats `ratio` (e.g. `0.256` -> `"25.6%"`) using locale rules. Caller owns `str` (`str_free`).
+pub fn formatPercent(Locale loc, float ratio, int decimals) => str {
+    LocaleProfile prof = resolveLocaleProfile(loc);
+    str num = formatNumber(loc, ratio * 100.0, decimals);
+    StringBuilder sb = StringBuilder();
+    sb.append(num);
+    str_free(num);
+    sb.append(prof.percentSuffix);
+    return strDup(sb.view());
+}
+
+/// Formats `amount` as currency using locale rules (or `symbolOverride` if non-empty).
+/// Caller owns returned `str` (`str_free`).
+pub fn formatCurrency(Locale loc, float amount, str symbolOverride) => str {
+    LocaleProfile prof = resolveLocaleProfile(loc);
+    str sym = if symbolOverride.len > 0 { symbolOverride } else { prof.currencySymbol };
+    bool neg = amount < 0.0;
+    float av = if neg { 0.0 - amount } else { amount };
+    str num = formatNumber(loc, av, 2);
+    StringBuilder sb = StringBuilder();
+    if neg { sb.append_byte(45); }
+    if prof.currencyPrefix {
+        sb.append(sym);
+        if prof.currencySpace { sb.append_byte(32); }
+        sb.append(num);
+    } else {
+        sb.append(num);
+        if prof.currencySpace { sb.append_byte(32); }
+        sb.append(sym);
+    }
+    str_free(num);
+    return strDup(sb.view());
+}
+
+/// Formats a calendar date according to `loc` and `style` (`DATE_SHORT`/`DATE_MEDIUM`/`DATE_LONG`).
+/// Caller owns returned `str` (`str_free`).
+pub fn formatLocalizedDate(Locale loc, DateTime dt, int style) => str {
+    LocaleProfile prof = resolveLocaleProfile(loc);
+    str pat = if style == DATE_SHORT { prof.shortDate }
+    else if style == DATE_LONG { prof.longDate }
+    else { prof.mediumDate };
+    return formatDateTime(dt, pat);
+}
+
+/// Formats a time-of-day according to `loc` and `style` (`DATE_SHORT` or `DATE_MEDIUM`).
+/// Caller owns returned `str` (`str_free`).
+pub fn formatLocalizedTime(Locale loc, DateTime dt, int style) => str {
+    LocaleProfile prof = resolveLocaleProfile(loc);
+    str pat = if style == DATE_SHORT { prof.shortTime } else { prof.mediumTime };
+    return formatDateTime(dt, pat);
+}

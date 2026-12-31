@@ -1,10 +1,10 @@
 // Live CLI Session Driver for `zxdb run <binary> [--break <sym|file:line|0xaddr>]`.
-// Uses isolated `std/dbg` and standard DWARF v4 via `lib/zynx_binfmt`.
+// Uses isolated `std/diag/dbg` and standard DWARF v4 via `lib/zynx_binfmt`.
 
-import "std/console";
-import "std/dbg";
-import "std/fs";
-import "std/mem";
+import "std/io/console";
+import "std/diag/dbg";
+import "std/io/fs";
+import "std/core/mem";
 import "../../lib/zynx_binfmt/dwarf_reader";
 
 fn cr_print_hex(int v) => void {
@@ -79,12 +79,17 @@ fn cmd_run(str bin_path, str break_spec) => int {
     }
     DwProgram dw = dw_parse(&img);
 
+    DbgRegLayout rl = dbg_reg_layout();
     print("zxdb: target=");
     print(bin_path);
     print(" backend=");
     print(dbg_platform_backend_name());
+    print(" regs=");
+    print(rl.name);
     print(" format=");
     print(bf_format_name(img.format));
+    print(" arch=");
+    print(img.arch);
     print("\n");
 
     if break_spec.len > 0 {

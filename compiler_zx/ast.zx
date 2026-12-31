@@ -298,6 +298,8 @@ int g_item_allow_unwrap_cap = 0;
 *int g_item_is_async = null;
 int g_item_is_async_cap = 0;
 int g_pending_is_async = 0;
+*str g_item_fut_cancel = null;
+int g_item_fut_cancel_cap = 0;
 *int g_cmethod_allow = null;
 int g_cmethod_allow_cap = 0;
 int g_pending_cmethod_allow = 0;
@@ -403,6 +405,36 @@ int g_entry_mod_id = 0;
 int g_imp_len = 0;
 int g_imp_cap = 0;
 
+*int g_mod_is_prelude = null;
+int g_mod_is_prelude_cap = 0;
+
+fn mod_mark_prelude(int mid) => void {
+    if mid < 0 { return; }
+    if mid >= g_mod_is_prelude_cap {
+        int ncap = if g_mod_is_prelude_cap == 0 { 64 } else { g_mod_is_prelude_cap };
+        while ncap <= mid { ncap = ncap * 2; }
+        int old_cap = g_mod_is_prelude_cap;
+        g_mod_is_prelude = realloc_bytes(g_mod_is_prelude as *u8, ncap * 8) as *int;
+        int i = old_cap;
+        while i < ncap { g_mod_is_prelude[i] = 0; i += 1; }
+        g_mod_is_prelude_cap = ncap;
+    }
+    g_mod_is_prelude[mid] = 1;
+}
+
+fn mod_is_prelude(int mid) => bool {
+    if mid < 0 || mid >= g_mod_is_prelude_cap { return false; }
+    return g_mod_is_prelude[mid] != 0;
+}
+
+fn mod_prelude_reset() => void {
+    int i = 0;
+    while i < g_mod_is_prelude_cap {
+        g_mod_is_prelude[i] = 0;
+        i += 1;
+    }
+}
+
 *ParamNode g_params = null;
 int g_params_len = 0;
 int g_params_cap = 0;
@@ -448,6 +480,8 @@ int g_exprs_len = 0;
 int g_exprs_cap = 0;
 *str g_expr_arg_names = null;
 int g_expr_arg_names_cap = 0;
+*int g_expr_move_sym = null;
+int g_expr_move_sym_cap = 0;
 
 struct ClassFieldNode {
     int vis;
@@ -700,6 +734,11 @@ fn add_item(ItemNode it) => int {
         g_item_is_async = realloc_bytes(g_item_is_async as *u8, ascap * sizeof(int)) as *int;
         g_item_is_async_cap = ascap;
     }
+    if g_items_len >= g_item_fut_cancel_cap {
+        int fccap = if g_item_fut_cancel_cap == 0 { 64 } else { g_item_fut_cancel_cap * 2 };
+        g_item_fut_cancel = realloc_bytes(g_item_fut_cancel as *u8, fccap * sizeof(str)) as *str;
+        g_item_fut_cancel_cap = fccap;
+    }
     if g_items_len >= g_item_attr_cap {
         int xcap = if g_item_attr_cap == 0 { 64 } else { g_item_attr_cap * 2 };
         g_item_dep_start = realloc_bytes(g_item_dep_start as *u8, xcap * sizeof(int)) as *int;
@@ -722,6 +761,7 @@ fn add_item(ItemNode it) => int {
     g_item_mod[id] = g_cur_mod_id;
     g_item_allow_unwrap[id] = 0;
     g_item_is_async[id] = 0;
+    g_item_fut_cancel[id] = "";
     g_item_dep_start[id] = 0;
     g_item_dep_len[id] = 0;
     g_item_bind_spec[id] = "";
@@ -750,6 +790,24 @@ fn add_item(ItemNode it) => int {
     return id;
 }
 
+fn mod_alias_sanitize(str s) => str {
+    bool has_dash = false;
+    int i = 0;
+    while i < s.len {
+        if s[i] == 45 { has_dash = true; break; }
+        i += 1;
+    }
+    if !has_dash { return s; }
+    *u8 out = alloc(s.len + 1);
+    i = 0;
+    while i < s.len {
+        out[i] = if s[i] == 45 { 95 } else { s[i] };
+        i += 1;
+    }
+    out[s.len] = 0;
+    return str_from_parts(out, s.len);
+}
+
 fn mod_default_alias(str path_in) => str {
     int end = path_in.len;
     while end > 0 && (path_in[end - 1] == 47 || path_in[end - 1] == 92) {
@@ -775,16 +833,16 @@ fn mod_default_alias(str path_in) => str {
         }
         str parent = str_slice(path_in, pslash + 1, slash);
         if parent.len > 0 && parent != "." && parent != ".." {
-            return parent;
+            return mod_alias_sanitize(parent);
         }
     }
     if base.len > 3 {
         str tail3 = str_slice(base, base.len - 3, base.len);
         if tail3 == ".zx" || tail3 == ".zm" || tail3 == ".zp" {
-            return str_slice(base, 0, base.len - 3);
+            return mod_alias_sanitize(str_slice(base, 0, base.len - 3));
         }
     }
-    return base;
+    return mod_alias_sanitize(base);
 }
 
 fn mod_find_by_key(str key) => int {
@@ -993,9 +1051,15 @@ fn add_expr(ExprNode e) => int {
         g_expr_arg_names = realloc_bytes(g_expr_arg_names as *u8, acap * sizeof(str)) as *str;
         g_expr_arg_names_cap = acap;
     }
+    if g_exprs_len >= g_expr_move_sym_cap {
+        int mcap = if g_expr_move_sym_cap == 0 { 512 } else { g_expr_move_sym_cap * 2 };
+        g_expr_move_sym = realloc_bytes(g_expr_move_sym as *u8, mcap * sizeof(int)) as *int;
+        g_expr_move_sym_cap = mcap;
+    }
     int id = g_exprs_len;
     g_exprs[id] = e;
     g_expr_arg_names[id] = "";
+    g_expr_move_sym[id] = -1;
     g_exprs_len += 1;
     return id;
 }

@@ -1,22 +1,312 @@
-import "./core";
+import "./explain";
 
 // =========================================================================
-// Section 2: Diagnostics & Error State
+// Section 2: Diagnostics, Source Snippets & Error State
 // =========================================================================
 
 int g_had_error = 0;
+int g_diag_errors = 0;
+int g_diag_warnings = 0;
+bool g_diag_short = false;
 str g_cur_file = "";
+str g_diag_cur_src = "";
+str g_diag_cwd = "";
+int g_diag_active_mod = -1;
 
-fn diag_error(str code, str msg, int line, int col) => void {
-    g_had_error = 1;
-    eprint("error[");
+// Per-module display path & source registry (indexed by mod_id).
+*str g_diag_mod_files = null;
+*str g_diag_mod_srcs = null;
+int g_diag_mod_cap = 0;
+
+// Deduplication ring for identical (code, file, line, col).
+*str g_diag_seen_code = null;
+*str g_diag_seen_file = null;
+*int g_diag_seen_line = null;
+*int g_diag_seen_col = null;
+int g_diag_seen_len = 0;
+int g_diag_seen_cap = 0;
+
+// Pending related source locations for the next emitted diagnostic.
+*str g_diag_note_file = null;
+*int g_diag_note_line = null;
+*int g_diag_note_col = null;
+*str g_diag_note_label = null;
+int g_diag_note_len = 0;
+int g_diag_note_cap = 0;
+
+val int DIAG_MAX_CODE_LINES = 10;
+
+fn diag_reset_run() => void {
+    g_had_error = 0;
+    g_diag_errors = 0;
+    g_diag_warnings = 0;
+    g_diag_active_mod = -1;
+    g_diag_cur_src = "";
+    g_diag_seen_len = 0;
+    g_diag_note_len = 0;
+}
+
+fn diag_set_cwd(str cwd) => void {
+    StrBuf sb = sb_new();
+    int i = 0;
+    while i < cwd.len {
+        u8 ch = cwd[i];
+        u8 out_ch = if ch == 92 { 47 as u8 } else { ch };
+        sb_push_byte(&sb, out_ch);
+        i += 1;
+    }
+    while sb.len > 1 && sb.data[sb.len - 1] == 47 {
+        sb.len -= 1;
+        sb.data[sb.len] = 0;
+    }
+    g_diag_cwd = sb_clone_str(&sb);
+    sb_free(&sb);
+}
+
+fn diag_lower_ascii(u8 c) => u8 {
+    if c >= 65 && c <= 90 { return (c + 32) as u8; }
+    return c;
+}
+
+fn diag_display_path(str p) => str {
+    if p.len == 0 { return p; }
+    StrBuf sb = sb_new();
+    int i = 0;
+    while i < p.len {
+        u8 ch = p[i];
+        u8 out_ch = if ch == 92 { 47 as u8 } else { ch };
+        sb_push_byte(&sb, out_ch);
+        i += 1;
+    }
+    str norm = sb_as_str(&sb);
+    if g_diag_cwd.len > 0 && norm.len > g_diag_cwd.len + 1 {
+        bool ci = os_id() == OS_WINDOWS;
+        bool match_pref = true;
+        int k = 0;
+        while k < g_diag_cwd.len {
+            u8 a = norm[k];
+            u8 b = g_diag_cwd[k];
+            if ci {
+                a = diag_lower_ascii(a);
+                b = diag_lower_ascii(b);
+            }
+            if a != b { match_pref = false; break; }
+            k += 1;
+        }
+        if match_pref && norm[g_diag_cwd.len] == 47 {
+            str rel = str_slice(norm, g_diag_cwd.len + 1, norm.len);
+            sb_free(&sb);
+            return rel;
+        }
+    }
+    str out = sb_clone_str(&sb);
+    sb_free(&sb);
+    return out;
+}
+
+fn diag_ensure_mod_cap(int mod_id) => void {
+    if mod_id < g_diag_mod_cap { return; }
+    int ncap = if g_diag_mod_cap == 0 { 64 } else { g_diag_mod_cap };
+    while ncap <= mod_id { ncap = ncap * 2; }
+    *str nf = alloc(ncap * sizeof(str)) as *str;
+    *str ns = alloc(ncap * sizeof(str)) as *str;
+    int i = 0;
+    while i < ncap {
+        nf[i] = if i < g_diag_mod_cap { g_diag_mod_files[i] } else { "" };
+        ns[i] = if i < g_diag_mod_cap { g_diag_mod_srcs[i] } else { "" };
+        i += 1;
+    }
+    if g_diag_mod_files != null { free(g_diag_mod_files as *u8); }
+    if g_diag_mod_srcs != null { free(g_diag_mod_srcs as *u8); }
+    g_diag_mod_files = nf;
+    g_diag_mod_srcs = ns;
+    g_diag_mod_cap = ncap;
+}
+
+fn diag_register_mod(int mod_id, str display_name, str src) => void {
+    if mod_id < 0 { return; }
+    diag_ensure_mod_cap(mod_id);
+    g_diag_mod_files[mod_id] = display_name;
+    g_diag_mod_srcs[mod_id] = src;
+}
+
+fn diag_set_mod(int mod_id) => void {
+    g_diag_active_mod = mod_id;
+}
+
+fn diag_set_src(str file, str src) => void {
+    g_cur_file = file;
+    g_diag_cur_src = src;
+}
+
+fn diag_active_file() => str {
+    if g_diag_active_mod >= 0 && g_diag_active_mod < g_diag_mod_cap {
+        str f = g_diag_mod_files[g_diag_active_mod];
+        if f.len > 0 { return f; }
+    }
+    return g_cur_file;
+}
+
+fn diag_find_src_for_file(str file) => str {
+    if g_diag_active_mod >= 0 && g_diag_active_mod < g_diag_mod_cap {
+        if g_diag_mod_files[g_diag_active_mod] == file {
+            return g_diag_mod_srcs[g_diag_active_mod];
+        }
+    }
+    int i = 0;
+    while i < g_diag_mod_cap {
+        if g_diag_mod_files[i].len > 0 && g_diag_mod_files[i] == file {
+            return g_diag_mod_srcs[i];
+        }
+        i += 1;
+    }
+    if g_cur_file == file { return g_diag_cur_src; }
+    return "";
+}
+
+fn diag_note_reset() => void {
+    g_diag_note_len = 0;
+}
+
+fn diag_note_add_file(str file, int line, int col, str label) => void {
+    if line <= 0 || file.len == 0 { return; }
+    if g_diag_note_len >= g_diag_note_cap {
+        int ncap = if g_diag_note_cap == 0 { 16 } else { g_diag_note_cap * 2 };
+        g_diag_note_file = realloc_bytes(g_diag_note_file as *u8, ncap * sizeof(str)) as *str;
+        g_diag_note_line = realloc_bytes(g_diag_note_line as *u8, ncap * sizeof(int)) as *int;
+        g_diag_note_col = realloc_bytes(g_diag_note_col as *u8, ncap * sizeof(int)) as *int;
+        g_diag_note_label = realloc_bytes(g_diag_note_label as *u8, ncap * sizeof(str)) as *str;
+        g_diag_note_cap = ncap;
+    }
+    int idx = g_diag_note_len;
+    g_diag_note_file[idx] = file;
+    g_diag_note_line[idx] = line;
+    g_diag_note_col[idx] = if col < 1 { 1 } else { col };
+    g_diag_note_label[idx] = label;
+    g_diag_note_len += 1;
+}
+
+fn diag_note_add(int mod_id, int line, int col, str label) => void {
+    str file = if mod_id >= 0 && mod_id < g_diag_mod_cap { g_diag_mod_files[mod_id] } else { diag_active_file() };
+    diag_note_add_file(file, line, col, label);
+}
+
+fn diag_is_dup(str code, str file, int line, int col) => bool {
+    int i = 0;
+    while i < g_diag_seen_len {
+        if g_diag_seen_line[i] == line && g_diag_seen_col[i] == col
+            && g_diag_seen_code[i] == code && g_diag_seen_file[i] == file {
+            return true;
+        }
+        i += 1;
+    }
+    if g_diag_seen_len >= g_diag_seen_cap {
+        int ncap = if g_diag_seen_cap == 0 { 64 } else { g_diag_seen_cap * 2 };
+        g_diag_seen_code = realloc_bytes(g_diag_seen_code as *u8, ncap * sizeof(str)) as *str;
+        g_diag_seen_file = realloc_bytes(g_diag_seen_file as *u8, ncap * sizeof(str)) as *str;
+        g_diag_seen_line = realloc_bytes(g_diag_seen_line as *u8, ncap * sizeof(int)) as *int;
+        g_diag_seen_col = realloc_bytes(g_diag_seen_col as *u8, ncap * sizeof(int)) as *int;
+        g_diag_seen_cap = ncap;
+    }
+    int idx = g_diag_seen_len;
+    g_diag_seen_code[idx] = code;
+    g_diag_seen_file[idx] = file;
+    g_diag_seen_line[idx] = line;
+    g_diag_seen_col[idx] = col;
+    g_diag_seen_len += 1;
+    return false;
+}
+
+// Emits one source line (tabs expanded to 4 spaces, long lines windowed) plus a caret line.
+fn diag_emit_snippet(str file, int line, int col) => bool {
+    if line <= 0 { return false; }
+    str src = diag_find_src_for_file(file);
+    if src.len == 0 { return false; }
+    int cur = 1;
+    int pos = 0;
+    while pos < src.len && cur < line {
+        if src[pos] == 10 { cur += 1; }
+        pos += 1;
+    }
+    if cur != line || pos > src.len { return false; }
+    int end = pos;
+    while end < src.len && src[end] != 10 && src[end] != 13 {
+        end += 1;
+    }
+    // Expand tabs to 4 spaces while tracking the visual caret column.
+    StrBuf expanded = sb_new();
+    int eff_col = if col < 1 { 1 } else { col };
+    int caret = 0;
+    int i = pos;
+    while i < end {
+        if i - pos == eff_col - 1 { caret = expanded.len; }
+        u8 ch = src[i];
+        if ch == 9 {
+            sb_push(&expanded, "    ");
+        } else {
+            sb_push_byte(&expanded, ch);
+        }
+        i += 1;
+    }
+    if eff_col - 1 >= end - pos {
+        caret = expanded.len;
+    }
+    int vstart = 0;
+    int vend = expanded.len;
+    bool cut_l = false;
+    bool cut_r = false;
+    if vend > 100 {
+        vstart = caret - 40;
+        if vstart < 0 { vstart = 0; }
+        vend = vstart + 100;
+        if vend > expanded.len {
+            vend = expanded.len;
+            vstart = vend - 100;
+            if vstart < 0 { vstart = 0; }
+        }
+        cut_l = vstart > 0;
+        cut_r = vend < expanded.len;
+    }
+    eprint("   | ");
+    if cut_l { eprint("..."); }
+    str vis = str_slice(sb_as_str(&expanded), vstart, vend);
+    eprint(vis);
+    if cut_r { eprint("..."); }
+    eprint("\n   | ");
+    int pad = (caret - vstart) + (if cut_l { 3 } else { 0 });
+    if pad < 0 { pad = 0; }
+    int p = 0;
+    while p < pad {
+        eprint(" ");
+        p += 1;
+    }
+    eprint("^\n");
+    sb_free(&expanded);
+    return true;
+}
+
+fn diag_emit_one(bool is_err, str code, str msg, int line, int col, str help) => void {
+    str raw_file = diag_active_file();
+    if line > 0 && diag_is_dup(code, raw_file, line, col) {
+        diag_note_reset();
+        return;
+    }
+    if is_err {
+        g_had_error = 1;
+        g_diag_errors += 1;
+    } else {
+        g_diag_warnings += 1;
+    }
+    eprint(if is_err { "error[" } else { "warning[" });
     eprint(code);
     eprint("]: ");
     eprint(msg);
     eprint("\n");
+    int code_lines_shown = 0;
     if line > 0 {
+        str disp = diag_display_path(raw_file);
         eprint("  --> ");
-        eprint(g_cur_file);
+        eprint(disp);
         eprint(":");
         StrBuf sb = sb_new();
         sb_push_int(&sb, line);
@@ -25,26 +315,100 @@ fn diag_error(str code, str msg, int line, int col) => void {
         sb_push(&sb, "\n");
         eprint(sb_as_str(&sb));
         sb_free(&sb);
+        if !g_diag_short && diag_emit_snippet(raw_file, line, col) {
+            code_lines_shown = 1;
+        }
     }
+    // Emit queued related code locations up to 10 total source lines.
+    if !g_diag_short && g_diag_note_len > 0 {
+        int ni = 0;
+        int hidden = 0;
+        while ni < g_diag_note_len {
+            if code_lines_shown >= DIAG_MAX_CODE_LINES {
+                hidden += 1;
+                ni += 1;
+                continue;
+            }
+            str nf = g_diag_note_file[ni];
+            int nl = g_diag_note_line[ni];
+            int nc = g_diag_note_col[ni];
+            str nlabel = g_diag_note_label[ni];
+            str ndisp = diag_display_path(nf);
+            eprint("  note: ");
+            eprint(nlabel);
+            eprint(" (");
+            eprint(ndisp);
+            eprint(":");
+            StrBuf nb = sb_new();
+            sb_push_int(&nb, nl);
+            sb_push(&nb, ":");
+            sb_push_int(&nb, nc);
+            sb_push(&nb, ")\n");
+            eprint(sb_as_str(&nb));
+            sb_free(&nb);
+            if diag_emit_snippet(nf, nl, nc) {
+                code_lines_shown += 1;
+            }
+            ni += 1;
+        }
+        if hidden > 0 {
+            StrBuf hb = sb_new();
+            sb_push(&hb, "  note: ... (");
+            sb_push_int(&hb, hidden);
+            sb_push(&hb, " more related location(s))\n");
+            eprint(sb_as_str(&hb));
+            sb_free(&hb);
+        }
+    }
+    diag_note_reset();
+    // Always show an actionable fix when available (contextual help wins over table fallback).
+    str eff_help = help;
+    if eff_help.len == 0 && !g_diag_short {
+        eff_help = explain_default_fix(code);
+    }
+    if eff_help.len > 0 {
+        eprint("  help: ");
+        eprint(eff_help);
+        eprint("\n");
+    }
+}
+
+fn diag_error_h(str code, str msg, int line, int col, str help) => void {
+    diag_emit_one(true, code, msg, line, col, help);
+}
+
+fn diag_warning_h(str code, str msg, int line, int col, str help) => void {
+    diag_emit_one(false, code, msg, line, col, help);
+}
+
+fn diag_error(str code, str msg, int line, int col) => void {
+    diag_emit_one(true, code, msg, line, col, "");
 }
 
 fn diag_warning(str code, str msg, int line, int col) => void {
-    eprint("warning[");
-    eprint(code);
-    eprint("]: ");
-    eprint(msg);
-    eprint("\n");
-    if line > 0 {
-        eprint("  --> ");
-        eprint(g_cur_file);
-        eprint(":");
-        StrBuf sb = sb_new();
-        sb_push_int(&sb, line);
-        sb_push(&sb, ":");
-        sb_push_int(&sb, col);
-        sb_push(&sb, "\n");
-        eprint(sb_as_str(&sb));
-        sb_free(&sb);
-    }
+    diag_emit_one(false, code, msg, line, col, "");
 }
 
+fn diag_finish() => void {
+    if g_diag_short { return; }
+    if g_diag_errors == 0 && g_diag_warnings == 0 { return; }
+    StrBuf sb = sb_new();
+    if g_diag_errors > 0 {
+        sb_push(&sb, "error: aborting due to ");
+        sb_push_int(&sb, g_diag_errors);
+        sb_push(&sb, if g_diag_errors == 1 { " error" } else { " errors" });
+        if g_diag_warnings > 0 {
+            sb_push(&sb, "; ");
+            sb_push_int(&sb, g_diag_warnings);
+            sb_push(&sb, if g_diag_warnings == 1 { " warning" } else { " warnings" });
+        }
+        sb_push(&sb, "\n");
+    } else {
+        sb_push(&sb, "warning: ");
+        sb_push_int(&sb, g_diag_warnings);
+        sb_push(&sb, if g_diag_warnings == 1 { " warning" } else { " warnings" });
+        sb_push(&sb, "\n");
+    }
+    eprint(sb_as_str(&sb));
+    sb_free(&sb);
+}

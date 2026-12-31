@@ -1,4 +1,4 @@
-import "std/result";
+import "std/core/result";
 
 fn main() => Result<int, str> {
     int v = try 42;

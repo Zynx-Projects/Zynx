@@ -165,7 +165,7 @@ cd ../Zynx-Seed && cargo test --release --test performance -- --ignored --nocapt
 ## 2026-12-24：macOS ARM64 原生实机基线、`-O` 优化管线与 `X19`–`X28` 扩展
 
 - 测量环境：macOS ARM64（Apple Silicon），`v0.6.0-alpha.1`（`bootstrap/stage0/zynxc-macos-arm64` v0.2.1 经 `--skip-stage0-hash` 自举）。
-- 启用 Phase 0.5（ELF `PT_GNU_STACK`、PE `.reloc` + `DYNAMIC_BASE | HIGH_ENTROPY_VA` ASLR、`scripts/verify_binfmt.py`）、Phase 1–2（`compiler_zx/opt.zx`）、Phase 3（x64 + ARM64 发射层窥孔与比较分支融合）及 Phase 4（ARM64 mini-LSRA 扩至 10 个 GPR `X19`–`X28`，支持 `for`/简单 `if`/标量调用与纯 `int` 叶子函数寄存器提升）。
+- 启用 Phase 0.5（ELF `PT_GNU_STACK`、PE `.reloc` + `DYNAMIC_BASE | HIGH_ENTROPY_VA` ASLR、`scripts/verify_binfmt.py`）、Phase 1–2（`compiler_zx/opt.zx`）、Phase 3（x64 + ARM64 汇编生成层窥孔与比较分支融合）及 Phase 4（ARM64 mini-LSRA 扩至 10 个 GPR `X19`–`X28`，支持 `for`/简单 `if`/标量调用与纯 `int` 叶子函数寄存器提升）。
 
 | 指标 | 优化前（`-O0`，5 GPR `X19`–`X23`） | 优化后（`X19`–`X28` / `-O`） | 变化 |
 | --- | ---: | ---: | ---: |
@@ -238,9 +238,90 @@ cd ../Zynx-Seed && cargo test --release --test performance -- --ignored --nocapt
 - `032`/`033` 的 `-O3` 三端产物（`windows-x64` / `linux-x64` / `macos-arm64`）6/6 通过 `scripts/verify_binfmt.py`。
 - `zxtest --opt --binfmt-verify`（已切换为纯 Zynx `lib/zynx_binfmt/verify.zx`，零 Python）：**`152 passed, 0 failed`**（`exit=0`）；三端 × 6 种产物 + `zxpkg pack` `ZXA1` `.zp`（共 19 个产物）与 `scripts/verify_binfmt.py` 交叉校验全部 `exit=0`，14 项负例/篡改校验全通过。
 
+## 2026-12-29：ARM64 双平台优化与全架构 Internal ABI v2 实测
+
+- 测量环境：
+  - `macos-arm64`：`Darwin 25.6.0 RELEASE_ARM64_T8142 arm64`（Apple Silicon，页大小 `16384 B`）。
+  - `linux-arm64`：Debian 13 `6.12.111+deb13-arm64 aarch64` 虚拟机（8 vCPU，`7.7 GiB` RAM，页大小 `4096 B`）。
+- 本轮主要改动：
+  - 架构与运行时拆分：`runtime_<arch>.zx` 仅保留跨系统指令集逻辑，`runtime_<os>_<arch>.zx` 拆分至 `macos-arm64`、`linux-arm64`、`linux-x64`、`windows-x64` 四个目标。
+  - 全目标原生 **Internal ABI v2**（ARM64：`X0..X7` / `D0..D7` / `S0..S7` / `X8` sret；SysV AMD64：`RDI..R9` / `XMM0..XMM7`；Win64：位置槽 `RCX/XMM0..R9/XMM3` + 32B shadow space；闭包 `env_ptr` 统一置于末尾，见 [adr-abi-v2.md](adr-abi-v2.md)）。
+  - ARM64 Phases 0–4 优化：`ART_CAT_*` 按需裁剪、Linux vDSO `DT_GNU_HASH`、数学内建（`floor`/`ceil`/`round`/`absFloat`/`sqrtFloat`）、内联 64B `zeroBytes`、`sha256.zx` 优化、`obj_writer.zx` FNV-1a 外部符号哈希表、NEON `2d` AXPY 与 `4×8` `matmul` 内核（默认 `--fp-contract=off` 严格 IEEE-754，`--fp-contract=fast` 可选 `fmadd`/`fmla.2d`），以及新增 `--page-size 4096|16384|65536`、`--target-cpu`、`--target-feature`。
+  - ZIR 升级与缺陷修复：O(N log N) 归并排序、`X19..X28` / `D8..D15` 寄存器池、`zir.zx` 嵌套调用参数暂存修复、`arm64_asm.zx` `INT64_MIN` 取负溢出修复，以及四目标 `run_cmd_capture_raw` 栈帧重叠修复。
+
+### 编译器自举耗时（`compiler_zx/zynx.zm`，单次 `--timings`）
+
+| 路径 | `load+parse` | `sema` | `opt` | `codegen` | `emit` | **总耗时** | 产物大小 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mac -> mac -O0` | `273.1 ms` | `188.5 ms` | `0.0 ms` | `239.0 ms` | `358.7 ms` | **`1,059.5 ms`** | — |
+| `mac -> mac -O2` | `268.0 ms` | `185.3 ms` | `136.7 ms` | `232.0 ms` | `328.4 ms` | **`1,150.5 ms`** | `4,277,377 B` |
+| `mac -> lin -O0` | `272.5 ms` | `186.9 ms` | `0.0 ms` | `237.5 ms` | `11.3 ms` | **`708.4 ms`** | — |
+| `mac -> lin -O2` | `269.2 ms` | `187.3 ms` | `135.6 ms` | `228.5 ms` | `11.2 ms` | **`831.9 ms`** | `4,217,920 B` |
+| `lin -> lin -O0` | `274.4 ms` | `191.1 ms` | `0.0 ms` | `250.1 ms` | `15.1 ms` | **`730.9 ms`** | — |
+| `lin -> lin -O2` | `269.3 ms` | `186.3 ms` | `135.9 ms` | `237.3 ms` | `12.0 ms` | **`840.9 ms`** | `4,217,920 B` |
+| `lin -> mac -O2` | `272.2 ms` | `187.6 ms` | `137.4 ms` | `238.1 ms` | `350.2 ms` | **`1,185.8 ms`** | `4,277,377 B` |
+
+- 双向跨系统逐字节确定性（统一相对路径 `--std-dir std compiler_zx/zynx.zm -O2`）：
+  - `linux-arm64`（`macOS -> linux-arm64 == Linux s2 == Linux s3`）：`d24627f5cbd2748f9ad35b5d88522e1c258f418f5fed8eeb708142e05360de51`
+  - `macos-arm64`（`Linux -> macos-arm64 == macOS native`）：`8674d73e4eff43be9057568ba33cbaf7a69a5a54121220e4367a7dfecbc8f7fb`
+
+### 产物体积、微基准与工作负载（优化前基线 → 本轮 ABI v2 实测）
+
+| 指标 | `macos-arm64`（前 → 后） | `linux-arm64`（前 → 后） | 备注 |
+| --- | ---: | ---: | --- |
+| `hello`（`-O2`） | `50,385 B` → **`33,345 B`** | `131,488 B` → **`5,632 B`** | macOS 仅链接 `libSystem.B.dylib`；Linux 静态 ELF64（`PT_LOAD Align=0x10000`, `GNU_STACK RW`） |
+| `alloc_10k_1k` | `811 µs`（`misalign16=0`） | `1,129 µs` → **`340 µs`**（`misalign16=0`） | 16B 对齐分配 |
+| `zeroBytes_8MiB`（冷 / 热） | `28,757 µs` → **`1,683 µs`** / **`874 µs`** | `56,436 µs` → **`793 µs`** / **`215 µs`** | 内联 64B 清零 |
+| `copy_bytes_8MiB`（冷 / 热） | `2,807 µs` / **`852 µs`** | `1,052 µs` / **`427 µs`** | — |
+| `clock_1M` | **`23,129 µs`**（`~23 ms`） | `263 ms` → **`34,069 µs`**（`~34 ms`） | Linux 启用 vDSO `DT_GNU_HASH` |
+| `matmul_1024 -O0`（`--unchecked`） | `350 ms` | `347 ms` | NEON `4×8` 内核（严格 IEEE-754） |
+| `matmul_1024 -O2`（`--unchecked`） | `382 ms` → **`141 ms`** | `393 ms` → **`144 ms`** | 严格 IEEE-754（`--fp-contract=off`） |
+| `matmul_1024 -O3`（`--unchecked`） | **`142 ms`** | **`143 ms`** | — |
+| `matmul_1024 -O2 --fp-contract=fast` | **`92 ms`** | **`104 ms`** | 允许 `fmadd`/`fmla.2d` |
+| `matmul_1024 -O2 -g` | `7,312 ms` | `8,763 ms` | `-g` 强制降回 `-O0` |
+| `tcp_echo`（1,000 次往返） | **`36 ms`** | **`38 ms`** | `ok=1000/1000` |
+| `poll_echo`（10,000 事件） | `kqueue` `handled=10000` | `epoll` `handled=10000` | — |
+
+- 门禁验证：
+  - `zxtest --opt --binfmt-verify`：macOS ARM64 **`209 passed, 0 failed`**，Linux ARM64 **`209 passed, 0 failed`**。
+  - `--zir -O2` 全量 `.out` 差分：macOS ARM64 **`47 passed, 0 failed`**，Linux ARM64 **`47 passed, 0 failed`**。
+  - macOS `codesign --verify --strict --verbose=2` 通过（`zynxc` 与 `zxtest`）。
+  - x86-64 静态输出校验（`scripts/verify_binfmt.py`）：`022`、`049`、`zxtest` 的 `ELF64-exe` 与 `PE32+-exe` 全部通过（x86-64 实机运行待对应 runner 验证）。
+
 ## 已知限制
 
 - 没有峰值内存测量：当前工具链未提供跨平台 RSS 采样。若需要，应先扩展测量工具，并区分目标程序与编译器的内存。
 - 未分离冷/热缓存、CPU 频率与首次运行开销；使用中位数只能降低单次抖动。
 - 早期小节（2026-12-09 / 2026-12-13）中的 `linux-x64` / `windows-x64` 为 macOS 交叉编译耗时；2026-12-21 已补充 Windows x64 与 Linux x64 的原生实机数据。
 - 本文件不覆盖当前最新源码；除非明确标注了日期与环境，否则不要把其中的绝对时间或文件大小当作回归基线。
+
+## 2026-12-30：WASM32 后端与编译器峰值内存实测（Windows x64 + Node.js v24.13.0）
+
+| 指标 | 实测值 | 备注 |
+| --- | ---: | --- |
+| `windows-x64` `zynxc.exe` 自编峰值工作集 | **`125.1 MiB`** | `4.06 s`；远低于 32 位宿主 2–3 GiB 地址空间上限 |
+| `001_hello.zx` → `wasm32-browser` | **`1,840 B`** | 无外部工具链；`imports=2`（`write`/`exit`） |
+| `001_hello.zx` → `wasm32-wasi` | **`1,928 B`** | `imports=2`（`fd_write`/`proc_exit`） |
+| `zynxc.wasm`（`-O0`，16 MiB 影子栈） | **`4,856,081 B`**（`4.63 MiB`） | `gen2 == gen3` 逐字节固定点一致 |
+| `zynxc.wasm` 编译 `hello.zx`（虚拟 `std/`） | **`107.5 ms`** | 产出 `1,817 B` `/out.wasm` 并执行通过 |
+| `zynxc.wasm` 自编 `compiler_zx/main.zx` | **`4.16 s`** | 峰值线性内存 **`332.4 MiB`**（`--wasm-stack-size 16777216 --wasm-initial-memory 512`） |
+
+## 2026-12-31：`v0.7.0` 正式版发布前 Windows x64 + WASM32 实测（`2f2fdb6` 基线）
+
+- 测量环境：Windows x64，Intel Core Ultra 9 275HX（24C/24T），`31.4 GiB` RAM，Node.js `v24.13.0`。
+- 代码规模：`compiler_zx/` `76,376` 行 `.zx`；`std/` `12,846` 行 `.zx`。
+
+| 指标 | `-O0` | `-O1` | `-O2` | `-O3` |
+| --- | ---: | ---: | ---: | ---: |
+| 自编译 `compiler_zx/main.zx`（3 次中位数） | `5,667.2 ms` | `6,109.0 ms` | `6,953.8 ms` | `7,920.5 ms` |
+| 自编译 `zynxc.exe` 体积 | `6,846,976 B` | `6,281,216 B` | `6,195,200 B` | `6,196,224 B` |
+| 自编译峰值工作集 | `178.7 MiB` | `178.1 MiB` | `178.1 MiB` | `178.0 MiB` |
+| `matmul_1024`（`--unchecked`，5 次中位数） | `1,311 ms` | `1,302 ms` | `1,304 ms` | `1,303 ms` |
+| `matmul_1024` 体积 | `268,288 B` | `251,904 B` | `52,736 B` | `52,736 B` |
+| `001_hello.zx`（Windows x64） | `53,248 B` | `49,664 B` | `15,360 B` | `15,360 B` |
+
+- `poll_echo.zx`（IOCP `10,000` 事件，`-O2`，5 次中位数）：**`22.0 ms`**（区间 `21.7–58.6 ms`，体积 `57,856 B`）。
+- `001_hello.zx`（WASM32 `-O2`）：`wasm32-browser` `1,875 B`，`wasm32-wasi` `1,963 B`。
+- `zynxc.wasm`（Node.js `v24.13.0`，5 次）：`-O0` `6,189,327 B`（模块编译 `21.6 ms`，`hello.zx` 中位数 `13.6 ms` [冷 `115.5 ms` → 热 `12.0 ms`]）；`-O2` `6,086,591 B`（模块编译 `4.5 ms`，`hello.zx` 中位数 `14.0 ms` [冷 `100.5 ms` → 热 `12.9 ms`]）。
+- 交叉自编译（`-O2`，单次）：`linux-x64` `7,069.9 ms` (`6,198,752 B`) · `linux-arm64` `6,820.6 ms` (`6,312,024 B`) · `macos-arm64` `9,260.8 ms` (`6,407,473 B`) · `windows-x86` `7,269.6 ms` (`8,197,632 B`) · `linux-x86` `7,161.8 ms` (`8,081,280 B`) · `wasm32-browser` `9,363.1 ms` (`6,086,591 B`)。
+

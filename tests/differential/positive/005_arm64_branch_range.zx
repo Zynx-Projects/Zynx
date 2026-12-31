@@ -1,4 +1,4 @@
-import "std/console";
+import "std/io/console";
 import "../../../compiler_zx/native/arm64_asm";
 
 fn main() => int {

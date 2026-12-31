@@ -1,0 +1,1189 @@
+//! Zynx Standard Library: Monotonic Clock, Wall Clock & UTC Formatting (`import "std/time/time";`).
+//! Cross-platform native runtime and OS bindings:
+//! - Monotonic clock: built-in `@extern("native") clock_monotonic_ns()`.
+//! - Wall clock (UTC): Linux x64 `SYS_clock_gettime(CLOCK_REALTIME)`,
+//!   macOS ARM64 `libSystem` `clock_gettime(CLOCK_REALTIME)`,
+//!   Windows x64 `kernel32.dll` `GetSystemTimeAsFileTime`.
+
+import "std/sys/ffi";
+import "std/io/fs";
+import "std/core/mem";
+import "std/sys/os";
+import "std/core/result";
+import "std/text/string";
+import "std/sync/sync";
+import "std/time/tzdata";
+import "std/collections/vec";
+
+/// Returns a monotonically increasing timestamp in nanoseconds from an unspecified
+/// epoch. Useful for elapsed-time measurement (`t2 - t1`), `--timings`, and profiling.
+///
+/// # ABI
+/// - Built-in native runtime primitive on Windows x64, Linux x64, and macOS ARM64.
+@extern("native") fn clock_monotonic_ns() => int;
+
+/// Nanoseconds per second.
+pub val int NS_PER_SEC = 1000000000;
+/// Seconds per day.
+pub val int SECS_PER_DAY = 86400;
+
+val int TIME_LINUX_SYS_CLOCK_GETTIME = 228;
+val int TIME_CLOCK_REALTIME = 0;
+val int TIME_WIN_EPOCH_100NS = 116444736000000000;
+
+/// Returns a monotonically increasing timestamp in nanoseconds (`camelCase` alias for
+/// `clock_monotonic_ns`).
+pub fn monotonicNs() => int => clock_monotonic_ns();
+
+AtomicInt gTimeState = AtomicInt { value: 0 }; // 0=uninit, 1=initing, 2=ready, -1=failed
+*u8 gTimeLib = null;
+*u8 gTimeFn = null;
+
+fn timeEnsureInit() => bool {
+    int st = atomicLoad(&gTimeState);
+    if st == 2 { return true; }
+    if st == -1 { return false; }
+
+    int os = os_id();
+    if os == OS_LINUX {
+        atomicCompareExchange(&gTimeState, 0, 2);
+        return true;
+    }
+
+    if atomicCompareExchange(&gTimeState, 0, 1) {
+        if os == OS_MACOS {
+            *u8 lib = dl_open("/usr/lib/libSystem.B.dylib");
+            if lib == null {
+                atomicStore(&gTimeState, -1);
+                return false;
+            }
+            *u8 fnPtr = dl_sym(lib, "clock_gettime");
+            if fnPtr == null {
+                dl_close(lib);
+                atomicStore(&gTimeState, -1);
+                return false;
+            }
+            gTimeLib = lib;
+            gTimeFn = fnPtr;
+            atomicStore(&gTimeState, 2);
+            return true;
+        }
+        if os == OS_WINDOWS {
+            *u8 lib = dl_open("kernel32.dll");
+            if lib == null {
+                atomicStore(&gTimeState, -1);
+                return false;
+            }
+            *u8 fnPtr = dl_sym(lib, "GetSystemTimeAsFileTime");
+            if fnPtr == null {
+                dl_close(lib);
+                atomicStore(&gTimeState, -1);
+                return false;
+            }
+            gTimeLib = lib;
+            gTimeFn = fnPtr;
+            atomicStore(&gTimeState, 2);
+            return true;
+        }
+        atomicStore(&gTimeState, -1);
+        return false;
+    }
+
+    while atomicLoad(&gTimeState) == 1 {
+        sleep_ms(1);
+    }
+    return atomicLoad(&gTimeState) == 2;
+}
+
+fn timeReadUnixParts(*int secOut, *int nsecOut) => bool {
+    if !timeEnsureInit() {
+        return false;
+    }
+    int os = os_id();
+    if os == OS_LINUX {
+        int arch = arch_id();
+        bool is32 = arch == ARCH_X86 || arch == ARCH_ARM;
+        *u8 ts = allocZeroed<u8>(if is32 { 8 } else { 16 });
+        if ts == null { return false; }
+        int sysClockGettime = if arch == ARCH_ARM64 { 113 } else if arch == ARCH_X86 { 265 } else if arch == ARCH_ARM { 263 } else { TIME_LINUX_SYS_CLOCK_GETTIME };
+        int rc = linux_syscall6(sysClockGettime, TIME_CLOCK_REALTIME, ts as int, 0, 0, 0, 0);
+        if rc != 0 {
+            free(ts);
+            return false;
+        }
+        if is32 {
+            *i32 fields32 = ts as *i32;
+            *secOut = fields32[0] as int;
+            *nsecOut = fields32[1] as int;
+        } else {
+            *int fields = ts as *int;
+            *secOut = fields[0];
+            *nsecOut = fields[1];
+        }
+        free(ts);
+        return true;
+    }
+    if os == OS_MACOS {
+        *u8 ts = allocZeroed<u8>(16);
+        if ts == null { return false; }
+        int rc = ffiCall2(gTimeFn, TIME_CLOCK_REALTIME, ts as int);
+        if rc != 0 {
+            free(ts);
+            return false;
+        }
+        *int fields = ts as *int;
+        *secOut = fields[0];
+        *nsecOut = fields[1];
+        free(ts);
+        return true;
+    }
+    if os == OS_WINDOWS {
+        *u8 ft = allocZeroed<u8>(8);
+        if ft == null { return false; }
+        ffiCall1(gTimeFn, ft as int);
+        int ticks = *(ft as *int);
+        free(ft);
+        int unixTicks = ticks - TIME_WIN_EPOCH_100NS;
+        *secOut = unixTicks / 10000000;
+        *nsecOut = (unixTicks % 10000000) * 100;
+        return true;
+    }
+    return false;
+}
+
+/// Returns current UTC wall-clock time as whole seconds since Unix epoch (`1970-01-01T00:00:00Z`),
+/// or `-1` if the host clock is unavailable.
+pub fn wallClockUnixSec() => int {
+    int sec = 0;
+    int nsec = 0;
+    if !timeReadUnixParts(&sec, &nsec) {
+        return -1;
+    }
+    return sec;
+}
+
+/// Returns current UTC wall-clock time as nanoseconds since Unix epoch (valid through year 2262),
+/// or `-1` if the host clock is unavailable.
+pub fn wallClockNs() => int {
+    int sec = 0;
+    int nsec = 0;
+    if !timeReadUnixParts(&sec, &nsec) {
+        return -1;
+    }
+    return sec * NS_PER_SEC + nsec;
+}
+
+/// Decomposed UTC calendar date and time.
+pub struct DateTime {
+    int year;
+    int month;
+    int day;
+    int hour;
+    int minute;
+    int second;
+    int nanos;
+}
+
+/// Converts Unix epoch seconds (`unixSec`) and sub-second `nanos` (`0..999999999`) to UTC
+/// `DateTime` using Howard Hinnant's exact civil-from-days algorithm (handles leap years and
+/// dates before 1970 without OS `gmtime` ABI dependencies).
+pub fn unixToUtcDateTime(int unixSec, int nanos) => DateTime {
+    int days = unixSec / SECS_PER_DAY;
+    int sod = unixSec % SECS_PER_DAY;
+    if sod < 0 {
+        sod += SECS_PER_DAY;
+        days -= 1;
+    }
+    int hour = sod / 3600;
+    int rem = sod % 3600;
+    int minute = rem / 60;
+    int second = rem % 60;
+
+    int z = days + 719468;
+    int era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 };
+    int doe = z - era * 146097;
+    int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int y = yoe + era * 400;
+    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int mp = (5 * doy + 2) / 153;
+    int d = doy - (153 * mp + 2) / 5 + 1;
+    int m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    return DateTime {
+        year: y,
+        month: m,
+        day: d,
+        hour: hour,
+        minute: minute,
+        second: second,
+        nanos: nanos,
+    };
+}
+
+fn timeWriteDigits(*u8 buf, int pos, int value, int width) => void {
+    // Store magnitude as non-positive so INT_MIN never overflows `0 - value`.
+    int v = if value < 0 { value } else { 0 - value };
+    int i = width - 1;
+    while i >= 0 {
+        int d = 0 - (v % 10);
+        buf[pos + i] = (48 + d) as u8;
+        v = v / 10;
+        i -= 1;
+    }
+}
+
+/// Formats `dt` as UTC RFC 3339 / ISO 8601 (`"YYYY-MM-DDTHH:MM:SSZ"`).
+///
+/// # Ownership
+/// - Returns heap-owned `str`; callers must release it with `str_free(res)`.
+pub fn formatRfc3339(DateTime dt) => str {
+    *u8 buf = alloc(21);
+    if buf == null {
+        return "";
+    }
+    timeWriteDigits(buf, 0, dt.year, 4);
+    buf[4] = 45;
+    timeWriteDigits(buf, 5, dt.month, 2);
+    buf[7] = 45;
+    timeWriteDigits(buf, 8, dt.day, 2);
+    buf[10] = 84;
+    timeWriteDigits(buf, 11, dt.hour, 2);
+    buf[13] = 58;
+    timeWriteDigits(buf, 14, dt.minute, 2);
+    buf[16] = 58;
+    timeWriteDigits(buf, 17, dt.second, 2);
+    buf[19] = 90;
+    buf[20] = 0;
+    return str_from_parts(buf, 20);
+}
+
+/// Formats `dt` as UTC RFC 3339 with nanosecond fraction (`"YYYY-MM-DDTHH:MM:SS.NNNNNNNNNZ"`).
+///
+/// # Ownership
+/// - Returns heap-owned `str`; callers must release it with `str_free(res)`.
+pub fn formatRfc3339Ns(DateTime dt) => str {
+    *u8 buf = alloc(31);
+    if buf == null {
+        return "";
+    }
+    timeWriteDigits(buf, 0, dt.year, 4);
+    buf[4] = 45;
+    timeWriteDigits(buf, 5, dt.month, 2);
+    buf[7] = 45;
+    timeWriteDigits(buf, 8, dt.day, 2);
+    buf[10] = 84;
+    timeWriteDigits(buf, 11, dt.hour, 2);
+    buf[13] = 58;
+    timeWriteDigits(buf, 14, dt.minute, 2);
+    buf[16] = 58;
+    timeWriteDigits(buf, 17, dt.second, 2);
+    buf[19] = 46;
+    timeWriteDigits(buf, 20, dt.nanos, 9);
+    buf[29] = 90;
+    buf[30] = 0;
+    return str_from_parts(buf, 30);
+}
+
+// =========================================================================
+// Duration, Calendar Math, TimeZones (TZif v2/v3 + std/time/tzdata), ISO Tokens
+// =========================================================================
+
+pub val int GAP_EARLIER = 0;
+pub val int GAP_LATER = 1;
+pub val int GAP_ERROR = 2;
+
+/// Signed normalized time span (`0 <= nanos < 1_000_000_000`).
+pub struct Duration {
+    int secs;
+    int nanos;
+}
+
+fn timeNormalizeDuration(int secs0, int nanos0) => Duration {
+    int secs = secs0 + nanos0 / NS_PER_SEC;
+    int nanos = nanos0 % NS_PER_SEC;
+    if nanos < 0 {
+        nanos += NS_PER_SEC;
+        secs -= 1;
+    }
+    return Duration { secs: secs, nanos: nanos };
+}
+
+pub fn durationFromNanos(int ns) => Duration => timeNormalizeDuration(0, ns);
+pub fn durationFromMicros(int us) => Duration => timeNormalizeDuration(us / 1000000, (us % 1000000) * 1000);
+pub fn durationFromMillis(int ms) => Duration => timeNormalizeDuration(ms / 1000, (ms % 1000) * 1000000);
+pub fn durationFromSecs(int s) => Duration => Duration { secs: s, nanos: 0 };
+pub fn durationFromMins(int m) => Duration => Duration { secs: m * 60, nanos: 0 };
+pub fn durationFromHours(int h) => Duration => Duration { secs: h * 3600, nanos: 0 };
+pub fn durationToMillis(Duration d) => int => d.secs * 1000 + d.nanos / 1000000;
+pub fn durationAdd(Duration a, Duration b) => Duration => timeNormalizeDuration(a.secs + b.secs, a.nanos + b.nanos);
+pub fn durationSub(Duration a, Duration b) => Duration => timeNormalizeDuration(a.secs - b.secs, a.nanos - b.nanos);
+
+pub fn durationCmp(Duration a, Duration b) => int {
+    if a.secs < b.secs { return -1; }
+    if a.secs > b.secs { return 1; }
+    if a.nanos < b.nanos { return -1; }
+    if a.nanos > b.nanos { return 1; }
+    return 0;
+}
+
+/// Returns `true` if Gregorian `year` is a leap year.
+pub fn isLeapYear(int year) => bool {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
+/// Returns the number of days in `(year, month)` (`month` in `1..12`), or `0` if invalid.
+pub fn daysInMonth(int year, int month) => int {
+    if month == 2 { return if isLeapYear(year) { 29 } else { 28 }; }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30; }
+    if month >= 1 && month <= 12 { return 31; }
+    return 0;
+}
+
+/// Returns `true` if all calendar and time components of `dt` are in range.
+pub fn isValidDateTime(DateTime dt) => bool {
+    int dim = daysInMonth(dt.year, dt.month);
+    if dim == 0 { return false; }
+    if dt.day < 1 || dt.day > dim { return false; }
+    if dt.hour < 0 || dt.hour > 23 { return false; }
+    if dt.minute < 0 || dt.minute > 59 { return false; }
+    if dt.second < 0 || dt.second > 59 { return false; }
+    if dt.nanos < 0 || dt.nanos >= NS_PER_SEC { return false; }
+    return true;
+}
+
+fn timeDaysFromCivil(int year0, int month, int day) => int {
+    int y = year0;
+    if month <= 2 { y -= 1; }
+    int era = if y >= 0 { y / 400 } else { (y - 399) / 400 };
+    int yoe = y - era * 400;
+    int mp = if month > 2 { month - 3 } else { month + 9 };
+    int doy = (153 * mp + 2) / 5 + day - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/// Converts a UTC `DateTime` to Unix epoch seconds using Howard Hinnant's `days_from_civil`.
+pub fn dateTimeToUnixSec(DateTime dt) => Result<int, str> {
+    if !isValidDateTime(dt) {
+        return Result::Err("invalid DateTime");
+    }
+    int days = timeDaysFromCivil(dt.year, dt.month, dt.day);
+    return Result::Ok(days * SECS_PER_DAY + dt.hour * 3600 + dt.minute * 60 + dt.second);
+}
+
+/// Returns day of week (`0`=Sunday .. `6`=Saturday).
+pub fn dayOfWeek(DateTime dt) => int {
+    int days = timeDaysFromCivil(dt.year, dt.month, dt.day);
+    int r = (days + 4) % 7;
+    if r < 0 { r += 7; }
+    return r;
+}
+
+/// Returns ISO 8601 weekday (`1`=Monday .. `7`=Sunday).
+pub fn isoWeekday(DateTime dt) => int {
+    int dow = dayOfWeek(dt);
+    return if dow == 0 { 7 } else { dow };
+}
+
+/// Returns ordinal day of year (`1..366`).
+pub fn dayOfYear(DateTime dt) => int {
+    int total = dt.day;
+    int m = 1;
+    while m < dt.month {
+        total += daysInMonth(dt.year, m);
+        m += 1;
+    }
+    return total;
+}
+
+pub fn compareDateTime(DateTime a, DateTime b) => int {
+    if a.year != b.year { return if a.year < b.year { -1 } else { 1 }; }
+    if a.month != b.month { return if a.month < b.month { -1 } else { 1 }; }
+    if a.day != b.day { return if a.day < b.day { -1 } else { 1 }; }
+    if a.hour != b.hour { return if a.hour < b.hour { -1 } else { 1 }; }
+    if a.minute != b.minute { return if a.minute < b.minute { -1 } else { 1 }; }
+    if a.second != b.second { return if a.second < b.second { -1 } else { 1 }; }
+    if a.nanos != b.nanos { return if a.nanos < b.nanos { -1 } else { 1 }; }
+    return 0;
+}
+
+pub fn addSeconds(DateTime dt, int seconds) => DateTime {
+    int days = timeDaysFromCivil(dt.year, dt.month, dt.day);
+    int sec = days * SECS_PER_DAY + dt.hour * 3600 + dt.minute * 60 + dt.second + seconds;
+    return unixToUtcDateTime(sec, dt.nanos);
+}
+
+pub fn addMinutes(DateTime dt, int minutes) => DateTime => addSeconds(dt, minutes * 60);
+pub fn addHours(DateTime dt, int hours) => DateTime => addSeconds(dt, hours * 3600);
+pub fn addDays(DateTime dt, int days) => DateTime => addSeconds(dt, days * SECS_PER_DAY);
+
+/// Adds `months` (positive or negative) clamping day-of-month to the target month's end.
+pub fn addMonths(DateTime dt, int months) => DateTime {
+    int total = dt.year * 12 + (dt.month - 1) + months;
+    int y = total / 12;
+    int m0 = total % 12;
+    if m0 < 0 {
+        m0 += 12;
+        y -= 1;
+    }
+    int m = m0 + 1;
+    int dim = daysInMonth(y, m);
+    int d = if dt.day > dim { dim } else { dt.day };
+    return DateTime { year: y, month: m, day: d, hour: dt.hour, minute: dt.minute, second: dt.second, nanos: dt.nanos };
+}
+
+pub fn addYears(DateTime dt, int years) => DateTime => addMonths(dt, years * 12);
+
+pub fn diffSeconds(DateTime a, DateTime b) => int {
+    int sa = timeDaysFromCivil(a.year, a.month, a.day) * SECS_PER_DAY + a.hour * 3600 + a.minute * 60 + a.second;
+    int sb = timeDaysFromCivil(b.year, b.month, b.day) * SECS_PER_DAY + b.hour * 3600 + b.minute * 60 + b.second;
+    return sa - sb;
+}
+
+// =========================================================================
+// TimeZone, TZif v2/v3 parser, ZonedDateTime & DST resolution
+// =========================================================================
+
+fn timeReadBeI32(*u8 p) => int {
+    int u = ((p[0] as int) << 24) | ((p[1] as int) << 16) | ((p[2] as int) << 8) | (p[3] as int);
+    if (u & 0x80000000) != 0 {
+        return u | (-4294967296);
+    }
+    return u;
+}
+
+fn timeReadBeU32(*u8 p) => int {
+    return ((p[0] as int) << 24) | ((p[1] as int) << 16) | ((p[2] as int) << 8) | (p[3] as int);
+}
+
+fn timeReadBeI64(*u8 p) => int {
+    int hi = timeReadBeU32(p);
+    int lo = timeReadBeU32(&p[4]);
+    return (hi << 32) | lo;
+}
+
+/// Timezone representation: fixed offset, built-in `std/time/tzdata` rule, or parsed OS TZif v2/v3.
+/// For TZif-loaded zones (`kind == 2`), release transition arrays via `timeZoneFree(&tz)`.
+/// Fixed and built-in rule zones hold no heap memory (`timeZoneFree` is a safe no-op).
+pub struct TimeZone {
+    int kind; // 0 = fixed, 1 = built-in rule, 2 = TZif transition table
+    str name;
+    int fixedOffsetSec;
+    TzRuleSpec rule;
+    *int transUnix;
+    *int transOffset;
+    *int transIsDst;
+    int transLen;
+}
+
+/// Releases heap transition tables held by a TZif-backed `TimeZone` (safe no-op otherwise).
+pub fn timeZoneFree(*TimeZone tz) => void {
+    if tz == null { return; }
+    if tz.transUnix != null { free(tz.transUnix as *u8); tz.transUnix = null; }
+    if tz.transOffset != null { free(tz.transOffset as *u8); tz.transOffset = null; }
+    if tz.transIsDst != null { free(tz.transIsDst as *u8); tz.transIsDst = null; }
+    tz.transLen = 0;
+}
+
+/// Wall-clock date/time anchored to a timezone with resolved offset and DST metadata.
+pub struct ZonedDateTime {
+    DateTime local;
+    int offsetSec;
+    bool isDst;
+    str abbrev;
+    str zoneName;
+}
+
+pub struct TzLookup {
+    int offsetSec;
+    bool isDst;
+    str abbrev;
+}
+
+pub fn utcTimeZone() => TimeZone {
+    return TimeZone {
+        kind: 0, name: "UTC", fixedOffsetSec: 0,
+        rule: TzRuleSpec {
+            name: "UTC", stdOffsetSec: 0, stdAbbr: "UTC", dstOffsetSec: 0, dstAbbr: "UTC",
+            dstRuleKind: 0, startMonth: 0, startNth: 0, startDow: 0, startHour: 0, startIsUtc: 0,
+            endMonth: 0, endNth: 0, endDow: 0, endHour: 0, endIsUtc: 0,
+        },
+        transUnix: null, transOffset: null, transIsDst: null, transLen: 0,
+    };
+}
+
+pub fn fixedTimeZone(int offsetSec) => TimeZone {
+    return TimeZone {
+        kind: 0, name: "FIXED", fixedOffsetSec: offsetSec,
+        rule: TzRuleSpec {
+            name: "FIXED", stdOffsetSec: offsetSec, stdAbbr: "FIXED", dstOffsetSec: offsetSec, dstAbbr: "FIXED",
+            dstRuleKind: 0, startMonth: 0, startNth: 0, startDow: 0, startHour: 0, startIsUtc: 0,
+            endMonth: 0, endNth: 0, endDow: 0, endHour: 0, endIsUtc: 0,
+        },
+        transUnix: null, transOffset: null, transIsDst: null, transLen: 0,
+    };
+}
+
+/// Parses an RFC 3339 / ISO 8601 UTC offset (`"Z"`, `"+08:00"`, `"-0530"`, `"+00"`).
+pub fn parseTzOffset(str s) => Result<int, str> {
+    if s.len == 1 && (s[0] == 90 || s[0] == 122) {
+        return Result::Ok(0);
+    }
+    if s.len < 3 {
+        return Result::Err("invalid timezone offset");
+    }
+    int sign = 0;
+    if s[0] == 43 { sign = 1; }
+    else if s[0] == 45 { sign = -1; }
+    else { return Result::Err("timezone offset must start with +, -, or Z"); }
+
+    if s[1] < 48 || s[1] > 57 || s[2] < 48 || s[2] > 57 {
+        return Result::Err("invalid hour in timezone offset");
+    }
+    int hh = ((s[1] - 48) as int) * 10 + ((s[2] - 48) as int);
+    int mm = 0;
+    if s.len == 3 {
+        mm = 0;
+    } else if s.len == 5 && s[3] >= 48 && s[3] <= 57 && s[4] >= 48 && s[4] <= 57 {
+        mm = ((s[3] - 48) as int) * 10 + ((s[4] - 48) as int);
+    } else if s.len == 6 && s[3] == 58 && s[4] >= 48 && s[4] <= 57 && s[5] >= 48 && s[5] <= 57 {
+        mm = ((s[4] - 48) as int) * 10 + ((s[5] - 48) as int);
+    } else {
+        return Result::Err("malformed timezone offset");
+    }
+    if hh > 23 || mm > 59 {
+        return Result::Err("timezone offset out of range");
+    }
+    return Result::Ok(sign * (hh * 3600 + mm * 60));
+}
+
+/// Formats a UTC offset in seconds as `"+08:00"` (or `"+0800"` when `colon == false`).
+/// Caller owns returned `str` (`str_free`).
+pub fn formatTzOffset(int offsetSec, bool colon) => str {
+    bool neg = offsetSec < 0;
+    int absSec = if neg { 0 - offsetSec } else { offsetSec };
+    int hh = absSec / 3600;
+    int mm = (absSec % 3600) / 60;
+    int len = if colon { 6 } else { 5 };
+    *u8 buf = alloc(len + 1);
+    if buf == null { return ""; }
+    buf[0] = if neg { 45 } else { 43 };
+    timeWriteDigits(buf, 1, hh, 2);
+    if colon {
+        buf[3] = 58;
+        timeWriteDigits(buf, 4, mm, 2);
+    } else {
+        timeWriteDigits(buf, 3, mm, 2);
+    }
+    buf[len] = 0;
+    return str_from_parts(buf, len);
+}
+
+fn timeParseTzifBytes(str zoneName, *u8 data, int len) => Result<TimeZone, str> {
+    if len < 44 || data[0] != 84 || data[1] != 90 || data[2] != 105 || data[3] != 102 {
+        return Result::Err("not a TZif file");
+    }
+    int ver = data[4] as int;
+    // Locate header (v2/v3 appends a 64-bit block right after the 32-bit block).
+    int hdr = 0;
+    bool use64 = false;
+    if ver == 50 || ver == 51 || ver == 52 {
+        int ttisgmt1 = timeReadBeU32(&data[20]);
+        int ttisstd1 = timeReadBeU32(&data[24]);
+        int leap1 = timeReadBeU32(&data[28]);
+        int time1 = timeReadBeU32(&data[32]);
+        int type1 = timeReadBeU32(&data[36]);
+        int char1 = timeReadBeU32(&data[40]);
+        int skip1 = 44 + time1 * 5 + type1 * 6 + char1 + leap1 * 8 + ttisstd1 + ttisgmt1;
+        if skip1 + 44 <= len && data[skip1] == 84 && data[skip1 + 1] == 90 && data[skip1 + 2] == 105 && data[skip1 + 3] == 102 {
+            hdr = skip1;
+            use64 = true;
+        }
+    }
+    int timeCnt = timeReadBeU32(&data[hdr + 32]);
+    int typeCnt = timeReadBeU32(&data[hdr + 36]);
+    int timeSize = if use64 { 8 } else { 4 };
+    int transOff = hdr + 44;
+    int typeIdxOff = transOff + timeCnt * timeSize;
+    int ttinfoOff = typeIdxOff + timeCnt;
+    if typeCnt <= 0 || ttinfoOff + typeCnt * 6 > len {
+        return Result::Err("truncated TZif data");
+    }
+    int cap = timeCnt + 1;
+    *int tus = alloc(cap * 8) as *int;
+    *int tos = alloc(cap * 8) as *int;
+    *int tds = alloc(cap * 8) as *int;
+    if tus == null || tos == null || tds == null {
+        if tus != null { free(tus as *u8); }
+        if tos != null { free(tos as *u8); }
+        if tds != null { free(tds as *u8); }
+        return Result::Err("out of memory");
+    }
+    // Store initial offset (type 0) sentinel at INT_MIN if present.
+    int initOff = timeReadBeI32(&data[ttinfoOff]);
+    int initDst = data[ttinfoOff + 4] as int;
+    tus[0] = -9223372036854775807 - 1;
+    tos[0] = initOff;
+    tds[0] = if initDst != 0 { 1 } else { 0 };
+    int count = 1;
+
+    int i = 0;
+    while i < timeCnt {
+        int t = if use64 { timeReadBeI64(&data[transOff + i * 8]) } else { timeReadBeI32(&data[transOff + i * 4]) };
+        int ti = data[typeIdxOff + i] as int;
+        if ti >= 0 && ti < typeCnt {
+            int off = timeReadBeI32(&data[ttinfoOff + ti * 6]);
+            int dst = data[ttinfoOff + ti * 6 + 4] as int;
+            tus[count] = t;
+            tos[count] = off;
+            tds[count] = if dst != 0 { 1 } else { 0 };
+            count += 1;
+        }
+        i += 1;
+    }
+    return Result::Ok(TimeZone {
+        kind: 2, name: zoneName, fixedOffsetSec: initOff,
+        rule: TzRuleSpec {
+            name: zoneName, stdOffsetSec: initOff, stdAbbr: zoneName, dstOffsetSec: initOff, dstAbbr: zoneName,
+            dstRuleKind: 0, startMonth: 0, startNth: 0, startDow: 0, startHour: 0, startIsUtc: 0,
+            endMonth: 0, endNth: 0, endDow: 0, endHour: 0, endIsUtc: 0,
+        },
+        transUnix: tus, transOffset: tos, transIsDst: tds, transLen: count,
+    });
+}
+
+/// Parses an OS TZif (v1/v2/v3) timezone file from disk (e.g. `"/usr/share/zoneinfo/Asia/Shanghai"`).
+pub fn loadZoneInfoFile(str zoneName, str path) => Result<TimeZone, str> {
+    ok, content = try_read_file(path);
+    if !ok || content.len == 0 {
+        if content.len > 0 { str_free(content); }
+        return Result::Err("unable to read zoneinfo file");
+    }
+    Result<TimeZone, str> res = timeParseTzifBytes(zoneName, content.ptr, content.len);
+    str_free(content);
+    return res;
+}
+
+/// Loads a `TimeZone` by IANA name (e.g. `"Asia/Shanghai"`, `"America/New_York"`, `"UTC"`)
+/// or fixed offset string (`"+08:00"`). On POSIX or when `TZDIR` is set, tries OS TZif files
+/// first for full historical transitions, falling back to hand-maintained `std/time/tzdata.zx`.
+pub fn loadTimeZone(str name) => Result<TimeZone, str> {
+    if name.len == 0 {
+        return Result::Err("empty timezone name");
+    }
+    if name == "UTC" || name == "Z" || name == "Etc/UTC" {
+        return Result::Ok(utcTimeZone());
+    }
+    match parseTzOffset(name) {
+        Ok(off) => { return Result::Ok(fixedTimeZone(off)); },
+        Err(_) => {},
+    }
+    str canon = tzCanonicalAlias(name);
+    if os_id() != OS_WINDOWS {
+        str tzDir = env_get("TZDIR");
+        if tzDir.len == 0 { tzDir = "/usr/share/zoneinfo"; }
+        StringBuilder pb = StringBuilder();
+        pb.append(tzDir);
+        pb.append_byte(47);
+        pb.append(canon);
+        match loadZoneInfoFile(canon, pb.view()) {
+            Ok(tz) => { return Result::Ok(tz); },
+            Err(_) => {},
+        }
+    }
+    found, spec = tzLookupRule(canon);
+    if found {
+        return Result::Ok(TimeZone {
+            kind: 1, name: spec.name, fixedOffsetSec: spec.stdOffsetSec, rule: spec,
+            transUnix: null, transOffset: null, transIsDst: null, transLen: 0,
+        });
+    }
+    return Result::Err("unknown timezone");
+}
+
+fn timeNthWeekdayDay(int year, int month, int nth, int dow) => int {
+    int dim = daysInMonth(year, month);
+    if nth >= 5 {
+        int lastDow = dayOfWeek(DateTime { year: year, month: month, day: dim, hour: 0, minute: 0, second: 0, nanos: 0 });
+        int diff = (lastDow - dow + 7) % 7;
+        return dim - diff;
+    }
+    int firstDow = dayOfWeek(DateTime { year: year, month: month, day: 1, hour: 0, minute: 0, second: 0, nanos: 0 });
+    int firstMatch = 1 + ((dow - firstDow + 7) % 7);
+    return firstMatch + (nth - 1) * 7;
+}
+
+fn timeRuleLookup(TzRuleSpec r, int unixSec) => TzLookup {
+    if r.dstRuleKind == 0 {
+        return TzLookup { offsetSec: r.stdOffsetSec, isDst: false, abbrev: r.stdAbbr };
+    }
+    DateTime utc = unixToUtcDateTime(unixSec, 0);
+    int y = utc.year;
+    int sDay = timeNthWeekdayDay(y, r.startMonth, r.startNth, r.startDow);
+    int eDay = timeNthWeekdayDay(y, r.endMonth, r.endNth, r.endDow);
+    int startBase = timeDaysFromCivil(y, r.startMonth, sDay) * SECS_PER_DAY + r.startHour * 3600;
+    int endBase = timeDaysFromCivil(y, r.endMonth, eDay) * SECS_PER_DAY + r.endHour * 3600;
+    int startUtc = if r.startIsUtc != 0 { startBase } else { startBase - r.stdOffsetSec };
+    int endUtc = if r.endIsUtc != 0 { endBase } else { endBase - r.dstOffsetSec };
+    bool isDst = if r.dstRuleKind == 1 {
+        unixSec >= startUtc && unixSec < endUtc
+    } else {
+        unixSec < endUtc || unixSec >= startUtc
+    };
+    if isDst {
+        return TzLookup { offsetSec: r.dstOffsetSec, isDst: true, abbrev: r.dstAbbr };
+    }
+    return TzLookup { offsetSec: r.stdOffsetSec, isDst: false, abbrev: r.stdAbbr };
+}
+
+/// Resolves `(offsetSec, isDst, abbrev)` for `unixSec` in `tz`.
+pub fn tzLookupOffset(*TimeZone tz, int unixSec) => TzLookup {
+    if tz == null || tz.kind == 0 {
+        int off = if tz != null { tz.fixedOffsetSec } else { 0 };
+        return TzLookup { offsetSec: off, isDst: false, abbrev: if tz != null { tz.name } else { "UTC" } };
+    }
+    if tz.kind == 1 {
+        return timeRuleLookup(tz.rule, unixSec);
+    }
+    // TZif binary search on transition timestamps.
+    if tz.transLen == 0 || tz.transUnix == null {
+        return TzLookup { offsetSec: tz.fixedOffsetSec, isDst: false, abbrev: tz.name };
+    }
+    int lo = 0;
+    int hi = tz.transLen;
+    while lo < hi {
+        int mid = lo + (hi - lo) / 2;
+        if tz.transUnix[mid] <= unixSec { lo = mid + 1; } else { hi = mid; }
+    }
+    int idx = if lo > 0 { lo - 1 } else { 0 };
+    return TzLookup { offsetSec: tz.transOffset[idx], isDst: tz.transIsDst[idx] != 0, abbrev: tz.name };
+}
+
+/// Returns the local machine timezone (falls back to UTC on error).
+pub fn localTimeZone() => TimeZone {
+    str envTz = env_get("TZ");
+    if envTz.len > 0 {
+        match loadTimeZone(envTz) {
+            Ok(tz) => { return tz; },
+            Err(_) => {},
+        }
+    }
+    if os_id() != OS_WINDOWS {
+        match loadZoneInfoFile("LOCAL", "/etc/localtime") {
+            Ok(tz) => { return tz; },
+            Err(_) => {},
+        }
+    }
+    if os_id() == OS_WINDOWS && timeEnsureInit() && gTimeLib != null {
+        *u8 fnTzi = dl_sym(gTimeLib, "GetTimeZoneInformation");
+        if fnTzi != null {
+            *u8 tzi = allocZeroed<u8>(256);
+            if tzi != null {
+                int st = ffiCall1(fnTzi, tzi as int);
+                // Bias is signed minutes west of UTC: utcOffset = -(Bias + activeBias) * 60
+                int bias = timeReadLeI32(tzi);
+                int extra = 0;
+                if st == 1 { extra = timeReadLeI32(&tzi[84]); }
+                else if st == 2 { extra = timeReadLeI32(&tzi[168]); }
+                free(tzi);
+                return fixedTimeZone(0 - (bias + extra) * 60);
+            }
+        }
+    }
+    return utcTimeZone();
+}
+
+fn timeReadLeI32(*u8 p) => int {
+    int u = (p[0] as int) | ((p[1] as int) << 8) | ((p[2] as int) << 16) | ((p[3] as int) << 24);
+    if (u & 0x80000000) != 0 {
+        return u | (-4294967296);
+    }
+    return u;
+}
+
+/// Converts Unix `(unixSec, nanos)` into a `ZonedDateTime` in `tz`.
+pub fn utcToZoned(*TimeZone tz, int unixSec, int nanos) => ZonedDateTime {
+    TzLookup info = tzLookupOffset(tz, unixSec);
+    DateTime local = unixToUtcDateTime(unixSec + info.offsetSec, nanos);
+    return ZonedDateTime {
+        local: local, offsetSec: info.offsetSec, isDst: info.isDst,
+        abbrev: info.abbrev, zoneName: if tz != null { tz.name } else { "UTC" },
+    };
+}
+
+/// Converts a wall-clock `DateTime` in `tz` back to Unix epoch seconds using `gapPolicy`
+/// (`GAP_EARLIER`, `GAP_LATER`, or `GAP_ERROR`) to handle DST spring-forward gaps and fall-back folds.
+pub fn zonedToUtc(*TimeZone tz, DateTime local, int gapPolicy) => Result<int, str> {
+    if !isValidDateTime(local) {
+        return Result::Err("invalid local DateTime");
+    }
+    int naive = timeDaysFromCivil(local.year, local.month, local.day) * SECS_PER_DAY
+    + local.hour * 3600 + local.minute * 60 + local.second;
+    if tz == null || tz.kind == 0 {
+        int off = if tz != null { tz.fixedOffsetSec } else { 0 };
+        return Result::Ok(naive - off);
+    }
+    if tz.kind == 1 {
+        int stdOff = tz.rule.stdOffsetSec;
+        int dstOff = tz.rule.dstOffsetSec;
+        if stdOff == dstOff {
+            return Result::Ok(naive - stdOff);
+        }
+        int cStd = naive - stdOff;
+        int cDst = naive - dstOff;
+        bool okStd = tzLookupOffset(tz, cStd).offsetSec == stdOff;
+        bool okDst = tzLookupOffset(tz, cDst).offsetSec == dstOff;
+        if okStd && okDst {
+            if gapPolicy == GAP_ERROR { return Result::Err("ambiguous local time during DST fallback"); }
+            return Result::Ok(if gapPolicy == GAP_EARLIER { cDst } else { cStd });
+        }
+        if okStd { return Result::Ok(cStd); }
+        if okDst { return Result::Ok(cDst); }
+        if gapPolicy == GAP_ERROR { return Result::Err("non-existent local time during DST spring-forward"); }
+        return Result::Ok(if gapPolicy == GAP_EARLIER { cStd } else { cDst });
+    }
+    // TZif: inspect candidate intervals around `naive` to honor DST gaps and folds.
+    if tz.transLen == 0 || tz.transUnix == null {
+        return Result::Ok(naive - tz.fixedOffsetSec);
+    }
+    int lo = 0;
+    int hi = tz.transLen;
+    while lo < hi {
+        int mid = lo + (hi - lo) / 2;
+        if tz.transUnix[mid] <= naive { lo = mid + 1; } else { hi = mid; }
+    }
+    int idx = if lo > 0 { lo - 1 } else { 0 };
+    int startIdx = idx;
+    while startIdx > 0 && naive - tz.transUnix[startIdx] <= SECS_PER_DAY {
+        startIdx -= 1;
+    }
+    int endIdx = idx;
+    while endIdx + 1 < tz.transLen && tz.transUnix[endIdx + 1] - naive <= SECS_PER_DAY {
+        endIdx += 1;
+    }
+    int matchCount = 0;
+    int earliest = 0;
+    int latest = 0;
+    int k = startIdx;
+    while k <= endIdx {
+        int off = tz.transOffset[k];
+        int cand = naive - off;
+        bool geStart = cand >= tz.transUnix[k];
+        bool ltEnd = k + 1 >= tz.transLen || cand < tz.transUnix[k + 1];
+        if geStart && ltEnd {
+            if matchCount == 0 {
+                earliest = cand;
+                latest = cand;
+            } else {
+                if cand < earliest { earliest = cand; }
+                if cand > latest { latest = cand; }
+            }
+            matchCount += 1;
+        }
+        k += 1;
+    }
+    if matchCount == 1 {
+        return Result::Ok(earliest);
+    }
+    if matchCount >= 2 {
+        if gapPolicy == GAP_ERROR {
+            return Result::Err("ambiguous local time during DST fallback");
+        }
+        return Result::Ok(if gapPolicy == GAP_EARLIER { earliest } else { latest });
+    }
+    if gapPolicy == GAP_ERROR {
+        return Result::Err("non-existent local time during DST spring-forward");
+    }
+    int g = if startIdx > 0 { startIdx } else { 1 };
+    while g <= endIdx && g < tz.transLen {
+        int offPrev = tz.transOffset[g - 1];
+        int offNext = tz.transOffset[g];
+        if offNext > offPrev {
+            int t = tz.transUnix[g];
+            if naive >= t + offPrev && naive < t + offNext {
+                return Result::Ok(if gapPolicy == GAP_EARLIER { naive - offPrev } else { naive - offNext });
+            }
+        }
+        g += 1;
+    }
+    return Result::Ok(naive - tzLookupOffset(tz, naive).offsetSec);
+}
+
+/// Converts `zdt` from its timezone to `targetTz`.
+pub fn convertZone(ZonedDateTime zdt, *TimeZone targetTz) => ZonedDateTime {
+    int naive = timeDaysFromCivil(zdt.local.year, zdt.local.month, zdt.local.day) * SECS_PER_DAY
+    + zdt.local.hour * 3600 + zdt.local.minute * 60 + zdt.local.second;
+    return utcToZoned(targetTz, naive - zdt.offsetSec, zdt.local.nanos);
+}
+
+// =========================================================================
+// ISO Token Formatting & Parsing (`YYYY MM DD HH mm ss SSS SSSSSSSSS Z XXX XX E EEE`)
+// =========================================================================
+
+fn timeWeekdayAbbr(int dow) => str {
+    if dow == 0 { return "Sun"; }
+    if dow == 1 { return "Mon"; }
+    if dow == 2 { return "Tue"; }
+    if dow == 3 { return "Wed"; }
+    if dow == 4 { return "Thu"; }
+    if dow == 5 { return "Fri"; }
+    return "Sat";
+}
+
+fn timeMatchLit(str pat, int pos, str tok) => bool {
+    if pos + tok.len > pat.len { return false; }
+    int i = 0;
+    while i < tok.len {
+        if pat[pos + i] != tok[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn timeAppendPadded(*StringBuilder sb, int value, int width) => void {
+    *u8 tmp = alloc(width + 1);
+    if tmp == null { return; }
+    timeWriteDigits(tmp, 0, value, width);
+    tmp[width] = 0;
+    sb.append(str_from_parts(tmp, width));
+    free(tmp);
+}
+
+/// Formats `ZonedDateTime` using ISO tokens (`YYYY`, `YY`, `MM`, `M`, `DD`, `D`, `HH`, `H`,
+/// `mm`, `m`, `ss`, `s`, `SSS`, `SSSSSSSSS`, `Z`, `XXX`, `XX`, `E`, `EEE`, `'literal'`).
+/// Caller owns returned `str` (`str_free`).
+pub fn formatZonedDateTime(ZonedDateTime zdt, str pattern) => str {
+    DateTime dt = zdt.local;
+    StringBuilder sb = StringBuilder();
+    int i = 0;
+    while i < pattern.len {
+        if pattern[i] == 39 {
+            // Single-quoted literal; '' produces literal '.
+            i += 1;
+            while i < pattern.len {
+                if pattern[i] == 39 {
+                    if i + 1 < pattern.len && pattern[i + 1] == 39 {
+                        sb.append_byte(39);
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    sb.append_byte(pattern[i]);
+                    i += 1;
+                }
+            }
+        } else if timeMatchLit(pattern, i, "SSSSSSSSS") {
+            timeAppendPadded(&sb, dt.nanos, 9); i += 9;
+        } else if timeMatchLit(pattern, i, "YYYY") {
+            timeAppendPadded(&sb, dt.year, 4); i += 4;
+        } else if timeMatchLit(pattern, i, "SSS") {
+            timeAppendPadded(&sb, dt.nanos / 1000000, 3); i += 3;
+        } else if timeMatchLit(pattern, i, "XXX") {
+            str off = formatTzOffset(zdt.offsetSec, true); sb.append(off); str_free(off); i += 3;
+        } else if timeMatchLit(pattern, i, "EEE") {
+            sb.append(timeWeekdayAbbr(dayOfWeek(dt))); i += 3;
+        } else if timeMatchLit(pattern, i, "YY") {
+            timeAppendPadded(&sb, dt.year % 100, 2); i += 2;
+        } else if timeMatchLit(pattern, i, "MM") {
+            timeAppendPadded(&sb, dt.month, 2); i += 2;
+        } else if timeMatchLit(pattern, i, "DD") {
+            timeAppendPadded(&sb, dt.day, 2); i += 2;
+        } else if timeMatchLit(pattern, i, "HH") {
+            timeAppendPadded(&sb, dt.hour, 2); i += 2;
+        } else if timeMatchLit(pattern, i, "mm") {
+            timeAppendPadded(&sb, dt.minute, 2); i += 2;
+        } else if timeMatchLit(pattern, i, "ss") {
+            timeAppendPadded(&sb, dt.second, 2); i += 2;
+        } else if timeMatchLit(pattern, i, "XX") {
+            str off = formatTzOffset(zdt.offsetSec, false); sb.append(off); str_free(off); i += 2;
+        } else if pattern[i] == 77 {
+            sb.append_int(dt.month); i += 1;
+        } else if pattern[i] == 68 {
+            sb.append_int(dt.day); i += 1;
+        } else if pattern[i] == 72 {
+            sb.append_int(dt.hour); i += 1;
+        } else if pattern[i] == 109 {
+            sb.append_int(dt.minute); i += 1;
+        } else if pattern[i] == 115 {
+            sb.append_int(dt.second); i += 1;
+        } else if pattern[i] == 90 {
+            if zdt.offsetSec == 0 {
+                sb.append_byte(90);
+            } else {
+                str off = formatTzOffset(zdt.offsetSec, true); sb.append(off); str_free(off);
+            }
+            i += 1;
+        } else if pattern[i] == 69 {
+            sb.append_int(isoWeekday(dt)); i += 1;
+        } else {
+            sb.append_byte(pattern[i]); i += 1;
+        }
+    }
+    return strDup(sb.view());
+}
+
+/// Formats a UTC `DateTime` using ISO tokens. Caller owns returned `str` (`str_free`).
+pub fn formatDateTime(DateTime dt, str pattern) => str {
+    ZonedDateTime zdt = ZonedDateTime { local: dt, offsetSec: 0, isDst: false, abbrev: "UTC", zoneName: "UTC" };
+    return formatZonedDateTime(zdt, pattern);
+}
+
+/// Formats `ZonedDateTime` as RFC 3339 with offset (`"YYYY-MM-DDTHH:MM:SS+08:00"` or `"Z"`).
+/// Caller owns returned `str` (`str_free`).
+pub fn formatRfc3339Offset(ZonedDateTime zdt) => str {
+    return formatZonedDateTime(zdt, "YYYY-MM-DD'T'HH:mm:ssZ");
+}
+
+fn timeParseFixedDigits(str s, *int pos, int width) => Result<int, str> {
+    if *pos + width > s.len { return Result::Err("unexpected end of input"); }
+    int v = 0;
+    int i = 0;
+    while i < width {
+        u8 ch = s[*pos + i];
+        if ch < 48 || ch > 57 { return Result::Err("expected digit"); }
+        v = v * 10 + ((ch - 48) as int);
+        i += 1;
+    }
+    *pos = *pos + width;
+    return Result::Ok(v);
+}
+
+fn timeParseVarDigits(str s, *int pos, int maxWidth) => Result<int, str> {
+    int v = 0;
+    int got = 0;
+    while *pos < s.len && got < maxWidth {
+        u8 ch = s[*pos];
+        if ch < 48 || ch > 57 { break; }
+        v = v * 10 + ((ch - 48) as int);
+        *pos = *pos + 1;
+        got += 1;
+    }
+    if got == 0 { return Result::Err("expected digit"); }
+    return Result::Ok(v);
+}
+
+/// Parses an RFC 3339 timestamp (`"2026-12-28T09:30:00Z"`, `"+08:00"`, optional fractional seconds).
+pub fn parseRfc3339(str s) => Result<ZonedDateTime, str> {
+    int pos = 0;
+    int y = match timeParseFixedDigits(s, &pos, 4) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+    if pos >= s.len || s[pos] != 45 { return Result::Err("expected '-'"); } pos += 1;
+    int m = match timeParseFixedDigits(s, &pos, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+    if pos >= s.len || s[pos] != 45 { return Result::Err("expected '-'"); } pos += 1;
+    int d = match timeParseFixedDigits(s, &pos, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+    if pos >= s.len || (s[pos] != 84 && s[pos] != 116 && s[pos] != 32) { return Result::Err("expected 'T'"); } pos += 1;
+    int hh = match timeParseFixedDigits(s, &pos, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+    if pos >= s.len || s[pos] != 58 { return Result::Err("expected ':'"); } pos += 1;
+    int mm = match timeParseFixedDigits(s, &pos, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+    if pos >= s.len || s[pos] != 58 { return Result::Err("expected ':'"); } pos += 1;
+    int ss = match timeParseFixedDigits(s, &pos, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+    int nanos = 0;
+    if pos < s.len && s[pos] == 46 {
+        pos += 1;
+        int scale = 100000000;
+        int digits = 0;
+        while pos < s.len && s[pos] >= 48 && s[pos] <= 57 {
+            if scale > 0 {
+                nanos += ((s[pos] - 48) as int) * scale;
+                scale = scale / 10;
+            }
+            pos += 1;
+            digits += 1;
+        }
+        if digits == 0 { return Result::Err("expected fractional digits"); }
+    }
+    str offPart = str_from_parts(&s.ptr[pos], s.len - pos);
+    int offSec = match parseTzOffset(offPart) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+    DateTime dt = DateTime { year: y, month: m, day: d, hour: hh, minute: mm, second: ss, nanos: nanos };
+    if !isValidDateTime(dt) { return Result::Err("invalid date/time in RFC 3339"); }
+    return Result::Ok(ZonedDateTime { local: dt, offsetSec: offSec, isDst: false, abbrev: "OFFSET", zoneName: "OFFSET" });
+}
+
+/// Parses `text` against an ISO token `pattern` into a `ZonedDateTime`.
+pub fn parseZonedDateTime(str text, str pattern) => Result<ZonedDateTime, str> {
+    int y = 1970; int m = 1; int d = 1;
+    int hh = 0; int mm = 0; int ss = 0; int nanos = 0; int offSec = 0;
+    int ti = 0;
+    int pi = 0;
+    while pi < pattern.len {
+        if pattern[pi] == 39 {
+            pi += 1;
+            while pi < pattern.len {
+                if pattern[pi] == 39 {
+                    if pi + 1 < pattern.len && pattern[pi + 1] == 39 {
+                        if ti >= text.len || text[ti] != 39 { return Result::Err("literal mismatch"); }
+                        ti += 1; pi += 2;
+                    } else { pi += 1; break; }
+                } else {
+                    if ti >= text.len || text[ti] != pattern[pi] { return Result::Err("literal mismatch"); }
+                    ti += 1; pi += 1;
+                }
+            }
+        } else if timeMatchLit(pattern, pi, "SSSSSSSSS") {
+            nanos = match timeParseFixedDigits(text, &ti, 9) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 9;
+        } else if timeMatchLit(pattern, pi, "YYYY") {
+            y = match timeParseFixedDigits(text, &ti, 4) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 4;
+        } else if timeMatchLit(pattern, pi, "SSS") {
+            int ms = match timeParseFixedDigits(text, &ti, 3) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+            nanos = ms * 1000000; pi += 3;
+        } else if timeMatchLit(pattern, pi, "XXX") {
+            if ti + 6 > text.len { return Result::Err("expected ±HH:MM"); }
+            offSec = match parseTzOffset(str_from_parts(&text.ptr[ti], 6)) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+            ti += 6; pi += 3;
+        } else if timeMatchLit(pattern, pi, "XX") {
+            if ti + 5 > text.len { return Result::Err("expected ±HHMM"); }
+            offSec = match parseTzOffset(str_from_parts(&text.ptr[ti], 5)) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+            ti += 5; pi += 2;
+        } else if timeMatchLit(pattern, pi, "YY") {
+            int y2 = match timeParseFixedDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+            y = 2000 + y2; pi += 2;
+        } else if timeMatchLit(pattern, pi, "MM") {
+            m = match timeParseFixedDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 2;
+        } else if timeMatchLit(pattern, pi, "DD") {
+            d = match timeParseFixedDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 2;
+        } else if timeMatchLit(pattern, pi, "HH") {
+            hh = match timeParseFixedDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 2;
+        } else if timeMatchLit(pattern, pi, "mm") {
+            mm = match timeParseFixedDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 2;
+        } else if timeMatchLit(pattern, pi, "ss") {
+            ss = match timeParseFixedDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 2;
+        } else if pattern[pi] == 77 {
+            m = match timeParseVarDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 1;
+        } else if pattern[pi] == 68 {
+            d = match timeParseVarDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 1;
+        } else if pattern[pi] == 72 {
+            hh = match timeParseVarDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 1;
+        } else if pattern[pi] == 109 {
+            mm = match timeParseVarDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 1;
+        } else if pattern[pi] == 115 {
+            ss = match timeParseVarDigits(text, &ti, 2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, }; pi += 1;
+        } else if pattern[pi] == 90 {
+            if ti < text.len && (text[ti] == 90 || text[ti] == 122) {
+                offSec = 0; ti += 1; pi += 1;
+            } else if ti + 6 <= text.len {
+                offSec = match parseTzOffset(str_from_parts(&text.ptr[ti], 6)) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+                ti += 6; pi += 1;
+            } else {
+                return Result::Err("expected timezone Z or ±HH:MM");
+            }
+        } else {
+            if ti >= text.len || text[ti] != pattern[pi] { return Result::Err("separator mismatch"); }
+            ti += 1; pi += 1;
+        }
+    }
+    if ti != text.len { return Result::Err("trailing characters"); }
+    DateTime dt = DateTime { year: y, month: m, day: d, hour: hh, minute: mm, second: ss, nanos: nanos };
+    if !isValidDateTime(dt) { return Result::Err("invalid parsed date/time"); }
+    return Result::Ok(ZonedDateTime { local: dt, offsetSec: offSec, isDst: false, abbrev: "OFFSET", zoneName: "OFFSET" });
+}
+
+/// Parses `text` against an ISO token `pattern` into a `DateTime`.
+pub fn parseDateTime(str text, str pattern) => Result<DateTime, str> {
+    match parseZonedDateTime(text, pattern) {
+        Ok(zdt) => { return Result::Ok(zdt.local); },
+        Err(e) => { return Result::Err(e); },
+    }
+}

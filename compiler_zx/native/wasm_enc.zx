@@ -1,0 +1,919 @@
+//! Pure-Zynx WebAssembly Binary Format v1 encoder.
+//! Emits deterministic `.wasm` modules without external tools, timestamps, or random IDs.
+//!
+//! Section ordering strictly follows the WebAssembly Core Specification:
+//! 1 Type, 2 Import, 3 Function, 4 Table, 5 Memory, 6 Global, 7 Export,
+//! 8 Start (optional), 9 Element, 10 Code, 11 Data, 0 Custom (`name`).
+
+import "./dwarf";
+
+// =========================================================================
+// WebAssembly value types & block types
+// =========================================================================
+
+val int WVT_I32 = 0x7F;
+val int WVT_I64 = 0x7E;
+val int WVT_F32 = 0x7D;
+val int WVT_F64 = 0x7C;
+val int WVT_FUNCREF = 0x70;
+val int WVT_VOID = 0x40;
+
+// =========================================================================
+// WebAssembly core opcodes
+// =========================================================================
+
+val u8 WOP_UNREACHABLE = 0x00;
+val u8 WOP_NOP = 0x01;
+val u8 WOP_BLOCK = 0x02;
+val u8 WOP_LOOP = 0x03;
+val u8 WOP_IF = 0x04;
+val u8 WOP_ELSE = 0x05;
+val u8 WOP_END = 0x0B;
+val u8 WOP_BR = 0x0C;
+val u8 WOP_BR_IF = 0x0D;
+val u8 WOP_BR_TABLE = 0x0E;
+val u8 WOP_RETURN = 0x0F;
+val u8 WOP_CALL = 0x10;
+val u8 WOP_CALL_INDIRECT = 0x11;
+val u8 WOP_DROP = 0x1A;
+val u8 WOP_SELECT = 0x1B;
+
+val u8 WOP_LOCAL_GET = 0x20;
+val u8 WOP_LOCAL_SET = 0x21;
+val u8 WOP_LOCAL_TEE = 0x22;
+val u8 WOP_GLOBAL_GET = 0x23;
+val u8 WOP_GLOBAL_SET = 0x24;
+
+val u8 WOP_I32_LOAD = 0x28;
+val u8 WOP_I64_LOAD = 0x29;
+val u8 WOP_F32_LOAD = 0x2A;
+val u8 WOP_F64_LOAD = 0x2B;
+val u8 WOP_I32_LOAD8_S = 0x2C;
+val u8 WOP_I32_LOAD8_U = 0x2D;
+val u8 WOP_I32_LOAD16_S = 0x2E;
+val u8 WOP_I32_LOAD16_U = 0x2F;
+val u8 WOP_I64_LOAD8_S = 0x30;
+val u8 WOP_I64_LOAD8_U = 0x31;
+val u8 WOP_I64_LOAD16_S = 0x32;
+val u8 WOP_I64_LOAD16_U = 0x33;
+val u8 WOP_I64_LOAD32_S = 0x34;
+val u8 WOP_I64_LOAD32_U = 0x35;
+
+val u8 WOP_I32_STORE = 0x36;
+val u8 WOP_I64_STORE = 0x37;
+val u8 WOP_F32_STORE = 0x38;
+val u8 WOP_F64_STORE = 0x39;
+val u8 WOP_I32_STORE8 = 0x3A;
+val u8 WOP_I32_STORE16 = 0x3B;
+val u8 WOP_I64_STORE8 = 0x3C;
+val u8 WOP_I64_STORE16 = 0x3D;
+val u8 WOP_I64_STORE32 = 0x3E;
+
+val u8 WOP_MEMORY_SIZE = 0x3F;
+val u8 WOP_MEMORY_GROW = 0x40;
+
+val u8 WOP_I32_CONST = 0x41;
+val u8 WOP_I64_CONST = 0x42;
+val u8 WOP_F32_CONST = 0x43;
+val u8 WOP_F64_CONST = 0x44;
+
+val u8 WOP_I32_EQZ = 0x45;
+val u8 WOP_I32_EQ = 0x46;
+val u8 WOP_I32_NE = 0x47;
+val u8 WOP_I32_LT_S = 0x48;
+val u8 WOP_I32_LT_U = 0x49;
+val u8 WOP_I32_GT_S = 0x4A;
+val u8 WOP_I32_GT_U = 0x4B;
+val u8 WOP_I32_LE_S = 0x4C;
+val u8 WOP_I32_LE_U = 0x4D;
+val u8 WOP_I32_GE_S = 0x4E;
+val u8 WOP_I32_GE_U = 0x4F;
+
+val u8 WOP_I64_EQZ = 0x50;
+val u8 WOP_I64_EQ = 0x51;
+val u8 WOP_I64_NE = 0x52;
+val u8 WOP_I64_LT_S = 0x53;
+val u8 WOP_I64_LT_U = 0x54;
+val u8 WOP_I64_GT_S = 0x55;
+val u8 WOP_I64_GT_U = 0x56;
+val u8 WOP_I64_LE_S = 0x57;
+val u8 WOP_I64_LE_U = 0x58;
+val u8 WOP_I64_GE_S = 0x59;
+val u8 WOP_I64_GE_U = 0x5A;
+
+val u8 WOP_F32_EQ = 0x5B;
+val u8 WOP_F32_NE = 0x5C;
+val u8 WOP_F32_LT = 0x5D;
+val u8 WOP_F32_GT = 0x5E;
+val u8 WOP_F32_LE = 0x5F;
+val u8 WOP_F32_GE = 0x60;
+
+val u8 WOP_F64_EQ = 0x61;
+val u8 WOP_F64_NE = 0x62;
+val u8 WOP_F64_LT = 0x63;
+val u8 WOP_F64_GT = 0x64;
+val u8 WOP_F64_LE = 0x65;
+val u8 WOP_F64_GE = 0x66;
+
+val u8 WOP_I32_ADD = 0x6A;
+val u8 WOP_I32_SUB = 0x6B;
+val u8 WOP_I32_MUL = 0x6C;
+val u8 WOP_I32_DIV_S = 0x6D;
+val u8 WOP_I32_DIV_U = 0x6E;
+val u8 WOP_I32_REM_S = 0x6F;
+val u8 WOP_I32_REM_U = 0x70;
+val u8 WOP_I32_AND = 0x71;
+val u8 WOP_I32_OR = 0x72;
+val u8 WOP_I32_XOR = 0x73;
+val u8 WOP_I32_SHL = 0x74;
+val u8 WOP_I32_SHR_S = 0x75;
+val u8 WOP_I32_SHR_U = 0x76;
+
+val u8 WOP_I64_ADD = 0x7C;
+val u8 WOP_I64_SUB = 0x7D;
+val u8 WOP_I64_MUL = 0x7E;
+val u8 WOP_I64_DIV_S = 0x7F;
+val u8 WOP_I64_DIV_U = 0x80;
+val u8 WOP_I64_REM_S = 0x81;
+val u8 WOP_I64_REM_U = 0x82;
+val u8 WOP_I64_AND = 0x83;
+val u8 WOP_I64_OR = 0x84;
+val u8 WOP_I64_XOR = 0x85;
+val u8 WOP_I64_SHL = 0x86;
+val u8 WOP_I64_SHR_S = 0x87;
+val u8 WOP_I64_SHR_U = 0x88;
+
+val u8 WOP_F32_NEG = 0x8C;
+val u8 WOP_F32_ADD = 0x92;
+val u8 WOP_F32_SUB = 0x93;
+val u8 WOP_F32_MUL = 0x94;
+val u8 WOP_F32_DIV = 0x95;
+
+val u8 WOP_F64_NEG = 0x9A;
+val u8 WOP_F64_ADD = 0xA0;
+val u8 WOP_F64_SUB = 0xA1;
+val u8 WOP_F64_MUL = 0xA2;
+val u8 WOP_F64_DIV = 0xA3;
+
+val u8 WOP_I32_WRAP_I64 = 0xA7;
+val u8 WOP_I32_TRUNC_F32_S = 0xA8;
+val u8 WOP_I32_TRUNC_F64_S = 0xAA;
+val u8 WOP_I64_EXTEND_I32_S = 0xAC;
+val u8 WOP_I64_EXTEND_I32_U = 0xAD;
+val u8 WOP_I64_TRUNC_F32_S = 0xAE;
+val u8 WOP_I64_TRUNC_F64_S = 0xB0;
+val u8 WOP_I64_TRUNC_F64_U = 0xB1;
+val u8 WOP_F32_CONVERT_I32_S = 0xB2;
+val u8 WOP_F32_CONVERT_I64_S = 0xB4;
+val u8 WOP_F32_CONVERT_I64_U = 0xB5;
+val u8 WOP_F32_DEMOTE_F64 = 0xB6;
+val u8 WOP_F64_CONVERT_I32_S = 0xB7;
+val u8 WOP_F64_CONVERT_I32_U = 0xB8;
+val u8 WOP_F64_CONVERT_I64_S = 0xB9;
+val u8 WOP_F64_CONVERT_I64_U = 0xBA;
+val u8 WOP_F64_PROMOTE_F32 = 0xBB;
+val u8 WOP_I32_REINTERPRET_F32 = 0xBC;
+val u8 WOP_I64_REINTERPRET_F64 = 0xBD;
+val u8 WOP_F32_REINTERPRET_I32 = 0xBE;
+val u8 WOP_F64_REINTERPRET_I64 = 0xBF;
+
+val u8 WOP_I32_EXTEND8_S = 0xC0;
+val u8 WOP_I32_EXTEND16_S = 0xC1;
+val u8 WOP_I64_EXTEND8_S = 0xC2;
+val u8 WOP_I64_EXTEND16_S = 0xC3;
+val u8 WOP_I64_EXTEND32_S = 0xC4;
+
+// Export descriptor kinds.
+val u8 WEXP_FUNC = 0x00;
+val u8 WEXP_TABLE = 0x01;
+val u8 WEXP_MEM = 0x02;
+val u8 WEXP_GLOBAL = 0x03;
+
+// =========================================================================
+// LEB128 & primitive encoders
+// =========================================================================
+
+fn we_u32(*XByteBuf b, int v) => void {
+    int u = v & 0xFFFFFFFF;
+    while true {
+        int byte = u & 0x7F;
+        u = (u >> 7) & 0x01FFFFFF;
+        if u != 0 {
+            xb_push(b, (byte | 0x80) as u8);
+        } else {
+            xb_push(b, byte as u8);
+            break;
+        }
+    }
+}
+
+fn we_i32(*XByteBuf b, int v) => void {
+    // Sign-extend low 32 bits before encoding.
+    int x = v & 0xFFFFFFFF;
+    if (x & 0x80000000) != 0 {
+        x = x | (-4294967296);
+    }
+    bool more = true;
+    while more {
+        int byte = x & 0x7F;
+        x = x >> 7;
+        bool sign = (byte & 0x40) != 0;
+        if (x == 0 && !sign) || (x == -1 && sign) {
+            more = false;
+        } else {
+            byte = byte | 0x80;
+        }
+        xb_push(b, byte as u8);
+    }
+}
+
+fn we_i64(*XByteBuf b, int v) => void {
+    int x = v;
+    bool more = true;
+    while more {
+        int byte = x & 0x7F;
+        x = x >> 7;
+        bool sign = (byte & 0x40) != 0;
+        if (x == 0 && !sign) || (x == -1 && sign) {
+            more = false;
+        } else {
+            byte = byte | 0x80;
+        }
+        xb_push(b, byte as u8);
+    }
+}
+
+fn we_bytes(*XByteBuf b, *u8 ptr, int len) => void {
+    int i = 0;
+    while i < len {
+        xb_push(b, ptr[i]);
+        i += 1;
+    }
+}
+
+fn we_str(*XByteBuf b, str s) => void {
+    we_u32(b, s.len);
+    if s.len > 0 && s.ptr != null {
+        we_bytes(b, s.ptr, s.len);
+    }
+}
+
+fn we_buf(*XByteBuf dst, *XByteBuf src) => void {
+    if src.len > 0 && src.data != null {
+        we_bytes(dst, src.data, src.len);
+    }
+}
+
+fn we_section(*XByteBuf out, u8 id, *XByteBuf payload) => void {
+    xb_push(out, id);
+    we_u32(out, payload.len);
+    we_buf(out, payload);
+}
+
+// Instruction emission helpers.
+fn we_op(*XByteBuf b, u8 op) => void {
+    xb_push(b, op);
+}
+
+fn we_i32_const(*XByteBuf b, int v) => void {
+    xb_push(b, WOP_I32_CONST);
+    we_i32(b, v);
+}
+
+fn we_i64_const(*XByteBuf b, int v) => void {
+    xb_push(b, WOP_I64_CONST);
+    we_i64(b, v);
+}
+
+fn we_f64_const_bits(*XByteBuf b, int bits) => void {
+    xb_push(b, WOP_F64_CONST);
+    xb_push_u64(b, bits);
+}
+
+fn we_f32_const_bits(*XByteBuf b, int bits) => void {
+    xb_push(b, WOP_F32_CONST);
+    xb_push_u32(b, bits);
+}
+
+fn we_local_get(*XByteBuf b, int idx) => void {
+    xb_push(b, WOP_LOCAL_GET);
+    we_u32(b, idx);
+}
+
+fn we_local_set(*XByteBuf b, int idx) => void {
+    xb_push(b, WOP_LOCAL_SET);
+    we_u32(b, idx);
+}
+
+fn we_local_tee(*XByteBuf b, int idx) => void {
+    xb_push(b, WOP_LOCAL_TEE);
+    we_u32(b, idx);
+}
+
+fn we_global_get(*XByteBuf b, int idx) => void {
+    xb_push(b, WOP_GLOBAL_GET);
+    we_u32(b, idx);
+}
+
+fn we_global_set(*XByteBuf b, int idx) => void {
+    xb_push(b, WOP_GLOBAL_SET);
+    we_u32(b, idx);
+}
+
+fn we_call(*XByteBuf b, int func_idx) => void {
+    xb_push(b, WOP_CALL);
+    we_u32(b, func_idx);
+}
+
+fn we_call_indirect(*XByteBuf b, int type_idx) => void {
+    g_wm_uses_table = true;
+    xb_push(b, WOP_CALL_INDIRECT);
+    we_u32(b, type_idx);
+    xb_push(b, 0x00); // table 0
+}
+
+fn we_memarg(*XByteBuf b, u8 op, int align_log2, int offset) => void {
+    xb_push(b, op);
+    we_u32(b, align_log2);
+    we_u32(b, offset);
+}
+
+fn we_memory_size(*XByteBuf b) => void {
+    xb_push(b, WOP_MEMORY_SIZE);
+    xb_push(b, 0x00);
+}
+
+fn we_memory_grow(*XByteBuf b) => void {
+    xb_push(b, WOP_MEMORY_GROW);
+    xb_push(b, 0x00);
+}
+
+fn we_memory_copy(*XByteBuf b) => void {
+    xb_push(b, 0xFC);
+    we_u32(b, 10);
+    xb_push(b, 0x00);
+    xb_push(b, 0x00);
+}
+
+fn we_memory_fill(*XByteBuf b) => void {
+    xb_push(b, 0xFC);
+    we_u32(b, 11);
+    xb_push(b, 0x00);
+}
+
+fn we_block(*XByteBuf b, int block_ty) => void {
+    xb_push(b, WOP_BLOCK);
+    xb_push(b, block_ty as u8);
+}
+
+fn we_loop(*XByteBuf b, int block_ty) => void {
+    xb_push(b, WOP_LOOP);
+    xb_push(b, block_ty as u8);
+}
+
+fn we_if(*XByteBuf b, int block_ty) => void {
+    xb_push(b, WOP_IF);
+    xb_push(b, block_ty as u8);
+}
+
+fn we_br(*XByteBuf b, int depth) => void {
+    xb_push(b, WOP_BR);
+    we_u32(b, depth);
+}
+
+fn we_br_if(*XByteBuf b, int depth) => void {
+    xb_push(b, WOP_BR_IF);
+    we_u32(b, depth);
+}
+
+// =========================================================================
+// Structured module builder (deduplicated types, ordered sections)
+// =========================================================================
+
+struct WmType {
+    int p_start;
+    int p_len;
+    int r_start;
+    int r_len;
+}
+
+struct WmImport {
+    str mod_name;
+    str name;
+    int type_idx;
+}
+
+struct WmExport {
+    str name;
+    u8 kind;
+    int idx;
+}
+
+struct WmGlobal {
+    int vtype;
+    bool is_mut;
+    int init_i32;
+}
+
+struct WmDataSeg {
+    int addr;
+    *u8 data;
+    int len;
+}
+
+struct WmFuncDef {
+    int type_idx;
+    str name;
+    int local_start; // slice in g_wm_locals (pairs? no, flat vtypes)
+    int local_len;
+    XByteBuf body;
+}
+
+*WmType g_wm_types = null;
+int g_wm_types_len = 0;
+int g_wm_types_cap = 0;
+
+*int g_wm_type_vals = null;
+int g_wm_type_vals_len = 0;
+int g_wm_type_vals_cap = 0;
+
+*WmImport g_wm_imports = null;
+int g_wm_imports_len = 0;
+int g_wm_imports_cap = 0;
+
+*WmExport g_wm_exports = null;
+int g_wm_exports_len = 0;
+int g_wm_exports_cap = 0;
+
+*WmGlobal g_wm_globals = null;
+int g_wm_globals_len = 0;
+int g_wm_globals_cap = 0;
+
+*int g_wm_table_funcs = null;
+int g_wm_table_funcs_len = 0;
+int g_wm_table_funcs_cap = 0;
+bool g_wm_uses_table = false;
+
+*WmDataSeg g_wm_data = null;
+int g_wm_data_len = 0;
+int g_wm_data_cap = 0;
+
+*WmFuncDef g_wm_funcs = null;
+int g_wm_funcs_len = 0;
+int g_wm_funcs_cap = 0;
+
+*int g_wm_locals = null;
+int g_wm_locals_len = 0;
+int g_wm_locals_cap = 0;
+
+int g_wm_mem_init_pages = 32;
+int g_wm_mem_max_pages = 32768;
+int g_wm_start_func = -1;
+
+fn wm_reset(int init_pages, int max_pages) => void {
+    int i = 0;
+    while i < g_wm_funcs_len {
+        sb_free_xb(&g_wm_funcs[i].body);
+        i += 1;
+    }
+    i = 0;
+    while i < g_wm_data_len {
+        if g_wm_data[i].data != null {
+            free(g_wm_data[i].data);
+        }
+        i += 1;
+    }
+    g_wm_types_len = 0;
+    g_wm_type_vals_len = 0;
+    g_wm_imports_len = 0;
+    g_wm_exports_len = 0;
+    g_wm_globals_len = 0;
+    g_wm_table_funcs_len = 0;
+    g_wm_uses_table = false;
+    g_wm_data_len = 0;
+    g_wm_funcs_len = 0;
+    g_wm_locals_len = 0;
+    g_wm_mem_init_pages = init_pages;
+    g_wm_mem_max_pages = max_pages;
+    g_wm_start_func = -1;
+}
+
+fn wm_push_type_val(int v) => int {
+    if g_wm_type_vals_len >= g_wm_type_vals_cap {
+        int ncap = if g_wm_type_vals_cap == 0 { 128 } else { g_wm_type_vals_cap * 2 };
+        g_wm_type_vals = realloc_bytes(g_wm_type_vals as *u8, ncap * 8) as *int;
+        g_wm_type_vals_cap = ncap;
+    }
+    int idx = g_wm_type_vals_len;
+    g_wm_type_vals[idx] = v;
+    g_wm_type_vals_len += 1;
+    return idx;
+}
+
+fn wm_intern_type(*IntBuf params, *IntBuf results) => int {
+    int plen = params.len;
+    int rlen = results.len;
+    int i = 0;
+    while i < g_wm_types_len {
+        WmType t = g_wm_types[i];
+        if t.p_len == plen && t.r_len == rlen {
+            bool eq = true;
+            int k = 0;
+            while k < plen {
+                if g_wm_type_vals[t.p_start + k] != params.data[k] { eq = false; break; }
+                k += 1;
+            }
+            if eq {
+                k = 0;
+                while k < rlen {
+                    if g_wm_type_vals[t.r_start + k] != results.data[k] { eq = false; break; }
+                    k += 1;
+                }
+            }
+            if eq { return i; }
+        }
+        i += 1;
+    }
+    int ps = g_wm_type_vals_len;
+    int k = 0;
+    while k < plen {
+        wm_push_type_val(params.data[k]);
+        k += 1;
+    }
+    int rs = g_wm_type_vals_len;
+    k = 0;
+    while k < rlen {
+        wm_push_type_val(results.data[k]);
+        k += 1;
+    }
+    if g_wm_types_len >= g_wm_types_cap {
+        int ncap = if g_wm_types_cap == 0 { 64 } else { g_wm_types_cap * 2 };
+        g_wm_types = realloc_bytes(g_wm_types as *u8, ncap * sizeof(WmType)) as *WmType;
+        g_wm_types_cap = ncap;
+    }
+    int id = g_wm_types_len;
+    g_wm_types[id] = WmType { p_start: ps, p_len: plen, r_start: rs, r_len: rlen };
+    g_wm_types_len += 1;
+    return id;
+}
+
+fn wm_add_import(str mod_name, str name, int type_idx) => int {
+    if g_wm_imports_len >= g_wm_imports_cap {
+        int ncap = if g_wm_imports_cap == 0 { 32 } else { g_wm_imports_cap * 2 };
+        g_wm_imports = realloc_bytes(g_wm_imports as *u8, ncap * sizeof(WmImport)) as *WmImport;
+        g_wm_imports_cap = ncap;
+    }
+    int id = g_wm_imports_len;
+    g_wm_imports[id] = WmImport { mod_name: mod_name, name: name, type_idx: type_idx };
+    g_wm_imports_len += 1;
+    return id; // equals func_idx since all imports are functions placed first
+}
+
+fn wm_add_export(str name, u8 kind, int idx) => void {
+    if g_wm_exports_len >= g_wm_exports_cap {
+        int ncap = if g_wm_exports_cap == 0 { 32 } else { g_wm_exports_cap * 2 };
+        g_wm_exports = realloc_bytes(g_wm_exports as *u8, ncap * sizeof(WmExport)) as *WmExport;
+        g_wm_exports_cap = ncap;
+    }
+    g_wm_exports[g_wm_exports_len] = WmExport { name: name, kind: kind, idx: idx };
+    g_wm_exports_len += 1;
+}
+
+fn wm_add_global(int vtype, bool is_mut, int init_i32) => int {
+    if g_wm_globals_len >= g_wm_globals_cap {
+        int ncap = if g_wm_globals_cap == 0 { 16 } else { g_wm_globals_cap * 2 };
+        g_wm_globals = realloc_bytes(g_wm_globals as *u8, ncap * sizeof(WmGlobal)) as *WmGlobal;
+        g_wm_globals_cap = ncap;
+    }
+    int id = g_wm_globals_len;
+    g_wm_globals[id] = WmGlobal { vtype: vtype, is_mut: is_mut, init_i32: init_i32 };
+    g_wm_globals_len += 1;
+    return id;
+}
+
+fn wm_table_add(int func_idx) => int {
+    // Slot 0 reserved as null funcref sentinel.
+    if g_wm_table_funcs_len == 0 {
+        if g_wm_table_funcs_cap == 0 {
+            g_wm_table_funcs_cap = 32;
+            g_wm_table_funcs = realloc_bytes(g_wm_table_funcs as *u8, g_wm_table_funcs_cap * 8) as *int;
+        }
+        g_wm_table_funcs[0] = -1;
+        g_wm_table_funcs_len = 1;
+    }
+    int i = 1;
+    while i < g_wm_table_funcs_len {
+        if g_wm_table_funcs[i] == func_idx {
+            return i;
+        }
+        i += 1;
+    }
+    if g_wm_table_funcs_len >= g_wm_table_funcs_cap {
+        int ncap = g_wm_table_funcs_cap * 2;
+        g_wm_table_funcs = realloc_bytes(g_wm_table_funcs as *u8, ncap * 8) as *int;
+        g_wm_table_funcs_cap = ncap;
+    }
+    int slot = g_wm_table_funcs_len;
+    g_wm_table_funcs[slot] = func_idx;
+    g_wm_table_funcs_len += 1;
+    return slot;
+}
+
+fn wm_add_data(int addr, *u8 ptr, int len) => void {
+    // Trim trailing zero bytes so all-zero regions take zero bytes in the binary.
+    int eff_len = len;
+    while eff_len > 0 && ptr[eff_len - 1] == 0 {
+        eff_len -= 1;
+    }
+    if eff_len <= 0 {
+        return;
+    }
+    *u8 copy = alloc(eff_len);
+    copy_bytes(copy, ptr, eff_len);
+    if g_wm_data_len >= g_wm_data_cap {
+        int ncap = if g_wm_data_cap == 0 { 16 } else { g_wm_data_cap * 2 };
+        g_wm_data = realloc_bytes(g_wm_data as *u8, ncap * sizeof(WmDataSeg)) as *WmDataSeg;
+        g_wm_data_cap = ncap;
+    }
+    g_wm_data[g_wm_data_len] = WmDataSeg { addr: addr, data: copy, len: eff_len };
+    g_wm_data_len += 1;
+}
+
+fn wm_add_func(int type_idx, str name) => int {
+    if g_wm_funcs_len >= g_wm_funcs_cap {
+        int ncap = if g_wm_funcs_cap == 0 { 64 } else { g_wm_funcs_cap * 2 };
+        g_wm_funcs = realloc_bytes(g_wm_funcs as *u8, ncap * sizeof(WmFuncDef)) as *WmFuncDef;
+        g_wm_funcs_cap = ncap;
+    }
+    int def_idx = g_wm_funcs_len;
+    g_wm_funcs[def_idx] = WmFuncDef {
+        type_idx: type_idx,
+        name: name,
+        local_start: 0,
+        local_len: 0,
+        body: xb_new(),
+    };
+    g_wm_funcs_len += 1;
+    return g_wm_imports_len + def_idx; // returns absolute func index
+}
+
+fn wm_set_func_locals(int def_idx, *IntBuf extra_locals) => void {
+    int start = g_wm_locals_len;
+    int i = 0;
+    while i < extra_locals.len {
+        if g_wm_locals_len >= g_wm_locals_cap {
+            int ncap = if g_wm_locals_cap == 0 { 256 } else { g_wm_locals_cap * 2 };
+            g_wm_locals = realloc_bytes(g_wm_locals as *u8, ncap * 8) as *int;
+            g_wm_locals_cap = ncap;
+        }
+        g_wm_locals[g_wm_locals_len] = extra_locals.data[i];
+        g_wm_locals_len += 1;
+        i += 1;
+    }
+    g_wm_funcs[def_idx].local_start = start;
+    g_wm_funcs[def_idx].local_len = extra_locals.len;
+}
+
+/// Serializes the accumulated module to deterministic WebAssembly v1 bytes.
+fn wm_emit_module() => XByteBuf {
+    XByteBuf out = xb_new();
+    // Magic: \0asm + version 1
+    xb_push(&out, 0x00); xb_push(&out, 0x61); xb_push(&out, 0x73); xb_push(&out, 0x6D);
+    xb_push(&out, 0x01); xb_push(&out, 0x00); xb_push(&out, 0x00); xb_push(&out, 0x00);
+
+    // 1. Type section
+    if g_wm_types_len > 0 {
+        XByteBuf s = xb_new();
+        we_u32(&s, g_wm_types_len);
+        int i = 0;
+        while i < g_wm_types_len {
+            WmType t = g_wm_types[i];
+            xb_push(&s, 0x60);
+            we_u32(&s, t.p_len);
+            int k = 0;
+            while k < t.p_len {
+                xb_push(&s, g_wm_type_vals[t.p_start + k] as u8);
+                k += 1;
+            }
+            we_u32(&s, t.r_len);
+            k = 0;
+            while k < t.r_len {
+                xb_push(&s, g_wm_type_vals[t.r_start + k] as u8);
+                k += 1;
+            }
+            i += 1;
+        }
+        we_section(&out, 1, &s);
+        sb_free_xb(&s);
+    }
+
+    // 2. Import section (functions only)
+    if g_wm_imports_len > 0 {
+        XByteBuf s = xb_new();
+        we_u32(&s, g_wm_imports_len);
+        int i = 0;
+        while i < g_wm_imports_len {
+            WmImport im = g_wm_imports[i];
+            we_str(&s, im.mod_name);
+            we_str(&s, im.name);
+            xb_push(&s, 0x00); // func import
+            we_u32(&s, im.type_idx);
+            i += 1;
+        }
+        we_section(&out, 2, &s);
+        sb_free_xb(&s);
+    }
+
+    // 3. Function section
+    if g_wm_funcs_len > 0 {
+        XByteBuf s = xb_new();
+        we_u32(&s, g_wm_funcs_len);
+        int i = 0;
+        while i < g_wm_funcs_len {
+            we_u32(&s, g_wm_funcs[i].type_idx);
+            i += 1;
+        }
+        we_section(&out, 3, &s);
+        sb_free_xb(&s);
+    }
+
+    // 4. Table section (single funcref table when any indirect call or vtable slot exists)
+    if g_wm_table_funcs_len > 1 || g_wm_uses_table {
+        int tbl_min = if g_wm_table_funcs_len > 1 { g_wm_table_funcs_len } else { 1 };
+        XByteBuf s = xb_new();
+        we_u32(&s, 1);
+        xb_push(&s, WVT_FUNCREF as u8);
+        xb_push(&s, 0x00); // min only (deterministic exact size)
+        we_u32(&s, tbl_min);
+        we_section(&out, 4, &s);
+        sb_free_xb(&s);
+    }
+
+    // 5. Memory section
+    {
+        XByteBuf s = xb_new();
+        we_u32(&s, 1);
+        if g_wm_mem_max_pages >= g_wm_mem_init_pages {
+            xb_push(&s, 0x01); // min + max
+            we_u32(&s, g_wm_mem_init_pages);
+            we_u32(&s, g_wm_mem_max_pages);
+        } else {
+            xb_push(&s, 0x00);
+            we_u32(&s, g_wm_mem_init_pages);
+        }
+        we_section(&out, 5, &s);
+        sb_free_xb(&s);
+    }
+
+    // 6. Global section
+    if g_wm_globals_len > 0 {
+        XByteBuf s = xb_new();
+        we_u32(&s, g_wm_globals_len);
+        int i = 0;
+        while i < g_wm_globals_len {
+            WmGlobal g = g_wm_globals[i];
+            xb_push(&s, g.vtype as u8);
+            xb_push(&s, (if g.is_mut { 0x01 } else { 0x00 }) as u8);
+            if g.vtype == WVT_I32 {
+                we_i32_const(&s, g.init_i32);
+            } else {
+                we_i64_const(&s, g.init_i32);
+            }
+            xb_push(&s, WOP_END);
+            i += 1;
+        }
+        we_section(&out, 6, &s);
+        sb_free_xb(&s);
+    }
+
+    // 7. Export section
+    if g_wm_exports_len > 0 {
+        XByteBuf s = xb_new();
+        we_u32(&s, g_wm_exports_len);
+        int i = 0;
+        while i < g_wm_exports_len {
+            WmExport ex = g_wm_exports[i];
+            we_str(&s, ex.name);
+            xb_push(&s, ex.kind);
+            we_u32(&s, ex.idx);
+            i += 1;
+        }
+        we_section(&out, 7, &s);
+        sb_free_xb(&s);
+    }
+
+    // 8. Start section (optional)
+    if g_wm_start_func >= 0 {
+        XByteBuf s = xb_new();
+        we_u32(&s, g_wm_start_func);
+        we_section(&out, 8, &s);
+        sb_free_xb(&s);
+    }
+
+    // 9. Element section (populate funcref slots >= 1; skip sentinel slot 0)
+    if g_wm_table_funcs_len > 1 {
+        XByteBuf s = xb_new();
+        we_u32(&s, 1);
+        xb_push(&s, 0x00); // active segment, table 0
+        we_i32_const(&s, 1);
+        xb_push(&s, WOP_END);
+        we_u32(&s, g_wm_table_funcs_len - 1);
+        int i = 1;
+        while i < g_wm_table_funcs_len {
+            we_u32(&s, g_wm_table_funcs[i]);
+            i += 1;
+        }
+        we_section(&out, 9, &s);
+        sb_free_xb(&s);
+    }
+
+    // 10. Code section
+    if g_wm_funcs_len > 0 {
+        XByteBuf s = xb_new();
+        we_u32(&s, g_wm_funcs_len);
+        int i = 0;
+        while i < g_wm_funcs_len {
+            WmFuncDef fd = g_wm_funcs[i];
+            XByteBuf fb = xb_new();
+            // Run-length encode extra locals by value type.
+            int run_cnt = 0;
+            int li = 0;
+            while li < fd.local_len {
+                int vt = g_wm_locals[fd.local_start + li];
+                int n = 1;
+                while li + n < fd.local_len && g_wm_locals[fd.local_start + li + n] == vt {
+                    n += 1;
+                }
+                run_cnt += 1;
+                li += n;
+            }
+            we_u32(&fb, run_cnt);
+            li = 0;
+            while li < fd.local_len {
+                int vt = g_wm_locals[fd.local_start + li];
+                int n = 1;
+                while li + n < fd.local_len && g_wm_locals[fd.local_start + li + n] == vt {
+                    n += 1;
+                }
+                we_u32(&fb, n);
+                xb_push(&fb, vt as u8);
+                li += n;
+            }
+            we_buf(&fb, &fd.body);
+            xb_push(&fb, WOP_END);
+            we_u32(&s, fb.len);
+            we_buf(&s, &fb);
+            sb_free_xb(&fb);
+            i += 1;
+        }
+        we_section(&out, 10, &s);
+        sb_free_xb(&s);
+    }
+
+    // 11. Data section
+    if g_wm_data_len > 0 {
+        XByteBuf s = xb_new();
+        we_u32(&s, g_wm_data_len);
+        int i = 0;
+        while i < g_wm_data_len {
+            WmDataSeg ds = g_wm_data[i];
+            xb_push(&s, 0x00); // active segment, memory 0
+            we_i32_const(&s, ds.addr);
+            xb_push(&s, WOP_END);
+            we_u32(&s, ds.len);
+            we_bytes(&s, ds.data, ds.len);
+            i += 1;
+        }
+        we_section(&out, 11, &s);
+        sb_free_xb(&s);
+    }
+
+    // 0. Custom `name` section (function names for readable stack traces)
+    if g_wm_imports_len + g_wm_funcs_len > 0 {
+        XByteBuf sub = xb_new();
+        int total = g_wm_imports_len + g_wm_funcs_len;
+        we_u32(&sub, total);
+        int i = 0;
+        while i < g_wm_imports_len {
+            we_u32(&sub, i);
+            we_str(&sub, g_wm_imports[i].name);
+            i += 1;
+        }
+        i = 0;
+        while i < g_wm_funcs_len {
+            we_u32(&sub, g_wm_imports_len + i);
+            we_str(&sub, g_wm_funcs[i].name);
+            i += 1;
+        }
+        XByteBuf cs = xb_new();
+        we_str(&cs, "name");
+        xb_push(&cs, 0x01); // subsection 1: function names
+        we_u32(&cs, sub.len);
+        we_buf(&cs, &sub);
+        we_section(&out, 0, &cs);
+        sb_free_xb(&sub);
+        sb_free_xb(&cs);
+    }
+
+    return out;
+}

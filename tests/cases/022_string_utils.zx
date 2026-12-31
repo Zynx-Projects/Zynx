@@ -1,9 +1,9 @@
-import "std/console";
-import "std/mem";
-import "std/option";
-import "std/result";
-import "std/string";
-import "std/vec";
+import "std/io/console";
+import "std/core/mem";
+import "std/core/option";
+import "std/core/result";
+import "std/text/string";
+import "std/collections/vec";
 
 fn main() => int {
     // indexOf

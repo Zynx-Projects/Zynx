@@ -1,5 +1,5 @@
-import "std/console";
-import "std/math";
+import "std/io/console";
+import "std/math/math";
 
 fn f2b(float x) => int {
     float v = x;

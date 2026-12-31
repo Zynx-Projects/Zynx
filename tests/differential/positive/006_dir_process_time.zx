@@ -1,10 +1,10 @@
-import "std/console";
-import "std/dir";
-import "std/fs";
-import "std/mem";
-import "std/os";
-import "std/process";
-import "std/time";
+import "std/io/console";
+import "std/io/dir";
+import "std/io/fs";
+import "std/core/mem";
+import "std/sys/os";
+import "std/sys/process";
+import "std/time/time";
 
 // Joins `base` and `name` with `sep` (unless `base` already ends in `/` or `\`).
 // Always returns a newly allocated, NUL-terminated `str` owned by the caller.

@@ -1,0 +1,209 @@
+import "std/io/console";
+import "std/math/math";
+import "std/math/rand";
+import "std/core/result";
+import "std/collections/sort";
+import "std/text/string";
+import "std/collections/vec";
+
+struct Pair {
+    int key;
+    int seq;
+}
+
+fn cmpPairKey(*Pair a, *Pair b) => int => cmpInt(a.key, b.key);
+
+class TrackItem {
+    pub int key;
+    pub int seq;
+    *int drops;
+
+    pub TrackItem(int key, int seq, *int drops) {
+        this.key = key;
+        this.seq = seq;
+        this.drops = drops;
+    }
+
+    ~TrackItem() {
+        if this.drops != null {
+            *this.drops = *this.drops + 1;
+        }
+    }
+}
+
+fn cmpTrackKey(*TrackItem a, *TrackItem b) => int => cmpInt(a.key, b.key);
+
+fn main() => int {
+    // 1. Direct native `str` ordered comparisons (`< <= > >=`).
+    int scOk = 0;
+    if "a" < "b" && "a" < "ab" && "" < "a" && "z" > "a" && "abc" <= "abc" && "abc" >= "abc" && !("b" < "a") && "中文" > "abc" {
+        scOk = 1;
+    }
+
+    // 2. Empty, single, duplicates, INT_MIN / INT_MAX overflow safety.
+    Vec<int> empty = Vec<int>();
+    sortInts(empty.asSlice());
+    stableSortInts(empty.asSlice());
+    if !isSortedInts(empty.asSlice()) { return 1; }
+
+    Vec<int> one = Vec<int>();
+    one.push(42);
+    sortInts(one.asSlice());
+    if !isSortedInts(one.asSlice()) { return 2; }
+
+    int imin = -9223372036854775807 - 1;
+    int imax = 9223372036854775807;
+    Vec<int> extremes = Vec<int>();
+    extremes.push(imax);
+    extremes.push(0);
+    extremes.push(imin);
+    extremes.push(1);
+    extremes.push(-1);
+    extremes.push(imin);
+    extremes.push(imax);
+    sortInts(extremes.asSlice());
+    []int exS = extremes.asSlice();
+    if !isSortedInts(exS) || exS[0] != imin || exS[1] != imin || exS[2] != -1 || exS[3] != 0 || exS[4] != 1 || exS[5] != imax || exS[6] != imax {
+        return 3;
+    }
+
+    // 3. Large pseudo-random + adversarial organ-pipe / all-equal Introsort & Ord sort.
+    Vec<int> big = Vec<int>();
+    int i = 0;
+    int seed = 1234567;
+    while i < 1000 {
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+        big.push(seed % 197);
+        i += 1;
+    }
+    sort<int>(big.asSlice());
+    if !isSorted<int>(big.asSlice()) { return 4; }
+
+    Vec<int> pipe = Vec<int>();
+    i = 0;
+    while i < 128 { pipe.push(i); i += 1; }
+    while i < 256 { pipe.push(256 - i); i += 1; }
+    sortInts(pipe.asSlice());
+    if !isSortedInts(pipe.asSlice()) || pipe.asSlice()[0] != 0 || pipe.asSlice()[255] != 128 {
+        return 5;
+    }
+
+    // All-equal array
+    Vec<int> eqs = Vec<int>();
+    i = 0;
+    while i < 100 { eqs.push(7); i += 1; }
+    sortInts(eqs.asSlice());
+    if !isSortedInts(eqs.asSlice()) { return 6; }
+
+    // 4. Float total order including NaN, +/-Inf, -0.0 / +0.0.
+    float nanv = 0.0 / 0.0;
+    float pinf = 1.0 / 0.0;
+    float ninf = -1.0 / 0.0;
+    Vec<float> fs = Vec<float>();
+    fs.push(nanv);
+    fs.push(3.5);
+    fs.push(pinf);
+    fs.push(-2.0);
+    fs.push(ninf);
+    fs.push(0.0);
+    fs.push(nanv);
+    fs.push(-0.0);
+    sortFloats(fs.asSlice());
+    []float fss = fs.asSlice();
+    if !isSortedFloats(fss) || fss[0] != ninf || fss[1] != -2.0 || fss[5] != pinf || !isnan(fss[6]) || !isnan(fss[7]) {
+        return 7;
+    }
+
+    // 5. Strings via both `sort<str>` (Ord) and `stableSortStrs`.
+    Vec<str> ws = Vec<str>();
+    ws.push("pear");
+    ws.push("ab");
+    ws.push("");
+    ws.push("中文");
+    ws.push("a");
+    ws.push("apple");
+    sort<str>(ws.asSlice());
+    []str wss = ws.asSlice();
+    if !isSorted<str>(wss) || wss[0] != "" || wss[1] != "a" || wss[2] != "ab" || wss[3] != "apple" || wss[4] != "pear" || wss[5] != "中文" {
+        return 8;
+    }
+    if cmpStr("abc", "abd") >= 0 || cmpStr("abc", "abc") != 0 || cmpStr("abcd", "abc") <= 0 {
+        return 9;
+    }
+
+    // 6. Stability test across > 32 items (forces merge passes).
+    Vec<Pair> pairs = Vec<Pair>();
+    i = 0;
+    while i < 80 {
+        pairs.push(Pair { key: (i * 17) % 7, seq: i });
+        i += 1;
+    }
+    stableSortBy<Pair>(pairs.asSlice(), cmpPairKey);
+    []Pair ps = pairs.asSlice();
+    int stabOk = 1;
+    i = 1;
+    while i < ps.len {
+        if ps[i - 1].key > ps[i].key { stabOk = 0; }
+        if ps[i - 1].key == ps[i].key && ps[i - 1].seq >= ps[i].seq { stabOk = 0; }
+        i += 1;
+    }
+
+    // 7. Capturing closure comparator (descending toggle).
+    bool desc = true;
+    Vec<int> clv = Vec<int>();
+    clv.push(3); clv.push(1); clv.push(4); clv.push(1); clv.push(5);
+    sortBy<int>(clv.asSlice(), (*int a, *int b) => int {
+        int c = cmpInt(*a, *b);
+        return if desc { 0 - c } else { c };
+    });
+    []int cvs = clv.asSlice();
+    int descOk = if cvs[0] == 5 && cvs[1] == 4 && cvs[2] == 3 && cvs[3] == 1 && cvs[4] == 1 { 1 } else { 0 };
+
+    // 8. Move-only RAII type: sortBy, stableSortBy, reverse, and shuffleSlice (`std/math/rand` fix).
+    int drops = 0;
+    {
+        Vec<TrackItem> tv = Vec<TrackItem>();
+        i = 0;
+        while i < 40 {
+            tv.push(TrackItem((40 - i) % 9, i, &drops));
+            i += 1;
+        }
+        stableSortBy<TrackItem>(tv.asSlice(), cmpTrackKey);
+        []TrackItem ts = tv.asSlice();
+        if drops != 0 { return 10; }
+        i = 1;
+        while i < ts.len {
+            if ts[i - 1].key > ts[i].key { return 11; }
+            if ts[i - 1].key == ts[i].key && ts[i - 1].seq >= ts[i].seq { return 12; }
+            i += 1;
+        }
+        Rng rng = rngFromSeed(99);
+        shuffleSlice<TrackItem>(&rng, ts);
+        if drops != 0 { return 13; }
+        sortBy<TrackItem>(ts, cmpTrackKey);
+        if !isSortedBy<TrackItem>(ts, cmpTrackKey) || drops != 0 { return 14; }
+        reverse<TrackItem>(ts);
+        if ts[0].key != 8 || ts[ts.len - 1].key != 0 || drops != 0 { return 15; }
+    }
+    int raiiOk = if drops == 40 { 1 } else { 0 };
+
+    // 9. Binary search / lowerBound / upperBound.
+    Vec<int> bs = Vec<int>();
+    bs.push(10); bs.push(20); bs.push(20); bs.push(20); bs.push(40); bs.push(50);
+    []int bss = bs.asSlice();
+    int t20 = 20;
+    int t30 = 30;
+    int lb = lowerBoundBy<int>(bss, &t20, cmpIntPtr);
+    int ub = upperBoundBy<int>(bss, &t20, cmpIntPtr);
+    int foundIdx = match binarySearchInt(bss, 40) { Ok(v) => v, Err(_) => -1 };
+    int missPos = match binarySearchBy<int>(bss, &t30, cmpIntPtr) { Ok(_) => -1, Err(p) => p };
+
+    // 10. u8 sorting.
+    Vec<u8> ubv = Vec<u8>();
+    ubv.push(250); ubv.push(3); ubv.push(128); ubv.push(0); ubv.push(255);
+    sortU8s(ubv.asSlice());
+    int u8Ok = if isSortedU8s(ubv.asSlice()) && ubv.asSlice()[0] == 0 && ubv.asSlice()[4] == 255 { 1 } else { 0 };
+
+    printf("sc=%d stab=%d desc=%d raii=%d lb=%d ub=%d f=%d m=%d u8=%d\n", scOk, stabOk, descOk, raiiOk, lb, ub, foundIdx, missPos, u8Ok);
+    return 0;
+}

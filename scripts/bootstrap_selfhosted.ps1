@@ -1,7 +1,8 @@
 param(
     [string]$Stage0 = $env:ZYNX_STAGE0,
     [switch]$SkipStage0Hash,
-    [switch]$PublishStage0
+    [switch]$PublishStage0,
+    [switch]$WithWasm
 )
 
 # SPDX-License-Identifier: MIT OR Apache-2.0
@@ -15,6 +16,8 @@ param(
 # `PATH` is cleared for every compiler invocation so no `cc`/`gcc`/`clang`/`cargo` is used.
 
 $ErrorActionPreference = "Stop"
+$env:ZYNX_NO_SYSTEM_PKGS = "1"
+$env:ZYNX_NO_PRELUDE = "1"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
@@ -38,16 +41,28 @@ try {
     $HostIsLinux = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
         [System.Runtime.InteropServices.OSPlatform]::Linux)
     $HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    $ProcArch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
 
-    if ($HostIsWin -and $HostArch -eq [System.Runtime.InteropServices.Architecture]::X64) {
+    if ($HostIsWin -and $HostArch -eq [System.Runtime.InteropServices.Architecture]::X64 -and [IntPtr]::Size -eq 8) {
         $Target = "windows-x64"
+    } elseif ($HostIsWin -and ($HostArch -eq [System.Runtime.InteropServices.Architecture]::X86 -or $ProcArch -eq [System.Runtime.InteropServices.Architecture]::X86)) {
+        $Target = "windows-x86"
+    } elseif ($HostIsWin -and ($HostArch -eq [System.Runtime.InteropServices.Architecture]::Arm -or $ProcArch -eq [System.Runtime.InteropServices.Architecture]::Arm)) {
+        $Target = "windows-arm"
     } elseif ($HostIsMac -and $HostArch -eq [System.Runtime.InteropServices.Architecture]::Arm64) {
         $Target = "macos-arm64"
     } elseif ($HostIsLinux -and $HostArch -eq [System.Runtime.InteropServices.Architecture]::X64) {
         $Target = "linux-x64"
+    } elseif ($HostIsLinux -and $HostArch -eq [System.Runtime.InteropServices.Architecture]::Arm64) {
+        $Target = "linux-arm64"
+    } elseif ($HostIsLinux -and $HostArch -eq [System.Runtime.InteropServices.Architecture]::X86) {
+        $Target = "linux-x86"
+    } elseif ($HostIsLinux -and $HostArch -eq [System.Runtime.InteropServices.Architecture]::Arm) {
+        $Target = "linux-arm"
     } else {
-        throw "unsupported host: OS=$($PSVersionTable.OS), arch=$HostArch; supported: Windows x64, Linux x64, macOS ARM64"
+        throw "unsupported host: OS=$($PSVersionTable.OS), arch=$HostArch, proc=$ProcArch; supported: Windows x64/x86/ARM, Linux x64/ARM64/x86/ARM, macOS ARM64"
     }
+    $Is32BitTarget = ($Target -eq "windows-x86" -or $Target -eq "windows-arm" -or $Target -eq "linux-x86" -or $Target -eq "linux-arm")
 
     $ExeSuffix = if ($HostIsWin) { ".exe" } else { "" }
     $Source = Join-Path $RepoRoot "compiler_zx/zynx.zm"
@@ -101,6 +116,9 @@ try {
     }
 
     if (-not (Test-Path $Stage0Exe)) {
+        if ($Is32BitTarget) {
+            throw "32-bit stage0 compiler not found: $Stage0Exe. The 32-bit anchor targets v0.7.0-alpha.2 (no pre-verified 32-bit hash is pinned in bootstrap/bootstrap.lock yet). Cross-compile from a 64-bit host via 'zynxc build --std-dir std --target $Target compiler_zx/zynx.zm -o $Stage0Exe', then run with -Stage0 $Stage0Exe -SkipStage0Hash (see bootstrap/README.md)."
+        }
         throw "stage0 compiler not found: $Stage0Exe. Download stage0-zynxc-$Target$ExeSuffix from release artifacts into bootstrap/stage0/, or pass -Stage0 <path> / set ZYNX_STAGE0 (for archived Rust seed comparison, use scripts/ddc_check.sh with Zynx-Seed)."
     }
 
@@ -111,7 +129,7 @@ try {
         }
         Get-ChildItem -Path $StdDir -Directory | ForEach-Object {
             $sub = $_.Name
-            Get-ChildItem -Path $_.FullName -File | Where-Object { $_.Name -like "*.zx" -or $_.Name -eq "std.zm" } | ForEach-Object {
+            Get-ChildItem -Path $_.FullName -File | Where-Object { $_.Name -like "*.zx" -or $_.Name -eq "std.zm" -or $_.Name -eq "mod.zm" } | ForEach-Object {
                 $items += [pscustomobject]@{ Rel = "$sub/$($_.Name)"; Full = $_.FullName }
             }
         }
@@ -139,6 +157,9 @@ try {
     Write-Host "  stage0 sha256 : $ActualStage0Hash"
     if (-not $SkipStage0Hash) {
         if (-not $ExpectedHash) {
+            if ($Is32BitTarget) {
+                throw "missing '$Target' checksum in $LockFile. The 32-bit stage0 anchor is v0.7.0-alpha.2 and is not pinned in bootstrap.lock until verified on a 32-bit host/CI runner; pass -SkipStage0Hash when verifying locally (see bootstrap/README.md)."
+            }
             throw "missing '$Target' checksum in $LockFile"
         }
         if ($ActualStage0Hash -ne $ExpectedHash.ToLowerInvariant()) {
@@ -165,10 +186,16 @@ try {
         param(
             [string]$Compiler,
             [string]$Output,
-            [string]$Label
+            [string]$Label,
+            [string]$OptFlag = "",
+            [switch]$Reproducible
         )
         Write-Host "[$Label] $Compiler -> $Output"
-        & $Compiler build --std-dir $StdDir --target $Target $Source -o $Output
+        $ArgsList = @("build")
+        if ($OptFlag) { $ArgsList += $OptFlag }
+        if ($Reproducible) { $ArgsList += "--reproducible" }
+        $ArgsList += @("--std-dir", $StdDir, "--target", $Target, $Source, "-o", $Output)
+        & $Compiler @ArgsList
         if ($LASTEXITCODE -ne 0) {
             throw "$Label failed with exit code $LASTEXITCODE"
         }
@@ -184,8 +211,8 @@ try {
         $FinalExe = Join-Path $OutRoot "zynxc$ExeSuffix"
 
         Invoke-NativeStage -Compiler $Stage0Exe -Output $Stage1Exe -Label "1/5 stage0 -> zynxc_1"
-        Invoke-NativeStage -Compiler $Stage1Exe -Output $Stage2Exe -Label "2/5 zynxc_1 -> zynxc_2"
-        Invoke-NativeStage -Compiler $Stage2Exe -Output $Stage3Exe -Label "3/5 zynxc_2 -> zynxc_3"
+        Invoke-NativeStage -Compiler $Stage1Exe -Output $Stage2Exe -Label "2/5 zynxc_1 -> zynxc_2" -OptFlag "-O2" -Reproducible
+        Invoke-NativeStage -Compiler $Stage2Exe -Output $Stage3Exe -Label "3/5 zynxc_2 -> zynxc_3" -OptFlag "-O2" -Reproducible
 
         Write-Host "[4/5] Verifying SHA-256 fixed point (stage2 == stage3)..."
         $Hash2 = (Get-FileHash -Algorithm SHA256 -Path $Stage2Exe).Hash.ToLowerInvariant()
@@ -210,27 +237,27 @@ try {
         $ZxPkgFinalExe = Join-Path $OutRoot "zxpkg$ExeSuffix"
         $ZxDocStage2Exe = Join-Path $VerifyDir "zxdoc$ExeSuffix"
         $ZxDocFinalExe = Join-Path $OutRoot "zxdoc$ExeSuffix"
-        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxtest/zxtest.zm") -o $ZxTestStage2Exe
+        & $Stage2Exe build -O2 --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxtest/zxtest.zm") -o $ZxTestStage2Exe
         if ($LASTEXITCODE -ne 0) {
             throw "failed to build tools/zxtest/zxtest.zm"
         }
-        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxfmt/zxfmt.zm") -o $ZxFmtStage2Exe
+        & $Stage2Exe build -O2 --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxfmt/zxfmt.zm") -o $ZxFmtStage2Exe
         if ($LASTEXITCODE -ne 0) {
             throw "failed to build tools/zxfmt/zxfmt.zm"
         }
-        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxdb/zxdb.zm") -o $ZxDbStage2Exe
+        & $Stage2Exe build -O2 --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxdb/zxdb.zm") -o $ZxDbStage2Exe
         if ($LASTEXITCODE -ne 0) {
             throw "failed to build tools/zxdb/zxdb.zm"
         }
-        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxprof/zxprof.zm") -o $ZxProfStage2Exe
+        & $Stage2Exe build -O2 --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxprof/zxprof.zm") -o $ZxProfStage2Exe
         if ($LASTEXITCODE -ne 0) {
             throw "failed to build tools/zxprof/zxprof.zm"
         }
-        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxpkg/zxpkg.zm") -o $ZxPkgStage2Exe
+        & $Stage2Exe build -O2 --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxpkg/zxpkg.zm") -o $ZxPkgStage2Exe
         if ($LASTEXITCODE -ne 0) {
             throw "failed to build tools/zxpkg/zxpkg.zm"
         }
-        & $Stage2Exe build --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxdoc/zxdoc.zm") -o $ZxDocStage2Exe
+        & $Stage2Exe build -O2 --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tools/zxdoc/zxdoc.zm") -o $ZxDocStage2Exe
         if ($LASTEXITCODE -ne 0) {
             throw "failed to build tools/zxdoc/zxdoc.zm"
         }
@@ -248,15 +275,27 @@ try {
         & $ZxFmtStage2Exe --verify (Join-Path $RepoRoot "lib/zynx_syntax/cst.zx")
         if ($LASTEXITCODE -ne 0) { throw "zxfmt --verify failed on lib/zynx_syntax/cst.zx" }
         Write-Host "  [PASS] zxfmt self-check & CST/idempotence/comment verification"
-        $DbgWin = Join-Path $VerifyDir "dbg_sample_win.exe"
-        & $Stage2Exe build -g --std-dir $StdDir --target windows-x64 (Join-Path $RepoRoot "tests/cases/003_struct_ptr.zx") -o $DbgWin
-        if ($LASTEXITCODE -ne 0) { throw "failed to build -g sample" }
-        $InspectOut = (& $ZxDbStage2Exe inspect $DbgWin) -join "`n"
-        if ($LASTEXITCODE -ne 0 -or ($InspectOut -notmatch "PE32\+ \(DWARF-in-PE\)")) {
-            throw "zxdb inspect failed on DWARF-in-PE sample"
+        if ($Target -eq "windows-x86" -or $Target -eq "windows-arm") {
+            $DbgWin = Join-Path $VerifyDir "dbg_sample_win.exe"
+            & $Stage2Exe build -g --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tests/cases/003_struct_ptr.zx") -o $DbgWin
+            if ($LASTEXITCODE -ne 0) { throw "failed to build -g sample" }
+            $InspectOut = (& $ZxDbStage2Exe inspect $DbgWin) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or ($InspectOut -notmatch "PE32 \(DWARF-in-PE\)")) {
+                throw "zxdb inspect failed on PE32 DWARF-in-PE sample"
+            }
+            Remove-Item -Force $DbgWin -ErrorAction SilentlyContinue
+            Write-Host "  [PASS] zxdb v0 inspect verification ($Target PE32)"
+        } else {
+            $DbgWin = Join-Path $VerifyDir "dbg_sample_win.exe"
+            & $Stage2Exe build -g --std-dir $StdDir --target windows-x64 (Join-Path $RepoRoot "tests/cases/003_struct_ptr.zx") -o $DbgWin
+            if ($LASTEXITCODE -ne 0) { throw "failed to build -g sample" }
+            $InspectOut = (& $ZxDbStage2Exe inspect $DbgWin) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or ($InspectOut -notmatch "PE32\+ \(DWARF-in-PE\)")) {
+                throw "zxdb inspect failed on DWARF-in-PE sample"
+            }
+            Remove-Item -Force $DbgWin -ErrorAction SilentlyContinue
+            Write-Host "  [PASS] zxdb v0 inspect verification"
         }
-        Remove-Item -Force $DbgWin -ErrorAction SilentlyContinue
-        Write-Host "  [PASS] zxdb v0 inspect verification"
         $ProfTrace = Join-Path $VerifyDir "sample.zprof"
         $ProfBin = Join-Path $VerifyDir "prof_sample_bin$ExeSuffix"
         & $Stage2Exe build --profile $ProfTrace --std-dir $StdDir --target $Target (Join-Path $RepoRoot "tests/cases/003_struct_ptr.zx") -o $ProfBin
@@ -323,7 +362,7 @@ try {
                 '}'
             )
             $SmokeZp = Join-Path $ZpSmokeDir "smoke.zp"
-            & $ZxPkgStage2Exe pack --dir $ZpSmokeDir -o $SmokeZp | Out-Null
+            & $ZxPkgStage2Exe pack --dir $ZpSmokeDir -o $SmokeZp --zynxc $Stage2Exe --std-dir $StdDir | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 throw "zxpkg pack smoke failed"
             }
@@ -350,8 +389,17 @@ try {
         Copy-Item -Force $ZxProfStage2Exe (Join-Path $PublishDir "zxprof$ExeSuffix")
         Copy-Item -Force $ZxPkgStage2Exe (Join-Path $PublishDir "zxpkg$ExeSuffix")
         Copy-Item -Force $ZxDocStage2Exe (Join-Path $PublishDir "zxdoc$ExeSuffix")
-        Copy-Item -Force (Join-Path $StdDir "*.zx") (Join-Path $PublishDir "std")
-        Copy-Item -Force (Join-Path $StdDir "std.zm") (Join-Path $PublishDir "std")
+        $publishStd = Join-Path $PublishDir "std"
+        Copy-Item -Force (Join-Path $StdDir "std.zm") $publishStd
+        Get-ChildItem -Path $StdDir -Directory | ForEach-Object {
+            $dstSub = Join-Path $publishStd $_.Name
+            New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+            Copy-Item -Force (Join-Path $_.FullName "*.zx") $dstSub
+            $modZm = Join-Path $_.FullName "mod.zm"
+            if (Test-Path $modZm) {
+                Copy-Item -Force $modZm $dstSub
+            }
+        }
         if (Test-Path $OutStdDir) {
             Move-Item -Force $OutStdDir $OldStdDir
         }
@@ -380,6 +428,61 @@ try {
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $DefaultStage0) | Out-Null
             Copy-Item -Force $Stage2Exe $DefaultStage0
             Write-Host "  Published stage0 binary: $DefaultStage0 (sha256=$Hash2)"
+        }
+
+        if ($WithWasm) {
+            Write-Host ""
+            Write-Host "[wasm] Building zynxc.wasm and verifying fixed-point..."
+            $env:PATH = $SavedPath
+            if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+                Write-Host "  [skip] node not found; skipping WASM execution check"
+            } else {
+                $WasmOut = Join-Path $OutRoot "zynxc.wasm"
+                & $FinalExe build --std-dir (Join-Path $RepoRoot "std") --target wasm32-browser `
+                    --wasm-stack-size 16777216 --wasm-initial-memory 512 `
+                    (Join-Path $RepoRoot "compiler_zx/main.zx") -o $WasmOut
+                if ($LASTEXITCODE -ne 0) { throw "failed to build zynxc.wasm" }
+                $WasmCheck = @"
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { createZynxHost, ZynxVfs } from './web/zynx-host.mjs';
+const dec = new TextDecoder();
+const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+function mountDir(vfs, hostDir, vDir) {
+  for (const ent of fs.readdirSync(hostDir, { withFileTypes: true })) {
+    const hp = path.join(hostDir, ent.name);
+    const vp = vDir + '/' + ent.name;
+    if (ent.isDirectory()) mountDir(vfs, hp, vp);
+    else if (ent.name.endsWith('.zx') || ent.name.endsWith('.zm')) vfs.writeFile(vp, fs.readFileSync(hp));
+  }
+}
+const gen1 = fs.readFileSync(process.env.ZYNX_WASM_OUT);
+const runSelf = async (bin) => {
+  const vfs = new ZynxVfs();
+  mountDir(vfs, 'std', '/std');
+  mountDir(vfs, 'compiler_zx', '/compiler_zx');
+  mountDir(vfs, 'lib', '/lib');
+  let err = '';
+  const h = createZynxHost({
+    args: ['zynxc','build','--std-dir','/std','--target','wasm32-browser','--wasm-stack-size','16777216','--wasm-initial-memory','512','/compiler_zx/main.zx','-o','/out.wasm'],
+    vfs,
+    onStderr: (b) => err += dec.decode(b),
+  });
+  await h.instantiate(bin);
+  const rc = h.run();
+  if (rc !== 0) { console.error(err); process.exit(1); }
+  return vfs.readFile('/out.wasm');
+};
+const gen2 = await runSelf(gen1);
+const gen3 = await runSelf(gen2);
+if (sha(gen2) !== sha(gen3)) { console.error('WASM fixed-point mismatch'); process.exit(1); }
+console.log('  [PASS] zynxc.wasm fixed-point sha256=' + sha(gen2));
+"@
+                $env:ZYNX_WASM_OUT = $WasmOut
+                $WasmCheck | node --input-type=module -
+                if ($LASTEXITCODE -ne 0) { throw "zynxc.wasm fixed-point verification failed" }
+            }
         }
 
         Write-Host ""

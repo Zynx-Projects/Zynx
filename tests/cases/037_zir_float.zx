@@ -1,4 +1,4 @@
-import "std/console";
+import "std/io/console";
 
 fn fmath(float a, float b) => float {
     float s = a + b;

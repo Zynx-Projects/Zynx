@@ -1,4 +1,6 @@
 /target/
+web/playground/zynxc.wasm
+web/playground/std-bundle.json
 /bootstrap/stage0/
 /.zynx-build/
 *.exe

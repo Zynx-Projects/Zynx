@@ -1,8 +1,8 @@
-import "std/console";
-import "std/ffi";
-import "std/option";
-import "std/rc";
-import "std/result";
+import "std/io/console";
+import "std/sys/ffi";
+import "std/core/option";
+import "std/core/rc";
+import "std/core/result";
 
 fn main() => int {
     Result<*u8, str> r = openLibResult("definitely_nonexistent_zynx_lib_026");

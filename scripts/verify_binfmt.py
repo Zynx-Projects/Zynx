@@ -84,6 +84,9 @@ ELF_VALID_X64_RELOCS = {
     19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
     35, 36, 37, 38, 41, 42,
 }
+ELF_VALID_ARM64_RELOCS = {
+    0, 257, 258, 259, 260, 261, 275, 277, 278, 279, 282, 283, 284, 285, 286, 311, 312,
+}
 
 
 def verify_elf64(data: bytes, path: str, allow_no_gnu_stack: bool = False) -> None:
@@ -99,8 +102,8 @@ def verify_elf64(data: bytes, path: str, allow_no_gnu_stack: bool = False) -> No
     e_type, e_machine, e_version = struct.unpack_from("<HHI", data, 16)
     e_entry, e_phoff, e_shoff = struct.unpack_from("<QQQ", data, 24)
     e_flags, e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<IHHHHHH", data, 48)
-    if e_machine != 62:
-        raise VerifyError(f"ELF: expected EM_X86_64 (62), got {e_machine}")
+    if e_machine not in (62, 183):
+        raise VerifyError(f"ELF: expected EM_X86_64 (62) or EM_AARCH64 (183), got {e_machine}")
     if e_version != 1:
         raise VerifyError(f"ELF: bad e_version {e_version}")
     if e_ehsize != 64:
@@ -292,7 +295,10 @@ def verify_elf64(data: bytes, path: str, allow_no_gnu_stack: bool = False) -> No
                         raise VerifyError(f"ELF: rela[{ri}] in '{sname}' offset {r_off:#x} exceeds section size {target_sz:#x}")
                     if r_sym >= sym_cnt:
                         raise VerifyError(f"ELF: rela[{ri}] in '{sname}' r_sym {r_sym} >= sym_cnt {sym_cnt}")
-                    if r_type not in ELF_VALID_X64_RELOCS:
+                    if e_machine == 183:
+                        if r_type not in ELF_VALID_ARM64_RELOCS:
+                            raise VerifyError(f"ELF: rela[{ri}] in '{sname}' unknown AArch64 reloc type {r_type}")
+                    elif r_type not in ELF_VALID_X64_RELOCS:
                         raise VerifyError(f"ELF: rela[{ri}] in '{sname}' unknown x86-64 reloc type {r_type}")
     elif e_type == 1:
         raise VerifyError("ELF ET_REL: missing section headers")
@@ -989,49 +995,243 @@ def verify_zxa1(data: bytes, path: str) -> None:
             raise VerifyError(f"zxa1: entries missing from CHECKSUMS: {', '.join(missing)}")
 
 
+import zlib
+
+
+def _zhf1_decompress(comp: bytes, expected_raw_len: int) -> bytes:
+    if len(comp) < 11 or comp[:4] != b"ZHF1":
+        raise VerifyError("zhf1: bad magic or truncated header")
+    raw_len = struct.unpack_from("<I", comp, 4)[0]
+    if raw_len != expected_raw_len:
+        raise VerifyError(f"zhf1: raw_len mismatch ({raw_len} != {expected_raw_len})")
+    max_bits = comp[8]
+    sym_count = struct.unpack_from("<H", comp, 9)[0]
+    if raw_len == 0:
+        if max_bits != 0 or sym_count != 0 or len(comp) != 11:
+            raise VerifyError("zhf1: invalid empty stream")
+        return b""
+    if not (1 <= sym_count <= 256) or not (1 <= max_bits <= 24):
+        raise VerifyError("zhf1: invalid table bounds")
+    pos = 11
+    if pos + sym_count * 2 > len(comp):
+        raise VerifyError("zhf1: truncated symbol table")
+    syms, lens = [], []
+    bl_count = [0] * 32
+    prev = -1
+    saw_max = False
+    kraft = 0
+    for _ in range(sym_count):
+        s, l = comp[pos], comp[pos + 1]
+        pos += 2
+        if s <= prev:
+            raise VerifyError("zhf1: symbol table not strictly sorted")
+        if l < 1 or l > max_bits:
+            raise VerifyError("zhf1: code length out of range")
+        if l == max_bits:
+            saw_max = True
+        prev = s
+        syms.append(s)
+        lens.append(l)
+        bl_count[l] += 1
+        kraft += 1 << (max_bits - l)
+    if sym_count == 1:
+        if not saw_max or max_bits != 1 or pos != len(comp):
+            raise VerifyError("zhf1: invalid single-symbol stream")
+        return bytes([syms[0]]) * raw_len
+    if not saw_max or kraft != (1 << max_bits):
+        raise VerifyError("zhf1: invalid Huffman tree (Kraft check failed)")
+    first_code = [0] * 32
+    first_sym = [0] * 32
+    ordered = [0] * sym_count
+    fill = [0] * 32
+    code_acc = 0
+    sym_acc = 0
+    for bits in range(1, max_bits + 1):
+        code_acc = (code_acc + bl_count[bits - 1]) << 1
+        first_code[bits] = code_acc
+        first_sym[bits] = sym_acc
+        fill[bits] = sym_acc
+        sym_acc += bl_count[bits]
+    for s, l in zip(syms, lens):
+        ordered[fill[l]] = s
+        fill[l] += 1
+    out = bytearray(raw_len)
+    bitbuf = 0
+    bitcnt = 0
+    for opos in range(raw_len):
+        code = 0
+        found = False
+        for l in range(1, max_bits + 1):
+            if bitcnt == 0:
+                if pos >= len(comp):
+                    raise VerifyError("zhf1: truncated bitstream")
+                bitbuf = (bitbuf << 8) | comp[pos]
+                pos += 1
+                bitcnt += 8
+            bitcnt -= 1
+            code = (code << 1) | ((bitbuf >> bitcnt) & 1)
+            cnt_l = bl_count[l]
+            if cnt_l > 0 and first_code[l] <= code < first_code[l] + cnt_l:
+                out[opos] = ordered[first_sym[l] + (code - first_code[l])]
+                found = True
+                break
+        if not found:
+            raise VerifyError("zhf1: invalid code in bitstream")
+    if pos != len(comp) or not (0 <= bitcnt <= 7):
+        raise VerifyError("zhf1: trailing bytes after bitstream")
+    if bitcnt > 0 and (bitbuf & ((1 << bitcnt) - 1)) != 0:
+        raise VerifyError("zhf1: non-zero padding bits")
+    return bytes(out)
+
+
+def _rs_gf_verify(data: bytes, parity: bytes, num_stripes: int, rs_p: int) -> bool:
+    if len(data) == 0 or num_stripes == 0:
+        return num_stripes == 0
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x <<= 1
+        if x & 256:
+            x ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    rs_k = 200
+    n = rs_k + rs_p
+    for s in range(num_stripes):
+        cw = [data[s + j * num_stripes] if s + j * num_stripes < len(data) else 0 for j in range(rs_k)]
+        cw.extend(parity[s * rs_p:(s + 1) * rs_p])
+        for i in range(rs_p):
+            root = exp[i]
+            val = 0
+            for b in cw:
+                val = (exp[log[val] + log[root]] if val and root else 0) ^ b
+            if val != 0:
+                return False
+    return True
+
+
+def _skip_tlv(data: bytes, start: int, limit: int, label: str) -> int:
+    if start + 4 > limit:
+        raise VerifyError(f"{label}: truncated TLV count")
+    cnt = struct.unpack_from("<I", data, start)[0]
+    pos = start + 4
+    for _ in range(cnt):
+        if pos + 8 > limit:
+            raise VerifyError(f"{label}: truncated TLV entry")
+        tag, elen = struct.unpack_from("<II", data, pos)
+        pos += 8
+        if pos + elen > limit:
+            raise VerifyError(f"{label}: TLV entry out of bounds")
+        if tag & 0x80000000:
+            raise VerifyError(f"{label}: unknown critical extension tag {tag:#x}")
+        pos += elen
+    return pos
+
+
 def verify_zp(data: bytes, path: str, allow_no_gnu_stack: bool = False, allow_no_aslr: bool = False) -> None:
     n = len(data)
-    if n < 12 or data[:4] != b"ZPX1":
+    if n < 40:
+        raise VerifyError("zp: file too small for 8-section ZPX1")
+    foff = n - 28
+    if data[foff + 24:foff + 28] != b"ZPE1":
+        raise VerifyError("zp: missing ZPE1 EOF footer (legacy uncompressed ZPX1 unsupported)")
+    check_off, tail_ext_off, total_size = struct.unpack_from("<QQQ", data, foff)
+    if total_size != n or not (12 <= check_off <= tail_ext_off <= foff):
+        raise VerifyError("zp: invalid ZPE1 footer offsets or total_size mismatch")
+    if data[:4] != b"ZPX1":
         raise VerifyError("zp: bad ZPX1 magic")
-    abi_ver, target_id = struct.unpack_from("<II", data, 4)
+    pos = 4
+    if pos + 16 > check_off:
+        raise VerifyError("zp: truncated meta header")
+    abi_ver, target_id, flags, codec = struct.unpack_from("<IIII", data, pos)
+    pos += 16
     if abi_ver != 1:
         raise VerifyError(f"zp: unsupported ABI version {abi_ver}")
     if target_id not in (0, 1, 2, 3):
         raise VerifyError(f"zp: unknown target_id {target_id}")
-    pos = 12
+    if codec not in (0, 1):
+        raise VerifyError(f"zp: unsupported codec {codec}")
 
-    def take_blob(label: str) -> bytes:
-        nonlocal pos
-        if pos + 4 > n:
+    for label in ("pkg_name", "pkg_ver", "comp_ver"):
+        if pos + 4 > check_off:
             raise VerifyError(f"zp: truncated {label} length")
         blen = struct.unpack_from("<I", data, pos)[0]
         pos += 4
-        if pos + blen > n:
+        if pos + blen > check_off:
             raise VerifyError(f"zp: truncated {label} body")
-        out = data[pos:pos + blen]
         pos += blen
-        return out
+    if pos + 16 > check_off:
+        raise VerifyError("zp: truncated section lengths")
+    iface_raw_len, iface_comp_len, data_raw_len, data_comp_len = struct.unpack_from("<IIII", data, pos)
+    pos += 16
 
-    _pkg_name = take_blob("pkg_name")
-    _comp_ver = take_blob("comp_ver")
-    if pos + 32 > n:
-        raise VerifyError("zp: truncated interface_sha256")
-    iface_hash = data[pos:pos + 32]
-    pos += 32
-    source = take_blob("source")
-    obj = take_blob("obj")
-    if pos + 32 != n:
-        raise VerifyError(f"zp: expected exactly 32-byte trailing payload_sha256 (rem={n - pos})")
-    pay_hash = data[pos:pos + 32]
+    iface_off = _skip_tlv(data, pos, check_off, "zp header ext")
+    data_off = iface_off + iface_comp_len
+    if data_off + data_comp_len != check_off:
+        raise VerifyError("zp: section lengths do not match check_off")
 
-    exp_iface = hashlib.sha256(struct.pack("<II", abi_ver, target_id) + source).digest()
-    if exp_iface != iface_hash:
+    if check_off + 128 > tail_ext_off:
+        raise VerifyError("zp: truncated ZXC1 checksum header")
+    if data[check_off:check_off + 4] != b"ZXC1":
+        raise VerifyError("zp: bad ZXC1 magic")
+    stored_crc = struct.unpack_from("<I", data, check_off + 124)[0]
+    actual_crc = zlib.crc32(data[check_off:check_off + 124]) & 0xFFFFFFFF
+    if stored_crc != actual_crc:
+        raise VerifyError("zp: ZXC1 header CRC-32 mismatch")
+    hash_algo = struct.unpack_from("<I", data, check_off + 4)[0]
+    int_hash = data[check_off + 8:check_off + 40]
+    iface_hash = data[check_off + 40:check_off + 72]
+    raw_hash = data[check_off + 72:check_off + 104]
+    fec_algo = struct.unpack_from("<I", data, check_off + 104)[0]
+    rec_pct, rs_k, rs_p, _rsv = struct.unpack_from("<BBBB", data, check_off + 108)
+    num_stripes, protected_len, parity_len = struct.unpack_from("<III", data, check_off + 112)
+    parity_off = check_off + 128
+    if (hash_algo != 1 or fec_algo != 1 or not (1 <= rec_pct <= 10) or rs_k != 200
+            or rs_p != rec_pct * 2 or protected_len != check_off
+            or parity_len != num_stripes * rs_p or parity_off + parity_len != tail_ext_off):
+        raise VerifyError("zp: invalid ZXC1 recovery metadata")
+    if hashlib.sha256(data[:check_off]).digest() != int_hash:
+        raise VerifyError("zp: integrity_sha256 mismatch")
+    if not _rs_gf_verify(data[:check_off], data[parity_off:parity_off + parity_len], num_stripes, rs_p):
+        raise VerifyError("zp: RS-GF256 parity syndrome mismatch")
+    after_te = _skip_tlv(data, tail_ext_off, foff, "zp trailer ext")
+    if after_te != foff:
+        raise VerifyError("zp: trailing bytes in trailer extensions")
+
+    iface_blob = data[iface_off:iface_off + iface_comp_len]
+    iraw = _zhf1_decompress(iface_blob, iface_raw_len) if (codec == 1 and (flags & 16)) else iface_blob
+    if hashlib.sha256(iraw).digest() != iface_hash:
         raise VerifyError("zp: interface_sha256 mismatch")
-    exp_pay = hashlib.sha256(source + obj).digest()
-    if exp_pay != pay_hash:
-        raise VerifyError("zp: payload_sha256 mismatch")
-    if len(obj) > 0:
-        verify_bytes(obj, f"{path}[obj]", allow_no_gnu_stack, allow_no_aslr)
+    if len(iraw) < 16 or iraw[:4] != b"ZXI1":
+        raise VerifyError("zp: invalid ZXI1 interface table magic")
+
+    data_blob = data[data_off:data_off + data_comp_len]
+    draw = _zhf1_decompress(data_blob, data_raw_len) if codec == 1 else data_blob
+    if hashlib.sha256(draw).digest() != raw_hash:
+        raise VerifyError("zp: raw_data_sha256 mismatch")
+    dpos = 0
+    saw_chunk = False
+    while dpos < len(draw):
+        if dpos + 8 > len(draw):
+            raise VerifyError("zp: truncated data chunk header")
+        ctag, clen = struct.unpack_from("<II", draw, dpos)
+        dpos += 8
+        if dpos + clen > len(draw):
+            raise VerifyError("zp: truncated data chunk body")
+        cbytes = draw[dpos:dpos + clen]
+        if ctag == 1:
+            saw_chunk = True
+            if len(cbytes) < 8 or cbytes[:4] != b"ZXB1" or struct.unpack_from("<I", cbytes, 4)[0] != 1:
+                raise VerifyError("zp: invalid ZXB1 chunk")
+        elif ctag == 2:
+            saw_chunk = True
+            verify_zxa1(cbytes, f"{path}[zxa1]")
+        dpos += clen
+    if not saw_chunk:
+        raise VerifyError("zp: data section contains no ZXB1/ZXA1 chunk")
 
 
 # =========================================================================

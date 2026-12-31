@@ -1,0 +1,144 @@
+// Shared growable byte buffer for `lib/zynx_compress` (zero external deps, stage0-safe).
+
+import "std/core/mem";
+
+pub struct ZcBuf {
+    *u8 data;
+    int len;
+    int cap;
+}
+
+pub fn zc_buf_new() => ZcBuf {
+    return ZcBuf { data: null, len: 0, cap: 0 };
+}
+
+pub fn zc_buf_with_cap(int cap0) => ZcBuf {
+    if cap0 <= 0 {
+        return ZcBuf { data: null, len: 0, cap: 0 };
+    }
+    return ZcBuf { data: alloc(cap0), len: 0, cap: cap0 };
+}
+
+pub fn zc_buf_reserve(*ZcBuf b, int extra) => void {
+    int need = b.len + extra;
+    if need <= b.cap {
+        return;
+    }
+    int ncap = if b.cap == 0 { 64 } else { b.cap };
+    while ncap < need {
+        ncap = ncap * 2;
+    }
+    b.data = realloc_bytes(b.data, ncap);
+    b.cap = ncap;
+}
+
+pub fn zc_buf_push(*ZcBuf b, u8 v) => void {
+    if b.len >= b.cap {
+        zc_buf_reserve(b, 1);
+    }
+    b.data[b.len] = v;
+    b.len += 1;
+}
+
+pub fn zc_buf_push_u16(*ZcBuf b, int v) => void {
+    zc_buf_reserve(b, 2);
+    b.data[b.len] = (v & 255) as u8;
+    b.data[b.len + 1] = ((v >> 8) & 255) as u8;
+    b.len += 2;
+}
+
+pub fn zc_buf_push_u32(*ZcBuf b, int v) => void {
+    zc_buf_reserve(b, 4);
+    b.data[b.len] = (v & 255) as u8;
+    b.data[b.len + 1] = ((v >> 8) & 255) as u8;
+    b.data[b.len + 2] = ((v >> 16) & 255) as u8;
+    b.data[b.len + 3] = ((v >> 24) & 255) as u8;
+    b.len += 4;
+}
+
+pub fn zc_buf_push_u64(*ZcBuf b, int v) => void {
+    zc_buf_push_u32(b, v & 0xFFFFFFFF);
+    zc_buf_push_u32(b, (v >> 32) & 0xFFFFFFFF);
+}
+
+pub fn zc_buf_push_bytes(*ZcBuf b, *u8 ptr, int n) => void {
+    if n <= 0 {
+        return;
+    }
+    zc_buf_reserve(b, n);
+    copy_bytes(&b.data[b.len], ptr, n);
+    b.len += n;
+}
+
+pub fn zc_buf_free(*ZcBuf b) => void {
+    if b.data != null {
+        free(b.data);
+        b.data = null;
+    }
+    b.len = 0;
+    b.cap = 0;
+}
+
+pub fn zc_read_u16(*u8 b, int off) => int {
+    return (b[off] as int) | ((b[off + 1] as int) << 8);
+}
+
+pub fn zc_read_u32(*u8 b, int off) => int {
+    return (b[off] as int)
+        | ((b[off + 1] as int) << 8)
+        | ((b[off + 2] as int) << 16)
+        | ((b[off + 3] as int) << 24);
+}
+
+pub fn zc_read_u64(*u8 b, int off) => int {
+    int lo = zc_read_u32(b, off);
+    int hi = zc_read_u32(b, off + 4);
+    return lo | (hi << 32);
+}
+
+pub fn zc_buf_push_uleb(*ZcBuf b, int v) => void {
+    int u = v;
+    while true {
+        int lo = u & 127;
+        int next = (u >> 7) & 0x01FFFFFFFFFFFFFF;
+        if next == 0 {
+            zc_buf_push(b, lo as u8);
+            break;
+        }
+        zc_buf_push(b, (lo | 128) as u8);
+        u = next;
+    }
+}
+
+pub fn zc_buf_push_zvar(*ZcBuf b, int v) => void {
+    int sign = if v < 0 { -1 } else { 0 };
+    int zz = (v << 1) ^ sign;
+    zc_buf_push_uleb(b, zz);
+}
+
+pub fn zc_read_uleb(*u8 b, int n, int off) => (bool, int, int) {
+    int res = 0;
+    int shift = 0;
+    int pos = off;
+    while true {
+        if pos >= n { return (false, 0, pos); }
+        int bv = b[pos] as int;
+        pos += 1;
+        if shift == 63 && bv > 1 { return (false, 0, pos); }
+        res = res | ((bv & 127) << shift);
+        if (bv & 128) == 0 {
+            return (true, res, pos);
+        }
+        shift += 7;
+        if shift > 63 { return (false, 0, pos); }
+    }
+    return (false, 0, pos);
+}
+
+pub fn zc_read_zvar(*u8 b, int n, int off) => (bool, int, int) {
+    ok, zz, npos = zc_read_uleb(b, n, off);
+    if !ok { return (false, 0, npos); }
+    int hi = (zz >> 1) & 0x7FFFFFFFFFFFFFFF;
+    int neg = 0 - (zz & 1);
+    return (true, hi ^ neg, npos);
+}

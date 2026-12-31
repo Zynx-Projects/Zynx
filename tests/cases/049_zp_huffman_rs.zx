@@ -1,0 +1,205 @@
+import "std/io/console";
+import "std/core/mem";
+import "../../lib/zynx_compress/buf";
+import "../../lib/zynx_compress/huffman";
+import "../../lib/zynx_compress/rs";
+
+fn check_huff(str label, *u8 data, int n) => int {
+    ZcBuf c1 = zhf_compress(data, n);
+    ZcBuf c2 = zhf_compress(data, n);
+    if c1.len != c2.len { zc_buf_free(&c1); zc_buf_free(&c2); return 1; }
+    int i = 0;
+    while i < c1.len {
+        if c1.data[i] != c2.data[i] { zc_buf_free(&c1); zc_buf_free(&c2); return 2; }
+        i += 1;
+    }
+    ok, dec, err = zhf_decompress(c1.data, c1.len, n);
+    if !ok || dec.len != n { zc_buf_free(&c1); zc_buf_free(&c2); zc_buf_free(&dec); return 3; }
+    i = 0;
+    while i < n {
+        if dec.data[i] != data[i] { zc_buf_free(&c1); zc_buf_free(&c2); zc_buf_free(&dec); return 4; }
+        i += 1;
+    }
+    // Tamper raw_len mismatch check
+    if n > 0 {
+        ok_bad, dec_bad, err_bad = zhf_decompress(c1.data, c1.len, n + 1);
+        zc_buf_free(&dec_bad);
+        if ok_bad { zc_buf_free(&c1); zc_buf_free(&c2); zc_buf_free(&dec); return 5; }
+    }
+    zc_buf_free(&c1);
+    zc_buf_free(&c2);
+    zc_buf_free(&dec);
+    return 0;
+}
+
+fn check_rs(int rec_pct, int data_len, int inject_burst, bool expect_ok) => int {
+    *u8 orig = alloc(data_len);
+    *u8 work = alloc(data_len);
+    int i = 0;
+    while i < data_len {
+        u8 v = ((i * 37 + 13) & 255) as u8;
+        orig[i] = v;
+        work[i] = v;
+        i += 1;
+    }
+    num_stripes, rs_p, parity = rs_encode_interleaved(orig, data_len, rec_pct);
+    if !rs_verify_interleaved(orig, data_len, parity.data, num_stripes, rs_p) {
+        free(orig); free(work); zc_buf_free(&parity);
+        return 10;
+    }
+    // Inject contiguous burst starting at offset 17
+    i = 0;
+    while i < inject_burst && 17 + i < data_len {
+        work[17 + i] = ((work[17 + i] as int) ^ 0xA5) as u8;
+        i += 1;
+    }
+    if rs_verify_interleaved(work, data_len, parity.data, num_stripes, rs_p) {
+        free(orig); free(work); zc_buf_free(&parity);
+        return 11;
+    }
+    ok, nfix = rs_repair_interleaved(work, data_len, parity.data, num_stripes, rs_p);
+    if expect_ok {
+        if !ok || nfix != inject_burst {
+            free(orig); free(work); zc_buf_free(&parity);
+            return 12;
+        }
+        i = 0;
+        while i < data_len {
+            if work[i] != orig[i] {
+                free(orig); free(work); zc_buf_free(&parity);
+                return 13;
+            }
+            i += 1;
+        }
+    } else {
+        // Must either fail decode or fail to match original.
+        bool matched = ok;
+        if matched {
+            i = 0;
+            while i < data_len {
+                if work[i] != orig[i] { matched = false; break; }
+                i += 1;
+            }
+        }
+        if matched {
+            free(orig); free(work); zc_buf_free(&parity);
+            return 14;
+        }
+    }
+    free(orig);
+    free(work);
+    zc_buf_free(&parity);
+    return 0;
+}
+
+fn main() => int {
+    // 1. Empty input
+    if check_huff("empty", null, 0) != 0 { return 1; }
+
+    // 2. Single-symbol repeat
+    *u8 rep = alloc(100);
+    int i = 0;
+    while i < 100 { rep[i] = 65; i += 1; }
+    int rc = check_huff("single", rep, 100);
+    free(rep);
+    if rc != 0 { return 2; }
+
+    // 3. Normal text (verify real compression!)
+    str sample = "fn add(int a, int b) => int { return a + b; }\nfn sub(int a, int b) => int { return a - b; }\nfn mul(int a, int b) => int { return a * b; }\nfn add2(int a, int b) => int { return a + b; }\nfn sub2(int a, int b) => int { return a - b; }\n";
+    ZcBuf cs = zhf_compress(sample.ptr, sample.len);
+    if cs.len >= sample.len { zc_buf_free(&cs); return 3; }
+    zc_buf_free(&cs);
+    if check_huff("text", sample.ptr, sample.len) != 0 { return 4; }
+
+    // 4. Skewed Fibonacci-like distribution (forces depth > 24 and tests Kraft rebalancing!)
+    ZcBuf skew = zc_buf_new();
+    int f0 = 1;
+    int f1 = 1;
+    int sym = 0;
+    while sym < 28 {
+        int cnt = if f0 > 4000 { 4000 } else { f0 };
+        int k = 0;
+        while k < cnt { zc_buf_push(&skew, sym as u8); k += 1; }
+        int fn2 = f0 + f1;
+        f0 = f1;
+        f1 = fn2;
+        sym += 1;
+    }
+    rc = check_huff("skew", skew.data, skew.len);
+    zc_buf_free(&skew);
+    if rc != 0 { return 5; }
+
+    // 5. All 256 byte values round-trip
+    *u8 allb = alloc(512);
+    i = 0;
+    while i < 512 { allb[i] = (i & 255) as u8; i += 1; }
+    rc = check_huff("all256", allb, 512);
+    free(allb);
+    if rc != 0 { return 6; }
+
+    // 6. RS-GF256 1%, 5%, 10% interleaved burst repair (within limit & beyond limit!)
+    // data_len = 1000 => num_stripes = 5.
+    //   1%: P=2  => t=1/stripe => max_burst = 5 B
+    //   5%: P=10 => t=5/stripe => max_burst = 25 B
+    //  10%: P=20 => t=10/stripe => max_burst = 50 B
+    if check_rs(1, 1000, 5, true) != 0 { return 21; }
+    if check_rs(1, 1000, 10, false) != 0 { return 22; }
+    if check_rs(5, 1000, 25, true) != 0 { return 23; }
+    if check_rs(5, 1000, 30, false) != 0 { return 24; }
+    if check_rs(10, 1000, 50, true) != 0 { return 25; }
+    if check_rs(10, 1000, 55, false) != 0 { return 26; }
+
+    // 7. IEEE CRC-32 standard check value ("123456789" -> 0xCBF43926)
+    str crc_in = "123456789";
+    if crc32_ieee(crc_in.ptr, crc_in.len) != 0xCBF43926 { return 30; }
+
+    // 8. ULEB128 / ZigZag varint round-trip (incl. INT64_MAX, INT64_MIN, truncation/overflow reject)
+    ZcBuf vb = zc_buf_new();
+    zc_buf_push_uleb(&vb, 0);
+    zc_buf_push_uleb(&vb, 127);
+    zc_buf_push_uleb(&vb, 128);
+    zc_buf_push_uleb(&vb, 16384);
+    zc_buf_push_uleb(&vb, -1); // 0xFFFFFFFFFFFFFFFF
+    zc_buf_push_zvar(&vb, 0);
+    zc_buf_push_zvar(&vb, -1);
+    zc_buf_push_zvar(&vb, 63);
+    zc_buf_push_zvar(&vb, -64);
+    zc_buf_push_zvar(&vb, 64);
+    zc_buf_push_zvar(&vb, -65);
+    zc_buf_push_zvar(&vb, 0x7FFFFFFFFFFFFFFF);
+    int int_min = 0 - 0x7FFFFFFFFFFFFFFF - 1;
+    zc_buf_push_zvar(&vb, int_min);
+
+    int pos = 0;
+    ok0, v0, pos = zc_read_uleb(vb.data, vb.len, pos); if !ok0 || v0 != 0 { zc_buf_free(&vb); return 31; }
+    ok1, v1, pos = zc_read_uleb(vb.data, vb.len, pos); if !ok1 || v1 != 127 { zc_buf_free(&vb); return 32; }
+    ok2, v2, pos = zc_read_uleb(vb.data, vb.len, pos); if !ok2 || v2 != 128 { zc_buf_free(&vb); return 33; }
+    ok3, v3, pos = zc_read_uleb(vb.data, vb.len, pos); if !ok3 || v3 != 16384 { zc_buf_free(&vb); return 34; }
+    ok4, v4, pos = zc_read_uleb(vb.data, vb.len, pos); if !ok4 || v4 != -1 { zc_buf_free(&vb); return 35; }
+    ok5, v5, pos = zc_read_zvar(vb.data, vb.len, pos); if !ok5 || v5 != 0 { zc_buf_free(&vb); return 36; }
+    ok6, v6, pos = zc_read_zvar(vb.data, vb.len, pos); if !ok6 || v6 != -1 { zc_buf_free(&vb); return 37; }
+    ok7, v7, pos = zc_read_zvar(vb.data, vb.len, pos); if !ok7 || v7 != 63 { zc_buf_free(&vb); return 38; }
+    ok8, v8, pos = zc_read_zvar(vb.data, vb.len, pos); if !ok8 || v8 != -64 { zc_buf_free(&vb); return 39; }
+    ok9, v9, pos = zc_read_zvar(vb.data, vb.len, pos); if !ok9 || v9 != 64 { zc_buf_free(&vb); return 40; }
+    ok10, v10, pos = zc_read_zvar(vb.data, vb.len, pos); if !ok10 || v10 != -65 { zc_buf_free(&vb); return 41; }
+    ok11, v11, pos = zc_read_zvar(vb.data, vb.len, pos); if !ok11 || v11 != 0x7FFFFFFFFFFFFFFF { zc_buf_free(&vb); return 42; }
+    ok12, v12, pos = zc_read_zvar(vb.data, vb.len, pos); if !ok12 || v12 != int_min { zc_buf_free(&vb); return 43; }
+    if pos != vb.len { zc_buf_free(&vb); return 44; }
+    zc_buf_free(&vb);
+
+    // Truncated and overflowing ULEB128 must fail cleanly
+    *u8 bad_t = alloc(1);
+    bad_t[0] = 0x80;
+    okt, vt, pt = zc_read_uleb(bad_t, 1, 0);
+    free(bad_t);
+    if okt { return 45; }
+    *u8 bad_o = alloc(10);
+    i = 0; while i < 9 { bad_o[i] = 0xFF; i += 1; }
+    bad_o[9] = 0x02;
+    oko, vo, po = zc_read_uleb(bad_o, 10, 0);
+    free(bad_o);
+    if oko { return 46; }
+
+    println("zp_huffman_rs_ok");
+    return 0;
+}

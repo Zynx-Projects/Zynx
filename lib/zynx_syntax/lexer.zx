@@ -2,7 +2,7 @@
 // Shared by both `compiler_zx` (`zynxc`) and `tools/zxfmt` so there is a single
 // canonical lexical specification across the toolchain.
 
-import "std/mem";
+import "std/core/mem";
 
 val int TK_EOF = 0;
 val int TK_IDENT = 1;
@@ -183,6 +183,29 @@ fn syn_hex_val(u8 c) => int {
     if c >= 48 && c <= 57 { return (c - 48) as int; }
     if c >= 65 && c <= 70 { return (c - 55) as int; }
     return (c - 87) as int;
+}
+
+fn syn_encode_utf8(*u8 buf, int dlen, int cp) => int {
+    if cp < 128 {
+        buf[dlen] = cp as u8;
+        return dlen + 1;
+    }
+    if cp < 2048 {
+        buf[dlen] = (192 | (cp >> 6)) as u8;
+        buf[dlen + 1] = (128 | (cp & 63)) as u8;
+        return dlen + 2;
+    }
+    if cp < 65536 {
+        buf[dlen] = (224 | (cp >> 12)) as u8;
+        buf[dlen + 1] = (128 | ((cp >> 6) & 63)) as u8;
+        buf[dlen + 2] = (128 | (cp & 63)) as u8;
+        return dlen + 3;
+    }
+    buf[dlen] = (240 | (cp >> 18)) as u8;
+    buf[dlen + 1] = (128 | ((cp >> 12) & 63)) as u8;
+    buf[dlen + 2] = (128 | ((cp >> 6) & 63)) as u8;
+    buf[dlen + 3] = (128 | (cp & 63)) as u8;
+    return dlen + 4;
 }
 
 fn syn_keyword_kind(str s) => int {
@@ -552,6 +575,66 @@ fn syn_lex(str src, bool keep_trivia) => bool {
         int bstart = pos;
         int llen = if keep_trivia { g_syn_trivia_len - lead_start } else { 0 };
 
+        // Raw string literal: r"..." or r#"..."# (arbitrary matching '#' count, max 255)
+        if c == 114 && pos + 1 < n && (src[pos + 1] == 34 || src[pos + 1] == 35) {
+            int p = pos + 1;
+            int hashes = 0;
+            while p < n && src[p] == 35 {
+                if hashes >= 255 {
+                    syn_set_err("E0004", "too many '#' delimiters in raw string literal", sline, scol);
+                    return false;
+                }
+                hashes += 1;
+                p += 1;
+            }
+            if p < n && src[p] == 34 {
+                p += 1;
+                int ccol = col + (p - pos);
+                int content_start = p;
+                bool closed = false;
+                while p < n {
+                    u8 rc = src[p];
+                    if rc == 34 {
+                        int matched = 0;
+                        while matched < hashes && p + 1 + matched < n && src[p + 1 + matched] == 35 {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            int content_end = p;
+                            p = p + 1 + hashes;
+                            ccol = ccol + 1 + hashes;
+                            str decoded = syn_slice(src, content_start, content_end);
+                            str raw = syn_slice(src, bstart, p);
+                            syn_tok_push(TK_STR, raw, decoded, 0, sline, scol, bstart, p, lead_start, llen);
+                            pos = p;
+                            col = ccol;
+                            lead_start = g_syn_trivia_len;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if rc == 10 {
+                        line += 1;
+                        ccol = 1;
+                    } else if rc == 13 {
+                        if p + 1 < n && src[p + 1] == 10 {
+                            p += 1;
+                        }
+                        line += 1;
+                        ccol = 1;
+                    } else {
+                        ccol += 1;
+                    }
+                    p += 1;
+                }
+                if !closed {
+                    syn_set_err("E0003", "unterminated raw string literal", sline, scol);
+                    return false;
+                }
+                continue;
+            }
+        }
+
         // Identifier or keyword
         if syn_is_alpha(c) {
             while pos < n && (syn_is_alpha(src[pos]) || syn_is_digit(src[pos])) {
@@ -811,7 +894,7 @@ fn syn_lex(str src, bool keep_trivia) => bool {
                     syn_set_err("E0003", "unterminated string literal", sline, scol);
                     return false;
                 }
-                if dlen + 4 >= cap {
+                if dlen + 5 >= cap {
                     cap = cap * 2;
                     dbuf = realloc_bytes(dbuf, cap);
                 }
@@ -850,6 +933,51 @@ fn syn_lex(str src, bool keep_trivia) => bool {
                             dbuf[dlen + 1] = (128 + (code % 64)) as u8;
                             dlen += 2;
                         }
+                    } else if esc == 117 {
+                        int cp = 0;
+                        if pos < n && src[pos] == 123 {
+                            pos += 1;
+                            col += 1;
+                            int digits = 0;
+                            while pos < n && src[pos] != 125 {
+                                if !syn_is_hex(src[pos]) || digits >= 6 {
+                                    free(dbuf);
+                                    syn_set_err("E0004", "invalid \\u{} escape", sline, scol);
+                                    return false;
+                                }
+                                cp = (cp << 4) | syn_hex_val(src[pos]);
+                                digits += 1;
+                                pos += 1;
+                                col += 1;
+                            }
+                            if pos >= n {
+                                free(dbuf);
+                                syn_set_err("E0003", "unterminated \\u{} escape", sline, scol);
+                                return false;
+                            }
+                            if digits == 0 {
+                                free(dbuf);
+                                syn_set_err("E0004", "empty \\u{} escape", sline, scol);
+                                return false;
+                            }
+                            pos += 1;
+                            col += 1;
+                        } else {
+                            if pos + 3 >= n || !syn_is_hex(src[pos]) || !syn_is_hex(src[pos + 1]) || !syn_is_hex(src[pos + 2]) || !syn_is_hex(src[pos + 3]) {
+                                free(dbuf);
+                                syn_set_err("E0004", "invalid \\uXXXX escape", sline, scol);
+                                return false;
+                            }
+                            cp = (syn_hex_val(src[pos]) << 12) | (syn_hex_val(src[pos + 1]) << 8) | (syn_hex_val(src[pos + 2]) << 4) | syn_hex_val(src[pos + 3]);
+                            pos += 4;
+                            col += 4;
+                        }
+                        if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
+                            free(dbuf);
+                            syn_set_err("E0004", "invalid Unicode scalar value in \\u escape", sline, scol);
+                            return false;
+                        }
+                        dlen = syn_encode_utf8(dbuf, dlen, cp);
                     } else {
                         free(dbuf);
                         syn_set_err("E0004", "invalid string escape", sline, scol);

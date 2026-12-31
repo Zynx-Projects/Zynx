@@ -1,5 +1,5 @@
-import "std/console";
-import "std/mem";
+import "std/io/console";
+import "std/core/mem";
 
 struct Node {
     int value;

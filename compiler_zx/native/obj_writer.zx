@@ -2,51 +2,35 @@ import "./macho";
 import "./codegen_arm64";
 
 // =========================================================================
-// Relocatable Object Writer (Mach-O ARM64 .o, ELF64 x86-64 .o, COFF .obj),
+// Relocatable Object Writer (Mach-O ARM64 .o, ELF64 x86-64/ARM64 .o, COFF .obj),
 // Deterministic Static Archiver (.a / .lib), and C99 Header Generator.
 // =========================================================================
 
 fn ow_push_fixed(*XByteBuf b, str s, int width) => void {
-    int i = 0;
-    while i < width {
-        if i < s.len {
-            xb_push(b, s[i]);
-        } else {
-            xb_push(b, 0);
-        }
-        i += 1;
-    }
+    if width <= 0 { return; }
+    int n = if s.len < width { s.len } else { width };
+    if n > 0 { xb_append(b, s.ptr, n); }
+    if width > n { xb_zeros(b, width - n); }
 }
 
 fn ow_push_raw(*XByteBuf b, *u8 ptr, int n) => void {
-    int i = 0;
-    while i < n {
-        xb_push(b, ptr[i]);
-        i += 1;
-    }
+    if n <= 0 || ptr == null { return; }
+    xb_append(b, ptr, n);
 }
 
 fn ow_push_zeros(*XByteBuf b, int n) => void {
-    int i = 0;
-    while i < n {
-        xb_push(b, 0);
-        i += 1;
-    }
+    xb_zeros(b, n);
 }
 
 fn ow_pad_to(*XByteBuf b, int target) => void {
-    while b.len < target {
-        xb_push(b, 0);
+    if target > b.len {
+        xb_zeros(b, target - b.len);
     }
 }
 
 fn ow_strtab_add(*XByteBuf st, str s) => int {
     int off = st.len;
-    int i = 0;
-    while i < s.len {
-        xb_push(st, s[i]);
-        i += 1;
-    }
+    if s.len > 0 { xb_append(st, s.ptr, s.len); }
     xb_push(st, 0);
     return off;
 }
@@ -75,20 +59,33 @@ fn ow_emit_macho_arm64_obj() => XByteBuf {
     XByteBuf strtab = xb_new();
     xb_push(&strtab, 0);
 
-    // Collect unique extern names
+    // Collect unique extern names with open-addressing hash table (O(E+U)).
     *str ext_names = realloc_bytes(null, (g_obj_ext_len + 1) * sizeof(str)) as *str;
+    int ext_ht_cap = 64;
+    while ext_ht_cap < g_obj_ext_len * 2 + 1 { ext_ht_cap = ext_ht_cap * 2; }
+    *int ext_ht = realloc_bytes(null, ext_ht_cap * 8) as *int;
+    int hi = 0;
+    while hi < ext_ht_cap { ext_ht[hi] = -1; hi += 1; }
+    int ext_ht_mask = ext_ht_cap - 1;
     int ext_n = 0;
     int i = 0;
     while i < g_obj_ext_len {
         str nm = g_obj_ext_name[i];
-        bool seen = false;
-        int j = 0;
-        while j < ext_n {
-            if ext_names[j] == nm { seen = true; break; }
-            j += 1;
+        int h = 1469598103934665603;
+        int ci = 0;
+        while ci < nm.len {
+            h = (h ^ (nm[ci] as int)) * 1099511628211;
+            ci += 1;
         }
-        if !seen {
+        int slot = (h & 0x7FFFFFFFFFFFFFFF) & ext_ht_mask;
+        int found = -1;
+        while ext_ht[slot] >= 0 {
+            if ext_names[ext_ht[slot]] == nm { found = ext_ht[slot]; break; }
+            slot = (slot + 1) & ext_ht_mask;
+        }
+        if found < 0 {
             ext_names[ext_n] = nm;
+            ext_ht[slot] = ext_n;
             ext_n += 1;
         }
         i += 1;
@@ -162,9 +159,13 @@ fn ow_emit_macho_arm64_obj() => XByteBuf {
         int rtype = -1;
         int pcrel = 0;
         if rk == ARK_ADRP { rtype = 3; pcrel = 1; }
-        else if rk == ARK_ADD12 { rtype = 4; pcrel = 0; }
+        else if rk == ARK_ADD12 || rk == ARK_LDR12_8 { rtype = 4; pcrel = 0; }
         else { continue; }
         if toff != 0 {
+            if toff < -8388608 || toff > 8388607 {
+                aa_range_err += 1;
+                continue;
+            }
             int add_info = (toff & 0x00FFFFFF) | (2 << 25) | (10 << 28);
             xb_push_u32(&rels, coff);
             xb_push_u32(&rels, add_info);
@@ -179,10 +180,17 @@ fn ow_emit_macho_arm64_obj() => XByteBuf {
     while i < g_obj_ext_len {
         str nm = g_obj_ext_name[i];
         int coff = g_obj_ext_off[i];
+        int h = 1469598103934665603;
+        int ci = 0;
+        while ci < nm.len {
+            h = (h ^ (nm[ci] as int)) * 1099511628211;
+            ci += 1;
+        }
+        int slot = (h & 0x7FFFFFFFFFFFFFFF) & ext_ht_mask;
         int pos = 0;
-        while pos < ext_n {
-            if ext_names[pos] == nm { break; }
-            pos += 1;
+        while ext_ht[slot] >= 0 {
+            if ext_names[ext_ht[slot]] == nm { pos = ext_ht[slot]; break; }
+            slot = (slot + 1) & ext_ht_mask;
         }
         int sym_idx = ext_sym_base + pos;
         int info = (sym_idx & 0x00FFFFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28);
@@ -191,6 +199,7 @@ fn ow_emit_macho_arm64_obj() => XByteBuf {
         nreloc += 1;
         i += 1;
     }
+    free(ext_ht as *u8);
     free(ext_names as *u8);
 
     int sizeofcmds = 72 + 3 * 80 + 24;
@@ -322,6 +331,7 @@ fn ow_emit_elf64_x64_obj() => XByteBuf {
     int sh_sym = ow_strtab_add(&shstr, ".symtab");
     int sh_str = ow_strtab_add(&shstr, ".strtab");
     int sh_shstr = ow_strtab_add(&shstr, ".shstrtab");
+    int sh_gnustack = ow_strtab_add(&shstr, ".note.GNU-stack");
 
     XByteBuf strtab = xb_new();
     xb_push(&strtab, 0);
@@ -434,7 +444,7 @@ fn ow_emit_elf64_x64_obj() => XByteBuf {
     xb_push_u16(&out, 0);
     xb_push_u16(&out, 0);
     xb_push_u16(&out, 64);
-    xb_push_u16(&out, 8);
+    xb_push_u16(&out, 9);
     xb_push_u16(&out, 7);
 
     ow_pad_to(&out, text_off);
@@ -459,6 +469,172 @@ fn ow_emit_elf64_x64_obj() => XByteBuf {
     ow_elf_shdr(&out, sh_sym, 2, 0, sym_off, symtab.len, 6, first_global, 8, 24);
     ow_elf_shdr(&out, sh_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0);
     ow_elf_shdr(&out, sh_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0);
+    ow_elf_shdr(&out, sh_gnustack, 1, 0, shstr_off + shstr.len, 0, 0, 0, 1, 0);
+
+    sb_free_xb(&rela);
+    sb_free_xb(&symtab);
+    sb_free_xb(&strtab);
+    sb_free_xb(&shstr);
+    return out;
+}
+
+fn ow_emit_elf64_arm64_obj() => XByteBuf {
+    XByteBuf shstr = xb_new();
+    xb_push(&shstr, 0);
+    int sh_text = ow_strtab_add(&shstr, ".text");
+    int sh_rodata = ow_strtab_add(&shstr, ".rodata");
+    int sh_data = ow_strtab_add(&shstr, ".data");
+    int sh_rela = ow_strtab_add(&shstr, ".rela.text");
+    int sh_sym = ow_strtab_add(&shstr, ".symtab");
+    int sh_str = ow_strtab_add(&shstr, ".strtab");
+    int sh_shstr = ow_strtab_add(&shstr, ".shstrtab");
+    int sh_gnustack = ow_strtab_add(&shstr, ".note.GNU-stack");
+
+    XByteBuf strtab = xb_new();
+    xb_push(&strtab, 0);
+
+    *str ext_names = realloc_bytes(null, (g_obj_ext_len + 1) * sizeof(str)) as *str;
+    int ext_n = 0;
+    int i = 0;
+    while i < g_obj_ext_len {
+        str nm = g_obj_ext_name[i];
+        bool seen = false;
+        int j = 0;
+        while j < ext_n {
+            if ext_names[j] == nm { seen = true; break; }
+            j += 1;
+        }
+        if !seen { ext_names[ext_n] = nm; ext_n += 1; }
+        i += 1;
+    }
+
+    XByteBuf symtab = xb_new();
+    ow_push_zeros(&symtab, 24); // 0: NULL
+    int si = 1;
+    while si <= 3 {
+        xb_push_u32(&symtab, 0);
+        xb_push(&symtab, 3); // STT_SECTION
+        xb_push(&symtab, 0);
+        xb_push_u16(&symtab, si);
+        xb_push_u64(&symtab, 0);
+        xb_push_u64(&symtab, 0);
+        si += 1;
+    }
+    int first_global = 4;
+    i = 0;
+    while i < g_obj_exp_len {
+        xb_push_u32(&symtab, ow_strtab_add(&strtab, g_obj_exp_name[i]));
+        xb_push(&symtab, 18); // STB_GLOBAL | STT_FUNC
+        xb_push(&symtab, 0);
+        xb_push_u16(&symtab, 1);
+        xb_push_u64(&symtab, g_obj_exp_off[i]);
+        xb_push_u64(&symtab, 0);
+        i += 1;
+    }
+    int ext_sym_base = 4 + g_obj_exp_len;
+    i = 0;
+    while i < ext_n {
+        xb_push_u32(&symtab, ow_strtab_add(&strtab, ext_names[i]));
+        xb_push(&symtab, 16); // STB_GLOBAL | STT_NOTYPE
+        xb_push(&symtab, 0);
+        xb_push_u16(&symtab, 0);
+        xb_push_u64(&symtab, 0);
+        xb_push_u64(&symtab, 0);
+        i += 1;
+    }
+
+    XByteBuf rela = xb_new();
+    i = 0;
+    while i < aa_relocs_len {
+        int coff = aa_relocs[i];
+        int tk = aa_relocs[i + 1];
+        int toff = aa_relocs[i + 2];
+        int rk = aa_relocs[i + 3];
+        i += 4;
+        int sidx = -1;
+        if tk == AREL_CODE { sidx = 1; }
+        else if tk == AREL_RODATA { sidx = 2; }
+        else if tk == AREL_DATA { sidx = 3; }
+        else { continue; }
+        int rtype = -1;
+        if rk == ARK_ADRP { rtype = 275; }        // R_AARCH64_ADR_PREL_PG_HI21
+        else if rk == ARK_ADD12 { rtype = 277; }  // R_AARCH64_ADD_ABS_LO12_NC
+        else if rk == ARK_LDR12_8 { rtype = 286; } // R_AARCH64_LDST64_ABS_LO12_NC
+        else { continue; }
+        xb_push_u64(&rela, coff);
+        xb_push_u64(&rela, (sidx << 32) | rtype);
+        xb_push_u64(&rela, toff);
+    }
+    i = 0;
+    while i < g_obj_ext_len {
+        str nm = g_obj_ext_name[i];
+        int coff = g_obj_ext_off[i];
+        int pos = 0;
+        while pos < ext_n {
+            if ext_names[pos] == nm { break; }
+            pos += 1;
+        }
+        int sidx = ext_sym_base + pos;
+        xb_push_u64(&rela, coff);
+        xb_push_u64(&rela, (sidx << 32) | 283); // R_AARCH64_CALL26
+        xb_push_u64(&rela, 0);
+        i += 1;
+    }
+    free(ext_names as *u8);
+
+    int text_len = aa_code_len;
+    int rodata_len = aa_rodata_len;
+    int data_len = aa_data_size;
+    int text_off = 64;
+    int rodata_off = x_align_up(text_off + text_len, 8);
+    int data_off = x_align_up(rodata_off + rodata_len, 8);
+    int rela_off = x_align_up(data_off + data_len, 8);
+    int sym_off = x_align_up(rela_off + rela.len, 8);
+    int str_off = sym_off + symtab.len;
+    int shstr_off = str_off + strtab.len;
+    int shdr_off = x_align_up(shstr_off + shstr.len, 8);
+
+    XByteBuf out = xb_new();
+    xb_push(&out, 0x7F); xb_push(&out, 69); xb_push(&out, 76); xb_push(&out, 70);
+    xb_push(&out, 2); xb_push(&out, 1); xb_push(&out, 1); xb_push(&out, 0);
+    ow_push_zeros(&out, 8);
+    xb_push_u16(&out, 1);   // ET_REL
+    xb_push_u16(&out, 183); // EM_AARCH64
+    xb_push_u32(&out, 1);
+    xb_push_u64(&out, 0);
+    xb_push_u64(&out, 0);
+    xb_push_u64(&out, shdr_off);
+    xb_push_u32(&out, 0);
+    xb_push_u16(&out, 64);
+    xb_push_u16(&out, 0);
+    xb_push_u16(&out, 0);
+    xb_push_u16(&out, 64);
+    xb_push_u16(&out, 9);
+    xb_push_u16(&out, 7);
+
+    ow_pad_to(&out, text_off);
+    if text_len > 0 { ow_push_raw(&out, aa_code, text_len); }
+    ow_pad_to(&out, rodata_off);
+    if rodata_len > 0 { ow_push_raw(&out, aa_rodata, rodata_len); }
+    ow_pad_to(&out, data_off);
+    if data_len > 0 { ow_push_zeros(&out, data_len); }
+    ow_pad_to(&out, rela_off);
+    ow_push_raw(&out, rela.data, rela.len);
+    ow_pad_to(&out, sym_off);
+    ow_push_raw(&out, symtab.data, symtab.len);
+    ow_push_raw(&out, strtab.data, strtab.len);
+    ow_push_raw(&out, shstr.data, shstr.len);
+    ow_pad_to(&out, shdr_off);
+
+    ow_elf_shdr(&out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    ow_elf_shdr(&out, sh_text, 1, 6, text_off, text_len, 0, 0, 16, 0);
+    ow_elf_shdr(&out, sh_rodata, 1, 2, rodata_off, rodata_len, 0, 0, 8, 0);
+    ow_elf_shdr(&out, sh_data, 1, 3, data_off, data_len, 0, 0, 8, 0);
+    ow_elf_shdr(&out, sh_rela, 4, 0, rela_off, rela.len, 5, 1, 8, 24);
+    ow_elf_shdr(&out, sh_sym, 2, 0, sym_off, symtab.len, 6, first_global, 8, 24);
+    ow_elf_shdr(&out, sh_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0);
+    ow_elf_shdr(&out, sh_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0);
+    ow_elf_shdr(&out, sh_gnustack, 1, 0, shstr_off + shstr.len, 0, 0, 0, 1, 0);
 
     sb_free_xb(&rela);
     sb_free_xb(&symtab);
@@ -575,7 +751,7 @@ fn ow_emit_coff_x64_obj() => XByteBuf {
     XByteBuf out = xb_new();
     xb_push_u16(&out, 0x8664);
     xb_push_u16(&out, 3);
-    xb_push_u32(&out, 0);
+    xb_push_u32(&out, g_cli_pe_timestamp);
     xb_push_u32(&out, symtab_off);
     xb_push_u32(&out, nsyms);
     xb_push_u16(&out, 0);

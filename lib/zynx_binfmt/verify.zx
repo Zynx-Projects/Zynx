@@ -9,9 +9,12 @@
 //
 // Strictly read-only and independent of `compiler_zx/` and deprecated `std/crypto`.
 
-import "std/fs";
-import "std/mem";
+import "std/io/fs";
+import "std/core/mem";
 import "./reader";
+import "../zynx_compress/buf";
+import "../zynx_compress/huffman";
+import "../zynx_compress/rs";
 
 // =========================================================================
 // Internal byte/string/range helpers
@@ -130,8 +133,12 @@ fn bv_is_pow2(int n) => bool {
 }
 
 fn bv_align_up(int v, int a) => int {
-    if a <= 1 { return v; }
-    return (v + a - 1) & (~(a - 1));
+    if a <= 1 || v < 0 { return v; }
+    int r = v % a;
+    if r == 0 { return v; }
+    int add = a - r;
+    if v > 0x7FFFFFFFFFFFFFFF - add { return -1; }
+    return v + add;
 }
 
 fn bv_u32_be(*u8 data, int n, int off) => int {
@@ -398,6 +405,12 @@ fn bv_elf_valid_x64_reloc(int rt) => bool {
     return (rt >= 0 && rt <= 38) || rt == 41 || rt == 42;
 }
 
+fn bv_elf_valid_arm64_reloc(int rt) => bool {
+    return rt == 0 || rt == 257 || rt == 258 || rt == 259 || rt == 260 || rt == 261
+        || rt == 275 || rt == 277 || rt == 278 || rt == 279 || rt == 282 || rt == 283
+        || rt == 284 || rt == 285 || rt == 286 || rt == 311 || rt == 312;
+}
+
 struct BvElfLoad {
     int off;
     int vaddr;
@@ -437,7 +450,7 @@ fn bv_verify_elf64(*u8 data, int n, bool allow_no_gnu_stack) => (bool, str) {
     int e_shnum = bf_u16(data, n, 60);
     int e_shstrndx = bf_u16(data, n, 62);
 
-    if e_machine != 62 { return bv_fail("ELF: expected EM_X86_64 (62)"); }
+    if e_machine != 62 && e_machine != 183 { return bv_fail("ELF: expected EM_X86_64 (62) or EM_AARCH64 (183)"); }
     if e_version != 1 { return bv_fail("ELF: bad e_version"); }
     if e_ehsize != 64 { return bv_fail("ELF: expected e_ehsize=64"); }
     if e_type != 1 && e_type != 2 && e_type != 3 { return bv_fail("ELF: unsupported e_type"); }
@@ -726,7 +739,11 @@ fn bv_verify_elf64(*u8 data, int n, bool allow_no_gnu_stack) => (bool, str) {
                     int r_type = r_info & 0xFFFFFFFF;
                     if !bv_u64_fits(r_off, 4, target_sz) { return bv_fail("ELF: rela offset exceeds section size"); }
                     if r_sym >= sym_cnt { return bv_fail("ELF: rela r_sym >= sym_cnt"); }
-                    if !bv_elf_valid_x64_reloc(r_type) { return bv_fail("ELF: unknown x86-64 reloc type"); }
+                    if e_machine == 183 {
+                        if !bv_elf_valid_arm64_reloc(r_type) { return bv_fail("ELF: unknown AArch64 reloc type"); }
+                    } else {
+                        if !bv_elf_valid_x64_reloc(r_type) { return bv_fail("ELF: unknown x86-64 reloc type"); }
+                    }
                     ri += 1;
                 }
             }
@@ -1452,7 +1469,7 @@ fn bv_verify_macho64(*u8 data, int n) => (bool, str) {
                 free(dig);
                 return bv_fail("Mach-O: codeLimit != codesig offset");
             }
-            int exp_slots = (code_limit + page_size - 1) / page_size;
+            int exp_slots = code_limit / page_size + (if code_limit % page_size != 0 { 1 } else { 0 });
             if n_code != exp_slots || !bv_u64_fits(hash_off, n_code * 32, cd_len) {
                 free(dig);
                 return bv_fail("Mach-O: CodeDirectory slot count or hashes invalid");
@@ -1703,7 +1720,13 @@ fn bv_verify_archive(*u8 data, int n, bool allow_no_gnu_stack, bool allow_no_asl
                 if sym_offs != null { free(sym_offs as *u8); }
                 return bv_fail("archive: invalid member size");
             }
-            msz = msz * 10 + (ch - 48);
+            int d = ch - 48;
+            if msz > (0x7FFFFFFFFFFFFFFF - d) / 10 {
+                if mem_offs != null { free(mem_offs as *u8); }
+                if sym_offs != null { free(sym_offs as *u8); }
+                return bv_fail("archive: member size overflows int64");
+            }
+            msz = msz * 10 + d;
             si += 1;
         }
         int body = pos + 60;
@@ -1799,61 +1822,330 @@ fn bv_verify_archive(*u8 data, int n, bool allow_no_gnu_stack, bool allow_no_asl
     return bv_ok();
 }
 
+fn bv_skip_tlv(*u8 data, int start, int limit, str label) => (bool, int, str) {
+    if start + 4 > limit {
+        return (false, 0, bv_cat(label, ": truncated TLV count"));
+    }
+    int cnt = bf_u32(data, limit, start);
+    int pos = start + 4;
+    int i = 0;
+    while i < cnt {
+        if pos + 8 > limit {
+            return (false, 0, bv_cat(label, ": truncated TLV entry"));
+        }
+        int tag = bf_u32(data, limit, pos);
+        int elen = bf_u32(data, limit, pos + 4);
+        pos += 8;
+        if elen < 0 || !bv_u64_fits(pos, elen, limit) {
+            return (false, 0, bv_cat(label, ": TLV entry out of bounds"));
+        }
+        if (tag & 0x80000000) != 0 {
+            return (false, 0, bv_cat(label, ": unknown critical extension tag"));
+        }
+        pos += elen;
+        i += 1;
+    }
+    return (true, pos, bv_empty());
+}
+
 fn bv_verify_zp(*u8 data, int n, bool allow_no_gnu_stack, bool allow_no_aslr) => (bool, str) {
-    if n < 12 || !bv_magic4(data, n, 90, 80, 88, 49) { return bv_fail("zp: bad ZPX1 magic"); }
-    int abi_ver = bf_u32(data, n, 4);
-    int target_id = bf_u32(data, n, 8);
+    // 8-section ZPX1 verifier:
+    //   1. "ZPX1" magic   2. Meta   3. Header Ext TLV   4. ZHF1(ZXI1)
+    //   5. ZHF1(ZXB1[+ZXA1])   6. ZXC1 (triple SHA-256 + RS-GF256 1..10%)
+    //   7. Trailer Ext TLV   8. 28B fixed EOF footer ("ZPE1")
+    if n < 40 { return bv_fail("zp: file too small for 8-section ZPX1"); }
+    int foff = n - 28;
+    if data[foff + 24] != 90 || data[foff + 25] != 80 || data[foff + 26] != 69 || data[foff + 27] != 49 {
+        return bv_fail("zp: missing ZPE1 EOF footer (legacy uncompressed ZPX1 unsupported)");
+    }
+    int check_off = zc_read_u64(data, foff);
+    int tail_ext_off = zc_read_u64(data, foff + 8);
+    int total_size = zc_read_u64(data, foff + 16);
+    if total_size != n || check_off < 12 || check_off > tail_ext_off || tail_ext_off > foff {
+        return bv_fail("zp: invalid ZPE1 footer offsets or total_size mismatch");
+    }
+
+    if !bv_magic4(data, n, 90, 80, 88, 49) { return bv_fail("zp: bad ZPX1 magic"); }
+    int pos = 4;
+    if pos + 16 > check_off { return bv_fail("zp: truncated meta header"); }
+    int abi_ver = bf_u32(data, check_off, pos); pos += 4;
+    int target_id = bf_u32(data, check_off, pos); pos += 4;
+    int flags = bf_u32(data, check_off, pos); pos += 4;
+    int codec = bf_u32(data, check_off, pos); pos += 4;
     if abi_ver != 1 { return bv_fail("zp: unsupported ABI version"); }
     if target_id > 3 { return bv_fail("zp: unknown target_id"); }
+    if codec != 0 && codec != 1 { return bv_fail("zp: unsupported compression codec"); }
 
-    int pos = 12;
-    if pos + 4 > n { return bv_fail("zp: truncated pkg_name length"); }
-    int pkg_len = bf_u32(data, n, pos); pos += 4;
-    if !bv_u64_fits(pos, pkg_len, n) { return bv_fail("zp: truncated pkg_name body"); }
+    if pos + 4 > check_off { return bv_fail("zp: truncated pkg_name length"); }
+    int pkg_len = bf_u32(data, check_off, pos); pos += 4;
+    if !bv_u64_fits(pos, pkg_len, check_off) { return bv_fail("zp: truncated pkg_name"); }
     pos += pkg_len;
 
-    if pos + 4 > n { return bv_fail("zp: truncated comp_ver length"); }
-    int ver_len = bf_u32(data, n, pos); pos += 4;
-    if !bv_u64_fits(pos, ver_len, n) { return bv_fail("zp: truncated comp_ver body"); }
-    pos += ver_len;
+    if pos + 4 > check_off { return bv_fail("zp: truncated pkg_ver length"); }
+    int pv_len = bf_u32(data, check_off, pos); pos += 4;
+    if !bv_u64_fits(pos, pv_len, check_off) { return bv_fail("zp: truncated pkg_ver"); }
+    pos += pv_len;
 
-    if !bv_u64_fits(pos, 32, n) { return bv_fail("zp: truncated interface_sha256"); }
-    int iface_off = pos;
-    pos += 32;
+    if pos + 4 > check_off { return bv_fail("zp: truncated comp_ver length"); }
+    int cv_len = bf_u32(data, check_off, pos); pos += 4;
+    if !bv_u64_fits(pos, cv_len + 16, check_off) { return bv_fail("zp: truncated comp_ver / lengths"); }
+    pos += cv_len;
 
-    if pos + 4 > n { return bv_fail("zp: truncated source length"); }
-    int src_len = bf_u32(data, n, pos); pos += 4;
-    if !bv_u64_fits(pos, src_len, n) { return bv_fail("zp: truncated source body"); }
-    int src_off = pos;
-    pos += src_len;
+    int iface_raw_len = bf_u32(data, check_off, pos); pos += 4;
+    int iface_comp_len = bf_u32(data, check_off, pos); pos += 4;
+    int data_raw_len = bf_u32(data, check_off, pos); pos += 4;
+    int data_comp_len = bf_u32(data, check_off, pos); pos += 4;
 
-    if pos + 4 > n { return bv_fail("zp: truncated obj length"); }
-    int obj_len = bf_u32(data, n, pos); pos += 4;
-    if !bv_u64_fits(pos, obj_len, n) { return bv_fail("zp: truncated obj body"); }
-    int obj_off = pos;
-    pos += obj_len;
+    ok_he, after_he, err_he = bv_skip_tlv(data, pos, check_off, "zp header ext");
+    if !ok_he { return (false, err_he); }
+    str_free(err_he);
+    int iface_off = after_he;
+    int data_off = iface_off + iface_comp_len;
+    if !bv_u64_fits(iface_off, iface_comp_len, check_off) || data_off + data_comp_len != check_off {
+        return bv_fail("zp: section lengths do not match check_off");
+    }
 
-    if pos + 32 != n { return bv_fail("zp: expected exactly 32-byte trailing payload_sha256"); }
-    int pay_off = pos;
+    // Section 6: ZXC1 Checksum + RS-GF256 recovery
+    if check_off + 128 > tail_ext_off { return bv_fail("zp: truncated ZXC1 checksum header"); }
+    if data[check_off] != 90 || data[check_off + 1] != 88 || data[check_off + 2] != 67 || data[check_off + 3] != 49 {
+        return bv_fail("zp: bad ZXC1 magic");
+    }
+    int stored_crc = bf_u32(data, tail_ext_off, check_off + 124);
+    if stored_crc != crc32_ieee(&data[check_off], 124) {
+        return bv_fail("zp: ZXC1 header CRC-32 mismatch");
+    }
+    int hash_algo = bf_u32(data, tail_ext_off, check_off + 4);
+    int fec_algo = bf_u32(data, tail_ext_off, check_off + 104);
+    int rec_pct = data[check_off + 108] as int;
+    int rs_k = data[check_off + 109] as int;
+    int rs_p = data[check_off + 110] as int;
+    int num_stripes = bf_u32(data, tail_ext_off, check_off + 112);
+    int protected_len = bf_u32(data, tail_ext_off, check_off + 116);
+    int parity_len = bf_u32(data, tail_ext_off, check_off + 120);
+    int parity_off = check_off + 128;
+    if hash_algo != 1 || fec_algo != 1 || rec_pct < 1 || rec_pct > 10 || rs_k != 200 || rs_p != rec_pct * 2
+        || protected_len != check_off || parity_len != num_stripes * rs_p
+        || parity_off + parity_len != tail_ext_off {
+        return bv_fail("zp: invalid ZXC1 recovery metadata");
+    }
 
     *u8 dig = alloc(32);
-    bv_sha256_two(&data[4], 8, if src_len > 0 { &data[src_off] } else { null }, src_len, dig);
-    if !bv_bytes_eq(dig, 0, data, iface_off, 32) {
+    bv_sha256_slice(data, 0, check_off, dig);
+    if !bv_bytes_eq(dig, 0, data, check_off + 8, 32) {
         free(dig);
-        return bv_fail("zp: interface_sha256 mismatch");
+        return bv_fail("zp: integrity_sha256 mismatch");
     }
-    bv_sha256_two(if src_len > 0 { &data[src_off] } else { null }, src_len, if obj_len > 0 { &data[obj_off] } else { null }, obj_len, dig);
-    if !bv_bytes_eq(dig, 0, data, pay_off, 32) {
+    if !rs_verify_interleaved(data, check_off, if parity_len > 0 { &data[parity_off] } else { null }, num_stripes, rs_p) {
         free(dig);
-        return bv_fail("zp: payload_sha256 mismatch");
+        return bv_fail("zp: RS-GF256 parity syndrome mismatch");
     }
-    free(dig);
 
-    if obj_len > 0 {
-        ok_o, kind_o, err_o = bv_verify_bytes(&data[obj_off], obj_len, allow_no_gnu_stack, allow_no_aslr);
-        str_free(kind_o);
-        if !ok_o { return (false, err_o); }
-        str_free(err_o);
+    // Section 7: Trailer extensions TLV
+    ok_te, after_te, err_te = bv_skip_tlv(data, tail_ext_off, foff, "zp trailer ext");
+    if !ok_te { free(dig); return (false, err_te); }
+    str_free(err_te);
+    if after_te != foff {
+        free(dig);
+        return bv_fail("zp: trailing bytes in trailer extensions");
+    }
+
+    // Section 4: ZHF1(ZXI1)
+    ZcBuf iraw = zc_buf_new();
+    if codec == 1 && (flags & 16) != 0 {
+        ok_ih, di_buf, ei = zhf_decompress(&data[iface_off], iface_comp_len, iface_raw_len);
+        if !ok_ih { free(dig); return bv_fail(ei); }
+        iraw = di_buf;
+    } else {
+        if iface_comp_len != iface_raw_len { free(dig); return bv_fail("zp: interface length mismatch"); }
+        iraw = zc_buf_with_cap(iface_raw_len);
+        zc_buf_push_bytes(&iraw, &data[iface_off], iface_raw_len);
+    }
+    bv_sha256_slice(iraw.data, 0, iraw.len, dig);
+    if !bv_bytes_eq(dig, 0, data, check_off + 40, 32) {
+        zc_buf_free(&iraw); free(dig); return bv_fail("zp: interface_sha256 mismatch");
+    }
+    if iraw.len < 16 || iraw.data[0] != 90 || iraw.data[1] != 88 || iraw.data[2] != 73 || iraw.data[3] != 49 {
+        zc_buf_free(&iraw); free(dig); return bv_fail("zp: invalid ZXI1 interface table magic");
+    }
+    zc_buf_free(&iraw);
+
+    // Section 5: ZHF1(chunks)
+    ZcBuf draw = zc_buf_new();
+    if codec == 1 {
+        ok_dh, dd_buf, ed = zhf_decompress(&data[data_off], data_comp_len, data_raw_len);
+        if !ok_dh { free(dig); return bv_fail(ed); }
+        draw = dd_buf;
+    } else {
+        if data_comp_len != data_raw_len { free(dig); return bv_fail("zp: data length mismatch"); }
+        draw = zc_buf_with_cap(data_raw_len);
+        zc_buf_push_bytes(&draw, &data[data_off], data_raw_len);
+    }
+    bv_sha256_slice(draw.data, 0, draw.len, dig);
+    bool raw_ok = bv_bytes_eq(dig, 0, data, check_off + 72, 32);
+    free(dig);
+    if !raw_ok {
+        zc_buf_free(&draw);
+        return bv_fail("zp: raw_data_sha256 mismatch");
+    }
+    int dpos = 0;
+    bool saw_chunk = false;
+    while dpos < draw.len {
+        if dpos + 8 > draw.len { zc_buf_free(&draw); return bv_fail("zp: truncated data chunk header"); }
+        int ctag = zc_read_u32(draw.data, dpos);
+        int clen = zc_read_u32(draw.data, dpos + 4);
+        dpos += 8;
+        if clen < 0 || dpos + clen > draw.len { zc_buf_free(&draw); return bv_fail("zp: truncated data chunk body"); }
+        if ctag == 1 {
+            saw_chunk = true;
+            if clen < 8 || draw.data[dpos] != 90 || draw.data[dpos + 1] != 88 || draw.data[dpos + 2] != 66 || draw.data[dpos + 3] != 49 {
+                zc_buf_free(&draw); return bv_fail("zp: bad ZXB1 chunk magic");
+            }
+            if zc_read_u32(draw.data, dpos + 4) != 1 {
+                zc_buf_free(&draw); return bv_fail("zp: unsupported ZXB1 version");
+            }
+        } else if ctag == 2 {
+            saw_chunk = true;
+            ok_z, err_z = bv_verify_zxa1(&draw.data[dpos], clen);
+            if !ok_z { zc_buf_free(&draw); return (false, err_z); }
+            str_free(err_z);
+        }
+        dpos += clen;
+    }
+    zc_buf_free(&draw);
+    if !saw_chunk { return bv_fail("zp: data section contains no ZXB1/ZXA1 chunk"); }
+    return bv_ok();
+}
+
+// =========================================================================
+// ELF32 (EM_386 / EM_ARM) & PE32 (0x014C / 0x01C4) verifiers
+// =========================================================================
+
+fn bv_verify_elf32(*u8 data, int n, bool allow_no_gnu_stack) => (bool, str) {
+    if n < 52 { return bv_fail("ELF32: truncated header"); }
+    if data[4] != 1 || data[5] != 1 || data[6] != 1 { return bv_fail("ELF32: expected ELFCLASS32 LSB v1"); }
+    int e_type = bf_u16(data, n, 16);
+    int e_machine = bf_u16(data, n, 18);
+    if e_machine != 3 && e_machine != 40 { return bv_fail("ELF32: expected EM_386 (3) or EM_ARM (40)"); }
+    if e_type != 2 && e_type != 3 && e_type != 1 { return bv_fail("ELF32: unsupported e_type"); }
+    int e_entry = bf_u32(data, n, 24);
+    int e_phoff = bf_u32(data, n, 28);
+    int e_shoff = bf_u32(data, n, 32);
+    int e_ehsize = bf_u16(data, n, 40);
+    int e_phentsize = bf_u16(data, n, 42);
+    int e_phnum = bf_u16(data, n, 44);
+    int e_shentsize = bf_u16(data, n, 46);
+    int e_shnum = bf_u16(data, n, 48);
+    int e_shstrndx = bf_u16(data, n, 50);
+    if e_ehsize != 52 { return bv_fail("ELF32: expected e_ehsize=52"); }
+    if e_phnum > 0 && (e_phentsize != 32 || !bv_u64_fits(e_phoff, e_phnum * 32, n)) {
+        return bv_fail("ELF32: invalid program header table");
+    }
+    bool has_gnu_stack = false;
+    bool entry_ok = e_type != 2;
+    int i = 0;
+    while i < e_phnum {
+        int p = e_phoff + i * 32;
+        int p_type = bf_u32(data, n, p);
+        int p_offset = bf_u32(data, n, p + 4);
+        int p_vaddr = bf_u32(data, n, p + 8);
+        int p_filesz = bf_u32(data, n, p + 16);
+        int p_memsz = bf_u32(data, n, p + 20);
+        int p_flags = bf_u32(data, n, p + 24);
+        if p_type == 1 {
+            if p_filesz > p_memsz || !bv_u64_fits(p_offset, p_filesz, n) {
+                return bv_fail("ELF32: invalid PT_LOAD range");
+            }
+            if (p_flags & 1) != 0 && (p_flags & 2) != 0 {
+                return bv_fail("ELF32: PT_LOAD violates W^X");
+            }
+            if (p_flags & 1) != 0 && e_entry >= p_vaddr && e_entry < p_vaddr + p_filesz {
+                entry_ok = true;
+            }
+        } else if p_type == 0x6474E551 {
+            has_gnu_stack = true;
+            if (p_flags & 1) != 0 { return bv_fail("ELF32: PT_GNU_STACK must not be executable"); }
+        }
+        i += 1;
+    }
+    if !entry_ok { return bv_fail("ELF32: e_entry not inside executable PT_LOAD"); }
+    if (e_type == 2 || e_type == 3) && !has_gnu_stack && !allow_no_gnu_stack {
+        return bv_fail("ELF32: missing PT_GNU_STACK");
+    }
+    if e_shnum > 0 {
+        if e_shentsize != 40 || !bv_u64_fits(e_shoff, e_shnum * 40, n) || e_shstrndx >= e_shnum {
+            return bv_fail("ELF32: invalid section header table");
+        }
+    }
+    return bv_ok();
+}
+
+fn bv_verify_pe32(*u8 data, int n, bool allow_no_aslr) => (bool, str) {
+    if n < 0x100 { return bv_fail("PE32: truncated file"); }
+    int pe_off = bf_u32(data, n, 0x3C);
+    if !bv_u64_fits(pe_off, 24, n) || data[pe_off] != 80 || data[pe_off + 1] != 69 || data[pe_off + 2] != 0 || data[pe_off + 3] != 0 {
+        return bv_fail("PE32: missing PE signature");
+    }
+    int coff = pe_off + 4;
+    int mach = bf_u16(data, n, coff);
+    if mach != 0x014C && mach != 0x01C4 { return bv_fail("PE32: expected machine 0x014C (i386) or 0x01C4 (ARM Thumb-2)"); }
+    int nsecs = bf_u16(data, n, coff + 2);
+    int opt_sz = bf_u16(data, n, coff + 16);
+    int opt = coff + 20;
+    if opt_sz < 224 || !bv_u64_fits(opt, opt_sz, n) { return bv_fail("PE32: invalid optional header size"); }
+    if bf_u16(data, n, opt) != 0x010B { return bv_fail("PE32: expected optional header magic 0x010B"); }
+    int entry_rva = bf_u32(data, n, opt + 16);
+    int size_of_image = bf_u32(data, n, opt + 56);
+    int dll_chars = bf_u16(data, n, opt + 70);
+    if !allow_no_aslr && (dll_chars & 0x0040) == 0 {
+        return bv_fail("PE32: missing IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE");
+    }
+    if entry_rva >= size_of_image { return bv_fail("PE32: entry RVA out of image bounds"); }
+    int sec_base = opt + opt_sz;
+    if !bv_u64_fits(sec_base, nsecs * 40, n) { return bv_fail("PE32: section table truncated"); }
+    int i = 0;
+    while i < nsecs {
+        int sh = sec_base + i * 40;
+        int raw_sz = bf_u32(data, n, sh + 16);
+        int raw_off = bf_u32(data, n, sh + 20);
+        if raw_sz > 0 && !bv_u64_fits(raw_off, raw_sz, n) {
+            return bv_fail("PE32: section exceeds file size");
+        }
+        i += 1;
+    }
+    // Validate base relocation directory entries (HIGHLOW=3, THUMB_MOV32=7, ABSOLUTE=0).
+    int dd = opt + 96;
+    int reloc_rva = bf_u32(data, n, dd + 5 * 8);
+    int reloc_sz = bf_u32(data, n, dd + 5 * 8 + 4);
+    if reloc_rva > 0 && reloc_sz > 0 {
+        int roff = -1;
+        i = 0;
+        while i < nsecs {
+            int sh = sec_base + i * 40;
+            int va = bf_u32(data, n, sh + 12);
+            int rsz = bf_u32(data, n, sh + 16);
+            int rptr = bf_u32(data, n, sh + 20);
+            if reloc_rva >= va && reloc_rva + reloc_sz <= va + rsz { roff = rptr + (reloc_rva - va); break; }
+            i += 1;
+        }
+        if roff < 0 || !bv_u64_fits(roff, reloc_sz, n) { return bv_fail("PE32: .reloc directory out of bounds"); }
+        int pos = roff;
+        while pos < roff + reloc_sz {
+            if pos + 8 > roff + reloc_sz { return bv_fail("PE32: truncated .reloc block"); }
+            int bsz = bf_u32(data, n, pos + 4);
+            if bsz < 8 || (bsz & 1) != 0 || pos + bsz > roff + reloc_sz {
+                return bv_fail("PE32: invalid .reloc block size");
+            }
+            int ep = pos + 8;
+            while ep < pos + bsz {
+                int entry = bf_u16(data, n, ep);
+                int rtype = entry >> 12;
+                if rtype != 0 && rtype != 3 && rtype != 7 {
+                    return bv_fail("PE32: unsupported base relocation type");
+                }
+                ep += 2;
+            }
+            pos += bsz;
+        }
     }
     return bv_ok();
 }
@@ -1872,6 +2164,14 @@ pub fn bv_verify_bytes(*u8 data, int n, bool allow_no_gnu_stack, bool allow_no_a
         return (false, bv_empty(), bv_dup("file too small"));
     }
     if bv_magic4(data, n, 0x7F, 69, 76, 70) {
+        if n >= 5 && data[4] == 1 {
+            ok, err = bv_verify_elf32(data, n, allow_no_gnu_stack);
+            if !ok { return (false, bv_empty(), err); }
+            str_free(err);
+            int e_mach = bf_u16(data, n, 18);
+            str kind = if e_mach == 3 { "ELF32-x86" } else if e_mach == 40 { "ELF32-arm" } else { "ELF32" };
+            return (true, bv_dup(kind), bv_empty());
+        }
         ok, err = bv_verify_elf64(data, n, allow_no_gnu_stack);
         if !ok { return (false, bv_empty(), err); }
         str_free(err);
@@ -1880,10 +2180,18 @@ pub fn bv_verify_bytes(*u8 data, int n, bool allow_no_gnu_stack, bool allow_no_a
         return (true, bv_dup(kind), bv_empty());
     }
     if data[0] == 77 && data[1] == 90 {
+        int pe_off = bf_u32(data, n, 0x3C);
+        if pe_off > 0 && pe_off + 26 <= n && bf_u16(data, n, pe_off + 24) == 0x010B {
+            ok, err = bv_verify_pe32(data, n, allow_no_aslr);
+            if !ok { return (false, bv_empty(), err); }
+            str_free(err);
+            int mach = bf_u16(data, n, pe_off + 4);
+            str kind = if mach == 0x014C { "PE32-x86" } else if mach == 0x01C4 { "PE32-arm" } else { "PE32" };
+            return (true, bv_dup(kind), bv_empty());
+        }
         ok, err = bv_verify_pe32plus(data, n, allow_no_aslr);
         if !ok { return (false, bv_empty(), err); }
         str_free(err);
-        int pe_off = bf_u32(data, n, 0x3C);
         int chars = bf_u16(data, n, pe_off + 22);
         str kind = if (chars & 0x2000) != 0 { "PE32+-dll" } else { "PE32+-exe" };
         return (true, bv_dup(kind), bv_empty());
@@ -1913,6 +2221,49 @@ pub fn bv_verify_bytes(*u8 data, int n, bool allow_no_gnu_stack, bool allow_no_a
         if !ok { return (false, bv_empty(), err); }
         str_free(err);
         return (true, bv_dup("zxa1"), bv_empty());
+    }
+    if n >= 8 && data[0] == 0 && data[1] == 97 && data[2] == 115 && data[3] == 109 {
+        if bf_u32(data, n, 4) != 1 {
+            return (false, bv_empty(), bv_dup("WASM: unsupported binary version (expected 1)"));
+        }
+        int pos = 8;
+        int prev_order = -1;
+        while pos < n {
+            int sec_id = data[pos] as int;
+            pos += 1;
+            if sec_id > 12 {
+                return (false, bv_empty(), bv_dup("WASM: invalid section id"));
+            }
+            if sec_id != 0 {
+                // Spec order: 1,2,3,4,5,6,7,8,9,12,10,11.
+                int ord = sec_id;
+                if sec_id == 12 { ord = 9; }
+                else if sec_id == 10 { ord = 10; }
+                else if sec_id == 11 { ord = 11; }
+                if ord <= prev_order {
+                    return (false, bv_empty(), bv_dup("WASM: section out of order or duplicated"));
+                }
+                prev_order = ord;
+            }
+            int sec_sz = 0;
+            int shift = 0;
+            bool leb_ok = false;
+            while pos < n && shift < 35 {
+                int bv = data[pos] as int;
+                pos += 1;
+                sec_sz = sec_sz | ((bv & 0x7F) << shift);
+                shift += 7;
+                if (bv & 0x80) == 0 {
+                    leb_ok = true;
+                    break;
+                }
+            }
+            if !leb_ok || pos + sec_sz > n || sec_sz < 0 {
+                return (false, bv_empty(), bv_dup("WASM: truncated or invalid section length"));
+            }
+            pos += sec_sz;
+        }
+        return (true, bv_dup("wasm32"), bv_empty());
     }
     if n >= 20 && bf_u16(data, n, 0) == 0x8664 {
         ok, err = bv_verify_coff_obj(data, n);

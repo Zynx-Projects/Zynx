@@ -24,7 +24,9 @@
 ## 2. 语言约定
 
 - **`std/` 与 `compiler_zx/` 源码内的 `//!` / `///` 正文与小节标题统一使用英文**（与 [Agent.md](../Agent.md) 一致，也便于 `zxdoc` 稳定识别小节标题）。
-- **`docs/` 用户文档使用中文**；**`zxdoc` 导出的 API 文档外壳标题与导航统一使用英文**。
+- **禁止在同一篇文档中混写中英文正文与标题**（代码围栏、标识符、路径、命令参数、错误码与协议专有名词除外）。
+- **`docs/` 目录下所有文档统一使用纯中文**；面向外部用户的双语文档拆分为 `*.md`（纯中文）与 `*.en.md`（纯英文），如 `README.md`/`README.en.md`、`TRADEMARK.md`/`TRADEMARK.en.md`。
+- `bootstrap/README.md`、`bootstrap/seed-compat/v0/README.md`、`CHANGELOG.md` 与 `.agents/skills/` 保持纯英文（不混写）；**`zxdoc` 导出的 API 文档外壳标题与导航统一使用英文**。
 
 ## 3. 结构化文档注释小节
 
@@ -59,7 +61,7 @@
 ///
 /// # Example
 /// ```zynx
-/// import "std/mem";
+/// import "std/core/mem";
 /// *int buf = allocArray<int>(4);
 /// buf[0] = 42;
 /// free(buf as *u8);
@@ -101,7 +103,7 @@ fn allocBad(int n) => *u8 {
 | **Z1** | 本文档 `docs/comments.md` + `Agent.md` 引用与 `TODO` 规则修订 | 已完成 |
 | **Z2** | `zxfmt` 注释排版规则 | **已完成**。已修正 `tools/zxfmt/main.zx` 行注释后的单个 `\n` 误插入空行问题，加入“`//` 后统一保留单空格（分隔线 `////`/`//---`/`//===` 与末尾为 `;`/`{`/`}` 的注释代码除外）”与“`///` 与声明间无空行”两条规则，并通过 `zxfmt --verify` 与自举检查。 |
 | **Z3** | `tools/zxdoc` MVP | **已完成**。新增 `lib/zynx_syntax/docscan.zx` 轻量声明扫描器与 `tools/zxdoc/{zxdoc.zm,main.zx}`，支持 `-o <out_dir> [--format md\|txt\|html] [--all]` 导出确定性 API 文档、`--symbol <name>`（别名 `--fn`）按函数/符号名（含 `Type::member` / `Type.member`）提取注释内容输出到 stdout、`--check`、`--deny-missing` 与 `--check-markers`。 |
-| **Z4** | `zxtest` `///` doctest | **已完成**。已扩展 `tools/zxtest/main.zx` 扫描 `std/*.zx` 中 `///` 的 ```` ```zynx ```` 围栏（支持 `zynx,ignore`、`zynx,no_run`、`zynx,compile_fail`），无 `fn main` 时自动包裹为可编译程序。 |
+| **Z4** | `zxtest` `///` doctest | **已完成**。已扩展 `tools/zxtest/main.zx` 扫描 `std/` 下各分类模块中 `///` 的 ```` ```zynx ```` 围栏（支持 `zynx,ignore`、`zynx,no_run`、`zynx,compile_fail`），无 `fn main` 时自动包裹为可编译程序。 |
 | **Z5** | `zynx-lsp` 悬停提示与警告 | 远期，直接复用 `lib/zynx_syntax/docscan.zx`。 |
 
 ### 与 Phase A–E 的完成定义

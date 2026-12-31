@@ -1,4 +1,4 @@
-import "std/result";
+import "std/core/result";
 
 fn err_str() => Result<int, str> => Result::Ok(1);
 fn err_io() => Result<int, IoError> => Result::Ok(2);

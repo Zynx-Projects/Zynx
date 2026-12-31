@@ -1,0 +1,448 @@
+// Deterministic length-limited Canonical Huffman codec (`ZHF1`, max 24 bits).
+// Pure Zynx, zero external dependencies, stage0 (v0.2.2) compatible.
+//
+// Format:
+//   magic[4]         = "ZHF1"
+//   raw_len: u32     = exact decompressed byte count
+//   max_bits: u8     = maximum code length (0 if empty, 1..24 otherwise)
+//   sym_count: u16   = number of distinct active byte values (0..256)
+//   table[sym_count] = (sym: u8, code_len: u8) sorted strictly by sym ascending
+//   bitstream        = MSB-first canonical Huffman bitstream, zero-padded to byte boundary
+
+import "std/core/mem";
+import "./buf";
+
+val int ZHF_MAX_BITS = 24;
+
+fn zhf_assign_depths(*int left, *int right, *int sym, *int out_len, int node, int depth) => void {
+    if left[node] < 0 && right[node] < 0 {
+        int s = sym[node];
+        out_len[s] = if depth == 0 { 1 } else { depth };
+        return;
+    }
+    if left[node] >= 0 {
+        zhf_assign_depths(left, right, sym, out_len, left[node], depth + 1);
+    }
+    if right[node] >= 0 {
+        zhf_assign_depths(left, right, sym, out_len, right[node], depth + 1);
+    }
+}
+
+/// Compresses `src[0..src_len]` into a deterministic `ZHF1` Canonical Huffman buffer.
+pub fn zhf_compress(*u8 src, int src_len) => ZcBuf {
+    ZcBuf out = zc_buf_with_cap(if src_len < 32 { 64 } else { src_len + 32 });
+    // Magic "ZHF1"
+    zc_buf_push(&out, 90);
+    zc_buf_push(&out, 72);
+    zc_buf_push(&out, 70);
+    zc_buf_push(&out, 49);
+    zc_buf_push_u32(&out, src_len);
+
+    if src_len <= 0 {
+        zc_buf_push(&out, 0);
+        zc_buf_push_u16(&out, 0);
+        return out;
+    }
+
+    *int freq = alloc(256 * 8) as *int;
+    int i = 0;
+    while i < 256 { freq[i] = 0; i += 1; }
+    i = 0;
+    while i < src_len {
+        int bv = src[i] as int;
+        freq[bv] += 1;
+        i += 1;
+    }
+
+    *int active = alloc(256 * 8) as *int;
+    int sym_count = 0;
+    i = 0;
+    while i < 256 {
+        if freq[i] > 0 {
+            active[sym_count] = i;
+            sym_count += 1;
+        }
+        i += 1;
+    }
+
+    if sym_count == 1 {
+        zc_buf_push(&out, 1);
+        zc_buf_push_u16(&out, 1);
+        zc_buf_push(&out, active[0] as u8);
+        zc_buf_push(&out, 1);
+        free(freq as *u8);
+        free(active as *u8);
+        return out;
+    }
+
+    // Build Huffman tree deterministically: pick two unused nodes with smallest (freq, index).
+    int max_nodes = 520;
+    *int nfreq = alloc(max_nodes * 8) as *int;
+    *int nleft = alloc(max_nodes * 8) as *int;
+    *int nright = alloc(max_nodes * 8) as *int;
+    *int nsym = alloc(max_nodes * 8) as *int;
+    *int nused = alloc(max_nodes * 8) as *int;
+    int ncount = 0;
+    i = 0;
+    while i < sym_count {
+        int s = active[i];
+        nfreq[ncount] = freq[s];
+        nleft[ncount] = -1;
+        nright[ncount] = -1;
+        nsym[ncount] = s;
+        nused[ncount] = 0;
+        ncount += 1;
+        i += 1;
+    }
+    int live = sym_count;
+    while live > 1 {
+        int m1 = -1;
+        int m2 = -1;
+        int k = 0;
+        while k < ncount {
+            if nused[k] == 0 {
+                if m1 < 0 || nfreq[k] < nfreq[m1] || (nfreq[k] == nfreq[m1] && k < m1) {
+                    m2 = m1;
+                    m1 = k;
+                } else if m2 < 0 || nfreq[k] < nfreq[m2] || (nfreq[k] == nfreq[m2] && k < m2) {
+                    m2 = k;
+                }
+            }
+            k += 1;
+        }
+        nused[m1] = 1;
+        nused[m2] = 1;
+        nfreq[ncount] = nfreq[m1] + nfreq[m2];
+        nleft[ncount] = m1;
+        nright[ncount] = m2;
+        nsym[ncount] = -1;
+        nused[ncount] = 0;
+        ncount += 1;
+        live -= 1;
+    }
+    int root = ncount - 1;
+
+    *int clen = alloc(256 * 8) as *int;
+    i = 0;
+    while i < 256 { clen[i] = 0; i += 1; }
+    zhf_assign_depths(nleft, nright, nsym, clen, root, 0);
+
+    free(nfreq as *u8);
+    free(nleft as *u8);
+    free(nright as *u8);
+    free(nsym as *u8);
+    free(nused as *u8);
+
+    // Deterministic length limiting to ZHF_MAX_BITS (24) with exact Kraft rebalancing.
+    int target = 1 << ZHF_MAX_BITS;
+    bool need_rebal = false;
+    i = 0;
+    while i < sym_count {
+        int s = active[i];
+        if clen[s] > ZHF_MAX_BITS {
+            clen[s] = ZHF_MAX_BITS;
+            need_rebal = true;
+        }
+        i += 1;
+    }
+    if need_rebal {
+        int kraft = 0;
+        i = 0;
+        while i < sym_count {
+            kraft += 1 << (ZHF_MAX_BITS - clen[active[i]]);
+            i += 1;
+        }
+        // If over-subscribed, lengthen deepest symbol < ZHF_MAX_BITS (tie: lowest freq, highest sym).
+        while kraft > target {
+            int pick = -1;
+            i = 0;
+            while i < sym_count {
+                int s = active[i];
+                if clen[s] < ZHF_MAX_BITS {
+                    if pick < 0
+                        || clen[s] > clen[pick]
+                        || (clen[s] == clen[pick] && freq[s] < freq[pick])
+                        || (clen[s] == clen[pick] && freq[s] == freq[pick] && s > pick) {
+                        pick = s;
+                    }
+                }
+                i += 1;
+            }
+            if pick < 0 { break; }
+            clen[pick] += 1;
+            kraft -= 1 << (ZHF_MAX_BITS - clen[pick]);
+        }
+        // If under-subscribed, shorten symbol whose doubling fits within (target - kraft).
+        while kraft < target {
+            int diff = target - kraft;
+            int pick = -1;
+            i = 0;
+            while i < sym_count {
+                int s = active[i];
+                int cur_l = clen[s];
+                if cur_l > 1 {
+                    int add_w = 1 << (ZHF_MAX_BITS - cur_l);
+                    if add_w <= diff {
+                        if pick < 0
+                            || cur_l < clen[pick]
+                            || (cur_l == clen[pick] && freq[s] > freq[pick])
+                            || (cur_l == clen[pick] && freq[s] == freq[pick] && s < pick) {
+                            pick = s;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if pick < 0 { break; }
+            int add_w = 1 << (ZHF_MAX_BITS - clen[pick]);
+            clen[pick] -= 1;
+            kraft += add_w;
+        }
+    }
+
+    int max_bits = 0;
+    *int bl_count = alloc(32 * 8) as *int;
+    i = 0;
+    while i < 32 { bl_count[i] = 0; i += 1; }
+    i = 0;
+    while i < sym_count {
+        int l = clen[active[i]];
+        bl_count[l] += 1;
+        if l > max_bits { max_bits = l; }
+        i += 1;
+    }
+
+    // Assign canonical codes in (code_len ASC, sym ASC) order.
+    *int next_code = alloc(32 * 8) as *int;
+    i = 0;
+    while i < 32 { next_code[i] = 0; i += 1; }
+    int code_acc = 0;
+    int bits = 1;
+    while bits <= max_bits {
+        code_acc = (code_acc + bl_count[bits - 1]) << 1;
+        next_code[bits] = code_acc;
+        bits += 1;
+    }
+
+    *int codes = alloc(256 * 8) as *int;
+    i = 0;
+    while i < 256 { codes[i] = 0; i += 1; }
+    i = 0;
+    while i < sym_count {
+        int s = active[i];
+        int l = clen[s];
+        codes[s] = next_code[l];
+        next_code[l] += 1;
+        i += 1;
+    }
+
+    // Emit header table sorted strictly by sym ascending.
+    zc_buf_push(&out, max_bits as u8);
+    zc_buf_push_u16(&out, sym_count);
+    i = 0;
+    while i < sym_count {
+        int s = active[i];
+        zc_buf_push(&out, s as u8);
+        zc_buf_push(&out, clen[s] as u8);
+        i += 1;
+    }
+
+    // Emit MSB-first packed bitstream.
+    int bitbuf = 0;
+    int bitcnt = 0;
+    i = 0;
+    while i < src_len {
+        int bv = src[i] as int;
+        int l = clen[bv];
+        int c = codes[bv];
+        bitbuf = (bitbuf << l) | c;
+        bitcnt += l;
+        while bitcnt >= 8 {
+            bitcnt -= 8;
+            zc_buf_push(&out, ((bitbuf >> bitcnt) & 255) as u8);
+        }
+        bitbuf = bitbuf & ((1 << bitcnt) - 1);
+        i += 1;
+    }
+    if bitcnt > 0 {
+        zc_buf_push(&out, ((bitbuf << (8 - bitcnt)) & 255) as u8);
+    }
+
+    free(freq as *u8);
+    free(active as *u8);
+    free(clen as *u8);
+    free(bl_count as *u8);
+    free(next_code as *u8);
+    free(codes as *u8);
+    return out;
+}
+
+/// Strictly validates and decodes a `ZHF1` Canonical Huffman buffer.
+/// Verifies magic, `raw_len == expected_raw_len`, symbol ordering, `1 <= len <= 24`,
+/// exact Kraft equality, zero padding bits, and absence of trailing bytes.
+pub fn zhf_decompress(*u8 comp, int comp_len, int expected_raw_len) => (bool, ZcBuf, str) {
+    if comp_len < 11 {
+        return (false, zc_buf_new(), "zhf1: truncated header");
+    }
+    if comp[0] != 90 || comp[1] != 72 || comp[2] != 70 || comp[3] != 49 {
+        return (false, zc_buf_new(), "zhf1: bad magic");
+    }
+    int raw_len = zc_read_u32(comp, 4);
+    if raw_len < 0 || raw_len != expected_raw_len {
+        return (false, zc_buf_new(), "zhf1: raw_len mismatch");
+    }
+    int max_bits = comp[8] as int;
+    int sym_count = zc_read_u16(comp, 9);
+
+    if raw_len == 0 {
+        if max_bits != 0 || sym_count != 0 || comp_len != 11 {
+            return (false, zc_buf_new(), "zhf1: invalid empty stream");
+        }
+        return (true, zc_buf_new(), "");
+    }
+    if sym_count < 1 || sym_count > 256 || max_bits < 1 || max_bits > ZHF_MAX_BITS {
+        return (false, zc_buf_new(), "zhf1: invalid table bounds");
+    }
+    int pos = 11;
+    if pos + sym_count * 2 > comp_len {
+        return (false, zc_buf_new(), "zhf1: truncated symbol table");
+    }
+
+    *int syms = alloc(256 * 8) as *int;
+    *int lens = alloc(256 * 8) as *int;
+    *int bl_count = alloc(32 * 8) as *int;
+    int i = 0;
+    while i < 32 { bl_count[i] = 0; i += 1; }
+    int prev_sym = -1;
+    bool saw_max = false;
+    int kraft = 0;
+    i = 0;
+    while i < sym_count {
+        int s = comp[pos] as int;
+        int l = comp[pos + 1] as int;
+        pos += 2;
+        if s <= prev_sym {
+            free(syms as *u8); free(lens as *u8); free(bl_count as *u8);
+            return (false, zc_buf_new(), "zhf1: symbol table not strictly sorted");
+        }
+        if l < 1 || l > max_bits {
+            free(syms as *u8); free(lens as *u8); free(bl_count as *u8);
+            return (false, zc_buf_new(), "zhf1: code length out of range");
+        }
+        if l == max_bits { saw_max = true; }
+        prev_sym = s;
+        syms[i] = s;
+        lens[i] = l;
+        bl_count[l] += 1;
+        kraft += 1 << (max_bits - l);
+        i += 1;
+    }
+
+    if sym_count == 1 {
+        if !saw_max || max_bits != 1 || pos != comp_len {
+            free(syms as *u8); free(lens as *u8); free(bl_count as *u8);
+            return (false, zc_buf_new(), "zhf1: invalid single-symbol stream");
+        }
+        ZcBuf single = zc_buf_with_cap(raw_len);
+        u8 ch = syms[0] as u8;
+        i = 0;
+        while i < raw_len {
+            single.data[i] = ch;
+            i += 1;
+        }
+        single.len = raw_len;
+        free(syms as *u8); free(lens as *u8); free(bl_count as *u8);
+        return (true, single, "");
+    }
+
+    int target = 1 << max_bits;
+    if !saw_max || kraft != target {
+        free(syms as *u8); free(lens as *u8); free(bl_count as *u8);
+        return (false, zc_buf_new(), "zhf1: invalid Huffman tree (Kraft check failed)");
+    }
+
+    // Build canonical decode tables.
+    *int first_code = alloc(32 * 8) as *int;
+    *int first_sym = alloc(32 * 8) as *int;
+    *int ordered = alloc(256 * 8) as *int;
+    *int fill = alloc(32 * 8) as *int;
+    i = 0;
+    while i < 32 {
+        first_code[i] = 0;
+        first_sym[i] = 0;
+        fill[i] = 0;
+        i += 1;
+    }
+    int code_acc = 0;
+    int sym_acc = 0;
+    int bits = 1;
+    while bits <= max_bits {
+        code_acc = (code_acc + bl_count[bits - 1]) << 1;
+        first_code[bits] = code_acc;
+        first_sym[bits] = sym_acc;
+        fill[bits] = sym_acc;
+        sym_acc += bl_count[bits];
+        bits += 1;
+    }
+    i = 0;
+    while i < sym_count {
+        int l = lens[i];
+        ordered[fill[l]] = syms[i];
+        fill[l] += 1;
+        i += 1;
+    }
+
+    ZcBuf out = zc_buf_with_cap(raw_len);
+    int bitbuf = 0;
+    int bitcnt = 0;
+    int opos = 0;
+    while opos < raw_len {
+        int code = 0;
+        int l = 1;
+        bool found = false;
+        while l <= max_bits {
+            if bitcnt == 0 {
+                if pos >= comp_len {
+                    zc_buf_free(&out);
+                    free(syms as *u8); free(lens as *u8); free(bl_count as *u8);
+                    free(first_code as *u8); free(first_sym as *u8); free(ordered as *u8); free(fill as *u8);
+                    return (false, zc_buf_new(), "zhf1: truncated bitstream");
+                }
+                bitbuf = (bitbuf << 8) | (comp[pos] as int);
+                pos += 1;
+                bitcnt += 8;
+            }
+            bitcnt -= 1;
+            int bit = (bitbuf >> bitcnt) & 1;
+            code = (code << 1) | bit;
+            int cnt_l = bl_count[l];
+            if cnt_l > 0 && code >= first_code[l] && code < first_code[l] + cnt_l {
+                out.data[opos] = ordered[first_sym[l] + (code - first_code[l])] as u8;
+                opos += 1;
+                found = true;
+                break;
+            }
+            l += 1;
+        }
+        if !found {
+            zc_buf_free(&out);
+            free(syms as *u8); free(lens as *u8); free(bl_count as *u8);
+            free(first_code as *u8); free(first_sym as *u8); free(ordered as *u8); free(fill as *u8);
+            return (false, zc_buf_new(), "zhf1: invalid code in bitstream");
+        }
+    }
+    out.len = raw_len;
+
+    free(syms as *u8); free(lens as *u8); free(bl_count as *u8);
+    free(first_code as *u8); free(first_sym as *u8); free(ordered as *u8); free(fill as *u8);
+
+    if pos != comp_len || bitcnt < 0 || bitcnt > 7 {
+        zc_buf_free(&out);
+        return (false, zc_buf_new(), "zhf1: trailing bytes after bitstream");
+    }
+    if bitcnt > 0 && (bitbuf & ((1 << bitcnt) - 1)) != 0 {
+        zc_buf_free(&out);
+        return (false, zc_buf_new(), "zhf1: non-zero padding bits");
+    }
+    return (true, out, "");
+}

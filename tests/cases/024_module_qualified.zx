@@ -1,5 +1,5 @@
-import "std/console";
-import "std/math";
+import "std/io/console";
+import "std/math/math";
 import "./mod_q/a" as a;
 import "./mod_q/b" as b;
 
@@ -16,7 +16,7 @@ fn main() => int {
     // Module-qualified generic call.
     if a::id<int>(42) != 42 || b::id<int>(99) != 99 { return 4; }
 
-    // Default alias from last path segment (`std/math` -> `math`).
+    // Default alias from last path segment (`std/math/math` -> `math`).
     if math::floor(3.9) != 3.0 { return 5; }
 
     // Unqualified call remains valid when globally unambiguous.

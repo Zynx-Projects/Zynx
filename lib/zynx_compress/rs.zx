@@ -1,0 +1,430 @@
+// Interleaved Reed-Solomon RS(200 + P, 200) over GF(2^8) (poly 0x11D, FCR=0)
+// plus IEEE 802.3 CRC-32 for ZXC1 recovery metadata verification.
+// Pure Zynx, zero external dependencies, stage0 (v0.2.2) compatible.
+
+import "std/core/mem";
+import "./buf";
+
+val int RS_K = 200;
+
+*int g_rs_exp = null;
+*int g_rs_log = null;
+int g_rs_inited = 0;
+
+*int g_crc_tab = null;
+int g_crc_inited = 0;
+
+fn rs_gf_init() => void {
+    if g_rs_inited == 1 { return; }
+    g_rs_inited = 1;
+    g_rs_exp = alloc(512 * 8) as *int;
+    g_rs_log = alloc(256 * 8) as *int;
+    int x = 1;
+    int i = 0;
+    while i < 255 {
+        g_rs_exp[i] = x;
+        g_rs_log[x] = i;
+        x = x << 1;
+        if (x & 256) != 0 {
+            x = x ^ 0x11D;
+        }
+        i += 1;
+    }
+    g_rs_log[0] = 0;
+    i = 255;
+    while i < 512 {
+        g_rs_exp[i] = g_rs_exp[i - 255];
+        i += 1;
+    }
+}
+
+fn rs_gf_mul(int a, int b) => int {
+    if a == 0 || b == 0 { return 0; }
+    return g_rs_exp[g_rs_log[a] + g_rs_log[b]];
+}
+
+fn rs_gf_div(int a, int b) => int {
+    if a == 0 { return 0; }
+    return g_rs_exp[g_rs_log[a] + 255 - g_rs_log[b]];
+}
+
+fn rs_gf_pow(int a, int e) => int {
+    if e == 0 { return 1; }
+    if a == 0 { return 0; }
+    return g_rs_exp[(g_rs_log[a] * e) % 255];
+}
+
+// Builds g(x) = prod_{i=0}^{p-1} (x + alpha^i), highest degree first (g[0] = 1, length p+1).
+fn rs_build_gen(int p) => *int {
+    *int g = alloc((p + 2) * 8) as *int;
+    *int ng = alloc((p + 2) * 8) as *int;
+    g[0] = 1;
+    int glen = 1;
+    int i = 0;
+    while i < p {
+        int j = 0;
+        while j <= glen { ng[j] = 0; j += 1; }
+        int root = g_rs_exp[i];
+        j = 0;
+        while j < glen {
+            ng[j] = ng[j] ^ g[j];
+            ng[j + 1] = ng[j + 1] ^ rs_gf_mul(g[j], root);
+            j += 1;
+        }
+        j = 0;
+        while j <= glen { g[j] = ng[j]; j += 1; }
+        glen += 1;
+        i += 1;
+    }
+    free(ng as *u8);
+    return g;
+}
+
+fn rs_encode_cw(*int g, int p, *u8 msg, int k, *u8 par) => void {
+    int j = 0;
+    while j < p { par[j] = 0; j += 1; }
+    int i = 0;
+    while i < k {
+        int coef = (msg[i] as int) ^ (par[0] as int);
+        j = 0;
+        while j < p - 1 {
+            par[j] = ((par[j + 1] as int) ^ rs_gf_mul(g[j + 1], coef)) as u8;
+            j += 1;
+        }
+        par[p - 1] = rs_gf_mul(g[p], coef) as u8;
+        i += 1;
+    }
+}
+
+fn rs_syndromes(*u8 cw, int n, int p, *int syn) => bool {
+    bool any_nz = false;
+    int i = 0;
+    while i < p {
+        int root = g_rs_exp[i];
+        int acc = 0;
+        int j = 0;
+        while j < n {
+            acc = rs_gf_mul(acc, root) ^ (cw[j] as int);
+            j += 1;
+        }
+        syn[i] = acc;
+        if acc != 0 { any_nz = true; }
+        i += 1;
+    }
+    return any_nz;
+}
+
+// Decodes cw[0..n-1] in place using Berlekamp-Massey + Chien search + Forney (FCR=0).
+// Returns (ok, num_errors_corrected).
+fn rs_decode_cw(*u8 cw, int n, int p) => (bool, int) {
+    *int syn = alloc((p + 2) * 8) as *int;
+    if !rs_syndromes(cw, n, p, syn) {
+        free(syn as *u8);
+        return (true, 0);
+    }
+
+    int sz = p + 4;
+    *int c_poly = alloc(sz * 8) as *int;
+    *int b_poly = alloc(sz * 8) as *int;
+    *int t_poly = alloc(sz * 8) as *int;
+    int i = 0;
+    while i < sz { c_poly[i] = 0; b_poly[i] = 0; t_poly[i] = 0; i += 1; }
+    c_poly[0] = 1;
+    b_poly[0] = 1;
+    int l = 0;
+    int m = 1;
+    int b_val = 1;
+
+    int nn = 0;
+    while nn < p {
+        int d = syn[nn];
+        i = 1;
+        while i <= l {
+            d = d ^ rs_gf_mul(c_poly[i], syn[nn - i]);
+            i += 1;
+        }
+        if d == 0 {
+            m += 1;
+        } else {
+            i = 0;
+            while i <= p { t_poly[i] = c_poly[i]; i += 1; }
+            int coef = rs_gf_div(d, b_val);
+            i = 0;
+            while i <= p {
+                if i + m <= p {
+                    c_poly[i + m] = c_poly[i + m] ^ rs_gf_mul(coef, b_poly[i]);
+                }
+                i += 1;
+            }
+            if 2 * l <= nn {
+                l = nn + 1 - l;
+                i = 0;
+                while i <= p { b_poly[i] = t_poly[i]; i += 1; }
+                b_val = d;
+                m = 1;
+            } else {
+                m += 1;
+            }
+        }
+        nn += 1;
+    }
+
+    if l <= 0 || l > (p / 2) {
+        free(syn as *u8); free(c_poly as *u8); free(b_poly as *u8); free(t_poly as *u8);
+        return (false, 0);
+    }
+
+    // Chien search for error positions.
+    *int err_idx = alloc((p + 2) * 8) as *int;
+    *int err_pos = alloc((p + 2) * 8) as *int;
+    int ecount = 0;
+    int j = 0;
+    while j < n {
+        int pos = n - 1 - j;
+        int x_inv = g_rs_exp[(255 - (pos % 255)) % 255];
+        int acc = 0;
+        int xp = 1;
+        i = 0;
+        while i <= l {
+            acc = acc ^ rs_gf_mul(c_poly[i], xp);
+            xp = rs_gf_mul(xp, x_inv);
+            i += 1;
+        }
+        if acc == 0 {
+            if ecount >= l {
+                free(syn as *u8); free(c_poly as *u8); free(b_poly as *u8); free(t_poly as *u8);
+                free(err_idx as *u8); free(err_pos as *u8);
+                return (false, 0);
+            }
+            err_idx[ecount] = j;
+            err_pos[ecount] = pos;
+            ecount += 1;
+        }
+        j += 1;
+    }
+    if ecount != l {
+        free(syn as *u8); free(c_poly as *u8); free(b_poly as *u8); free(t_poly as *u8);
+        free(err_idx as *u8); free(err_pos as *u8);
+        return (false, 0);
+    }
+
+    // Omega(x) = (S(x) * C(x)) mod x^p.
+    *int omega = alloc((p + 2) * 8) as *int;
+    i = 0;
+    while i < p {
+        int acc = 0;
+        int k = 0;
+        while k <= l && k <= i {
+            acc = acc ^ rs_gf_mul(c_poly[k], syn[i - k]);
+            k += 1;
+        }
+        omega[i] = acc;
+        i += 1;
+    }
+
+    // Forney evaluation (FCR = 0): e_k = X_k * Omega(X_k^-1) / C'(X_k^-1).
+    *int err_mag = alloc((p + 2) * 8) as *int;
+    int e = 0;
+    while e < ecount {
+        int pos = err_pos[e];
+        int x_k = g_rs_exp[pos % 255];
+        int x_inv = g_rs_exp[(255 - (pos % 255)) % 255];
+        int num = 0;
+        int xp = 1;
+        i = 0;
+        while i < p {
+            num = num ^ rs_gf_mul(omega[i], xp);
+            xp = rs_gf_mul(xp, x_inv);
+            i += 1;
+        }
+        int den = 0;
+        int x_inv2 = rs_gf_mul(x_inv, x_inv);
+        int dp = 1;
+        i = 1;
+        while i <= l {
+            den = den ^ rs_gf_mul(c_poly[i], dp);
+            dp = rs_gf_mul(dp, x_inv2);
+            i += 2;
+        }
+        if den == 0 {
+            free(syn as *u8); free(c_poly as *u8); free(b_poly as *u8); free(t_poly as *u8);
+            free(err_idx as *u8); free(err_pos as *u8); free(omega as *u8); free(err_mag as *u8);
+            return (false, 0);
+        }
+        err_mag[e] = rs_gf_mul(x_k, rs_gf_div(num, den));
+        e += 1;
+    }
+
+    // Apply corrections and re-check all syndromes.
+    e = 0;
+    while e < ecount {
+        int idx = err_idx[e];
+        cw[idx] = ((cw[idx] as int) ^ err_mag[e]) as u8;
+        e += 1;
+    }
+    bool still_bad = rs_syndromes(cw, n, p, syn);
+    free(syn as *u8); free(c_poly as *u8); free(b_poly as *u8); free(t_poly as *u8);
+    free(err_idx as *u8); free(err_pos as *u8); free(omega as *u8); free(err_mag as *u8);
+    if still_bad {
+        return (false, 0);
+    }
+    return (true, ecount);
+}
+
+/// Computes interleaved RS(200 + 2*recovery_pct, 200) parity for `data[0..data_len]`.
+/// Returns `(num_stripes, rs_p, parity_buf)`.
+pub fn rs_encode_interleaved(*u8 data, int data_len, int recovery_pct) => (int, int, ZcBuf) {
+    rs_gf_init();
+    int rs_p = recovery_pct * 2;
+    if data_len <= 0 {
+        return (0, rs_p, zc_buf_new());
+    }
+    int num_stripes = data_len / RS_K + (if data_len % RS_K != 0 { 1 } else { 0 });
+    *int g = rs_build_gen(rs_p);
+    *u8 msg = alloc(RS_K);
+    *u8 par = alloc(rs_p);
+    ZcBuf out = zc_buf_with_cap(num_stripes * rs_p);
+
+    int s = 0;
+    while s < num_stripes {
+        int j = 0;
+        while j < RS_K {
+            int off = s + j * num_stripes;
+            msg[j] = if off < data_len { data[off] } else { 0 };
+            j += 1;
+        }
+        rs_encode_cw(g, rs_p, msg, RS_K, par);
+        zc_buf_push_bytes(&out, par, rs_p);
+        s += 1;
+    }
+
+    free(g as *u8);
+    free(msg);
+    free(par);
+    return (num_stripes, rs_p, out);
+}
+
+/// Verifies all interleaved RS syndromes are zero (ensures parity region itself is intact).
+pub fn rs_verify_interleaved(*u8 data, int data_len, *u8 parity, int num_stripes, int rs_p) => bool {
+    if data_len <= 0 || num_stripes <= 0 {
+        return num_stripes == 0;
+    }
+    rs_gf_init();
+    int n = RS_K + rs_p;
+    *u8 cw = alloc(n);
+    *int syn = alloc((rs_p + 2) * 8) as *int;
+    bool ok = true;
+    int s = 0;
+    while s < num_stripes {
+        int j = 0;
+        while j < RS_K {
+            int off = s + j * num_stripes;
+            cw[j] = if off < data_len { data[off] } else { 0 };
+            j += 1;
+        }
+        j = 0;
+        while j < rs_p {
+            cw[RS_K + j] = parity[s * rs_p + j];
+            j += 1;
+        }
+        if rs_syndromes(cw, n, rs_p, syn) {
+            ok = false;
+            break;
+        }
+        s += 1;
+    }
+    free(cw);
+    free(syn as *u8);
+    return ok;
+}
+
+/// Attempts in-place interleaved RS repair of `data[0..data_len]` (and `parity` scratch copy).
+/// Caller MUST still re-verify `integrity_sha256` after this returns `true`.
+pub fn rs_repair_interleaved(*u8 data, int data_len, *u8 parity, int num_stripes, int rs_p) => (bool, int) {
+    if data_len <= 0 || num_stripes <= 0 {
+        return (true, 0);
+    }
+    rs_gf_init();
+    int n = RS_K + rs_p;
+    *u8 cw = alloc(n);
+    int fixed_total = 0;
+    int s = 0;
+    while s < num_stripes {
+        int j = 0;
+        while j < RS_K {
+            int off = s + j * num_stripes;
+            cw[j] = if off < data_len { data[off] } else { 0 };
+            j += 1;
+        }
+        j = 0;
+        while j < rs_p {
+            cw[RS_K + j] = parity[s * rs_p + j];
+            j += 1;
+        }
+        ok, nfix = rs_decode_cw(cw, n, rs_p);
+        if !ok {
+            free(cw);
+            return (false, 0);
+        }
+        j = 0;
+        while j < RS_K {
+            int off = s + j * num_stripes;
+            if off < data_len {
+                if data[off] != cw[j] {
+                    data[off] = cw[j];
+                    fixed_total += 1;
+                }
+            } else if cw[j] != 0 {
+                // Virtual padding byte must remain zero.
+                free(cw);
+                return (false, 0);
+            }
+            j += 1;
+        }
+        j = 0;
+        while j < rs_p {
+            if parity[s * rs_p + j] != cw[RS_K + j] {
+                parity[s * rs_p + j] = cw[RS_K + j];
+                fixed_total += 1;
+            }
+            j += 1;
+        }
+        s += 1;
+    }
+    free(cw);
+    return (true, fixed_total);
+}
+
+fn crc_init() => void {
+    if g_crc_inited == 1 { return; }
+    g_crc_inited = 1;
+    g_crc_tab = alloc(256 * 8) as *int;
+    int i = 0;
+    while i < 256 {
+        int c = i;
+        int k = 0;
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xEDB88320;
+            } else {
+                c = c >> 1;
+            }
+            k += 1;
+        }
+        g_crc_tab[i] = c & 0xFFFFFFFF;
+        i += 1;
+    }
+}
+
+/// Computes standard IEEE 802.3 CRC-32 (unsigned 32-bit value in low 32 bits).
+pub fn crc32_ieee(*u8 data, int len) => int {
+    crc_init();
+    int crc = 0xFFFFFFFF;
+    int i = 0;
+    while i < len {
+        int idx = (crc ^ (data[i] as int)) & 255;
+        crc = ((crc >> 8) & 0x00FFFFFF) ^ g_crc_tab[idx];
+        i += 1;
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
