@@ -24,8 +24,44 @@ permissions:
   contents: read
 
 jobs:
+  prepare-arm64-stage0:
+    name: Cross-Compile Verified linux-arm64 Stage0 Seed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cross-compile stage0-zynxc-linux-arm64 from locked linux-x64 stage0
+        shell: bash
+        env:
+          IN_STAGE0_URL: ${{ inputs.stage0_base_url }}
+        run: |
+          set -euo pipefail
+          lock_ver="$(awk -F= '/^stage0_version/{gsub(/[ \t]+/,"",$2);print $2}' bootstrap/bootstrap.lock)"
+          exp_hash="$(awk -F= '/^linux-x64/{gsub(/[ \t]+/,"",$2);print $2}' bootstrap/bootstrap.lock)"
+          base_url="${IN_STAGE0_URL:-https://github.com/${{ github.repository }}/releases/download/stage0-v${lock_ver}}"
+          mkdir -p target/cross-arm64
+          curl -fsSL "${base_url%/}/zynxc-linux-x64" -o target/cross-arm64/stage0-x64
+          act_hash="$(sha256sum target/cross-arm64/stage0-x64 | cut -d' ' -f1)"
+          if [ "$act_hash" != "$exp_hash" ]; then
+            echo "error: linux-x64 stage0 hash mismatch: expected $exp_hash, got $act_hash" >&2
+            exit 1
+          fi
+          chmod +x target/cross-arm64/stage0-x64
+          PATH="" target/cross-arm64/stage0-x64 build --std-dir std --target linux-x64 compiler_zx/zynx.zm -o target/cross-arm64/stage1-x64
+          chmod +x target/cross-arm64/stage1-x64
+          PATH="" target/cross-arm64/stage1-x64 build --std-dir std --target linux-arm64 compiler_zx/zynx.zm -o target/cross-arm64/zynxc-linux-arm64
+          chmod +x target/cross-arm64/zynxc-linux-arm64
+          rm -f target/cross-arm64/stage0-x64 target/cross-arm64/stage1-x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cross-stage0-linux-arm64
+          path: target/cross-arm64/zynxc-linux-arm64
+          retention-days: 1
+
   build-and-verify:
     name: Self-Hosted Bootstrap, 7-Tool Suite & Installer (${{ matrix.label }})
+    needs: [prepare-arm64-stage0]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -352,16 +388,28 @@ jobs:
           $base.Dispose()
           if ($afterPath -ne $origPath) { throw "user PATH not restored cleanly after uninstall`norig ='$origPath'`nafter='$afterPath'" }
 
+      - name: Download cross-compiled linux-arm64 stage0 seed
+        if: matrix.label == 'linux-arm64'
+        uses: actions/download-artifact@v4
+        with:
+          name: cross-stage0-linux-arm64
+          path: bootstrap/stage0
+
       - name: Run Rust-free self-hosted bootstrap & stdlib checks (POSIX)
         if: ${{ !matrix.is_windows }}
         shell: bash
         env:
           ZYNX_STAGE0_BASE_URL: ${{ steps.meta.outputs.stage0_base_url }}
+          MATRIX_LABEL: ${{ matrix.label }}
         run: |
           PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.cargo' | paste -sd ':' -)"
           export PATH
           if [ -d bootstrap/stage0 ]; then chmod +x bootstrap/stage0/*; fi
-          bash scripts/bootstrap_selfhosted.sh
+          if [ "$MATRIX_LABEL" = "linux-arm64" ]; then
+            bash scripts/bootstrap_selfhosted.sh --stage0 bootstrap/stage0/zynxc-linux-arm64 --skip-stage0-hash
+          else
+            bash scripts/bootstrap_selfhosted.sh
+          fi
 
       - name: Run full toolchain tests (all 7 tools, POSIX)
         if: ${{ !matrix.is_windows }}

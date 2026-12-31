@@ -41,7 +41,9 @@ cp -a @STAGE_ROOT@/. %{buildroot}/
 %dir /usr/lib/zynx
 %dir /usr/lib/zynx/bin
 %dir /usr/lib/zynx/std
+%dir /usr/lib/zynx/web
 /usr/lib/zynx/bin/*
 /usr/lib/zynx/std/*
+/usr/lib/zynx/web/*
 %dir /usr/share/doc/zynx
 %doc /usr/share/doc/zynx/*

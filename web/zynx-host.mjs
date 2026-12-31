@@ -172,6 +172,21 @@ export class ZynxVfs {
 export function createZynxHost(options = {}) {
     const args = options.args ? options.args.map(String) : ["zynx.wasm"];
     const env = options.env ? { ...options.env } : {};
+    const isWinHost = typeof process !== "undefined" && process.platform === "win32";
+    const envLower = new Map();
+    if (isWinHost) {
+        for (const [ek, ev] of Object.entries(env)) {
+            envLower.set(ek.toLowerCase(), ev);
+        }
+    }
+    const lookupEnv = (k) => {
+        if (Object.prototype.hasOwnProperty.call(env, k)) return env[k];
+        if (isWinHost) {
+            const lk = k.toLowerCase();
+            if (envLower.has(lk)) return envLower.get(lk);
+        }
+        return undefined;
+    };
     const vfs = options.vfs || new ZynxVfs();
     const stdinBytes = options.stdin ? (typeof options.stdin === "string" ? enc.encode(options.stdin) : new Uint8Array(options.stdin)) : new Uint8Array(0);
     let stdinPos = 0;
@@ -217,13 +232,15 @@ export function createZynxHost(options = {}) {
         },
         env_len(kptr, klen) {
             const k = readStr(kptr, klen);
-            if (!Object.prototype.hasOwnProperty.call(env, k)) return -1;
-            return enc.encode(String(env[k])).length | 0;
+            const v = lookupEnv(k);
+            if (v === undefined) return -1;
+            return enc.encode(String(v)).length | 0;
         },
         env_copy(kptr, klen, ptr, cap) {
             const k = readStr(kptr, klen);
-            if (!Object.prototype.hasOwnProperty.call(env, k)) return;
-            const b = enc.encode(String(env[k]));
+            const v = lookupEnv(k);
+            if (v === undefined) return;
+            const b = enc.encode(String(v));
             memU8().set(b.subarray(0, cap), ptr);
         },
         clock_ns() {
