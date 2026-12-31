@@ -250,6 +250,65 @@ fn path_dir(str path) => str {
     return str_slice(path, 0, last);
 }
 
+fn self_exe_dir() => str {
+    if arg_count() <= 0 {
+        return "";
+    }
+    str a0 = arg_get(0);
+    str d = path_dir(a0);
+    if d.len > 0 {
+        return d;
+    }
+    // Invoked as a bare command via PATH (e.g. `zynxc build ...`): resolve its directory.
+    str path_env = env_get("PATH");
+    if path_env.len <= 0 {
+        return "";
+    }
+    int sep = if os_id() == OS_WINDOWS { 59 } else { 58 };
+    bool is_win = os_id() == OS_WINDOWS;
+    int pos = 0;
+    while pos <= path_env.len {
+        int end = pos;
+        while end < path_env.len && (path_env[end] as int) != sep {
+            end += 1;
+        }
+        int s = pos;
+        int e = end;
+        if is_win && e - s >= 2 && (path_env[s] as int) == 34 && (path_env[e - 1] as int) == 34 {
+            s += 1;
+            e -= 1;
+        }
+        while e > s + 1 && ((path_env[e - 1] as int) == 47 || (path_env[e - 1] as int) == 92) {
+            e -= 1;
+        }
+        if e > s {
+            str dir = str_slice(path_env, s, e);
+            str cand = str_concat3(dir, "/", a0);
+            if file_exists(cand) {
+                return dir;
+            }
+            if is_win {
+                bool has_exe = a0.len >= 4 &&
+                    ((a0[a0.len - 4] as int) == 46) &&
+                    ((a0[a0.len - 3] as int) == 101 || (a0[a0.len - 3] as int) == 69) &&
+                    ((a0[a0.len - 2] as int) == 120 || (a0[a0.len - 2] as int) == 88) &&
+                    ((a0[a0.len - 1] as int) == 101 || (a0[a0.len - 1] as int) == 69);
+                if !has_exe {
+                    str cand_exe = str_concat(cand, ".exe");
+                    if file_exists(cand_exe) {
+                        return dir;
+                    }
+                }
+            }
+        }
+        if end >= path_env.len {
+            break;
+        }
+        pos = end + 1;
+    }
+    return "";
+}
+
 fn path_stem(str path) => str {
     str base = path_basename(path);
     int dot = base.len;

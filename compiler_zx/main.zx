@@ -744,8 +744,8 @@ fn cli_parse_pos_int(str s) => int {
 }
 
 fn cli_find_wasm_runner() => str {
-    if arg_count() > 0 {
-        str cur = path_dir(arg_get(0));
+    str cur = self_exe_dir();
+    if cur.len > 0 {
         int step = 0;
         while step < 5 && cur.len > 0 {
             str cand = mod_join(mod_join(cur, "web"), "zynx-run.mjs");

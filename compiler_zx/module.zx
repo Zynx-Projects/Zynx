@@ -663,8 +663,8 @@ fn mod_find_std_file_raw(str rel_no_prefix) => str {
         if hit.len > 0 { return hit; }
     }
     // 4. Executable-adjacent `std/` and up to 4 ancestors
-    if arg_count() > 0 {
-        str cur = path_dir(arg_get(0));
+    str cur = self_exe_dir();
+    if cur.len > 0 {
         int step = 0;
         while step < 5 && cur.len > 0 {
             str hit = mod_resolve_under(mod_join(cur, "std"), rel_no_prefix);
