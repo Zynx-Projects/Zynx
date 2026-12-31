@@ -2,7 +2,7 @@
 // Runs both `zynxc.wasm` compilation and user `app.wasm` execution off the main thread
 // so infinite loops can be interrupted cleanly via `worker.terminate()`.
 
-import { createZynxHost, ZynxVfs } from "../zynx-host.mjs";
+import { createZynxHost, ZynxVfs } from "./zynx-host.mjs";
 
 const dec = new TextDecoder("utf-8", { fatal: false });
 const MAX_OUTPUT_BYTES = 256 * 1024;
@@ -20,21 +20,11 @@ function post(msg) {
 async function compileCompilerFromUrl(url) {
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(`加载 zynxc.wasm 失败：HTTP ${resp.status}`);
-    if (typeof WebAssembly.compileStreaming === "function") {
-        try {
-            const lenHeader = Number(resp.headers.get("content-length") || 0);
-            const mod = await WebAssembly.compileStreaming(resp.clone());
-            if (!lenHeader) {
-                const buf = await resp.arrayBuffer();
-                return { mod, bytesLen: buf.byteLength };
-            }
-            if (resp.body && typeof resp.body.cancel === "function") {
-                resp.body.cancel().catch(() => {});
-            }
-            return { mod, bytesLen: lenHeader };
-        } catch {
-            // Fallback when server lacks `application/wasm` MIME type.
-        }
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    const lenHeader = Number(resp.headers.get("content-length") || 0);
+    if (ct.includes("application/wasm") && typeof WebAssembly.compileStreaming === "function") {
+        const mod = await WebAssembly.compileStreaming(resp);
+        return { mod, bytesLen: lenHeader };
     }
     const buf = await resp.arrayBuffer();
     const mod = await WebAssembly.compile(buf);

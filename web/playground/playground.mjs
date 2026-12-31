@@ -81,15 +81,19 @@ const elRunBtn = document.getElementById("runBtn");
 const elStopBtn = document.getElementById("stopBtn");
 const elShareBtn = document.getElementById("shareBtn");
 const elOpt = document.getElementById("optLevel");
-const elTimeout = document.getElementById("timeoutSel");
 const elPreset = document.getElementById("preset");
 const elStdinWrap = document.getElementById("stdinWrap");
+
+const DEFAULT_TIMEOUT_SEC = 10;
+let timeoutSecSetting = DEFAULT_TIMEOUT_SEC;
 
 let worker = null;
 let runSeq = 0;
 let activeRunId = 0;
 let timeoutTimer = null;
+let execTimerStarted = false;
 let isEmbed = false;
+const LOAD_TIMEOUT_MS = 90000;
 
 // Persisted across worker terminations so stopping a hung loop won't re-download or re-compile zynxc.wasm.
 let cachedCompilerModule = null;
@@ -104,6 +108,18 @@ function setStatus(text, cls = "") {
 function setMeta(text, cls = "") {
     elMeta.textContent = text;
     elMeta.className = cls;
+}
+
+function startExecTimer() {
+    if (execTimerStarted || activeRunId === 0) return;
+    execTimerStarted = true;
+    clearRunTimer();
+    const timeoutSec = getTimeoutSec();
+    if (timeoutSec > 0) {
+        timeoutTimer = setTimeout(() => {
+            killWorker(`已超时（>${timeoutSec}s），已强制终止 Worker`);
+        }, timeoutSec * 1000);
+    }
 }
 
 function clearRunTimer() {
@@ -196,6 +212,9 @@ function onWorkerMessage(ev) {
     }
 
     if (msg.type === "status") {
+        if (msg.stage === "compiling" || msg.stage === "running") {
+            startExecTimer();
+        }
         const size = msg.compilerBytesLen > 0 ? `（${(msg.compilerBytesLen / 1024).toFixed(1)} KiB）` : "";
         const cls = msg.stage === "ready" ? "status-ok" : "";
         setStatus(`${msg.message}${msg.stage === "ready" ? size : ""}`, cls);
@@ -251,25 +270,23 @@ function onWorkerMessage(ev) {
 }
 
 function getTimeoutSec() {
-    const n = Number(elTimeout.value);
-    return Number.isFinite(n) && n > 0 ? n : 0;
+    return Number.isFinite(timeoutSecSetting) && timeoutSecSetting > 0 ? timeoutSecSetting : 0;
 }
 
 function compileAndRun() {
     if (activeRunId !== 0) return;
     const id = ++runSeq;
     activeRunId = id;
+    execTimerStarted = false;
     elOutput.textContent = "";
     setMeta("");
     setRunningUI(true);
 
     const w = ensureWorker();
-    const timeoutSec = getTimeoutSec();
-    if (timeoutSec > 0) {
-        timeoutTimer = setTimeout(() => {
-            killWorker(`已超时（>${timeoutSec}s），已强制终止 Worker`);
-        }, timeoutSec * 1000);
-    }
+    clearRunTimer();
+    timeoutTimer = setTimeout(() => {
+        killWorker("加载 zynxc.wasm 超时（>90s），请检查网络后重试");
+    }, LOAD_TIMEOUT_MS);
 
     w.postMessage({
         type: "run",
@@ -318,14 +335,7 @@ async function init() {
     }
     if (params.optLevel) elOpt.value = params.optLevel;
     if (params.timeoutSec !== null) {
-        const key = String(params.timeoutSec);
-        if (!Array.from(elTimeout.options).some((o) => o.value === key)) {
-            const opt = document.createElement("option");
-            opt.value = key;
-            opt.textContent = params.timeoutSec === 0 ? "不限" : `${params.timeoutSec}s`;
-            elTimeout.appendChild(opt);
-        }
-        elTimeout.value = key;
+        timeoutSecSetting = params.timeoutSec;
     }
     if (params.stdin !== null && elStdin) {
         elStdin.value = params.stdin;
