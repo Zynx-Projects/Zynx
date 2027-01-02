@@ -1,0 +1,79 @@
+import "std/io/console";
+
+i32 g_val = 7 as i32;
+
+fn sum_to(i32 n) => i32 {
+    i32 out = 0 as i32;
+    @asm("x86") {
+        mov ecx, n
+        xor eax, eax
+    loop_head:
+        add eax, ecx
+        dec ecx
+        jnz loop_head
+        mov out, eax
+        .byte 0x90
+    }
+    return out;
+}
+
+fn test_global_lea_and_swap() => int {
+    i32 dst = 0 as i32;
+    i32 addr_ok = 0 as i32;
+    i32 x = 12 as i32;
+    i32 y = 34 as i32;
+    @asm("x86") {
+        mov eax, 10
+        add eax, g_val
+        mov dst, eax
+        lea edx, dst
+        mov ecx, [edx]
+        cmp ecx, 17
+        jne bad
+        mov addr_ok, 1
+    bad:
+        push x
+        push y
+        pop ebx
+        mov x, ebx
+        pop ebx
+        mov y, ebx
+    }
+    if (dst as int) != 17 || (addr_ok as int) != 1 || (x as int) != 34 || (y as int) != 12 {
+        return 1;
+    }
+    return 0;
+}
+
+fn test_rdtsc_and_bswap() => int {
+    i32 lo = 0 as i32;
+    i32 hi = 0 as i32;
+    i32 swapped = 0x11223344 as i32;
+    @asm("x86") {
+        pause
+        rdtsc
+        mov lo, eax
+        mov hi, edx
+        mov eax, swapped
+        bswap eax
+        mov swapped, eax
+    }
+    if (lo as int) == 0 && (hi as int) == 0 {
+        return 1;
+    }
+    if (swapped as int) != 0x44332211 {
+        return 2;
+    }
+    return 0;
+}
+
+fn main() => int {
+    printf("{}\n", sum_to(10 as i32) as int);
+    printf("{}\n", test_global_lea_and_swap());
+    printf("{}\n", test_rdtsc_and_bswap());
+    if (sum_to(10 as i32) as int) != 55 || test_global_lea_and_swap() != 0 || test_rdtsc_and_bswap() != 0 {
+        return 1;
+    }
+    println("x86-asm: OK");
+    return 0;
+}

@@ -1,0 +1,1431 @@
+import "./parser";
+import "./native/zp";
+
+// =========================================================================
+// 3-Stage Import Planner & O(1) Resolution Cache (`Scan -> Optimize -> Materialize`)
+// Goals:
+//   - Eliminate O(V^2 + E*V) linear scans via open-addressing hash tables.
+//   - Cache env vars, exe dir, positive/negative path probes, and dep-lock hashes.
+//   - Scan `.zx` headers & `.zp` `ZXD1` TLVs without AST building or decompression.
+//   - Fail fast with deterministic cycle paths and hard graph size guardrails.
+//   - Conservatively prune unused `std/` umbrella (`mod.zm`) children for executables.
+//   - Produce a minimal topological load order (each canonical node loaded once).
+// =========================================================================
+
+val int IMP_NODE_ZX = 0;
+val int IMP_NODE_ZM = 1;
+val int IMP_NODE_ZP = 2;
+
+val int IMP_EDGE_DIRECT = 0;
+val int IMP_EDGE_ZM_REEXPORT = 1;
+val int IMP_EDGE_PRELUDE = 2;
+val int IMP_EDGE_ATTR_DEP = 3;
+val int IMP_EDGE_ATTR_BIND = 4;
+
+// Hard guardrails to guarantee termination and bounded memory on pathological graphs.
+val int IMP_MAX_NODES = 4096;
+val int IMP_MAX_EDGES = 16384;
+val int IMP_MAX_DEPTH = 128;
+
+// -------------------------------------------------------------------------
+// O(1) String Set & String -> Int Map (31-bit FNV-1a, 32/64-bit safe)
+// -------------------------------------------------------------------------
+
+fn imp_hash_str(str s) => int {
+    int h = 2166136261 & 0x7FFFFFFF;
+    int i = 0;
+    while i < s.len {
+        h = ((h ^ (s[i] as int)) * 16777619) & 0x7FFFFFFF;
+        i += 1;
+    }
+    return h;
+}
+
+struct ImpStrSet {
+    *str keys;
+    int len;
+    int cap;
+    *int ht;
+    int ht_cap;
+}
+
+fn imp_ss_new() => ImpStrSet {
+    return ImpStrSet { keys: null, len: 0, cap: 0, ht: null, ht_cap: 0 };
+}
+
+fn imp_ss_clear(*ImpStrSet s) => void {
+    s.len = 0;
+    int i = 0;
+    while i < s.ht_cap {
+        s.ht[i] = 0;
+        i += 1;
+    }
+}
+
+fn imp_ss_free(*ImpStrSet s) => void {
+    if s.keys != null { free(s.keys as *u8); s.keys = null; }
+    if s.ht != null { free(s.ht as *u8); s.ht = null; }
+    s.len = 0;
+    s.cap = 0;
+    s.ht_cap = 0;
+}
+
+fn imp_ss_rehash(*ImpStrSet s, int min_cap) => void {
+    int ncap = if s.ht_cap == 0 { 64 } else { s.ht_cap };
+    while ncap < min_cap { ncap = ncap * 2; }
+    if s.ht != null { free(s.ht as *u8); }
+    s.ht = alloc(ncap * 8) as *int;
+    s.ht_cap = ncap;
+    int i = 0;
+    while i < ncap { s.ht[i] = 0; i += 1; }
+    int mask = ncap - 1;
+    i = 0;
+    while i < s.len {
+        int slot = imp_hash_str(s.keys[i]) & mask;
+        while s.ht[slot] != 0 { slot = (slot + 1) & mask; }
+        s.ht[slot] = i + 1;
+        i += 1;
+    }
+}
+
+fn imp_ss_contains(*ImpStrSet s, str key) => bool {
+    if s.len == 0 || s.ht_cap == 0 { return false; }
+    int mask = s.ht_cap - 1;
+    int slot = imp_hash_str(key) & mask;
+    while s.ht[slot] != 0 {
+        int idx = s.ht[slot] - 1;
+        if s.keys[idx] == key { return true; }
+        slot = (slot + 1) & mask;
+    }
+    return false;
+}
+
+fn imp_ss_insert(*ImpStrSet s, str key) => bool {
+    if imp_ss_contains(s, key) { return false; }
+    if s.len >= s.cap {
+        int ncap = if s.cap == 0 { 32 } else { s.cap * 2 };
+        s.keys = realloc_bytes(s.keys as *u8, ncap * sizeof(str)) as *str;
+        s.cap = ncap;
+    }
+    int idx = s.len;
+    s.keys[idx] = key;
+    s.len += 1;
+    if s.ht_cap == 0 || (s.len * 4 >= s.ht_cap * 3) {
+        imp_ss_rehash(s, if s.ht_cap == 0 { 64 } else { s.ht_cap * 2 });
+    } else {
+        int mask = s.ht_cap - 1;
+        int slot = imp_hash_str(key) & mask;
+        while s.ht[slot] != 0 { slot = (slot + 1) & mask; }
+        s.ht[slot] = idx + 1;
+    }
+    return true;
+}
+
+struct ImpStrMap {
+    *str keys;
+    *int vals;
+    int len;
+    int cap;
+    *int ht;
+    int ht_cap;
+}
+
+fn imp_sm_new() => ImpStrMap {
+    return ImpStrMap { keys: null, vals: null, len: 0, cap: 0, ht: null, ht_cap: 0 };
+}
+
+fn imp_sm_clear(*ImpStrMap m) => void {
+    m.len = 0;
+    int i = 0;
+    while i < m.ht_cap { m.ht[i] = 0; i += 1; }
+}
+
+fn imp_sm_free(*ImpStrMap m) => void {
+    if m.keys != null { free(m.keys as *u8); m.keys = null; }
+    if m.vals != null { free(m.vals as *u8); m.vals = null; }
+    if m.ht != null { free(m.ht as *u8); m.ht = null; }
+    m.len = 0;
+    m.cap = 0;
+    m.ht_cap = 0;
+}
+
+fn imp_sm_rehash(*ImpStrMap m, int min_cap) => void {
+    int ncap = if m.ht_cap == 0 { 64 } else { m.ht_cap };
+    while ncap < min_cap { ncap = ncap * 2; }
+    if m.ht != null { free(m.ht as *u8); }
+    m.ht = alloc(ncap * 8) as *int;
+    m.ht_cap = ncap;
+    int i = 0;
+    while i < ncap { m.ht[i] = 0; i += 1; }
+    int mask = ncap - 1;
+    i = 0;
+    while i < m.len {
+        int slot = imp_hash_str(m.keys[i]) & mask;
+        while m.ht[slot] != 0 { slot = (slot + 1) & mask; }
+        m.ht[slot] = i + 1;
+        i += 1;
+    }
+}
+
+fn imp_sm_get(*ImpStrMap m, str key) => (bool, int) {
+    if m.len == 0 || m.ht_cap == 0 { return (false, -1); }
+    int mask = m.ht_cap - 1;
+    int slot = imp_hash_str(key) & mask;
+    while m.ht[slot] != 0 {
+        int idx = m.ht[slot] - 1;
+        if m.keys[idx] == key { return (true, m.vals[idx]); }
+        slot = (slot + 1) & mask;
+    }
+    return (false, -1);
+}
+
+fn imp_sm_put(*ImpStrMap m, str key, int val_in) => void {
+    if m.len > 0 && m.ht_cap > 0 {
+        int mask = m.ht_cap - 1;
+        int slot = imp_hash_str(key) & mask;
+        while m.ht[slot] != 0 {
+            int idx = m.ht[slot] - 1;
+            if m.keys[idx] == key { m.vals[idx] = val_in; return; }
+            slot = (slot + 1) & mask;
+        }
+    }
+    if m.len >= m.cap {
+        int ncap = if m.cap == 0 { 32 } else { m.cap * 2 };
+        m.keys = realloc_bytes(m.keys as *u8, ncap * sizeof(str)) as *str;
+        m.vals = realloc_bytes(m.vals as *u8, ncap * 8) as *int;
+        m.cap = ncap;
+    }
+    int idx = m.len;
+    m.keys[idx] = key;
+    m.vals[idx] = val_in;
+    m.len += 1;
+    if m.ht_cap == 0 || (m.len * 4 >= m.ht_cap * 3) {
+        imp_sm_rehash(m, if m.ht_cap == 0 { 64 } else { m.ht_cap * 2 });
+    } else {
+        int mask = m.ht_cap - 1;
+        int slot = imp_hash_str(key) & mask;
+        while m.ht[slot] != 0 { slot = (slot + 1) & mask; }
+        m.ht[slot] = idx + 1;
+    }
+}
+
+struct ImpStrStrCache {
+    *str keys;
+    *str vals;
+    *str vals2;
+    int len;
+    int cap;
+    *int ht;
+    int ht_cap;
+}
+
+fn imp_ssc_new() => ImpStrStrCache {
+    return ImpStrStrCache { keys: null, vals: null, vals2: null, len: 0, cap: 0, ht: null, ht_cap: 0 };
+}
+
+fn imp_ssc_clear(*ImpStrStrCache c) => void {
+    c.len = 0;
+    int i = 0;
+    while i < c.ht_cap { c.ht[i] = 0; i += 1; }
+}
+
+fn imp_ssc_rehash(*ImpStrStrCache c, int min_cap) => void {
+    int ncap = if c.ht_cap == 0 { 64 } else { c.ht_cap };
+    while ncap < min_cap { ncap = ncap * 2; }
+    if c.ht != null { free(c.ht as *u8); }
+    c.ht = alloc(ncap * 8) as *int;
+    c.ht_cap = ncap;
+    int i = 0;
+    while i < ncap { c.ht[i] = 0; i += 1; }
+    int mask = ncap - 1;
+    i = 0;
+    while i < c.len {
+        int slot = imp_hash_str(c.keys[i]) & mask;
+        while c.ht[slot] != 0 { slot = (slot + 1) & mask; }
+        c.ht[slot] = i + 1;
+        i += 1;
+    }
+}
+
+fn imp_ssc_get(*ImpStrStrCache c, str key) => (bool, str, str) {
+    if c.len == 0 || c.ht_cap == 0 { return (false, "", ""); }
+    int mask = c.ht_cap - 1;
+    int slot = imp_hash_str(key) & mask;
+    while c.ht[slot] != 0 {
+        int idx = c.ht[slot] - 1;
+        if c.keys[idx] == key { return (true, c.vals[idx], c.vals2[idx]); }
+        slot = (slot + 1) & mask;
+    }
+    return (false, "", "");
+}
+
+fn imp_ssc_put(*ImpStrStrCache c, str key, str v1, str v2) => void {
+    if c.len > 0 && c.ht_cap > 0 {
+        int mask = c.ht_cap - 1;
+        int slot = imp_hash_str(key) & mask;
+        while c.ht[slot] != 0 {
+            int idx = c.ht[slot] - 1;
+            if c.keys[idx] == key {
+                c.vals[idx] = v1;
+                c.vals2[idx] = v2;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    if c.len >= c.cap {
+        int ncap = if c.cap == 0 { 64 } else { c.cap * 2 };
+        c.keys = realloc_bytes(c.keys as *u8, ncap * sizeof(str)) as *str;
+        c.vals = realloc_bytes(c.vals as *u8, ncap * sizeof(str)) as *str;
+        c.vals2 = realloc_bytes(c.vals2 as *u8, ncap * sizeof(str)) as *str;
+        c.cap = ncap;
+    }
+    int idx = c.len;
+    c.keys[idx] = key;
+    c.vals[idx] = v1;
+    c.vals2[idx] = v2;
+    c.len += 1;
+    if c.ht_cap == 0 || (c.len * 4 >= c.ht_cap * 3) {
+        imp_ssc_rehash(c, if c.ht_cap == 0 { 64 } else { c.ht_cap * 2 });
+    } else {
+        int mask = c.ht_cap - 1;
+        int slot = imp_hash_str(key) & mask;
+        while c.ht[slot] != 0 { slot = (slot + 1) & mask; }
+        c.ht[slot] = idx + 1;
+    }
+}
+
+// -------------------------------------------------------------------------
+// Resolution Context & Positive/Negative Caches (reset once per compilation)
+// -------------------------------------------------------------------------
+
+bool g_imp_ctx_init = false;
+str g_imp_env_std_dir = "";
+bool g_imp_env_no_sys_pkgs = false;
+bool g_imp_env_no_prelude = false;
+*str g_imp_exe_std_dirs = null;
+int g_imp_exe_std_len = 0;
+str g_imp_user_pkg_dir = "";
+str g_imp_global_pkg_dir = "";
+
+bool g_cli_no_import_opt = false;
+bool g_cli_import_plan = false;
+bool g_cli_opt_imports_allowed = true; // set true only for executable builds
+
+ImpStrStrCache g_imp_std_cache = ImpStrStrCache { keys: null, vals: null, vals2: null, len: 0, cap: 0, ht: null, ht_cap: 0 };
+ImpStrStrCache g_imp_under_cache = ImpStrStrCache { keys: null, vals: null, vals2: null, len: 0, cap: 0, ht: null, ht_cap: 0 };
+ImpStrStrCache g_imp_pkg_cache = ImpStrStrCache { keys: null, vals: null, vals2: null, len: 0, cap: 0, ht: null, ht_cap: 0 };
+ImpStrMap g_imp_lock_cache = ImpStrMap { keys: null, vals: null, len: 0, cap: 0, ht: null, ht_cap: 0 };
+
+// Per-compilation telemetry counters
+int g_imp_stat_scanned_nodes = 0;
+int g_imp_stat_active_nodes = 0;
+int g_imp_stat_raw_edges = 0;
+int g_imp_stat_min_edges = 0;
+int g_imp_stat_dedup_edges = 0;
+int g_imp_stat_prelude_folded = 0;
+int g_imp_stat_pruned_umbrella = 0;
+int g_imp_stat_zp_skipped = 0;
+int g_imp_stat_file_reads = 0;
+int g_imp_stat_cache_hits = 0;
+int g_imp_stat_cache_misses = 0;
+int g_imp_stat_lock_hits = 0;
+int g_imp_stat_scan_ns = 0;
+int g_imp_stat_opt_ns = 0;
+int g_imp_stat_mat_ns = 0;
+
+fn imp_reset_caches() => void {
+    g_imp_ctx_init = false;
+    g_imp_env_std_dir = "";
+    g_imp_env_no_sys_pkgs = false;
+    g_imp_env_no_prelude = false;
+    g_imp_exe_std_len = 0;
+    g_imp_user_pkg_dir = "";
+    g_imp_global_pkg_dir = "";
+    imp_ssc_clear(&g_imp_std_cache);
+    imp_ssc_clear(&g_imp_under_cache);
+    imp_ssc_clear(&g_imp_pkg_cache);
+    imp_sm_clear(&g_imp_lock_cache);
+    g_imp_stat_scanned_nodes = 0;
+    g_imp_stat_active_nodes = 0;
+    g_imp_stat_raw_edges = 0;
+    g_imp_stat_min_edges = 0;
+    g_imp_stat_dedup_edges = 0;
+    g_imp_stat_prelude_folded = 0;
+    g_imp_stat_pruned_umbrella = 0;
+    g_imp_stat_zp_skipped = 0;
+    g_imp_stat_file_reads = 0;
+    g_imp_stat_cache_hits = 0;
+    g_imp_stat_cache_misses = 0;
+    g_imp_stat_lock_hits = 0;
+    g_imp_stat_scan_ns = 0;
+    g_imp_stat_opt_ns = 0;
+    g_imp_stat_mat_ns = 0;
+}
+
+// -------------------------------------------------------------------------
+// Lightweight `.zx` Header Scanner (imports, @dep/@bind, ref_syms, exports)
+// -------------------------------------------------------------------------
+
+struct ImpScanEntry {
+    str spec;
+    str alias;
+    int kind; // IMP_EDGE_DIRECT | IMP_EDGE_ATTR_DEP | IMP_EDGE_ATTR_BIND
+    int line;
+    int col;
+}
+
+struct ImpScanOut {
+    bool ok;
+    *ImpScanEntry imps;
+    int imps_len;
+    int imps_cap;
+    *str refs;
+    int refs_len;
+    int refs_cap;
+    *str exports;
+    int exports_len;
+    int exports_cap;
+    bool has_top_side_effect;
+}
+
+fn imp_scan_push_imp(*ImpScanOut o, str spec, str alias, int kind, int line, int col) => void {
+    if o.imps_len >= o.imps_cap {
+        int ncap = if o.imps_cap == 0 { 16 } else { o.imps_cap * 2 };
+        o.imps = realloc_bytes(o.imps as *u8, ncap * sizeof(ImpScanEntry)) as *ImpScanEntry;
+        o.imps_cap = ncap;
+    }
+    o.imps[o.imps_len] = ImpScanEntry { spec: spec, alias: alias, kind: kind, line: line, col: col };
+    o.imps_len += 1;
+}
+
+fn imp_scan_push_ref(*ImpScanOut o, str name) => void {
+    if name.len == 0 { return; }
+    if o.refs_len >= o.refs_cap {
+        int ncap = if o.refs_cap == 0 { 64 } else { o.refs_cap * 2 };
+        o.refs = realloc_bytes(o.refs as *u8, ncap * sizeof(str)) as *str;
+        o.refs_cap = ncap;
+    }
+    o.refs[o.refs_len] = name;
+    o.refs_len += 1;
+}
+
+fn imp_scan_push_exp(*ImpScanOut o, str name) => void {
+    if name.len == 0 { return; }
+    if o.exports_len >= o.exports_cap {
+        int ncap = if o.exports_cap == 0 { 32 } else { o.exports_cap * 2 };
+        o.exports = realloc_bytes(o.exports as *u8, ncap * sizeof(str)) as *str;
+        o.exports_cap = ncap;
+    }
+    o.exports[o.exports_len] = name;
+    o.exports_len += 1;
+}
+
+fn imp_scan_out_free(*ImpScanOut o) => void {
+    if o.imps != null { free(o.imps as *u8); o.imps = null; }
+    if o.refs != null { free(o.refs as *u8); o.refs = null; }
+    if o.exports != null { free(o.exports as *u8); o.exports = null; }
+    o.imps_len = 0;
+    o.refs_len = 0;
+    o.exports_len = 0;
+}
+
+fn imp_is_ident_char(u8 c) => bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+}
+
+fn imp_is_ident_start(u8 c) => bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+// Extracts identifier tokens appearing inside format interpolation `{name}` or raw `@asm` bodies
+// so conservative umbrella pruning never drops a referenced symbol.
+fn imp_scan_embedded_idents(str s, bool interp_only, *ImpScanOut out) => void {
+    int i = 0;
+    int n = s.len;
+    bool in_brace = !interp_only;
+    while i < n {
+        u8 c = s[i];
+        if interp_only {
+            if c == 123 { in_brace = true; i += 1; continue; }
+            if c == 125 { in_brace = false; i += 1; continue; }
+            if !in_brace { i += 1; continue; }
+        }
+        if imp_is_ident_start(c) {
+            int st = i;
+            i += 1;
+            while i < n && imp_is_ident_char(s[i]) { i += 1; }
+            imp_scan_push_ref(out, str_from_parts(&s.ptr[st], i - st));
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn imp_join_seg(str prefix, str seg) => str {
+    if prefix.len == 0 { return seg; }
+    if prefix[prefix.len - 1] == 47 || prefix[prefix.len - 1] == 92 {
+        return str_concat(prefix, seg);
+    }
+    return str_concat3(prefix, "/", seg);
+}
+
+// Mirrors `parse_import_group` / `parse_import_tree` on the token stream without building AST nodes.
+fn imp_scan_group(int pos, str prefix, *ImpScanOut out) => (bool, int) {
+    if pos >= g_tok_len || g_toks[pos].kind != TK_LBRACE {
+        return (false, pos);
+    }
+    pos += 1;
+    if pos >= g_tok_len || g_toks[pos].kind == TK_RBRACE {
+        return (false, pos);
+    }
+    while pos < g_tok_len && g_toks[pos].kind != TK_RBRACE && g_toks[pos].kind != TK_EOF {
+        ok_t, np = imp_scan_tree(pos, prefix, out);
+        if !ok_t { return (false, np); }
+        pos = np;
+        if pos < g_tok_len && g_toks[pos].kind == TK_COMMA {
+            pos += 1;
+            if pos < g_tok_len && g_toks[pos].kind == TK_RBRACE { break; }
+        } else if pos < g_tok_len && g_toks[pos].kind != TK_RBRACE {
+            return (false, pos);
+        }
+    }
+    if pos >= g_tok_len || g_toks[pos].kind != TK_RBRACE {
+        return (false, pos);
+    }
+    pos += 1;
+    if pos < g_tok_len && g_toks[pos].kind == TK_AS {
+        return (false, pos);
+    }
+    return (true, pos);
+}
+
+fn imp_scan_tree(int pos, str prefix, *ImpScanOut out) => (bool, int) {
+    if pos >= g_tok_len || g_toks[pos].kind != TK_IDENT {
+        return (false, pos);
+    }
+    Token t0 = g_toks[pos];
+    int ln = t0.line;
+    int cl = t0.col;
+    str path = imp_join_seg(prefix, t0.text);
+    pos += 1;
+    while pos < g_tok_len && g_toks[pos].kind == TK_COLONCOLON {
+        pos += 1;
+        if pos < g_tok_len && g_toks[pos].kind == TK_LBRACE {
+            return imp_scan_group(pos, path, out);
+        }
+        if pos >= g_tok_len || g_toks[pos].kind != TK_IDENT {
+            return (false, pos);
+        }
+        Token tn = g_toks[pos];
+        path = imp_join_seg(path, tn.text);
+        ln = tn.line;
+        cl = tn.col;
+        pos += 1;
+    }
+    if pos < g_tok_len && g_toks[pos].kind == TK_AS {
+        pos += 1;
+        if pos < g_tok_len && g_toks[pos].kind == TK_LBRACE {
+            return imp_scan_group(pos, path, out);
+        }
+        if pos >= g_tok_len || g_toks[pos].kind != TK_IDENT {
+            return (false, pos);
+        }
+        str alias = g_toks[pos].text;
+        pos += 1;
+        imp_scan_push_imp(out, path, alias, IMP_EDGE_DIRECT, ln, cl);
+        return (true, pos);
+    }
+    imp_scan_push_imp(out, path, "", IMP_EDGE_DIRECT, ln, cl);
+    return (true, pos);
+}
+
+// Single-pass lex scan extracting:
+//   - all `import` declarations (both string and Rust-style grouped forms)
+//   - all `@dep("...")` and `@bind("...")` attributes
+//   - referenced identifiers (plus `{name}` format placeholders & `@asm` words) when `collect_refs`
+//   - top-level exported names & conservative `has_top_side_effect` when `collect_exports`
+fn imp_scan_zx_source(str src, bool collect_refs, bool collect_exports) => ImpScanOut {
+    ImpScanOut out = ImpScanOut {
+        ok: true, imps: null, imps_len: 0, imps_cap: 0,
+        refs: null, refs_len: 0, refs_cap: 0,
+        exports: null, exports_len: 0, exports_cap: 0,
+        has_top_side_effect: false,
+    };
+    if !lex_source(src) {
+        out.ok = false;
+        return out;
+    }
+    int pos = 0;
+    int brace_depth = 0;
+    int paren_depth = 0;
+    int in_enum_brace = 0;
+    bool next_is_decl_name = false;
+    bool next_is_val_name = false;
+    bool pending_enum = false;
+    bool pending_global_init = false;
+    bool after_extern_attr = false;
+    while pos < g_tok_len {
+        Token t = g_toks[pos];
+        if t.kind == TK_EOF { break; }
+
+        if t.kind == TK_IMPORT && brace_depth == 0 && paren_depth == 0 {
+            int kwl = t.line;
+            int kwc = t.col;
+            pos += 1;
+            if pos < g_tok_len && g_toks[pos].kind == TK_STR {
+                str sp = g_toks[pos].text;
+                pos += 1;
+                if pos < g_tok_len && g_toks[pos].kind == TK_AS {
+                    pos += 1;
+                    if pos < g_tok_len && g_toks[pos].kind == TK_LBRACE {
+                        ok_g, np = imp_scan_group(pos, sp, &out);
+                        if !ok_g { out.ok = false; return out; }
+                        pos = np;
+                        if pos >= g_tok_len || g_toks[pos].kind != TK_SEMI { out.ok = false; return out; }
+                        pos += 1;
+                        continue;
+                    }
+                    if pos >= g_tok_len || g_toks[pos].kind != TK_IDENT { out.ok = false; return out; }
+                    str an = g_toks[pos].text;
+                    pos += 1;
+                    if pos >= g_tok_len || g_toks[pos].kind != TK_SEMI { out.ok = false; return out; }
+                    pos += 1;
+                    imp_scan_push_imp(&out, sp, an, IMP_EDGE_DIRECT, kwl, kwc);
+                    continue;
+                }
+                if pos >= g_tok_len || g_toks[pos].kind != TK_SEMI { out.ok = false; return out; }
+                pos += 1;
+                imp_scan_push_imp(&out, sp, "", IMP_EDGE_DIRECT, kwl, kwc);
+                continue;
+            }
+            if pos < g_tok_len && g_toks[pos].kind == TK_IDENT {
+                ok_t, np = imp_scan_tree(pos, "", &out);
+                if !ok_t { out.ok = false; return out; }
+                pos = np;
+                if pos >= g_tok_len || g_toks[pos].kind != TK_SEMI { out.ok = false; return out; }
+                pos += 1;
+                continue;
+            }
+            // Let full parser produce exact E0100 diagnostic during materialize.
+            out.ok = false;
+            return out;
+        }
+
+        if t.kind == TK_AT && pos + 3 < g_tok_len && g_toks[pos + 1].kind == TK_IDENT {
+            str attr_nm = g_toks[pos + 1].text;
+            if (attr_nm == "dep" || attr_nm == "bind") && g_toks[pos + 2].kind == TK_LPAREN && g_toks[pos + 3].kind == TK_STR {
+                int ek = if attr_nm == "dep" { IMP_EDGE_ATTR_DEP } else { IMP_EDGE_ATTR_BIND };
+                imp_scan_push_imp(&out, g_toks[pos + 3].text, "", ek, t.line, t.col);
+                pos += 4;
+                if pos < g_tok_len && g_toks[pos].kind == TK_RPAREN { pos += 1; }
+                continue;
+            }
+            if attr_nm == "extern" {
+                after_extern_attr = true;
+            }
+        }
+
+        // Collect exported declaration names (conservative: includes methods & enum variants).
+        if collect_exports {
+            if t.kind == TK_FN || t.kind == TK_STRUCT || t.kind == TK_ENUM || t.kind == TK_CLASS || t.kind == TK_INTERFACE {
+                next_is_decl_name = true;
+                if t.kind == TK_ENUM { pending_enum = true; }
+                after_extern_attr = false;
+            } else if t.kind == TK_VAL && brace_depth == 0 && paren_depth == 0 {
+                next_is_val_name = true;
+            } else if next_is_decl_name && t.kind == TK_IDENT {
+                imp_scan_push_exp(&out, t.text);
+                next_is_decl_name = false;
+            } else if next_is_val_name && t.kind == TK_IDENT {
+                // `val int FOO = ...` or `val FOO = ...`
+                if pos + 1 < g_tok_len && g_toks[pos + 1].kind == TK_EQ {
+                    imp_scan_push_exp(&out, t.text);
+                    next_is_val_name = false;
+                }
+            } else if brace_depth == 0 && paren_depth == 0 && t.kind == TK_IDENT && pos + 1 < g_tok_len && g_toks[pos + 1].kind == TK_EQ {
+                imp_scan_push_exp(&out, t.text);
+                pending_global_init = true;
+            } else if in_enum_brace == 1 && brace_depth == 1 && t.kind == TK_IDENT {
+                // Record enum variant names conservatively so unqualified variant uses keep module alive.
+                imp_scan_push_exp(&out, t.text);
+            }
+            if pending_global_init {
+                if t.kind == TK_LPAREN { out.has_top_side_effect = true; }
+                if t.kind == TK_SEMI { pending_global_init = false; }
+            }
+            if t.kind == TK_SEMI && brace_depth == 0 && paren_depth == 0 {
+                after_extern_attr = false;
+                next_is_val_name = false;
+            }
+        }
+
+        if collect_refs {
+            if t.kind == TK_IDENT {
+                imp_scan_push_ref(&out, t.text);
+            } else if t.kind == TK_STR {
+                imp_scan_embedded_idents(t.text, true, &out);
+            } else if t.kind == TK_ASM_BODY {
+                imp_scan_embedded_idents(t.text, false, &out);
+            }
+        }
+
+        if t.kind == TK_LBRACE {
+            brace_depth += 1;
+            if pending_enum && brace_depth == 1 {
+                in_enum_brace = 1;
+                pending_enum = false;
+            }
+        } else if t.kind == TK_RBRACE {
+            if in_enum_brace == 1 && brace_depth == 1 { in_enum_brace = 0; }
+            if brace_depth > 0 { brace_depth -= 1; }
+        } else if t.kind == TK_LPAREN {
+            paren_depth += 1;
+        } else if t.kind == TK_RPAREN {
+            if paren_depth > 0 { paren_depth -= 1; }
+        }
+        pos += 1;
+    }
+    return out;
+}
+
+// -------------------------------------------------------------------------
+// Global Import Plan Graph (Nodes, Edges, Cycle Check, Pruning, Topo Sort)
+// -------------------------------------------------------------------------
+
+struct ImpNode {
+    str canon_key;
+    str display_path;
+    str cur_dir;
+    int kind;              // IMP_NODE_ZX | IMP_NODE_ZM | IMP_NODE_ZP
+    bool is_std;
+    bool is_prelude;
+    bool is_entry;
+    bool is_entryless_zm;
+    bool is_std_umbrella;
+    bool has_top_side_effect;
+    str cached_src;
+    bool src_loaded;
+    str zp_pkg_name;
+    str zp_pkg_ver;
+    str zp_sha256;
+    int zp_bid;            // -1 until materialized
+    int zp_bundle_owner;   // >= 0 when virtual file inside an already-registered ZXA1 bundle
+    str zp_vrel;
+    int depth;
+    int scan_state;        // 0=unvisited, 1=visiting, 2=done
+    bool live;
+    bool pruned;
+    str prune_reason;
+    int mod_id;            // assigned during materialize
+    int ref_start;
+    int ref_len;
+    int exp_start;
+    int exp_len;
+}
+
+struct ImpEdge {
+    int from_node;
+    int to_node;
+    str raw_spec;
+    str explicit_alias;
+    str legacy_new;
+    int kind;              // IMP_EDGE_*
+    int line;
+    int col;
+    int dedup_of;          // -1 if canonical edge, else canonical edge idx
+    bool pruned;
+    str prune_reason;
+}
+
+struct ImpPlan {
+    *ImpNode nodes;
+    int nodes_len;
+    int nodes_cap;
+    ImpStrMap key_to_id;
+
+    *ImpEdge edges;
+    int edges_len;
+    int edges_cap;
+
+    *str str_pool_refs;
+    int refs_len;
+    int refs_cap;
+
+    *str str_pool_exps;
+    int exps_len;
+    int exps_cap;
+
+    *int load_order;
+    int load_order_len;
+    int load_order_cap;
+}
+
+fn imp_plan_new() => ImpPlan {
+    return ImpPlan {
+        nodes: null, nodes_len: 0, nodes_cap: 0, key_to_id: imp_sm_new(),
+        edges: null, edges_len: 0, edges_cap: 0,
+        str_pool_refs: null, refs_len: 0, refs_cap: 0,
+        str_pool_exps: null, exps_len: 0, exps_cap: 0,
+        load_order: null, load_order_len: 0, load_order_cap: 0,
+    };
+}
+
+fn imp_plan_free(*ImpPlan p) => void {
+    if p.nodes != null { free(p.nodes as *u8); p.nodes = null; }
+    imp_sm_free(&p.key_to_id);
+    if p.edges != null { free(p.edges as *u8); p.edges = null; }
+    if p.str_pool_refs != null { free(p.str_pool_refs as *u8); p.str_pool_refs = null; }
+    if p.str_pool_exps != null { free(p.str_pool_exps as *u8); p.str_pool_exps = null; }
+    if p.load_order != null { free(p.load_order as *u8); p.load_order = null; }
+    p.nodes_len = 0; p.nodes_cap = 0;
+    p.edges_len = 0; p.edges_cap = 0;
+    p.refs_len = 0; p.refs_cap = 0;
+    p.exps_len = 0; p.exps_cap = 0;
+    p.load_order_len = 0; p.load_order_cap = 0;
+}
+
+fn imp_plan_find_node(*ImpPlan p, str canon_key) => int {
+    ok, id = imp_sm_get(&p.key_to_id, canon_key);
+    return if ok { id } else { -1 };
+}
+
+fn imp_plan_add_node(*ImpPlan p, str canon_key, str disp, str cur_dir, int kind, bool is_std, int depth, int line, int col) => (bool, int) {
+    int existing = imp_plan_find_node(p, canon_key);
+    if existing >= 0 {
+        if depth < p.nodes[existing].depth { p.nodes[existing].depth = depth; }
+        return (true, existing);
+    }
+    if p.nodes_len >= IMP_MAX_NODES {
+        diag_error("E0107", "import graph exceeds maximum node limit (4096); possible path cycle or runaway umbrella", line, col);
+        return (false, -1);
+    }
+    if depth > IMP_MAX_DEPTH {
+        diag_error("E0107", str_concat("import depth exceeds limit (128) at ", disp), line, col);
+        return (false, -1);
+    }
+    if p.nodes_len >= p.nodes_cap {
+        int ncap = if p.nodes_cap == 0 { 64 } else { p.nodes_cap * 2 };
+        p.nodes = realloc_bytes(p.nodes as *u8, ncap * sizeof(ImpNode)) as *ImpNode;
+        p.nodes_cap = ncap;
+    }
+    int id = p.nodes_len;
+    p.nodes[id] = ImpNode {
+        canon_key: canon_key,
+        display_path: disp,
+        cur_dir: cur_dir,
+        kind: kind,
+        is_std: is_std,
+        is_prelude: false,
+        is_entry: false,
+        is_entryless_zm: false,
+        is_std_umbrella: false,
+        has_top_side_effect: false,
+        cached_src: "",
+        src_loaded: false,
+        zp_pkg_name: "",
+        zp_pkg_ver: "",
+        zp_sha256: "",
+        zp_bid: -1,
+        zp_bundle_owner: -1,
+        zp_vrel: "",
+        depth: depth,
+        scan_state: 0,
+        live: false,
+        pruned: false,
+        prune_reason: "",
+        mod_id: -1,
+        ref_start: 0, ref_len: 0,
+        exp_start: 0, exp_len: 0,
+    };
+    p.nodes_len += 1;
+    imp_sm_put(&p.key_to_id, canon_key, id);
+    return (true, id);
+}
+
+fn imp_plan_add_edge(*ImpPlan p, int from_n, int to_n, str raw_spec, str alias, str legacy_new, int kind, int line, int col) => bool {
+    if p.edges_len >= IMP_MAX_EDGES {
+        diag_error("E0107", "import graph exceeds maximum edge limit (16384)", line, col);
+        return false;
+    }
+    if p.edges_len >= p.edges_cap {
+        int ncap = if p.edges_cap == 0 { 128 } else { p.edges_cap * 2 };
+        p.edges = realloc_bytes(p.edges as *u8, ncap * sizeof(ImpEdge)) as *ImpEdge;
+        p.edges_cap = ncap;
+    }
+    p.edges[p.edges_len] = ImpEdge {
+        from_node: from_n,
+        to_node: to_n,
+        raw_spec: raw_spec,
+        explicit_alias: alias,
+        legacy_new: legacy_new,
+        kind: kind,
+        line: line,
+        col: col,
+        dedup_of: -1,
+        pruned: false,
+        prune_reason: "",
+    };
+    p.edges_len += 1;
+    return true;
+}
+
+fn imp_plan_store_refs(*ImpPlan p, int nid, *ImpScanOut sc) => void {
+    int st = p.refs_len;
+    if sc.refs_len > 0 {
+        if p.refs_len + sc.refs_len > p.refs_cap {
+            int ncap = if p.refs_cap == 0 { 256 } else { p.refs_cap };
+            while ncap < p.refs_len + sc.refs_len { ncap = ncap * 2; }
+            p.str_pool_refs = realloc_bytes(p.str_pool_refs as *u8, ncap * sizeof(str)) as *str;
+            p.refs_cap = ncap;
+        }
+        int i = 0;
+        while i < sc.refs_len {
+            p.str_pool_refs[p.refs_len] = sc.refs[i];
+            p.refs_len += 1;
+            i += 1;
+        }
+    }
+    p.nodes[nid].ref_start = st;
+    p.nodes[nid].ref_len = sc.refs_len;
+}
+
+fn imp_plan_store_exps(*ImpPlan p, int nid, *ImpScanOut sc) => void {
+    int st = p.exps_len;
+    if sc.exports_len > 0 {
+        if p.exps_len + sc.exports_len > p.exps_cap {
+            int ncap = if p.exps_cap == 0 { 128 } else { p.exps_cap };
+            while ncap < p.exps_len + sc.exports_len { ncap = ncap * 2; }
+            p.str_pool_exps = realloc_bytes(p.str_pool_exps as *u8, ncap * sizeof(str)) as *str;
+            p.exps_cap = ncap;
+        }
+        int i = 0;
+        while i < sc.exports_len {
+            p.str_pool_exps[p.exps_len] = sc.exports[i];
+            p.exps_len += 1;
+            i += 1;
+        }
+    }
+    p.nodes[nid].exp_start = st;
+    p.nodes[nid].exp_len = sc.exports_len;
+}
+
+fn imp_plan_str_lt(str a, str b) => bool {
+    int n = if a.len < b.len { a.len } else { b.len };
+    int i = 0;
+    while i < n {
+        if a[i] != b[i] { return (a[i] as int) < (b[i] as int); }
+        i += 1;
+    }
+    return a.len < b.len;
+}
+
+// Fast 3-color iterative DFS cycle detector producing deterministic `a -> b -> a` paths.
+fn imp_plan_check_cycles(*ImpPlan p) => bool {
+    int n = p.nodes_len;
+    if n == 0 { return true; }
+    // Build CSR adjacency list over non-attr edges (DIRECT / ZM_REEXPORT / PRELUDE).
+    *int deg = alloc(n * 8) as *int;
+    int i = 0;
+    while i < n { deg[i] = 0; i += 1; }
+    i = 0;
+    while i < p.edges_len {
+        ImpEdge e = p.edges[i];
+        if !e.pruned && e.dedup_of < 0 && e.from_node >= 0 && e.to_node >= 0
+            && (e.kind == IMP_EDGE_DIRECT || e.kind == IMP_EDGE_ZM_REEXPORT || e.kind == IMP_EDGE_PRELUDE) {
+            deg[e.from_node] += 1;
+        }
+        i += 1;
+    }
+    *int head = alloc((n + 1) * 8) as *int;
+    head[0] = 0;
+    i = 0;
+    while i < n { head[i + 1] = head[i] + deg[i]; deg[i] = head[i]; i += 1; }
+    int total_e = head[n];
+    *int adj_to = if total_e > 0 { alloc(total_e * 8) as *int } else { null };
+    *int adj_edge = if total_e > 0 { alloc(total_e * 8) as *int } else { null };
+    i = 0;
+    while i < p.edges_len {
+        ImpEdge e = p.edges[i];
+        if !e.pruned && e.dedup_of < 0 && e.from_node >= 0 && e.to_node >= 0
+            && (e.kind == IMP_EDGE_DIRECT || e.kind == IMP_EDGE_ZM_REEXPORT || e.kind == IMP_EDGE_PRELUDE) {
+            int pos = deg[e.from_node];
+            adj_to[pos] = e.to_node;
+            adj_edge[pos] = i;
+            deg[e.from_node] = pos + 1;
+        }
+        i += 1;
+    }
+    free(deg as *u8);
+
+    *int color = alloc(n * 8) as *int; // 0=white, 1=gray, 2=black
+    *int stk_node = alloc((n + 2) * 8) as *int;
+    *int stk_next = alloc((n + 2) * 8) as *int;
+    i = 0;
+    while i < n { color[i] = 0; i += 1; }
+
+    int s = 0;
+    while s < n {
+        if color[s] != 0 { s += 1; continue; }
+        int sp = 0;
+        color[s] = 1;
+        stk_node[0] = s;
+        stk_next[0] = head[s];
+        sp = 1;
+        while sp > 0 {
+            int u = stk_node[sp - 1];
+            int ei = stk_next[sp - 1];
+            if ei >= head[u + 1] {
+                color[u] = 2;
+                sp -= 1;
+                continue;
+            }
+            stk_next[sp - 1] = ei + 1;
+            int v = adj_to[ei];
+            if color[v] == 1 {
+                // Build deterministic cycle path `v -> ... -> u -> v`.
+                int k = sp - 1;
+                while k >= 0 && stk_node[k] != v { k -= 1; }
+                StrBuf cyc = sb_new();
+                sb_push(&cyc, "cyclic module import: ");
+                int ci = if k >= 0 { k } else { 0 };
+                while ci < sp {
+                    if ci > (if k >= 0 { k } else { 0 }) { sb_push(&cyc, " -> "); }
+                    sb_push(&cyc, p.nodes[stk_node[ci]].display_path);
+                    ci += 1;
+                }
+                sb_push(&cyc, " -> ");
+                sb_push(&cyc, p.nodes[v].display_path);
+                ImpEdge ce = p.edges[adj_edge[ei]];
+                diag_error("E0107", sb_as_str(&cyc), ce.line, ce.col);
+                sb_free(&cyc);
+                free(head as *u8);
+                if adj_to != null { free(adj_to as *u8); }
+                if adj_edge != null { free(adj_edge as *u8); }
+                free(color as *u8);
+                free(stk_node as *u8);
+                free(stk_next as *u8);
+                return false;
+            }
+            if color[v] == 0 {
+                color[v] = 1;
+                stk_node[sp] = v;
+                stk_next[sp] = head[v];
+                sp += 1;
+            }
+        }
+        s += 1;
+    }
+    free(head as *u8);
+    if adj_to != null { free(adj_to as *u8); }
+    if adj_edge != null { free(adj_edge as *u8); }
+    free(color as *u8);
+    free(stk_node as *u8);
+    free(stk_next as *u8);
+    return true;
+}
+
+// Conservative edge dedup, `std/` umbrella pruning, and deterministic post-order topo sort.
+fn imp_plan_optimize_core(*ImpPlan p, int entry_id, bool allow_umbrella_prune) => bool {
+    // 1. Deduplicate equivalent `(from_node, to_node, effective_alias, kind_group)` edges.
+    ImpStrMap edge_seen = imp_sm_new();
+    g_imp_stat_raw_edges = p.edges_len;
+    g_imp_stat_dedup_edges = 0;
+    int i = 0;
+    while i < p.edges_len {
+        ImpEdge e = p.edges[i];
+        if e.from_node >= 0 && e.to_node >= 0 {
+            StrBuf kb = sb_new();
+            sb_push_int(&kb, e.from_node);
+            sb_push(&kb, "|");
+            sb_push_int(&kb, e.to_node);
+            sb_push(&kb, "|");
+            sb_push_int(&kb, e.kind);
+            sb_push(&kb, "|");
+            str eff_a = if e.explicit_alias.len > 0 { e.explicit_alias } else { mod_default_alias(e.raw_spec) };
+            sb_push(&kb, eff_a);
+            str kstr = sb_clone_str(&kb);
+            sb_free(&kb);
+            ok_s, prev_ei = imp_sm_get(&edge_seen, kstr);
+            if ok_s {
+                p.edges[i].dedup_of = prev_ei;
+                g_imp_stat_dedup_edges += 1;
+            } else {
+                imp_sm_put(&edge_seen, kstr, i);
+            }
+        }
+        i += 1;
+    }
+    imp_sm_free(&edge_seen);
+
+    // 2. Zero-AST cycle check before materializing any AST or decompressing `.zp`.
+    if !imp_plan_check_cycles(p) {
+        return false;
+    }
+
+    // 3. Validate `.zp` version/SHA consistency across loaded header metadata (fast fail).
+    ImpStrStrCache zp_seen = imp_ssc_new();
+    i = 0;
+    while i < p.nodes_len {
+        ImpNode nd = p.nodes[i];
+        if nd.kind == IMP_NODE_ZP && nd.zp_pkg_name.len > 0 {
+            ok_z, prev_ver, prev_sha = imp_ssc_get(&zp_seen, nd.zp_pkg_name);
+            if ok_z {
+                if prev_ver.len > 0 && nd.zp_pkg_ver.len > 0 && prev_ver != nd.zp_pkg_ver {
+                    diag_error("E0108", str_concat3("conflicting versions for package '", nd.zp_pkg_name, str_concat3("': ", prev_ver, str_concat(" vs ", nd.zp_pkg_ver))), 0, 0);
+                    return false;
+                }
+                if prev_sha.len == 64 && nd.zp_sha256.len == 64 && prev_sha != nd.zp_sha256 {
+                    diag_error("E0108", str_concat3("conflicting SHA-256 checksums for package '", nd.zp_pkg_name, "'"), 0, 0);
+                    return false;
+                }
+            } else {
+                imp_ssc_put(&zp_seen, nd.zp_pkg_name, nd.zp_pkg_ver, nd.zp_sha256);
+            }
+        }
+        i += 1;
+    }
+    if zp_seen.keys != null { free(zp_seen.keys as *u8); }
+    if zp_seen.vals != null { free(zp_seen.vals as *u8); }
+    if zp_seen.vals2 != null { free(zp_seen.vals2 as *u8); }
+    if zp_seen.ht != null { free(zp_seen.ht as *u8); }
+
+    // 4. Liveness BFS with conservative `std/` umbrella child pruning.
+    bool has_std_umb = false;
+    int n = p.nodes_len;
+    i = 0;
+    while i < n {
+        if p.nodes[i].is_std_umbrella { has_std_umb = true; }
+        p.nodes[i].live = false;
+        p.nodes[i].pruned = false;
+        p.nodes[i].prune_reason = "";
+        i += 1;
+    }
+    bool do_prune = allow_umbrella_prune && has_std_umb;
+    *int q = alloc((n + 4) * 8) as *int;
+    int qh = 0;
+    int qt = 0;
+    ImpStrSet live_syms = imp_ss_new();
+
+    if entry_id >= 0 && entry_id < n {
+        p.nodes[entry_id].live = true;
+        q[qt] = entry_id; qt += 1;
+        if do_prune {
+            int rk = 0;
+            while rk < p.nodes[entry_id].ref_len {
+                imp_ss_insert(&live_syms, p.str_pool_refs[p.nodes[entry_id].ref_start + rk]);
+                rk += 1;
+            }
+        }
+    }
+    i = 0;
+    while i < n {
+        if p.nodes[i].is_prelude && !p.nodes[i].live {
+            p.nodes[i].live = true;
+            q[qt] = i; qt += 1;
+            if do_prune {
+                int rk = 0;
+                while rk < p.nodes[i].ref_len {
+                    imp_ss_insert(&live_syms, p.str_pool_refs[p.nodes[i].ref_start + rk]);
+                    rk += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Build outgoing edge list per node for O(V+E) fixed-point propagation.
+    *int out_deg = alloc(n * 8) as *int;
+    i = 0; while i < n { out_deg[i] = 0; i += 1; }
+    i = 0;
+    while i < p.edges_len {
+        ImpEdge e = p.edges[i];
+        if e.dedup_of < 0 && e.from_node >= 0 && e.to_node >= 0 { out_deg[e.from_node] += 1; }
+        i += 1;
+    }
+    *int out_head = alloc((n + 1) * 8) as *int;
+    out_head[0] = 0;
+    i = 0; while i < n { out_head[i + 1] = out_head[i] + out_deg[i]; out_deg[i] = out_head[i]; i += 1; }
+    int oe_tot = out_head[n];
+    *int out_eidx = if oe_tot > 0 { alloc(oe_tot * 8) as *int } else { null };
+    i = 0;
+    while i < p.edges_len {
+        ImpEdge e = p.edges[i];
+        if e.dedup_of < 0 && e.from_node >= 0 && e.to_node >= 0 {
+            out_eidx[out_deg[e.from_node]] = i;
+            out_deg[e.from_node] += 1;
+        }
+        i += 1;
+    }
+    free(out_deg as *u8);
+
+    // Fixed-point loop: a new live node can introduce symbols that wake a previously deferred umbrella child.
+    bool changed = true;
+    while changed {
+        changed = false;
+        while qh < qt {
+            int u = q[qh]; qh += 1;
+            int ei = out_head[u];
+            while ei < out_head[u + 1] {
+                ImpEdge e = p.edges[out_eidx[ei]];
+                int v = e.to_node;
+                if !p.nodes[v].live {
+                    bool is_prunable_umbrella_edge = do_prune
+                        && e.kind == IMP_EDGE_ZM_REEXPORT
+                        && p.nodes[u].is_std_umbrella
+                        && p.nodes[v].is_std
+                        && !p.nodes[v].has_top_side_effect
+                        && !p.nodes[v].is_entry
+                        && !p.nodes[v].is_prelude
+                        && p.nodes[v].kind == IMP_NODE_ZX;
+                    bool wake = !is_prunable_umbrella_edge;
+                    if !wake {
+                        str def_a = mod_default_alias(p.nodes[v].canon_key);
+                        if def_a.len > 0 && imp_ss_contains(&live_syms, def_a) { wake = true; }
+                        if !wake && e.explicit_alias.len > 0 && imp_ss_contains(&live_syms, e.explicit_alias) { wake = true; }
+                        if !wake {
+                            int ek = 0;
+                            while ek < p.nodes[v].exp_len {
+                                if imp_ss_contains(&live_syms, p.str_pool_exps[p.nodes[v].exp_start + ek]) {
+                                    wake = true;
+                                    break;
+                                }
+                                ek += 1;
+                            }
+                        }
+                    }
+                    if wake {
+                        p.nodes[v].live = true;
+                        q[qt] = v; qt += 1;
+                        if do_prune {
+                            int rk = 0;
+                            while rk < p.nodes[v].ref_len {
+                                imp_ss_insert(&live_syms, p.str_pool_refs[p.nodes[v].ref_start + rk]);
+                                rk += 1;
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                ei += 1;
+            }
+        }
+        // Re-check deferred umbrella edges once new symbols entered `live_syms`.
+        if do_prune {
+            i = 0;
+            while i < p.edges_len {
+                ImpEdge e = p.edges[i];
+                if e.dedup_of < 0 && e.from_node >= 0 && e.to_node >= 0
+                    && p.nodes[e.from_node].live && !p.nodes[e.to_node].live
+                    && e.kind == IMP_EDGE_ZM_REEXPORT && p.nodes[e.from_node].is_std_umbrella {
+                    int v = e.to_node;
+                    bool wake = p.nodes[v].has_top_side_effect || !p.nodes[v].is_std || p.nodes[v].kind != IMP_NODE_ZX;
+                    if !wake {
+                        str def_a = mod_default_alias(p.nodes[v].canon_key);
+                        if def_a.len > 0 && imp_ss_contains(&live_syms, def_a) { wake = true; }
+                        if !wake && e.explicit_alias.len > 0 && imp_ss_contains(&live_syms, e.explicit_alias) { wake = true; }
+                        if !wake {
+                            int ek = 0;
+                            while ek < p.nodes[v].exp_len {
+                                if imp_ss_contains(&live_syms, p.str_pool_exps[p.nodes[v].exp_start + ek]) {
+                                    wake = true;
+                                    break;
+                                }
+                                ek += 1;
+                            }
+                        }
+                    }
+                    if wake {
+                        p.nodes[v].live = true;
+                        q[qt] = v; qt += 1;
+                        int rk = 0;
+                        while rk < p.nodes[v].ref_len {
+                            imp_ss_insert(&live_syms, p.str_pool_refs[p.nodes[v].ref_start + rk]);
+                            rk += 1;
+                        }
+                        changed = true;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    imp_ss_free(&live_syms);
+    free(q as *u8);
+    free(out_head as *u8);
+    if out_eidx != null { free(out_eidx as *u8); }
+
+    g_imp_stat_scanned_nodes = n;
+    g_imp_stat_active_nodes = 0;
+    g_imp_stat_pruned_umbrella = 0;
+    g_imp_stat_zp_skipped = 0;
+    if allow_umbrella_prune && !has_std_umb {
+        // Nothing to prune when no `std/*/mod.zm` umbrella was imported.
+    }
+    i = 0;
+    while i < n {
+        if p.nodes[i].live {
+            g_imp_stat_active_nodes += 1;
+        } else {
+            p.nodes[i].pruned = true;
+            p.nodes[i].prune_reason = if do_prune { "unused_umbrella_child" } else { "unreachable" };
+            g_imp_stat_pruned_umbrella += 1;
+            if p.nodes[i].kind == IMP_NODE_ZP { g_imp_stat_zp_skipped += 1; }
+        }
+        i += 1;
+    }
+
+    g_imp_stat_min_edges = 0;
+    i = 0;
+    while i < p.edges_len {
+        ImpEdge e = p.edges[i];
+        if e.dedup_of >= 0 || e.from_node < 0 || e.to_node < 0
+            || p.nodes[e.from_node].pruned || p.nodes[e.to_node].pruned {
+            p.edges[i].pruned = true;
+            if e.dedup_of >= 0 { p.edges[i].prune_reason = "dedup"; }
+            else { p.edges[i].prune_reason = "pruned_endpoint"; }
+        } else {
+            g_imp_stat_min_edges += 1;
+        }
+        i += 1;
+    }
+
+    // 5. Deterministic dependency-first topological order (Kahn on reversed edges).
+    // Dependencies (`to_node`) are emitted before dependents (`from_node`).
+    *int rem_deps = alloc(n * 8) as *int;
+    *int rdeg = alloc(n * 8) as *int;
+    i = 0; while i < n { rem_deps[i] = 0; rdeg[i] = 0; i += 1; }
+    i = 0;
+    while i < p.edges_len {
+        ImpEdge e = p.edges[i];
+        if !e.pruned && (e.kind == IMP_EDGE_DIRECT || e.kind == IMP_EDGE_ZM_REEXPORT || e.kind == IMP_EDGE_PRELUDE) {
+            rem_deps[e.from_node] += 1;
+            rdeg[e.to_node] += 1;
+        }
+        i += 1;
+    }
+    *int rhead = alloc((n + 1) * 8) as *int;
+    rhead[0] = 0;
+    i = 0; while i < n { rhead[i + 1] = rhead[i] + rdeg[i]; rdeg[i] = rhead[i]; i += 1; }
+    int rtot = rhead[n];
+    *int radj = if rtot > 0 { alloc(rtot * 8) as *int } else { null };
+    i = 0;
+    while i < p.edges_len {
+        ImpEdge e = p.edges[i];
+        if !e.pruned && (e.kind == IMP_EDGE_DIRECT || e.kind == IMP_EDGE_ZM_REEXPORT || e.kind == IMP_EDGE_PRELUDE) {
+            radj[rdeg[e.to_node]] = e.from_node;
+            rdeg[e.to_node] += 1;
+        }
+        i += 1;
+    }
+    free(rdeg as *u8);
+
+    *int ready = alloc((n + 2) * 8) as *int;
+    int rlen = 0;
+    *int placed = alloc(n * 8) as *int;
+    i = 0;
+    while i < n {
+        placed[i] = 0;
+        if p.nodes[i].live && rem_deps[i] == 0 {
+            ready[rlen] = i;
+            rlen += 1;
+        }
+        i += 1;
+    }
+
+    if p.load_order_cap < n {
+        p.load_order = realloc_bytes(p.load_order as *u8, (n + 4) * 8) as *int;
+        p.load_order_cap = n + 4;
+    }
+    p.load_order_len = 0;
+
+    while rlen > 0 {
+        // Pick lexicographically smallest canon_key for deterministic module IDs across OS/FS orders.
+        int best = 0;
+        int ri = 1;
+        while ri < rlen {
+            if p.nodes[ready[ri]].is_prelude && !p.nodes[ready[best]].is_prelude {
+                best = ri;
+            } else if p.nodes[ready[ri]].is_prelude == p.nodes[ready[best]].is_prelude
+                && imp_plan_str_lt(p.nodes[ready[ri]].canon_key, p.nodes[ready[best]].canon_key) {
+                best = ri;
+            }
+            ri += 1;
+        }
+        int u = ready[best];
+        ready[best] = ready[rlen - 1];
+        rlen -= 1;
+        if placed[u] != 0 { continue; }
+        placed[u] = 1;
+        p.load_order[p.load_order_len] = u;
+        p.load_order_len += 1;
+        int k = rhead[u];
+        while k < rhead[u + 1] {
+            int dep_of_u = radj[k];
+            rem_deps[dep_of_u] -= 1;
+            if rem_deps[dep_of_u] == 0 && p.nodes[dep_of_u].live && placed[dep_of_u] == 0 {
+                ready[rlen] = dep_of_u;
+                rlen += 1;
+            }
+            k += 1;
+        }
+    }
+    // Emit any remaining live nodes (e.g., reachable only via @dep/@bind) deterministically.
+    i = 0;
+    while i < n {
+        if p.nodes[i].live && placed[i] == 0 {
+            p.load_order[p.load_order_len] = i;
+            p.load_order_len += 1;
+        }
+        i += 1;
+    }
+
+    free(rem_deps as *u8);
+    free(rhead as *u8);
+    if radj != null { free(radj as *u8); }
+    free(ready as *u8);
+    free(placed as *u8);
+    return true;
+}
+
+fn imp_plan_print(*ImpPlan p) => void {
+    eprint("import-plan:\n");
+    StrBuf sb = sb_new();
+    sb_push(&sb, "  nodes: scanned="); sb_push_int(&sb, g_imp_stat_scanned_nodes);
+    sb_push(&sb, " active="); sb_push_int(&sb, g_imp_stat_active_nodes);
+    sb_push(&sb, " pruned="); sb_push_int(&sb, g_imp_stat_pruned_umbrella);
+    sb_push(&sb, " (zp_skipped="); sb_push_int(&sb, g_imp_stat_zp_skipped); sb_push(&sb, ")\n");
+    sb_push(&sb, "  edges: raw="); sb_push_int(&sb, g_imp_stat_raw_edges);
+    sb_push(&sb, " minimal="); sb_push_int(&sb, g_imp_stat_min_edges);
+    sb_push(&sb, " deduped="); sb_push_int(&sb, g_imp_stat_dedup_edges);
+    sb_push(&sb, " prelude_folded="); sb_push_int(&sb, g_imp_stat_prelude_folded); sb_push(&sb, "\n");
+    sb_push(&sb, "  io: file_reads="); sb_push_int(&sb, g_imp_stat_file_reads);
+    sb_push(&sb, " path_cache_hits="); sb_push_int(&sb, g_imp_stat_cache_hits);
+    sb_push(&sb, " misses="); sb_push_int(&sb, g_imp_stat_cache_misses);
+    sb_push(&sb, " lock_cache_hits="); sb_push_int(&sb, g_imp_stat_lock_hits); sb_push(&sb, "\n");
+    sb_push(&sb, "  load_order ("); sb_push_int(&sb, p.load_order_len); sb_push(&sb, "):\n");
+    int i = 0;
+    while i < p.load_order_len {
+        ImpNode nd = p.nodes[p.load_order[i]];
+        sb_push(&sb, "    ["); sb_push_int(&sb, i); sb_push(&sb, "] ");
+        sb_push(&sb, nd.display_path);
+        if nd.is_prelude { sb_push(&sb, " (prelude)"); }
+        else if nd.is_entry { sb_push(&sb, " (entry)"); }
+        else if nd.is_entryless_zm { sb_push(&sb, " (umbrella)"); }
+        sb_push(&sb, "\n");
+        i += 1;
+    }
+    int pc = 0;
+    i = 0;
+    while i < p.nodes_len {
+        if p.nodes[i].pruned {
+            if pc == 0 { sb_push(&sb, "  pruned_nodes:\n"); }
+            sb_push(&sb, "    - "); sb_push(&sb, p.nodes[i].display_path);
+            sb_push(&sb, " ["); sb_push(&sb, p.nodes[i].prune_reason); sb_push(&sb, "]\n");
+            pc += 1;
+        }
+        i += 1;
+    }
+    eprint(sb_as_str(&sb));
+    sb_free(&sb);
+}

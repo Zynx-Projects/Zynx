@@ -1,4 +1,3 @@
-@extern("native") fn clock_monotonic_ns() => int;
 @extern("native") fn dl_open(str path) => *u8;
 @extern("native") fn dl_sym(*u8 handle, str name) => *u8;
 @extern("native") fn dl_close(*u8 handle) => bool;
@@ -90,7 +89,7 @@ fn cli_wall_clock_unix_sec() => int {
 }
 
 fn print_usage() => void {
-    print("zynxc 0.7.0 - Zynx native compiler\n\n");
+    print("zynxc 0.7.1 - Zynx native compiler\n\n");
     print("Commands:\n");
     print("  build <file.zx|file.zm> [options]    Compile to executable, library, or wasm\n");
     print("  run <file.zx|file.zm> [options] --   Compile and run locally\n");
@@ -150,6 +149,8 @@ fn print_build_usage() => void {
     print("  --no-dep-lock             Skip @dep lock hash check\n");
     print("  --no-system-pkgs          Skip system package search\n");
     print("  --no-prelude              Skip implicit prelude\n");
+    print("  --no-import-opt           Disable conservative std umbrella pruning\n");
+    print("  --import-plan             Print import optimization plan to stderr\n");
     print("  --timings                 Print phase timings to stderr\n");
     print("  --profile <path>          Write ZPROF1 compiler trace\n");
 }
@@ -164,6 +165,8 @@ fn print_run_usage() => void {
     print("  --std-dir <dir>           Override std/ path\n");
     print("  -L <dir>, -l <lib>        Library/package search path and link lib\n");
     print("  --zir                     Lower via ZIR backend\n");
+    print("  --no-import-opt           Disable conservative std umbrella pruning\n");
+    print("  --import-plan             Print import optimization plan to stderr\n");
     print("  --timings                 Print phase timings to stderr\n");
 }
 
@@ -252,11 +255,198 @@ fn print_timing_line(str label, int ns) => void {
     sb_free(&sb);
 }
 
+// Parses `[dependencies]` from a package's TOML `manifest.zm` for ZXD1 emission.
+fn cli_zp_pkg_head(str spec) => str {
+    str s = mod_norm_slashes(spec);
+    int i = 0;
+    while i < s.len {
+        if s[i] == 47 { return str_slice(s, 0, i); }
+        i += 1;
+    }
+    return s;
+}
+
+fn cli_zp_collect_deps(*int pkg_mask, int pkg_mod_len, str pkg_root, int entry_limit_items) => ZcBuf {
+    *ZpDepEntry deps = null;
+    int dlen = 0;
+    int dcap = 0;
+    ImpStrMap idx_map = imp_sm_new();
+
+    // 1. Declared dependencies from `manifest.zm` `[dependencies]`
+    str mf_path = mod_join(pkg_root, "manifest.zm");
+    if file_exists(mf_path) {
+        str mf = read_file(mf_path);
+        bool in_deps = false;
+        int pos = 0;
+        while pos < mf.len {
+            int l0 = pos;
+            while pos < mf.len && mf[pos] != 10 { pos += 1; }
+            int l1 = pos;
+            if pos < mf.len { pos += 1; }
+            while l0 < l1 && (mf[l0] == 32 || mf[l0] == 9 || mf[l0] == 13) { l0 += 1; }
+            while l1 > l0 && (mf[l1 - 1] == 32 || mf[l1 - 1] == 9 || mf[l1 - 1] == 13) { l1 -= 1; }
+            if l1 <= l0 || mf[l0] == 35 { continue; }
+            if mf[l0] == 47 && l0 + 1 < l1 && mf[l0 + 1] == 47 { continue; }
+            str line = str_slice(mf, l0, l1);
+            if line[0] == 91 { in_deps = line == "[dependencies]"; continue; }
+            if !in_deps { continue; }
+            int eq = -1;
+            int ei = 0;
+            while ei < line.len { if line[ei] == 61 { eq = ei; break; } ei += 1; }
+            if eq <= 0 { continue; }
+            int k1 = eq;
+            while k1 > 0 && (line[k1 - 1] == 32 || line[k1 - 1] == 9) { k1 -= 1; }
+            str dname = str_slice(line, 0, k1);
+            str rhs = str_slice(line, eq + 1, line.len);
+            str dver = "";
+            str dsha = "";
+            // Parse either `foo = "0.1.0"` or `foo = { version = "^0.1.0", sha256 = "..." }`
+            int qi = 0;
+            while qi < rhs.len && (rhs[qi] == 32 || rhs[qi] == 9) { qi += 1; }
+            if qi < rhs.len && rhs[qi] == 34 {
+                int q1 = qi + 1;
+                while q1 < rhs.len && rhs[q1] != 34 { q1 += 1; }
+                if q1 > qi + 1 { dver = str_slice(rhs, qi + 1, q1); }
+            } else {
+                int vp = 0;
+                while vp + 7 <= rhs.len {
+                    if str_slice(rhs, vp, vp + 7) == "version" {
+                        int q0 = vp + 7;
+                        while q0 < rhs.len && rhs[q0] != 34 { q0 += 1; }
+                        if q0 < rhs.len {
+                            int q1 = q0 + 1;
+                            while q1 < rhs.len && rhs[q1] != 34 { q1 += 1; }
+                            if q1 > q0 + 1 { dver = str_slice(rhs, q0 + 1, q1); }
+                        }
+                        break;
+                    }
+                    vp += 1;
+                }
+                int sp = 0;
+                while sp + 6 <= rhs.len {
+                    if str_slice(rhs, sp, sp + 6) == "sha256" {
+                        int q0 = sp + 6;
+                        while q0 < rhs.len && rhs[q0] != 34 { q0 += 1; }
+                        if q0 < rhs.len {
+                            int q1 = q0 + 1;
+                            while q1 < rhs.len && rhs[q1] != 34 { q1 += 1; }
+                            if q1 - (q0 + 1) == 64 { dsha = str_slice(rhs, q0 + 1, q1); }
+                        }
+                        break;
+                    }
+                    sp += 1;
+                }
+            }
+            if dname.len > 0 {
+                ok_e, eidx = imp_sm_get(&idx_map, dname);
+                if ok_e {
+                    deps[eidx].flags = deps[eidx].flags | ZP_DEP_FLAG_DECLARED;
+                    if dver.len > 0 { deps[eidx].version = dver; }
+                    if dsha.len == 64 { deps[eidx].sha256 = dsha; }
+                } else {
+                    if dlen >= dcap { dcap = if dcap == 0 { 16 } else { dcap * 2 }; deps = realloc_bytes(deps as *u8, dcap * sizeof(ZpDepEntry)) as *ZpDepEntry; }
+                    deps[dlen] = ZpDepEntry { name: dname, kind: ZP_DEP_PKG, version: dver, sha256: dsha, flags: ZP_DEP_FLAG_DECLARED };
+                    imp_sm_put(&idx_map, dname, dlen);
+                    dlen += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Actual code imports from normalized `g_raw_imp_*` belonging to package modules.
+    int i = 0;
+    while i < g_raw_imp_len {
+        int om = g_raw_imp_owner[i];
+        if om >= 0 && om < pkg_mod_len && pkg_mask[om] != 0 {
+            str sp = mod_norm_slashes(g_raw_imp_spec[i]);
+            if sp.len == 0 || str_has_prefix(sp, "./") || str_has_prefix(sp, "../") { i += 1; continue; }
+            bool is_std = str_has_prefix(sp, "std/");
+            str leg = if !is_std { mod_legacy_std_alias(sp) } else { mod_legacy_std_alias(str_slice(sp, 4, sp.len)) };
+            if !is_std && leg.len > 0 { is_std = true; }
+            str dname = sp;
+            int kind = ZP_DEP_PKG;
+            if is_std {
+                kind = ZP_DEP_STD;
+                if leg.len > 0 { dname = str_concat("std/", leg); }
+                else if !str_has_prefix(sp, "std/") { dname = str_concat("std/", sp); }
+            } else {
+                // Also recognize bare std category names (e.g., `io/console`).
+                str hit = mod_find_std_file_raw(sp);
+                if hit.len > 0 {
+                    kind = ZP_DEP_STD;
+                    dname = str_concat("std/", sp);
+                } else {
+                    dname = cli_zp_pkg_head(sp);
+                }
+            }
+            ok_e, eidx = imp_sm_get(&idx_map, dname);
+            if ok_e {
+                deps[eidx].flags = deps[eidx].flags | ZP_DEP_FLAG_IMPORTED;
+                if kind == ZP_DEP_STD { deps[eidx].kind = ZP_DEP_STD; }
+            } else {
+                if dlen >= dcap { dcap = if dcap == 0 { 16 } else { dcap * 2 }; deps = realloc_bytes(deps as *u8, dcap * sizeof(ZpDepEntry)) as *ZpDepEntry; }
+                deps[dlen] = ZpDepEntry { name: dname, kind: kind, version: "", sha256: "", flags: ZP_DEP_FLAG_IMPORTED };
+                imp_sm_put(&idx_map, dname, dlen);
+                dlen += 1;
+                if kind == ZP_DEP_PKG && file_exists(mf_path) {
+                    eprint(str_concat3("warning: package imports '", dname, "' which is not declared in manifest.zm [dependencies]\n"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 3. Optional `@dep(...)` / `@bind(...)` attributes on package items.
+    i = 0;
+    while i < entry_limit_items && i < g_items_len {
+        int om = g_item_mod[i];
+        if om >= 0 && om < pkg_mod_len && pkg_mask[om] != 0 {
+            int ds = g_item_dep_start[i];
+            int dl = g_item_dep_len[i];
+            int dk = 0;
+            while dk <= dl {
+                str sp = if dk < dl { g_dep_attr_spec[ds + dk] } else { g_item_bind_spec[i] };
+                dk += 1;
+                if sp.len == 0 || sp == "local" || str_has_prefix(sp, "std/") { continue; }
+                ok_e, eidx = imp_sm_get(&idx_map, sp);
+                if ok_e {
+                    deps[eidx].flags = deps[eidx].flags | ZP_DEP_FLAG_IMPORTED | ZP_DEP_FLAG_OPTIONAL;
+                } else {
+                    if dlen >= dcap { dcap = if dcap == 0 { 16 } else { dcap * 2 }; deps = realloc_bytes(deps as *u8, dcap * sizeof(ZpDepEntry)) as *ZpDepEntry; }
+                    deps[dlen] = ZpDepEntry { name: sp, kind: ZP_DEP_ATTR, version: "", sha256: "", flags: ZP_DEP_FLAG_IMPORTED | ZP_DEP_FLAG_OPTIONAL };
+                    imp_sm_put(&idx_map, sp, dlen);
+                    dlen += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Sort by (kind, name) for byte-level deterministic ZXD1 output.
+    int si = 1;
+    while si < dlen {
+        ZpDepEntry key = deps[si];
+        int sj = si - 1;
+        while sj >= 0 && (deps[sj].kind > key.kind || (deps[sj].kind == key.kind && imp_plan_str_lt(key.name, deps[sj].name))) {
+            deps[sj + 1] = deps[sj];
+            sj -= 1;
+        }
+        deps[sj + 1] = key;
+        si += 1;
+    }
+
+    ZcBuf zxd1 = zp_encode_zxd1(deps, dlen);
+    if deps != null { free(deps as *u8); }
+    imp_sm_free(&idx_map);
+    return zxd1;
+}
+
 fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
     bool want_clock = g_cli_timings || g_cli_profile_out.len > 0;
     int t0 = if want_clock { clock_monotonic_ns() } else { 0 };
     mod_reset_state();
     diag_reset_run();
+    g_cli_opt_imports_allowed = g_cli_emit_kind == 0;
     rc_entry, entry_path = mod_resolve_cli_entry(input_path);
     if rc_entry == 3 {
         cli_eprint_read_err(entry_path);
@@ -445,7 +635,9 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
         str mstem = path_basename(path_stem(input_path));
         str pname = if g_cli_zp_name.len > 0 { g_cli_zp_name } else { mstem };
         str pver = if g_cli_zp_ver.len > 0 { g_cli_zp_ver } else { "0.1.0" };
-        XByteBuf zp_out = zp_emit_v1_huff(pname, pver, pkg_opt, g_cli_zp_recovery, &zxi1, &zxb1, g_cli_with_source, &zxa1);
+        ZcBuf zxd1 = cli_zp_collect_deps(pkg_mask, g_mods_len, pkg_root, g_ab_snap_items_len);
+        XByteBuf zp_out = zp_emit_v1_huff_with_deps(pname, pver, pkg_opt, g_cli_zp_recovery, &zxi1, &zxb1, g_cli_with_source, &zxa1, &zxd1);
+        zc_buf_free(&zxd1);
         zc_buf_free(&zxi1);
         zc_buf_free(&zxb1);
         zc_buf_free(&zxa1);
@@ -453,6 +645,9 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
         int t4 = if want_clock { clock_monotonic_ns() } else { 0 };
         if g_cli_timings {
             eprint("timings:\n");
+            print_timing_line("imp_scan  ", g_imp_stat_scan_ns);
+            print_timing_line("imp_opt   ", g_imp_stat_opt_ns);
+            print_timing_line("imp_mat   ", g_imp_stat_mat_ns);
             print_timing_line("load+parse", t1 - t0);
             print_timing_line("sema      ", t2 - t1);
             print_timing_line("opt       ", t_opt - t2);
@@ -632,6 +827,9 @@ fn compile_file_to_native(str input_path, int target) => (int, XByteBuf) {
     }
     if g_cli_timings {
         eprint("timings:\n");
+        print_timing_line("imp_scan  ", g_imp_stat_scan_ns);
+        print_timing_line("imp_opt   ", g_imp_stat_opt_ns);
+        print_timing_line("imp_mat   ", g_imp_stat_mat_ns);
         print_timing_line("load+parse", t1 - t0);
         print_timing_line("sema      ", t2 - t1);
         print_timing_line("opt       ", t_opt - t2);
@@ -858,7 +1056,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zynxc 0.7.0\n");
+        print("zynxc 0.7.1\n");
         return 0;
     }
     if cmd == "explain" {
@@ -951,6 +1149,8 @@ fn main() => int {
         g_cli_std_dir = "";
         g_cli_no_system_pkgs = false;
         g_cli_no_prelude = false;
+        g_cli_no_import_opt = false;
+        g_cli_import_plan = false;
         g_cli_timings = false;
         g_cli_profile_out = "";
         g_cli_unchecked = false;
@@ -1130,6 +1330,10 @@ fn main() => int {
                 g_cli_no_system_pkgs = true;
             } else if a == "--no-prelude" {
                 g_cli_no_prelude = true;
+            } else if a == "--no-import-opt" {
+                g_cli_no_import_opt = true;
+            } else if a == "--import-plan" {
+                g_cli_import_plan = true;
             } else if a == "--profile" {
                 i += 1;
                 if i >= argc { eprint("error: '--profile' requires a trace path\n"); return 2; }
@@ -1255,6 +1459,8 @@ fn main() => int {
         g_cli_std_dir = "";
         g_cli_no_system_pkgs = false;
         g_cli_no_prelude = false;
+        g_cli_no_import_opt = false;
+        g_cli_import_plan = false;
         g_cli_timings = false;
         g_cli_profile_out = "";
         g_cli_unchecked = false;
@@ -1419,6 +1625,10 @@ fn main() => int {
                 g_cli_no_system_pkgs = true;
             } else if a == "--no-prelude" {
                 g_cli_no_prelude = true;
+            } else if a == "--no-import-opt" {
+                g_cli_no_import_opt = true;
+            } else if a == "--import-plan" {
+                g_cli_import_plan = true;
             } else if a == "--reproducible" {
                 g_cli_reproducible = true;
             } else if a == "-g" || a == "--debug" {

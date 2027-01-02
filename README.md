@@ -5,7 +5,7 @@
 **Zynx**（`/zɪŋks/`）是一门无 GC 的静态编译系统编程语言。它面向需要**直接控制内存与布局、快速产出独立原生二进制、并且不想维护重型跨平台构建链**的场景（命令行工具、系统守护进程、底层库与网络原语）。
 
 - **文件后缀**：`.zx`（源码） · `.zm`（清单 `zynx.zm` / `mod.zm` / `std.zm`） · `.zp`（离线库包）
-- **当前版本**：`v0.7.0`（编译器与配套工具以 `zynxc` 为核心，详见 [CLI 与配套工具](#cli-与配套工具)）
+- **当前版本**：`v0.7.1`（编译器与配套工具以 `zynxc` 为核心，详见 [CLI 与配套工具](#cli-与配套工具)）
 
 ---
 
@@ -41,13 +41,13 @@ Zynx 选择的是一个更窄但清晰的折中点：
   - **Linux ARM64（静态 ELF64）**：输出 `EM_AARCH64` 静态 ELF64，默认 `64 KiB` 页对齐（可通过 `--page-size 4096|16384|65536` 调整），含非可执行 `PT_GNU_STACK`，**不依赖 libc 与 `ld-linux`**，直接通过 `linux_syscall6`（`asm-generic` 系统调用号）与 `vDSO DT_GNU_HASH` 对接内核接口。与 Linux x64 相同，`std/net/net` 直连 `syscall`，而 `std/sys/ffi` 的 `dl_open`/`dl_sym` 无法动态加载共享库。
   - **macOS ARM64（Mach-O）**：生成 16 KiB 页对齐的 Mach-O（`LC_DYLD_CHAINED_FIXUPS` 与内置 SHA-256 ad-hoc `LC_CODE_SIGNATURE`），仅链接 `/usr/lib/libSystem.B.dylib`；`std/net/net` 通过 `std/sys/ffi`（`dlopen`/`dlsym`）解析 `libSystem` 符号。
   - **WebAssembly（`wasm32-browser` / `wasm32-wasi`）**：直接生成零依赖 `.wasm` 模块与自托管 `zynxc.wasm`（达成 `gen2 == gen3` 不动点，支持 `TypeInfo`/`EX_IS`、虚表、异常安全陷阱退出码 `101` 与 `Result` `main`），配套 `web/` 宿主运行时（`zynx-host.mjs`、`zynx-run.mjs` 与 Web Worker `playground/`，支持模块缓存、停止/超时、`#code=` 分享与嵌入模式）。
-  - **纯 32 位原生目标**：新增 `windows-x86`（PE32 `0x014C`，已通过 WOW64 实机 `gen1 == gen2 == gen3` 自举不动点、全部 7 个工具构建、49 项运行测试及 `zxdb run` 断点调试）、`linux-x86`（静态 ELF32 `EM_386`，已在 Debian 13 `x86_64` `CONFIG_IA32_EMULATION=y` 通过 `clone`/`futex` 线程、自举不动点与 `zxtest --opt --binfmt-verify` 214/0）、`linux-arm`（静态 ELF32 `EM_ARM` EABI5 硬浮点）与 `windows-arm`（Thumb-2 PE32 `0x01C4`，含 `IMAGE_REL_BASED_THUMB_MOV32` 重定位与入口 LSB=1 标记）；后两者已完成产物结构与 DWARF 校验，待对应原生宿主或 QEMU/CI 实机运行。32 位 `stage0` 锚点基线为 `v0.7.0`（见 `bootstrap/README.md`）。
+  - **纯 32 位原生目标**：新增 `windows-x86`（PE32 `0x014C`，已通过 WOW64 实机 `gen1 == gen2 == gen3` 自举不动点、全部 7 个工具构建、49 项运行测试、`@asm("x86")` 实跑及 `zxdb run` 断点调试）、`linux-x86`（静态 ELF32 `EM_386`，已在 Debian 13 `x86_64` `CONFIG_IA32_EMULATION=y` 通过 `clone`/`futex` 线程、自举不动点与 `zxtest --opt --binfmt-verify` 214/0）、`linux-arm`（静态 ELF32 `EM_ARM` EABI5 硬浮点，已补齐 `clone`/`futex` 线程、`run_capture`、`ffi`/`dl`、OOP RTTI、`Result` `main`、`try`/`defer` 与 64 位浮点转换）与 `windows-arm`（Thumb-2 PE32 `0x01C4`，含 `IMAGE_REL_BASED_THUMB_MOV32` 重定位与入口 LSB=1 标记）；已支持 `@asm("x86")` 与 `@asm("arm")`（A32/T32），其中 `linux-x86`/`linux-arm`/`windows-arm` 的新运行时及 `@asm` 交叉产物已完成结构与 DWARF 校验，待对应原生宿主或 QEMU/CI 实机运行。32 位 `stage0` 锚点基线为 `v0.7.0`（见 `bootstrap/README.md`）。
 - **可独立更新和校验的外置 `std/`**：控制台格式化、泛型容器、文件/进程、并发、网络、正则、字符集与国际化等均在 `std/` 目录中以纯 Zynx 源码实现，无需重编编译器即可查阅、审计或升级。搜索顺序、`.zm` 清单、隐式 Prelude 与 `std_hash` 校验边界统一见 [docs/module-loader.md](docs/module-loader.md)。
 - **贴近 C 的掌控 + 现代系统语言人体工学**：
-  - 43 个关键字覆盖定宽数值（`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`，别名 `i64`/`f64`）、`@repr(C)`、裸指针 `*T`、切片 `[]T`、带载荷 `enum` 与穷尽 `match`、元组多返回值与解构 `val (a, b) = ...;`、编译期单态化泛型、`class`/`interface`、捕获闭包 `Fn`、变长参数 `...T`、`any` 动态箱、默认与命名参数、`this` 接收者扩展、后缀 `!!` 解包、多行 raw 字符串（`r"..."`/`r#"..."#`）与 `\uXXXX`/`\u{H...}` Unicode 转义、Rust/C 双风格 `import` 与 `mod.zm` 目录聚合、上下文 `async fn`/`.await`、无限制 MSVC 风格内联汇编块 `@asm("x64"|"arm64") { ... }` 与 `@error("EUXXX", "msg");`。
+  - 43 个关键字覆盖定宽数值（`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`，别名 `i64`/`f64`）、`@repr(C)`、裸指针 `*T`、切片 `[]T`、带载荷 `enum` 与穷尽 `match`、元组多返回值与解构 `val (a, b) = ...;`、编译期单态化泛型、`class`/`interface`、捕获闭包 `Fn`、变长参数 `...T`、`any` 动态箱、默认与命名参数、`this` 接收者扩展、后缀 `!!` 解包、多行 raw 字符串（`r"..."`/`r#"..."#`）与 `\uXXXX`/`\u{H...}` Unicode 转义、Rust/C 双风格 `import` 与 `mod.zm` 目录聚合（底层经三阶段非递归导入规划与缓存，默认保守裁剪未引用伞模块子项，可用 `--no-import-opt` 关闭或 `--import-plan` 查看）、上下文 `async fn`/`.await`、无限制 MSVC 风格内联汇编块 `@asm("x64"|"arm64"|"x86"|"arm") { ... }` 与 `@error("EUXXX", "msg");`。
   - 正常返回与 `try` 传播沿词法作用域按 LIFO 执行 `defer` 与 RAII 析构；运行时安全陷阱（退出码 **101**）与 `panic`（退出码 **1**）**不做栈展开**。
   - 可选 `--strict` 模式禁止隐式变量声明（`E0243`）；静态安全检查拦截局部明显重复释放（`E0244`）、释放后使用（`E0245`）、移动后使用（`E0252`，含运行时 drop flag）、返回局部变量地址（`E0253`）与逃逸裸 `this` 捕获（`E0254`）。
-  - 离线库包格式已升级为 8 段式 `ZPX1`（`ZXB1` 预编译优化 AST、`ZXI1` 接口表、`ZHF1` 压缩、`ZXC1` 三重 SHA-256 与 1%–10% `RS-GF256` 恢复记录、`ZPE1` 文件尾），支持项目/用户/全局三层级安装与校验。
+  - 离线库包格式已升级为 8 段式 `ZPX1`（`ZXB1` 预编译优化 AST、`ZXI1` 接口表、非关键 TLV `ZXD1` 依赖元数据、`ZHF1` 压缩、`ZXC1` 三重 SHA-256 与 1%–10% `RS-GF256` 恢复记录、`ZPE1` 文件尾），支持项目/用户/全局三层级安装、SemVer 范围完整性校验（`zxpkg deps`）与缺依赖阻断回滚。
   - 编码风格鼓励渐进式 `camelCase` 并保留 C 式自由（见 [docs/style.md](docs/style.md) 与 [docs/comments.md](docs/comments.md)）。
 - **可复现构建与信任链**：日常构建从锁定的 `bootstrap/stage0/` 执行三阶段不动点校验，无需安装 Rust 或 C 编译器；必要时可通过 `scripts/ddc_check.sh` 与独立归档的 Rust 种子仓库 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git) 做 DDC 交叉核对。
 
@@ -128,7 +128,7 @@ bash scripts/bootstrap_selfhosted.sh
 
 ## 标准库模块
 
-标准库以纯 Zynx 源码位于 `std/`，共 37 个 `.zx` 模块、11 个 `.zm` 清单（`std.zm` + 10 个分类目录 `mod.zm`），通过 `import "std/<分类>/<名称>";`、Rust 风格路径分组或目录 `mod.zm` 聚合按需导入（旧扁平路径兼容但发出 `W0108` 弃用警告）。默认会自动注入 `std/core/{mem,option,result}` 隐式 Prelude（用户同名定义静默优先，可通过 `--no-prelude` 或 `ZYNX_NO_PRELUDE=1` 关闭）。完整语义、所有权与平台矩阵见 [docs/stdlib.md](docs/stdlib.md)，查找规则与 `std_hash` 校验边界只以 [docs/module-loader.md](docs/module-loader.md) 为准。
+标准库以纯 Zynx 源码位于 `std/`，共 38 个 `.zx` 模块、11 个 `.zm` 清单（`std.zm` + 10 个分类目录 `mod.zm`），通过 `import "std/<分类>/<名称>";`、Rust 风格路径分组或目录 `mod.zm` 聚合按需导入（用户源码中的旧扁平路径兼容但发出 `W0108` 弃用警告，`std/` 内部豁免）。默认会自动注入 `std/core/{mem,option,result}` 隐式 Prelude（用户同名定义静默优先，可通过 `--no-prelude` 或 `ZYNX_NO_PRELUDE=1` 关闭）。完整语义、所有权与平台矩阵见 [docs/stdlib.md](docs/stdlib.md)，查找规则、三阶段导入优化与 `std_hash` 校验边界只以 [docs/module-loader.md](docs/module-loader.md) 为准。
 
 ```text
 import std::{math as m, sys::os, text::string, time};
@@ -160,7 +160,7 @@ import "std/core" as { mem as cm, result };
 ## CLI 与配套工具
 
 ```text
-zynxc build   [--std-dir <dir>] [--target <name>] [--diag=short] ... <file.zx|file.zm> [-o <out>]
+zynxc build   [--std-dir <dir>] [--target <name>] [--diag=short] [--no-import-opt] [--import-plan] ... <file.zx|file.zm> [-o <out>]
 zynxc run     [--std-dir <dir>] [--target <name>] [--diag=short] ... <file.zx|file.zm> [-- <args...>]
 zynxc lex     <file.zx>
 zynxc parse   <file.zx>
@@ -174,7 +174,7 @@ zxfmt   [--write|--check|--verify] [--recursive|-r] <path...>                   
 zxdoc   [--check|--deny-missing|--check-markers] <path> [-o <dir>]                            # API 文档提取与标记检查
 zxdb    inspect|symbols|addr2line|run|dap ...                                                 # DWARF v4 调试器与 DAP 服务端
 zxprof  chrome|flamegraph|summary <trace.zprof>                                               # Chrome Trace / FlameGraph 分析器
-zxpkg   pack|install|import|uninstall|inspect|repair|verify|list|init|build|lock ...          # 离线本地 .zp 库包工具（--project|--user|--global|--scope|--all，无网络功能）
+zxpkg   pack|install|import|uninstall|deps|inspect|repair|verify|list|init|build|lock ...     # 离线本地 .zp 库包工具（含 ZXD1 依赖完整性分析、SemVer 范围检查与缺依赖阻断回滚，无网络功能）
 ```
 
 > 注：输入文件须显式带 `.zx` 或 `.zm` 后缀，否则按未知命令报错（退出码 `2`）。`run` 仅允许本机目标，通过 `-- <args...>` 转发用户程序参数（当前不接受 `--strict`/`--unchecked`）。优化等级默认 `-O0`（`-O` 等价于 `-O2`），`-g` 会自动降级回 `-O0`。PE32+/COFF 输出需可复现构建时请传入 `--reproducible`。
@@ -211,9 +211,9 @@ zxpkg   pack|install|import|uninstall|inspect|repair|verify|list|init|build|lock
 ```text
 .
 ├── bootstrap/             # stage0 锁定清单（bootstrap.lock）与再生说明（二进制不随仓库提交，需从 Release 下载）
-├── compiler_zx/           # 编译器源码（zynx.zm + core/diag/lexer/ast/parser/sema/async_lower/module/opt/zir/inline_asm_scan/native/* + main.zx）
+├── compiler_zx/           # 编译器源码（zynx.zm + core/diag/lexer/ast/parser/sema/async_lower/import_plan/module/opt/zir/inline_asm_scan/native/* + main.zx）
 ├── lib/                   # 工具共享库（zynx_syntax CST/parser、zynx_binfmt 格式读取与校验器、zynx_compress 哈夫曼/RS-GF256、zynx_pkg 路径规范）
-├── std/                   # 独立标准库（37 个 .zx 模块、11 个 .zm 清单，按 10 大类组织）
+├── std/                   # 独立标准库（38 个 .zx 模块、11 个 .zm 清单，按 10 大类组织）
 ├── tools/                 # 配套工具源码（见「CLI 与配套工具」）
 ├── benchmarks/            # 性能基准（matmul_1024.zx、tcp_echo.zx、poll_echo.zx）
 ├── scripts/               # 构建/自举脚本、可选跨语言校验脚本 scripts/verify_binfmt.py 与 DDC 脚本

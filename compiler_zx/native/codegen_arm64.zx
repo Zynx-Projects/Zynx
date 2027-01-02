@@ -7231,6 +7231,7 @@ fn ag_compile(int target) => bool {
                     ib_push(&ext_c_fns, i);
                 } else {
                     ib_free(&ext_c_fns);
+                    diag_set_mod(g_fn_mod[i]);
                     diag_error("E0401", str_concat("native backend does not support external symbol '", str_concat(f.name, "'")), f.line, f.col);
                     ag_failed = 1;
                     return false;

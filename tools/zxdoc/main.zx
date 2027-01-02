@@ -630,7 +630,7 @@ fn printLoc(str filePath, int line, int col) => void {
 }
 
 fn printUsage() => void {
-    println("zxdoc 0.7.0 - Pure Zynx documentation extractor & comment checker");
+    println("zxdoc 0.7.1 - Pure Zynx documentation extractor & comment checker");
     println("");
     println("Usage:");
     println("  zxdoc <file|dir> -o <out_dir> [--format md|txt|html] [--all]   Export deterministic API docs");

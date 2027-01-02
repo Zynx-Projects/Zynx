@@ -1043,7 +1043,7 @@ fn parse_block_entry() => (bool, bool, int) {
         }
         if !expect(TK_RBRACE, "'}' to close @asm block") { return (false, false, -1); }
         if arch_err != 0 || arch_lit.len == 0 {
-            parse_err("E0251", "@asm requires target architecture \"x64\" or \"arm64\"");
+            parse_err("E0251", "@asm requires target architecture \"x64\", \"arm64\", \"x86\", or \"arm\"");
             return (false, false, -1);
         }
         int asm_id = add_asm_stmt(AsmStmt {
@@ -1992,6 +1992,7 @@ fn parse_reset_arenas() => void {
     g_where_bounds_len = 0;
     g_mods_len = 0;
     g_imp_len = 0;
+    mod_hash_reset();
     g_cur_mod_id = 0;
     g_entry_mod_id = 0;
     g_types_len = 0;

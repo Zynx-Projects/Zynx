@@ -1207,6 +1207,8 @@ fn xwrt_emit_file_runtime() => void {
     xin_mov_mr64(XRBP, -24, XRAX);
     xin_test_rr(XRAX, XRAX);
     xin_jcc(XCC_E, rn_bad);
+    xin_mov_ri64(XRAX, 1);
+    xin_jmp(rn_out);
     xin_bind_label(rn_bad);
     xin_mov_ri64(XRAX, 0);
     xin_bind_label(rn_out);

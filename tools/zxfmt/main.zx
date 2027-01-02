@@ -665,7 +665,7 @@ fn format_source(str src) => (bool, str) {
 }
 
 fn print_usage() => void {
-    println("zxfmt 0.7.0 - Pure Zynx CST-based source formatter");
+    println("zxfmt 0.7.1 - Pure Zynx CST-based source formatter");
     println("");
     println("Usage:");
     println("  zxfmt <path...>                     Format file(s) and print to stdout");

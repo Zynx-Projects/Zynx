@@ -367,6 +367,8 @@ pub fn add(int a, int b) => int {
 EOF
 "$ZXPKG_STAGE2_EXE" pack --dir "$ZP_SMOKE_DIR" -o "$ZP_SMOKE_DIR/smoke.zp" --zynxc "$STAGE2_EXE" --std-dir "$STD_DIR" >/dev/null
 "$ZXTEST_STAGE2_EXE" --verify-binfmt -q "$ZP_SMOKE_DIR/smoke.zp"
+SMOKE_INSP="$("$ZXPKG_STAGE2_EXE" inspect "$ZP_SMOKE_DIR/smoke.zp")"
+case "$SMOKE_INSP" in *"source=ZXD1"*) ;; *) echo "zxpkg inspect missing ZXD1 on smoke artifact: $SMOKE_INSP" >&2; exit 1 ;; esac
 rm -rf "$ZP_SMOKE_DIR"
 echo "  [PASS] pure-Zynx canonical binary & ZXA1 .zp format checks"
 

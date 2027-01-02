@@ -7,6 +7,7 @@
 //! - Frame layout: `push {r4-r9, fp, lr}; add fp, sp, #24; sub sp, sp, #frame`.
 //!   Incoming args at `[fp + 8..]`, locals at `[fp - 24 - off]`.
 
+import "./inline_asm_arm32";
 import "./layout";
 import "./dwarf";
 import "./runtime_linux_arm";
@@ -181,10 +182,15 @@ fn a32_copy_mem(int dst_reg, int dst_off, int src_reg, int src_off, int sz) => v
         }
         return;
     }
-    a32_add_imm(A32_R9, src_reg, src_off);
-    a32_push_r(A32_R9);
-    a32_add_imm(A32_R8, dst_reg, dst_off);
-    a32_pop_r(A32_R9);
+    if dst_reg == A32_R9 {
+        a32_push_r(src_reg);
+        a32_add_imm(A32_R8, dst_reg, dst_off);
+        a32_pop_r(A32_R9);
+        a32_add_imm(A32_R9, A32_R9, src_off);
+    } else {
+        a32_add_imm(A32_R9, src_reg, src_off);
+        a32_add_imm(A32_R8, dst_reg, dst_off);
+    }
     int i = 0;
     while i + 4 <= sz { a32_ldr(A32_IP, A32_R9, i); a32_str(A32_IP, A32_R8, i); i += 4; }
     while i < sz { a32_ldrb(A32_IP, A32_R9, i); a32_strb(A32_IP, A32_R8, i); i += 1; }
@@ -231,11 +237,30 @@ fn a32_any_tag(int ty) => int {
     return -1;
 }
 
+fn a32_set_panic_file(int fid) => void {
+    int mid = if fid >= 0 { g_fn_mod[fid] } else { 0 };
+    if mid < 0 || mid >= g_mods_len {
+        a32_cur_panic_roff = 0; a32_cur_panic_len = 0; return;
+    }
+    if a32_mod_file_roff[mid] < 0 {
+        str rel = g_mods_rel[mid];
+        if rel.len == 0 { rel = "main.zx"; }
+        a32_mod_file_roff[mid] = a32_add_str(rel);
+        a32_mod_file_len[mid] = rel.len;
+    }
+    a32_cur_panic_roff = a32_mod_file_roff[mid];
+    a32_cur_panic_len = a32_mod_file_len[mid];
+}
+
 fn a32_emit_panic(int reason, int line) => void {
     a32_sub_imm(A32_SP, A32_SP, 28);
     a32_mov_imm(A32_R0, reason); a32_str(A32_R0, A32_SP, 0);
-    a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4); a32_str(A32_R0, A32_SP, 8);
-    a32_str(A32_R0, A32_SP, 12); a32_str(A32_R0, A32_SP, 16);
+    a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4);
+    if a32_cur_panic_len > 0 { a32_mov_reloc(A32_R0, A32_REL_RODATA, a32_cur_panic_roff); }
+    else { a32_mov_imm(A32_R0, 0); }
+    a32_str(A32_R0, A32_SP, 8);
+    a32_mov_imm(A32_R0, a32_cur_panic_len); a32_str(A32_R0, A32_SP, 12);
+    a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 16);
     a32_mov_imm(A32_R0, line); a32_str(A32_R0, A32_SP, 20);
     a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 24);
     a32_bl(ra32_panic_loc);
@@ -260,6 +285,7 @@ fn a32_box_to_any(int e_id, int dst) => void {
 fn a32_emit_lvalue_addr(int e_id, int dst_reg) => bool {
     ExprNode e = g_exprs[e_id];
     if (e.kind == EX_IDENT || e.kind == EX_THIS) && e.sym_id >= 0 { a32_load_sym_addr(dst_reg, e.sym_id); return true; }
+    if e.kind == EX_ENUM && e.field_kind == 1 && e.sym_id >= 0 { a32_load_sym_addr(dst_reg, e.sym_id); return true; }
     if e.kind == EX_UNARY && e.a == TK_STAR {
         int pt = a32_tmp_slot(g_exprs[e.b].ty); a32_expr(e.b, pt);
         a32_ldr(dst_reg, A32_FP, pt); return true;
@@ -346,9 +372,40 @@ fn a32_store_return(int dst, int rty, bool agg_ret) => void {
     a32_store_i64_mem(A32_FP, dst, rty);
 }
 
+fn a32_emit_ptr_to_iface(int pslot, int dst, int target_iid) => void {
+    int lp = a32_new_label(); int found = a32_new_label(); int dn = a32_new_label();
+    a32_ldr(A32_R4, A32_FP, pslot);
+    a32_str(A32_R4, A32_FP, dst);
+    a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_FP, dst + 4);
+    a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_EQ, dn);
+    a32_ldr(A32_R0, A32_R4, 0); a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, dn);
+    a32_ldr(A32_R0, A32_R0, 0); a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, dn);
+    a32_ldrh(A32_R1, A32_R0, 16); a32_ldr(A32_R2, A32_R0, 20);
+    a32_cmp_imm8(A32_R2, 0); a32_bcc(A32_CC_EQ, dn);
+    a32_bind_label(lp);
+    a32_cmp_imm8(A32_R1, 0); a32_bcc(A32_CC_EQ, dn);
+    a32_ldr(A32_R3, A32_R2, 0);
+    a32_mov_imm(A32_IP, target_iid);
+    a32_cmp_rr(A32_R3, A32_IP); a32_bcc(A32_CC_EQ, found);
+    a32_add_imm(A32_R2, A32_R2, 8); a32_sub_imm(A32_R1, A32_R1, 1); a32_b(lp);
+    a32_bind_label(found);
+    a32_ldr(A32_R0, A32_R2, 4);
+    a32_str(A32_R0, A32_FP, dst + 4);
+    a32_bind_label(dn);
+}
+
 fn a32_expr_coerced(int e_id, int dst, int want_ty) => void {
     if e_id < 0 || e_id >= g_exprs_len { return; }
     if dst != 0 && a32_ty_kind(want_ty) == TY_ANY && a32_ty_kind(g_exprs[e_id].ty) != TY_ANY { a32_box_to_any(e_id, dst); return; }
+    if dst != 0 && a32_ty_kind(want_ty) == TY_INTERFACE && a32_ty_kind(g_exprs[e_id].ty) == TY_PTR {
+        int inner = g_types[g_exprs[e_id].ty].inner;
+        if inner >= 0 && a32_ty_kind(inner) == TY_CLASS {
+            int pslot = a32_alloc_slot(4, 4);
+            a32_expr(e_id, pslot);
+            a32_emit_ptr_to_iface(pslot, dst, g_types[want_ty].inner);
+            return;
+        }
+    }
     if dst != 0 && a32_ty_kind(want_ty) == TY_CLOSURE && a32_ty_kind(g_exprs[e_id].ty) == TY_FN {
         ExprNode ae = g_exprs[e_id];
         if ae.kind == EX_LAMBDA && ae.call_fn_id >= 0 {
@@ -685,6 +742,17 @@ fn a32_expr(int e_id, int dst) => void {
             if !g_cli_unchecked {
                 a32_orr_rr(A32_IP, A32_R2, A32_R3); a32_cmp_imm8(A32_IP, 0);
                 int nz = a32_new_label(); a32_bcc(A32_CC_NE, nz); a32_emit_panic(1, e.line); a32_bind_label(nz);
+                if !is_u {
+                    int no_ov = a32_new_label();
+                    a32_mov_imm(A32_IP, -1);
+                    a32_cmp_rr(A32_R2, A32_IP); a32_bcc(A32_CC_NE, no_ov);
+                    a32_cmp_rr(A32_R3, A32_IP); a32_bcc(A32_CC_NE, no_ov);
+                    a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_NE, no_ov);
+                    a32_mov_imm(A32_IP, -2147483648);
+                    a32_cmp_rr(A32_R1, A32_IP); a32_bcc(A32_CC_NE, no_ov);
+                    a32_emit_panic(2, e.line);
+                    a32_bind_label(no_ov);
+                }
             }
             a32_sub_imm(A32_SP, A32_SP, 16);
             a32_str(A32_R0, A32_SP, 0); a32_str(A32_R1, A32_SP, 4); a32_str(A32_R2, A32_SP, 8); a32_str(A32_R3, A32_SP, 12);
@@ -709,25 +777,65 @@ fn a32_expr(int e_id, int dst) => void {
         if tk == TY_FLOAT {
             if sk == TY_FLOAT { a32_copy_mem(A32_FP, dst, A32_FP, ss, 8); }
             else if sk == TY_F32 { a32_ldr(A32_R0, A32_FP, ss); a32_vmov_s_r(0, A32_R0); a32_vcvt_f64_f32(0, 0); a32_vmov_rr_d(A32_R0, A32_R1, 0); a32_str(A32_R0, A32_FP, dst); a32_str(A32_R1, A32_FP, dst + 4); }
-            else { a32_load_i64_mem(A32_FP, ss, sty); a32_vmov_s_r(0, A32_R0); a32_vcvt_f64_s32(0, 0); a32_vmov_rr_d(A32_R0, A32_R1, 0); a32_str(A32_R0, A32_FP, dst); a32_str(A32_R1, A32_FP, dst + 4); }
+            else {
+                a32_load_i64_mem(A32_FP, ss, sty);
+                a32_sub_imm(A32_SP, A32_SP, 8); a32_str(A32_R0, A32_SP, 0); a32_str(A32_R1, A32_SP, 4);
+                a32_bl(if a32_is_unsigned(sty) { ra32_u64_to_f64 } else { ra32_i64_to_f64 });
+                a32_add_imm(A32_SP, A32_SP, 8);
+                a32_vmov_rr_d(A32_R0, A32_R1, 0); a32_str(A32_R0, A32_FP, dst); a32_str(A32_R1, A32_FP, dst + 4);
+            }
             return;
         }
         if tk == TY_F32 {
             if sk == TY_F32 { a32_copy_mem(A32_FP, dst, A32_FP, ss, 4); }
             else if sk == TY_FLOAT { a32_ldr(A32_R0, A32_FP, ss); a32_ldr(A32_R1, A32_FP, ss + 4); a32_vmov_d_rr(0, A32_R0, A32_R1); a32_vcvt_f32_f64(0, 0); a32_vmov_r_s(A32_R0, 0); a32_str(A32_R0, A32_FP, dst); }
-            else { a32_load_i64_mem(A32_FP, ss, sty); a32_vmov_s_r(0, A32_R0); a32_vcvt_f64_s32(0, 0); a32_vcvt_f32_f64(0, 0); a32_vmov_r_s(A32_R0, 0); a32_str(A32_R0, A32_FP, dst); }
+            else {
+                a32_load_i64_mem(A32_FP, ss, sty);
+                a32_sub_imm(A32_SP, A32_SP, 8); a32_str(A32_R0, A32_SP, 0); a32_str(A32_R1, A32_SP, 4);
+                a32_bl(if a32_is_unsigned(sty) { ra32_u64_to_f64 } else { ra32_i64_to_f64 });
+                a32_add_imm(A32_SP, A32_SP, 8);
+                a32_vcvt_f32_f64(0, 0); a32_vmov_r_s(A32_R0, 0); a32_str(A32_R0, A32_FP, dst);
+            }
             return;
         }
         if sk == TY_FLOAT || sk == TY_F32 {
-            if sk == TY_F32 { a32_ldr(A32_R0, A32_FP, ss); a32_vmov_s_r(0, A32_R0); a32_vcvt_f64_f32(0, 0); }
-            else { a32_ldr(A32_R0, A32_FP, ss); a32_ldr(A32_R1, A32_FP, ss + 4); a32_vmov_d_rr(0, A32_R0, A32_R1); }
-            a32_vcvt_s32_f64(0, 0); a32_vmov_r_s(A32_R0, 0); a32_asr_imm(A32_R1, A32_R0, 31);
+            if sk == TY_F32 { a32_ldr(A32_R0, A32_FP, ss); a32_vmov_s_r(0, A32_R0); a32_vcvt_f64_f32(0, 0); a32_vmov_rr_d(A32_R0, A32_R1, 0); }
+            else { a32_ldr(A32_R0, A32_FP, ss); a32_ldr(A32_R1, A32_FP, ss + 4); }
+            a32_sub_imm(A32_SP, A32_SP, 8); a32_str(A32_R0, A32_SP, 0); a32_str(A32_R1, A32_SP, 4);
+            a32_bl(if a32_is_unsigned(ty) { ra32_f64_to_u64 } else { ra32_f64_to_i64 });
+            a32_add_imm(A32_SP, A32_SP, 8);
             a32_store_i64_mem(A32_FP, dst, ty); return;
         }
         if sk == TY_CLASS && tk == TY_INTERFACE {
             int cid = g_types[sty].inner;
             a32_add_imm(A32_R0, A32_FP, ss); a32_str(A32_R0, A32_FP, dst);
             a32_mov_reloc(A32_R0, A32_REL_DATA, a32_class_itmap_off[cid]); a32_str(A32_R0, A32_FP, dst + 4); return;
+        }
+        if sk == TY_PTR && tk == TY_INTERFACE && a32_ty_kind(g_types[sty].inner) == TY_CLASS {
+            a32_emit_ptr_to_iface(ss, dst, g_types[ty].inner);
+            return;
+        }
+        if sk == TY_PTR && tk == TY_PTR && a32_ty_kind(g_types[sty].inner) == TY_CLASS && a32_ty_kind(g_types[ty].inner) == TY_CLASS {
+            int src_cid = g_types[g_types[sty].inner].inner;
+            int tgt_cid = g_types[g_types[ty].inner].inner;
+            if tgt_cid != src_cid && class_is_subclass_of(tgt_cid, src_cid) {
+                int lp = a32_new_label(); int ok = a32_new_label(); int fail = a32_new_label(); int dn = a32_new_label();
+                a32_ldr(A32_R4, A32_FP, ss);
+                a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_EQ, fail);
+                a32_ldr(A32_R0, A32_R4, 0); a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, fail);
+                a32_ldr(A32_R0, A32_R0, 0);
+                a32_bind_label(lp);
+                a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, fail);
+                a32_ldr(A32_R1, A32_R0, 0);
+                a32_mov_imm(A32_IP, tgt_cid + 1);
+                a32_cmp_rr(A32_R1, A32_IP); a32_bcc(A32_CC_EQ, ok);
+                a32_ldr(A32_R0, A32_R0, 4);
+                a32_b(lp);
+                a32_bind_label(ok); a32_str(A32_R4, A32_FP, dst); a32_b(dn);
+                a32_bind_label(fail); a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_FP, dst);
+                a32_bind_label(dn);
+                return;
+            }
         }
         if xl_is_aggregate(ty) && xl_is_aggregate(sty) { a32_copy_mem(A32_FP, dst, A32_FP, ss, a32_ty_size(ty)); return; }
         a32_load_i64_mem(A32_FP, ss, sty); a32_store_i64_mem(A32_FP, dst, ty); return;
@@ -743,7 +851,39 @@ fn a32_expr(int e_id, int dst) => void {
         return;
     }
     if k == EX_ENUM {
-        if dst == 0 { return; } int item = g_types[ty].inner; a32_zero_slot(dst, a32_ty_size(ty));
+        if e.field_kind == 2 && e.call_fn_id >= 0 {
+            IntBuf aslots = ib_new(); IntBuf atys = ib_new();
+            int cp_s = g_fns[e.call_fn_id].params_start;
+            int cp_l = g_fns[e.call_fn_id].params_len;
+            int i = 0;
+            while i < e.list_len {
+                int ae = g_ints[e.list_start + i];
+                int aty = g_exprs[ae].ty;
+                int pty = if i < cp_l { g_params[g_ints[cp_s + i]].ty } else { aty };
+                int s = a32_tmp_slot(pty);
+                a32_expr_coerced(ae, s, pty);
+                ib_push(&aslots, s); ib_push(&atys, pty);
+                i += 1;
+            }
+            bool agg_ret = xl_is_aggregate(ty);
+            int out_dst = if agg_ret && dst == 0 { a32_tmp_slot(ty) } else { dst };
+            int clean = 0;
+            i = aslots.len - 1;
+            while i >= 0 { clean += a32_push_slot_arg(aslots.data[i], atys.data[i]); i -= 1; }
+            if agg_ret { a32_add_imm(A32_R0, A32_FP, out_dst); a32_push_r(A32_R0); clean += 4; }
+            ib_free(&aslots); ib_free(&atys);
+            a32_bl(a32_fn_lbl[e.call_fn_id]);
+            if clean > 0 { a32_add_imm(A32_SP, A32_SP, clean); }
+            a32_store_return(dst, ty, agg_ret);
+            return;
+        }
+        if dst == 0 { return; }
+        if e.field_kind == 1 && e.sym_id >= 0 {
+            a32_load_sym_addr(A32_R0, e.sym_id);
+            a32_copy_mem(A32_FP, dst, A32_R0, 0, a32_ty_size(ty));
+            return;
+        }
+        int item = g_types[ty].inner; a32_zero_slot(dst, a32_ty_size(ty));
         a32_mov_imm(A32_R0, e.enum_vidx); a32_str(A32_R0, A32_FP, dst);
         if e.list_len > 0 { a32_expr(g_ints[e.list_start], dst + xl_enum_payload_offset(item)); }
         return;
@@ -790,9 +930,34 @@ fn a32_expr(int e_id, int dst) => void {
     }
     if k == EX_BLOCK { a32_block_into(e.a, dst, e_id); return; }
     if k == EX_TRY_BLOCK {
+        int ret_item = g_types[ty].inner;
+        int v_ok = g_ints[g_items[ret_item].list_start];
+        int ok_ty = g_variants[v_ok].payload_ty;
+        int ok_sz = a32_ty_size(ok_ty);
         int pa = a32_try_active; int pd = a32_try_end_lbl; int pdst = a32_try_dst;
         a32_try_active = 1; a32_try_end_lbl = a32_new_label(); a32_try_dst = dst;
-        a32_block(e.a, dst); a32_bind_label(a32_try_end_lbl);
+        if e.a >= 0 && e.a < g_blocks_len {
+            BlockNode blk = g_blocks[e.a];
+            int bi = 0;
+            while bi < blk.stmts_len {
+                a32_stmt(g_ints[blk.stmts_start + bi]);
+                bi += 1;
+            }
+            if blk.tail_expr >= 0 {
+                int ok_tmp = if ok_sz > 0 { a32_tmp_slot(ok_ty) } else { 0 };
+                a32_expr_coerced(blk.tail_expr, ok_tmp, ok_ty);
+                if dst != 0 {
+                    a32_zero_slot(dst, a32_ty_size(ty));
+                    if ok_sz > 0 {
+                        a32_copy_mem(A32_FP, dst + xl_enum_payload_offset(ret_item), A32_FP, ok_tmp, ok_sz);
+                    }
+                }
+            } else if dst != 0 {
+                a32_zero_slot(dst, a32_ty_size(ty));
+            }
+        }
+        a32_emit_dplan(DEF_EXPR_BLOCK, e_id);
+        a32_bind_label(a32_try_end_lbl);
         a32_try_active = pa; a32_try_end_lbl = pd; a32_try_dst = pdst; return;
     }
     if k == EX_TRY {
@@ -801,7 +966,7 @@ fn a32_expr(int e_id, int dst) => void {
         a32_ldr(A32_R0, A32_FP, tmp); a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, ok);
         if a32_try_active != 0 {
             if a32_try_dst != 0 { a32_mov_imm(A32_R0, 1); a32_str(A32_R0, A32_FP, a32_try_dst); a32_copy_mem(A32_FP, a32_try_dst + poff, A32_FP, tmp + poff, a32_ty_size(rty) - poff); }
-            a32_b(a32_try_end_lbl);
+            a32_emit_dplan(DEF_TRY, e_id); a32_b(a32_try_end_lbl);
         } else {
             if a32_ret_is_agg != 0 { a32_ldr(A32_R4, A32_FP, a32_sret_off); a32_mov_imm(A32_R0, 1); a32_str(A32_R0, A32_R4, 0); a32_copy_mem(A32_R4, poff, A32_FP, tmp + poff, a32_ty_size(rty) - poff); }
             a32_emit_dplan(DEF_TRY, e_id); a32_b(a32_ret_lbl);
@@ -882,7 +1047,28 @@ fn a32_expr(int e_id, int dst) => void {
         }
         if dst != 0 { a32_ldr(A32_R0, A32_FP, ps); a32_str(A32_R0, A32_FP, dst); } return;
     }
-    if k == EX_IS { int ss = a32_tmp_slot(g_exprs[e.a].ty); a32_expr(e.a, ss); if dst != 0 { a32_mov_imm(A32_R0, 0); a32_strb(A32_R0, A32_FP, dst); } return; }
+    if k == EX_IS {
+        int target_cid = e.enum_id;
+        int ss = a32_tmp_slot(g_exprs[e.a].ty); a32_expr(e.a, ss);
+        if dst != 0 {
+            int lp = a32_new_label(); int ok = a32_new_label(); int fail = a32_new_label(); int dn = a32_new_label();
+            a32_ldr(A32_R0, A32_FP, ss);
+            a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, fail);
+            a32_ldr(A32_R0, A32_R0, 0); a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, fail);
+            a32_ldr(A32_R0, A32_R0, 0);
+            a32_bind_label(lp);
+            a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, fail);
+            a32_ldr(A32_R1, A32_R0, 0);
+            a32_mov_imm(A32_IP, target_cid + 1);
+            a32_cmp_rr(A32_R1, A32_IP); a32_bcc(A32_CC_EQ, ok);
+            a32_ldr(A32_R0, A32_R0, 4);
+            a32_b(lp);
+            a32_bind_label(ok); a32_mov_imm(A32_R0, 1); a32_strb(A32_R0, A32_FP, dst); a32_b(dn);
+            a32_bind_label(fail); a32_mov_imm(A32_R0, 0); a32_strb(A32_R0, A32_FP, dst);
+            a32_bind_label(dn);
+        }
+        return;
+    }
 }
 
 fn a32_emit_drop_at_ptr(int ty_id, int ptr_slot, int depth) => void {
@@ -1027,7 +1213,40 @@ fn a32_stmt(int sid) => void {
     StmtNode s = g_stmts[sid];
     if g_dwarf_enabled && s.line > 0 { dw_add_line(a32_code_len, a32_cur_file_idx, s.line, s.col); }
     int k = s.kind;
-    if k == ST_ASM { diag_error("E0251", "inline @asm is not yet supported on ARM32 targets", s.line, s.col); a32_failed = 1; return; }
+    if k == ST_ASM {
+        int asm_id = s.a;
+        if asm_id < 0 || asm_id >= g_asm_stmts_len { return; }
+        AsmStmt a = g_asm_stmts[asm_id];
+        if a.target != "arm" {
+            diag_error("E0411", str_concat("backend target mismatch for @asm target: ", a.target), s.line, s.col);
+            a32_failed = 1;
+            return;
+        }
+        *AsmResolvedSym rsyms = null;
+        if a.ref_len > 0 {
+            rsyms = alloc(a.ref_len * sizeof(AsmResolvedSym)) as *AsmResolvedSym;
+            int ri = 0;
+            while ri < a.ref_len {
+                AsmSymRef rf = g_asm_refs[a.ref_start + ri];
+                int roff = 0;
+                int rlbl = -1;
+                if rf.kind == ASM_REF_VAR { roff = a32_sym_slot(rf.sym_id); }
+                else if rf.kind == ASM_REF_GLOBAL { roff = a32_global_off[rf.sym_id]; }
+                else { rlbl = a32_fn_lbl[rf.sym_id]; }
+                rsyms[ri] = AsmResolvedSym {
+                    name: rf.name, kind: rf.kind, offset: roff, label_id: rlbl, byte_size: rf.byte_size,
+                };
+                ri += 1;
+            }
+        }
+        ok_a, aerr, al, ac = a32asm_emit_block(a.body, a.line, a.col, rsyms, a.ref_len);
+        if rsyms != null { free(rsyms as *u8); }
+        if !ok_a {
+            diag_error("E0411", aerr, al, ac);
+            a32_failed = 1;
+        }
+        return;
+    }
     if k == ST_LABEL { a32_bind_label(a32_ensure_goto(s.sym_id)); return; }
     if k == ST_GOTO { a32_emit_dplan(DEF_GOTO, sid); a32_b(a32_ensure_goto(s.sym_id)); return; }
     if k == ST_BLOCK { a32_block(s.a, 0); a32_emit_dplan(DEF_BLOCK, sid); return; }
@@ -1089,6 +1308,21 @@ fn a32_stmt(int sid) => void {
             a32_umull(A32_R5, A32_R6, A32_R0, A32_R2); a32_mla(A32_R6, A32_R0, A32_R3, A32_R6); a32_mla(A32_R6, A32_R1, A32_R2, A32_R6);
             a32_mov_rr(A32_R0, A32_R5); a32_mov_rr(A32_R1, A32_R6);
         } else if op == TK_SLASHEQ || op == TK_PERCENTEQ {
+            if !g_cli_unchecked {
+                a32_orr_rr(A32_IP, A32_R2, A32_R3); a32_cmp_imm8(A32_IP, 0);
+                int nz = a32_new_label(); a32_bcc(A32_CC_NE, nz); a32_emit_panic(1, s.line); a32_bind_label(nz);
+                if !is_u {
+                    int no_ov = a32_new_label();
+                    a32_mov_imm(A32_IP, -1);
+                    a32_cmp_rr(A32_R2, A32_IP); a32_bcc(A32_CC_NE, no_ov);
+                    a32_cmp_rr(A32_R3, A32_IP); a32_bcc(A32_CC_NE, no_ov);
+                    a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_NE, no_ov);
+                    a32_mov_imm(A32_IP, -2147483648);
+                    a32_cmp_rr(A32_R1, A32_IP); a32_bcc(A32_CC_NE, no_ov);
+                    a32_emit_panic(2, s.line);
+                    a32_bind_label(no_ov);
+                }
+            }
             a32_sub_imm(A32_SP, A32_SP, 16);
             a32_str(A32_R0, A32_SP, 0); a32_str(A32_R1, A32_SP, 4); a32_str(A32_R2, A32_SP, 8); a32_str(A32_R3, A32_SP, 12);
             a32_bl(if op == TK_SLASHEQ { (if is_u { ra32_udiv64 } else { ra32_idiv64 }) } else { (if is_u { ra32_urem64 } else { ra32_irem64 }) });
@@ -1116,16 +1350,21 @@ fn a32_stmt(int sid) => void {
         if s.a >= 0 {
             ExprNode ce = g_exprs[s.a];
             if ce.kind == EX_CALL && (ce.call_kind == 0 || ce.call_kind == 1) && ce.call_fn_id >= 0 && ce.printf_interp_idx < 0 && ce.variadic_fixed < 0 {
-                cl = 0; int ai = 0;
+                cl = 0;
+                int dp_start = g_fns[ce.call_fn_id].params_start;
+                int dp_len = g_fns[ce.call_fn_id].params_len;
+                int ai = 0;
                 while ai < ce.list_len {
-                    int ae = g_ints[ce.list_start + ai]; int aty = g_exprs[ae].ty; int sl = a32_tmp_slot(aty); a32_expr(ae, sl);
+                    int ae = g_ints[ce.list_start + ai]; int aty = g_exprs[ae].ty;
+                    int pty = if ai < dp_len { g_params[g_ints[dp_start + ai]].ty } else { aty };
+                    int sl = a32_tmp_slot(pty); a32_expr_coerced(ae, sl, pty);
                     if a32_defer_cap_len >= a32_defer_cap_cap {
                         int nc = if a32_defer_cap_cap == 0 { 64 } else { a32_defer_cap_cap * 2 };
                         a32_defer_cap_slots = realloc_bytes(a32_defer_cap_slots as *u8, nc * 8) as *int;
                         a32_defer_cap_tys = realloc_bytes(a32_defer_cap_tys as *u8, nc * 8) as *int;
                         a32_defer_cap_cap = nc;
                     }
-                    a32_defer_cap_slots[a32_defer_cap_len] = sl; a32_defer_cap_tys[a32_defer_cap_len] = aty;
+                    a32_defer_cap_slots[a32_defer_cap_len] = sl; a32_defer_cap_tys[a32_defer_cap_len] = pty;
                     a32_defer_cap_len += 1; cl += 1; ai += 1;
                 }
             }
@@ -1192,7 +1431,13 @@ fn a32_stmt(int sid) => void {
         int ps = a32_tmp_slot(g_exprs[s.a].ty); a32_expr(s.a, ps); int skip = a32_new_label();
         a32_ldr(A32_R4, A32_FP, ps); a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_EQ, skip);
         int cid = g_types[g_types[g_exprs[s.a].ty].inner].inner;
-        if cid >= 0 && cid < g_classes_len && g_classes[cid].dtor_fn >= 0 { a32_push_r(A32_R4); a32_bl(a32_fn_lbl[g_classes[cid].dtor_fn]); a32_add_imm(A32_SP, A32_SP, 4); }
+        if cid >= 0 && cid < g_classes_len && g_classes[cid].is_polymorphic != 0 {
+            int nod = a32_new_label();
+            a32_ldr(A32_R0, A32_R4, 0); a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, nod);
+            a32_ldr(A32_R0, A32_R0, 4); a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, nod);
+            a32_push_r(A32_R4); a32_blx(A32_R0); a32_add_imm(A32_SP, A32_SP, 4);
+            a32_bind_label(nod);
+        } else if cid >= 0 && cid < g_classes_len && g_classes[cid].dtor_fn >= 0 { a32_push_r(A32_R4); a32_bl(a32_fn_lbl[g_classes[cid].dtor_fn]); a32_add_imm(A32_SP, A32_SP, 4); }
         a32_push_r(A32_R4); a32_bl(ra32_free); a32_add_imm(A32_SP, A32_SP, 4); a32_bind_label(skip); return;
     }
 }
@@ -1217,6 +1462,7 @@ fn a32_reset_fn(int fid) => void {
 
 fn a32_emit_fn_body(int fid) => void {
     FnInfo f = g_fns[fid]; a32_reset_fn(fid);
+    a32_set_panic_file(fid);
     a32_ret_ty = f.ret_ty; a32_ret_is_agg = if xl_is_aggregate(a32_ret_ty) { 1 } else { 0 };
     a32_sret_off = 8;
     a32_ret_slot = if a32_ty_kind(a32_ret_ty) != TY_VOID && a32_ty_kind(a32_ret_ty) != TY_NEVER { a32_tmp_slot(a32_ret_ty) } else { 0 };
@@ -1265,7 +1511,30 @@ fn a32_emit_fn_body(int fid) => void {
     else if f.kind == FN_LAMBDA { body_is_expr = g_exprs[f.item_or_expr].c; body_id = g_exprs[f.item_or_expr].b; }
     else if f.kind == FN_CLASS_METHOD { body_is_expr = g_cmethods[f.item_or_expr].body_is_expr; body_id = g_cmethods[f.item_or_expr].body_id; }
     else if f.kind == FN_CLASS_CTOR {
-        int cid = f.item_or_expr; ClassInfo c = g_classes[cid]; ClassDeclNode decl = g_cdecls[c.decl_id]; int fk = 0;
+        int cid = f.item_or_expr; ClassInfo c = g_classes[cid]; ClassDeclNode decl = g_cdecls[c.decl_id];
+        if c.base_class >= 0 && g_classes[c.base_class].ctor_fn >= 0 {
+            ClassInfo bc = g_classes[c.base_class];
+            IntBuf sslots = ib_new(); IntBuf stys = ib_new();
+            if decl.ctor_has_super != 0 {
+                int sk = 0;
+                while sk < decl.ctor_super_args_len {
+                    int aid = g_ints[decl.ctor_super_args_start + sk];
+                    int aty = g_exprs[aid].ty;
+                    int pty = if sk < bc.ctor_params_len { g_params[g_ints[bc.ctor_params_start + sk]].ty } else { aty };
+                    int sl = a32_tmp_slot(pty);
+                    a32_expr_coerced(aid, sl, pty);
+                    ib_push(&sslots, sl); ib_push(&stys, pty);
+                    sk += 1;
+                }
+            }
+            int clean = 0; int si = sslots.len - 1;
+            while si >= 0 { clean += a32_push_slot_arg(sslots.data[si], stys.data[si]); si -= 1; }
+            a32_ldr(A32_R0, A32_FP, 8); a32_push_r(A32_R0); clean += 4;
+            ib_free(&sslots); ib_free(&stys);
+            a32_bl(a32_fn_lbl[bc.ctor_fn]);
+            if clean > 0 { a32_add_imm(A32_SP, A32_SP, clean); }
+        }
+        int fk = 0;
         while fk < c.fields_len {
             ClassFieldInfo cf = g_sem_cfields[c.fields_start + fk];
             if cf.declaring_class == cid && cf.init_expr >= 0 {
@@ -1367,7 +1636,7 @@ fn a32_compile() => bool {
         FnInfo f = g_fns[i];
         if f.kind == FN_EXTERN && f.abi == "native" {
             int lbl = ra32_lookup_extern(f.name);
-            if lbl < 0 { diag_error("E0401", str_concat3("unknown native extern '", f.name, "' on linux-arm"), f.line, f.col); return false; }
+            if lbl < 0 { diag_set_mod(g_fn_mod[i]); diag_error("E0401", str_concat3("unknown native extern '", f.name, "' on linux-arm"), f.line, f.col); return false; }
             a32_fn_lbl[i] = lbl;
         } else if f.kind == FN_EXTERN && f.abi == "c" { a32_fn_lbl[i] = a32_new_label(); }
         else if (f.kind == FN_NORMAL && f.tp_len == 0) || f.kind == FN_MONO || f.kind == FN_LAMBDA
@@ -1385,24 +1654,59 @@ fn a32_compile() => bool {
     i = 0;
     while i < g_classes_len {
         ClassInfo c = g_classes[i]; a32_class_ti_off[i] = a32_alloc_data(24, 4);
-        if c.is_polymorphic != 0 {
-            a32_class_vt_off[i] = a32_alloc_data((2 + c.vtable_len) * 4, 4);
-            a32_add_reloc(a32_class_vt_off[i], A32_REL_DATA_TO_DATA, a32_class_ti_off[i]);
-            int vi = 0; while vi < c.vtable_len {
-                int mfid = g_sem_cmethods[c.vtable_start + vi].fn_id;
-                if mfid >= 0 && a32_fn_lbl[mfid] >= 0 { a32_add_reloc(a32_class_vt_off[i] + 8 + vi * 4, A32_REL_DATA_TO_CODE, a32_fn_lbl[mfid]); }
-                vi += 1;
-            }
-        }
+        if c.is_polymorphic != 0 { a32_class_vt_off[i] = a32_alloc_data((2 + c.vtable_len) * 4, 4); }
         if c.ifaces_len > 0 {
             a32_class_itmap_off[i] = a32_alloc_data(c.ifaces_len * 8, 4); int ii = 0;
             while ii < c.ifaces_len {
                 int cif = c.ifaces_start + ii; int mlen = g_sem_cifaces[cif].methods_len;
                 a32_ciface_it_off[cif] = a32_alloc_data(if mlen > 0 { mlen * 4 } else { 4 }, 4);
-                a32_add_reloc(a32_class_itmap_off[i] + ii * 8 + 4, A32_REL_DATA_TO_DATA, a32_ciface_it_off[cif]);
-                int mi = 0; while mi < mlen {
+                ii += 1;
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < g_classes_len {
+        ClassInfo c = g_classes[i];
+        int ti = a32_class_ti_off[i];
+        a32_data[ti] = ((i + 1) & 255) as u8; a32_data[ti + 1] = (((i + 1) >> 8) & 255) as u8;
+        a32_data[ti + 2] = (((i + 1) >> 16) & 255) as u8; a32_data[ti + 3] = (((i + 1) >> 24) & 255) as u8;
+        if c.base_class >= 0 { a32_add_reloc(ti + 4, A32_REL_DATA_TO_DATA, a32_class_ti_off[c.base_class]); }
+        int nroff = a32_add_str(c.name);
+        a32_add_reloc(ti + 8, A32_REL_DATA_TO_RODATA, nroff);
+        a32_data[ti + 12] = (c.name.len & 255) as u8; a32_data[ti + 13] = ((c.name.len >> 8) & 255) as u8;
+        a32_data[ti + 16] = (c.ifaces_len & 255) as u8; a32_data[ti + 17] = ((c.ifaces_len >> 8) & 255) as u8;
+        if c.ifaces_len > 0 { a32_add_reloc(ti + 20, A32_REL_DATA_TO_DATA, a32_class_itmap_off[i]); }
+        if c.is_polymorphic != 0 {
+            a32_add_reloc(a32_class_vt_off[i], A32_REL_DATA_TO_DATA, ti);
+            if c.dtor_fn >= 0 && a32_fn_lbl[c.dtor_fn] >= 0 {
+                a32_add_reloc(a32_class_vt_off[i] + 4, A32_REL_DATA_TO_CODE, a32_fn_lbl[c.dtor_fn]);
+            }
+            int vi = 0;
+            while vi < c.vtable_len {
+                int mfid = g_ints[c.vtable_start + vi];
+                if mfid >= 0 && a32_fn_lbl[mfid] >= 0 {
+                    a32_add_reloc(a32_class_vt_off[i] + 8 + vi * 4, A32_REL_DATA_TO_CODE, a32_fn_lbl[mfid]);
+                }
+                vi += 1;
+            }
+        }
+        if c.ifaces_len > 0 {
+            int ii = 0;
+            while ii < c.ifaces_len {
+                int cif = c.ifaces_start + ii;
+                int iid = g_sem_cifaces[cif].iface_id;
+                int io = a32_class_itmap_off[i] + ii * 8;
+                a32_data[io] = (iid & 255) as u8; a32_data[io + 1] = ((iid >> 8) & 255) as u8;
+                a32_data[io + 2] = ((iid >> 16) & 255) as u8; a32_data[io + 3] = ((iid >> 24) & 255) as u8;
+                a32_add_reloc(io + 4, A32_REL_DATA_TO_DATA, a32_ciface_it_off[cif]);
+                int mlen = g_sem_cifaces[cif].methods_len;
+                int mi = 0;
+                while mi < mlen {
                     int mfid = g_ints[g_sem_cifaces[cif].methods_start + mi];
-                    if mfid >= 0 && a32_fn_lbl[mfid] >= 0 { a32_add_reloc(a32_ciface_it_off[cif] + mi * 4, A32_REL_DATA_TO_CODE, a32_fn_lbl[mfid]); }
+                    if mfid >= 0 && a32_fn_lbl[mfid] >= 0 {
+                        a32_add_reloc(a32_ciface_it_off[cif] + mi * 4, A32_REL_DATA_TO_CODE, a32_fn_lbl[mfid]);
+                    }
                     mi += 1;
                 }
                 ii += 1;
@@ -1414,6 +1718,7 @@ fn a32_compile() => bool {
     int init_lbl = a32_new_label();
     int main_lbl = if g_entry_fn >= 0 { a32_fn_lbl[g_entry_fn] } else { init_lbl };
     bool main_ret_int = g_entry_fn >= 0 && a32_ty_kind(g_fns[g_entry_fn].ret_ty) == TY_INT;
+    la32_main_sret_sz = if g_entry_fn >= 0 && xl_is_aggregate(g_fns[g_entry_fn].ret_ty) { a32_ty_size(g_fns[g_entry_fn].ret_ty) } else { 0 };
     la32_emit(init_lbl, main_lbl, main_ret_int);
 
     a32_reset_fn(-1);

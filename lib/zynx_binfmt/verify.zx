@@ -1822,6 +1822,36 @@ fn bv_verify_archive(*u8 data, int n, bool allow_no_gnu_stack, bool allow_no_asl
     return bv_ok();
 }
 
+fn bv_verify_zxd1(*u8 ptr, int len) => (bool, str) {
+    if len < 12 || ptr[0] != 90 || ptr[1] != 88 || ptr[2] != 68 || ptr[3] != 49 {
+        return bv_fail("zp: bad ZXD1 dependency TLV magic");
+    }
+    int ver = bf_u32(ptr, len, 4);
+    int cnt = bf_u32(ptr, len, 8);
+    if ver != 1 { return bv_fail("zp: unsupported ZXD1 version"); }
+    if cnt < 0 || cnt > 4096 { return bv_fail("zp: invalid ZXD1 dependency count"); }
+    int pos = 12;
+    int i = 0;
+    while i < cnt {
+        if pos + 4 > len { return bv_fail("zp: truncated ZXD1 name length"); }
+        int nlen = bf_u32(ptr, len, pos); pos += 4;
+        if nlen < 0 || !bv_u64_fits(pos, nlen + 5, len) { return bv_fail("zp: truncated ZXD1 entry"); }
+        pos += nlen;
+        int kind = ptr[pos] as int; pos += 1;
+        if kind > 2 { return bv_fail("zp: invalid ZXD1 dependency kind"); }
+        int vlen = bf_u32(ptr, len, pos); pos += 4;
+        if vlen < 0 || !bv_u64_fits(pos, vlen + 4, len) { return bv_fail("zp: truncated ZXD1 version"); }
+        pos += vlen;
+        int hlen = bf_u32(ptr, len, pos); pos += 4;
+        if (hlen != 0 && hlen != 64) || !bv_u64_fits(pos, hlen + 4, len) { return bv_fail("zp: invalid ZXD1 sha256 field"); }
+        pos += hlen;
+        pos += 4; // flags
+        i += 1;
+    }
+    if pos != len { return bv_fail("zp: trailing bytes in ZXD1 dependency TLV"); }
+    return bv_ok();
+}
+
 fn bv_skip_tlv(*u8 data, int start, int limit, str label) => (bool, int, str) {
     if start + 4 > limit {
         return (false, 0, bv_cat(label, ": truncated TLV count"));
@@ -1841,6 +1871,11 @@ fn bv_skip_tlv(*u8 data, int start, int limit, str label) => (bool, int, str) {
         }
         if (tag & 0x80000000) != 0 {
             return (false, 0, bv_cat(label, ": unknown critical extension tag"));
+        }
+        if tag == 1 && label == "zp header ext" {
+            ok_d, err_d = bv_verify_zxd1(&data[pos], elen);
+            if !ok_d { return (false, 0, err_d); }
+            str_free(err_d);
         }
         pos += elen;
         i += 1;

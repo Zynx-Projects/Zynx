@@ -179,7 +179,7 @@ fn explain_lookup(str code) => (bool, str, str, str, str) {
         return (true, "invalid async/await usage", "construct violates async fn or '.await' lowering rules", "use '.await' only on a direct async call inside a non-generic async fn", "int v = fetch().await;");
     }
     if code == "E0251" {
-        return (true, "invalid or mismatched @asm target", "@asm architecture is missing, unknown, or mismatches '--target'", "set @asm(\"x64\") or @asm(\"arm64\") matching the target", "@asm(\"x64\") { nop }");
+        return (true, "invalid or mismatched @asm target", "@asm architecture is missing, unknown, or mismatches '--target'", "set @asm(\"x64\"), @asm(\"arm64\"), @asm(\"x86\"), or @asm(\"arm\") matching the target", "@asm(\"x64\") { nop }");
     }
     if code == "E0252" {
         return (true, "use after move", "move-only value was already moved or dropped, or moved inside a loop", "borrow via pointer '*T', clone explicitly, or move after the loop", "useVal(&item);");

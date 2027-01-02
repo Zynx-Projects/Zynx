@@ -1,4 +1,4 @@
-# Zynx 运行时安全语义（v0.7.0）
+# Zynx 运行时安全语义（v0.7.1）
 
 本规范描述原生目标（`windows-x64`、`linux-x64`、`linux-arm64`、`macos-arm64`、`linux-x86`、`windows-x86`、`linux-arm`、`windows-arm`）与 WebAssembly 目标（`wasm32-browser`、`wasm32-wasi`）上的运行时行为。WASM 上安全陷阱通过 `__zx_panic_loc` 向 stderr 输出诊断并以退出码 `101` 结束（浏览器宿主通过 `ZynxExit` 异常展开调用栈并保留退出码）。实现位于 `compiler_zx/native/codegen_*.zx` 及对应运行时。
 

@@ -372,7 +372,7 @@ fn pkg_build_zxa1(*ArchiveList entries) => str {
 }
 
 fn pkg_emit_zpx1(str pkg_name, str source_lf, str bundle_zxa1) => str {
-    str comp_ver = "zynxc-0.7.0";
+    str comp_ver = "zynxc-0.7.1";
     // interface_sha256 = sha256(abi_version || target_id=0 || source)
     StrBuf iface_in = sb_new();
     pkg_push_u32(&iface_in, 1);
@@ -719,21 +719,42 @@ fn pkg_parse_toml_deps(str text, *LockPkgList out) => void {
         str ver = "";
         str src = "local";
         int vp = 0;
-        while vp + 7 < rhs.len {
-            if pkg_slice(rhs, vp, vp + 7) == "version" {
-                int eq = pkg_find_byte(rhs, 61, vp + 7);
-                if eq >= 0 {
-                    int q0 = pkg_find_byte(rhs, 34, eq + 1);
-                    if q0 >= 0 {
-                        int q1 = pkg_find_byte(rhs, 34, q0 + 1);
-                        if q1 > q0 { ver = pkg_slice(rhs, q0 + 1, q1); }
+        str sha_v = "";
+        str trhs = pkg_trim(rhs);
+        if trhs.len >= 2 && trhs[0] == 34 {
+            ver = pkg_unquote(trhs);
+        } else {
+            while vp + 7 < rhs.len {
+                if pkg_slice(rhs, vp, vp + 7) == "version" {
+                    int eq = pkg_find_byte(rhs, 61, vp + 7);
+                    if eq >= 0 {
+                        int q0 = pkg_find_byte(rhs, 34, eq + 1);
+                        if q0 >= 0 {
+                            int q1 = pkg_find_byte(rhs, 34, q0 + 1);
+                            if q1 > q0 { ver = pkg_slice(rhs, q0 + 1, q1); }
+                        }
                     }
+                    break;
                 }
-                break;
+                vp += 1;
             }
-            vp += 1;
+            int sp = 0;
+            while sp + 6 < rhs.len {
+                if pkg_slice(rhs, sp, sp + 6) == "sha256" {
+                    int eq = pkg_find_byte(rhs, 61, sp + 6);
+                    if eq >= 0 {
+                        int q0 = pkg_find_byte(rhs, 34, eq + 1);
+                        if q0 >= 0 {
+                            int q1 = pkg_find_byte(rhs, 34, q0 + 1);
+                            if q1 - (q0 + 1) == 64 { sha_v = pkg_slice(rhs, q0 + 1, q1); }
+                        }
+                    }
+                    break;
+                }
+                sp += 1;
+            }
         }
-        lpl_push(out, LockPkg { name: name, version: ver, kind: "lib", source: src, sha256: "", path: pkg_concat("deps/", name) });
+        lpl_push(out, LockPkg { name: name, version: ver, kind: "lib", source: src, sha256: sha_v, path: pkg_concat("deps/", name) });
     }
 }
 
@@ -1084,15 +1105,16 @@ fn pkg_resolve_dep_hash_target(str root, str raw_dir) => str {
 // =========================================================================
 
 fn print_usage() => void {
-    print("zxpkg 0.7.0 - Offline local .zp library package tool (lib-only; no network features)\n\n");
+    print("zxpkg 0.7.1 - Offline local .zp library package tool (lib-only; no network features)\n\n");
     print("Usage:\n");
     print("  zxpkg pack [<entry.zx>] [--dir <dir>] [-o <out.zp>] [-L <dir>...] [-O0|-O1|-O2|-O3] [--with-source] [--recovery <1..10>] [--zynxc <bin>] [--std-dir <dir>] [--lock <file>]\n");
-    print("  zxpkg install <file.zp> [--project|--user|--global|--scope <s>] [--dir <dir>] [--sha256 <hex>] [--auto-repair]\n");
-    print("  zxpkg import <file.zp> [--project|--user|--global|--scope <s>] [--dir <dir>] [--sha256 <hex>] [--auto-repair]\n");
+    print("  zxpkg install <file.zp> [--project|--user|--global|--scope <s>] [--dir <dir>] [--sha256 <hex>] [--auto-repair] [--no-deps-check]\n");
+    print("  zxpkg import <file.zp> [--project|--user|--global|--scope <s>] [--dir <dir>] [--sha256 <hex>] [--auto-repair] [--no-deps-check]\n");
     print("  zxpkg uninstall <name> [--project|--user|--global|--scope <s>] [--dir <dir>]\n");
-    print("  zxpkg inspect <file.zp>                                      Inspect ZPX1 metadata, recovery info & ZXI1 public API\n");
+    print("  zxpkg deps [<name|file.zp>] [--project|--user|--global|--all|--scope <s>] [--dir <dir>] [--lock <file>] [--tree] [--optimize] [--json] [--include-std] [--no-system-pkgs] [--strict] [--check]\n");
+    print("  zxpkg inspect <file.zp>                                      Inspect ZPX1 metadata, recovery info, ZXI1 API & ZXD1 deps\n");
     print("  zxpkg repair <damaged.zp> [-o <out.zp>]                      Repair damaged ZPX1 using RS-GF256 recovery record\n");
-    print("  zxpkg verify [--project|--user|--global|--all|--scope <s>] [--dir <dir>] [--lock <file>]\n");
+    print("  zxpkg verify [--project|--user|--global|--all|--scope <s>] [--dir <dir>] [--lock <file>] [--no-deps-check] [--strict]\n");
     print("  zxpkg list [--project|--user|--global|--all|--scope <s>] [--dir <dir>] [--lock <file>]\n");
     print("  zxpkg init <name> [--dir <dir>]                              Scaffold zynx.pkg.json + src/main.zx\n");
     print("  zxpkg build [--dir <dir>] [--zynxc <bin>] [--std-dir <dir>]  Incremental cached build + lock update\n");
@@ -1280,6 +1302,9 @@ struct Zpx1Info {
     int raw_hash_off;
     int iface_off;
     int data_off;
+    int has_zxd1;
+    int zxd1_off;
+    int zxd1_len;
 }
 
 fn zpx1_fail(str msg) => Zpx1Info {
@@ -1291,6 +1316,7 @@ fn zpx1_fail(str msg) => Zpx1Info {
         check_off: 0, tail_ext_off: 0, foff: 0,
         rec_pct: 0, rs_k: 0, rs_p: 0, num_stripes: 0, parity_off: 0, parity_len: 0,
         int_hash_off: 0, iface_hash_off: 0, raw_hash_off: 0, iface_off: 0, data_off: 0,
+        has_zxd1: 0, zxd1_off: 0, zxd1_len: 0,
     };
 }
 
@@ -1403,6 +1429,11 @@ fn zpx1_parse_header_and_footer(*u8 b, int blen) => Zpx1Info {
         pos += 8;
         if elen < 0 || pos + elen > check_off { info.ok = false; info.err = "header ext overflow"; return info; }
         if (tag & 0x80000000) != 0 { info.ok = false; info.err = "unknown critical header extension"; return info; }
+        if tag == 1 {
+            info.has_zxd1 = 1;
+            info.zxd1_off = pos;
+            info.zxd1_len = elen;
+        }
         pos += elen;
         ei += 1;
     }
@@ -1632,7 +1663,1221 @@ fn cmd_pack(str entry, str dir, str out_zp, str zynxc, str std_dir, str lock_pat
     return 0;
 }
 
-fn cmd_install_scoped(str zp_path, int scope, str dir, str expected_sha, bool auto_repair) => int {
+// =========================================================================
+// SemVer 2.0 Parsing & Range Matching (`^`, `~`, `>=`, `<=`, `>`, `<`, `=`, `*`)
+// =========================================================================
+
+struct PkgSemVer {
+    bool ok;
+    int major;
+    int minor;
+    int patch;
+    str pre;
+}
+
+fn pkg_sv_is_digit(u8 c) => bool {
+    return c >= 48 && c <= 57;
+}
+
+fn pkg_sv_parse_num(str s, int pos) => (bool, int, int) {
+    if pos >= s.len || !pkg_sv_is_digit(s[pos]) { return (false, 0, pos); }
+    int acc = 0;
+    while pos < s.len && pkg_sv_is_digit(s[pos]) {
+        acc = acc * 10 + ((s[pos] - 48) as int);
+        pos += 1;
+    }
+    return (true, acc, pos);
+}
+
+fn pkg_semver_parse(str raw) => PkgSemVer {
+    str s = pkg_trim(raw);
+    if s.len > 0 && (s[0] == 118 || s[0] == 86) {
+        s = pkg_slice(s, 1, s.len);
+    }
+    // Strip optional build metadata (+...)
+    int plus = pkg_find_byte(s, 43, 0);
+    if plus >= 0 { s = pkg_slice(s, 0, plus); }
+    if s.len == 0 { return PkgSemVer { ok: false, major: 0, minor: 0, patch: 0, pre: "" }; }
+    ok1, maj, p1 = pkg_sv_parse_num(s, 0);
+    if !ok1 { return PkgSemVer { ok: false, major: 0, minor: 0, patch: 0, pre: "" }; }
+    int min_v = 0;
+    int pat_v = 0;
+    int cur = p1;
+    if cur < s.len && s[cur] == 46 {
+        ok2, mv, p2 = pkg_sv_parse_num(s, cur + 1);
+        if !ok2 { return PkgSemVer { ok: false, major: 0, minor: 0, patch: 0, pre: "" }; }
+        min_v = mv; cur = p2;
+        if cur < s.len && s[cur] == 46 {
+            ok3, pv, p3 = pkg_sv_parse_num(s, cur + 1);
+            if !ok3 { return PkgSemVer { ok: false, major: 0, minor: 0, patch: 0, pre: "" }; }
+            pat_v = pv; cur = p3;
+        }
+    }
+    str pre = "";
+    if cur < s.len && s[cur] == 45 {
+        pre = pkg_slice(s, cur + 1, s.len);
+    } else if cur != s.len {
+        return PkgSemVer { ok: false, major: 0, minor: 0, patch: 0, pre: "" };
+    }
+    return PkgSemVer { ok: true, major: maj, minor: min_v, patch: pat_v, pre: pre };
+}
+
+fn pkg_sv_all_digits(str s) => bool {
+    if s.len == 0 { return false; }
+    int i = 0;
+    while i < s.len {
+        if !pkg_sv_is_digit(s[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn pkg_sv_cmp_pre(str a, str b) => int {
+    if a == b { return 0; }
+    if a.len == 0 { return 1; }  // release > prerelease
+    if b.len == 0 { return -1; }
+    int pa = 0;
+    int pb = 0;
+    while pa < a.len && pb < b.len {
+        int ea = pa;
+        while ea < a.len && a[ea] != 46 { ea += 1; }
+        int eb = pb;
+        while eb < b.len && b[eb] != 46 { eb += 1; }
+        str sa = pkg_slice(a, pa, ea);
+        str sb = pkg_slice(b, pb, eb);
+        if sa != sb {
+            bool da = pkg_sv_all_digits(sa);
+            bool db = pkg_sv_all_digits(sb);
+            if da && db {
+                ok_a, na, _a = pkg_sv_parse_num(sa, 0);
+                ok_b, nb, _b = pkg_sv_parse_num(sb, 0);
+                return if na < nb { -1 } else { 1 };
+            }
+            if da && !db { return -1; }
+            if !da && db { return 1; }
+            return if pkg_str_lt(sa, sb) { -1 } else { 1 };
+        }
+        pa = if ea < a.len { ea + 1 } else { ea };
+        pb = if eb < b.len { eb + 1 } else { eb };
+    }
+    if pa < a.len { return 1; }
+    if pb < b.len { return -1; }
+    return 0;
+}
+
+fn pkg_semver_cmp(PkgSemVer a, PkgSemVer b) => int {
+    if a.major != b.major { return if a.major < b.major { -1 } else { 1 }; }
+    if a.minor != b.minor { return if a.minor < b.minor { -1 } else { 1 }; }
+    if a.patch != b.patch { return if a.patch < b.patch { -1 } else { 1 }; }
+    return pkg_sv_cmp_pre(a.pre, b.pre);
+}
+
+fn pkg_sv_match_clause(PkgSemVer av, str actual_raw, str raw_clause) => bool {
+    str c = pkg_trim(raw_clause);
+    if c.len == 0 || c == "*" || c == "x" || c == "X" { return true; }
+    if pkg_starts_with(c, "^") {
+        PkgSemVer rv = pkg_semver_parse(pkg_slice(c, 1, c.len));
+        if !rv.ok || !av.ok { return false; }
+        if pkg_semver_cmp(av, rv) < 0 { return false; }
+        PkgSemVer upper = PkgSemVer { ok: true, major: rv.major, minor: rv.minor, patch: rv.patch, pre: "" };
+        if rv.major > 0 { upper.major = rv.major + 1; upper.minor = 0; upper.patch = 0; }
+        else if rv.minor > 0 { upper.minor = rv.minor + 1; upper.patch = 0; }
+        else { upper.patch = rv.patch + 1; }
+        return pkg_semver_cmp(av, upper) < 0;
+    }
+    if pkg_starts_with(c, "~") {
+        PkgSemVer rv = pkg_semver_parse(pkg_slice(c, 1, c.len));
+        if !rv.ok || !av.ok { return false; }
+        if pkg_semver_cmp(av, rv) < 0 { return false; }
+        PkgSemVer upper = PkgSemVer { ok: true, major: rv.major, minor: rv.minor + 1, patch: 0, pre: "" };
+        return pkg_semver_cmp(av, upper) < 0;
+    }
+    if pkg_starts_with(c, ">=") {
+        PkgSemVer rv = pkg_semver_parse(pkg_slice(c, 2, c.len));
+        if !rv.ok || !av.ok { return false; }
+        return pkg_semver_cmp(av, rv) >= 0;
+    }
+    if pkg_starts_with(c, "<=") {
+        PkgSemVer rv = pkg_semver_parse(pkg_slice(c, 2, c.len));
+        if !rv.ok || !av.ok { return false; }
+        return pkg_semver_cmp(av, rv) <= 0;
+    }
+    if pkg_starts_with(c, ">") {
+        PkgSemVer rv = pkg_semver_parse(pkg_slice(c, 1, c.len));
+        if !rv.ok || !av.ok { return false; }
+        return pkg_semver_cmp(av, rv) > 0;
+    }
+    if pkg_starts_with(c, "<") {
+        PkgSemVer rv = pkg_semver_parse(pkg_slice(c, 1, c.len));
+        if !rv.ok || !av.ok { return false; }
+        return pkg_semver_cmp(av, rv) < 0;
+    }
+    if pkg_starts_with(c, "==") {
+        str rs = pkg_trim(pkg_slice(c, 2, c.len));
+        if !av.ok { return actual_raw == rs; }
+        PkgSemVer rv = pkg_semver_parse(rs);
+        return if rv.ok { pkg_semver_cmp(av, rv) == 0 } else { actual_raw == rs };
+    }
+    if pkg_starts_with(c, "=") {
+        str rs = pkg_trim(pkg_slice(c, 1, c.len));
+        if !av.ok { return actual_raw == rs; }
+        PkgSemVer rv = pkg_semver_parse(rs);
+        return if rv.ok { pkg_semver_cmp(av, rv) == 0 } else { actual_raw == rs };
+    }
+    if !av.ok { return actual_raw == c; }
+    PkgSemVer rv = pkg_semver_parse(c);
+    return if rv.ok { pkg_semver_cmp(av, rv) == 0 } else { actual_raw == c };
+}
+
+fn pkg_semver_satisfies(str actual, str req) => bool {
+    str r = pkg_trim(req);
+    if r.len == 0 || r == "*" { return true; }
+    PkgSemVer av = pkg_semver_parse(actual);
+    // Split on `,` or whitespace (skipping space directly after an operator like `>= 1.0.0`).
+    int i = 0;
+    int n = r.len;
+    while i < n {
+        while i < n && (r[i] == 32 || r[i] == 9 || r[i] == 44) { i += 1; }
+        if i >= n { break; }
+        int st = i;
+        // Include operator prefix plus any space before its operand.
+        if r[i] == 62 || r[i] == 60 || r[i] == 61 || r[i] == 94 || r[i] == 126 {
+            i += 1;
+            if i < n && r[i] == 61 { i += 1; }
+            while i < n && (r[i] == 32 || r[i] == 9) { i += 1; }
+        }
+        while i < n && r[i] != 32 && r[i] != 9 && r[i] != 44 { i += 1; }
+        str clause = pkg_slice(r, st, i);
+        if !pkg_sv_match_clause(av, actual, clause) { return false; }
+    }
+    return true;
+}
+
+// =========================================================================
+// Dependency Extraction (`ZXD1` primary + `ZXB1`/`ZXA1` legacy fallback)
+// & Full Graph Integrity / Minimal Import Analysis
+// =========================================================================
+
+struct PkgDepRec {
+    str name;
+    int kind;    // 0=pkg, 1=std, 2=attr (@dep/@bind)
+    str version; // SemVer or range expression
+    str sha256;
+    int flags;   // 1=declared, 2=imported, 4=optional
+}
+
+struct PkgDepRecList {
+    *PkgDepRec data;
+    int len;
+    int cap;
+}
+
+fn pdl_new() => PkgDepRecList { return PkgDepRecList { data: null, len: 0, cap: 0 }; }
+
+fn pdl_push(*PkgDepRecList l, PkgDepRec r) => void {
+    if l.len >= l.cap {
+        int nc = if l.cap == 0 { 16 } else { l.cap * 2 };
+        l.data = realloc_bytes(l.data as *u8, nc * sizeof(PkgDepRec)) as *PkgDepRec;
+        l.cap = nc;
+    }
+    l.data[l.len] = r;
+    l.len += 1;
+}
+
+fn pdl_free(*PkgDepRecList l) => void {
+    if l.data != null { free(l.data as *u8); l.data = null; }
+    l.len = 0; l.cap = 0;
+}
+
+fn pkg_dup_bytes(*u8 ptr, int len) => str {
+    if len <= 0 { return ""; }
+    *u8 buf = alloc(len + 1);
+    copy_bytes(buf, ptr, len);
+    buf[len] = 0;
+    return str_from_parts(buf, len);
+}
+
+fn pkg_dup_str(str s) => str {
+    return pkg_dup_bytes(s.ptr, s.len);
+}
+
+fn pkg_parse_zxd1(*u8 ptr, int len, *PkgDepRecList out) => bool {
+    if len < 12 || ptr[0] != 90 || ptr[1] != 88 || ptr[2] != 68 || ptr[3] != 49 { return false; }
+    if zc_read_u32(ptr, 4) != 1 { return false; }
+    int cnt = zc_read_u32(ptr, 8);
+    if cnt < 0 || cnt > 4096 { return false; }
+    int pos = 12;
+    int i = 0;
+    while i < cnt {
+        if pos + 4 > len { return false; }
+        int nl = zc_read_u32(ptr, pos); pos += 4;
+        if nl < 0 || pos + nl + 5 > len { return false; }
+        str nm = pkg_dup_bytes(&ptr[pos], nl); pos += nl;
+        int kd = ptr[pos] as int; pos += 1;
+        if kd > 2 { return false; }
+        int vl = zc_read_u32(ptr, pos); pos += 4;
+        if vl < 0 || pos + vl + 4 > len { return false; }
+        str vs = pkg_dup_bytes(&ptr[pos], vl); pos += vl;
+        int hl = zc_read_u32(ptr, pos); pos += 4;
+        if (hl != 0 && hl != 64) || pos + hl + 4 > len { return false; }
+        str hs = pkg_dup_bytes(&ptr[pos], hl); pos += hl;
+        int fl = zc_read_u32(ptr, pos); pos += 4;
+        pdl_push(out, PkgDepRec { name: nm, kind: kd, version: vs, sha256: hs, flags: fl });
+        i += 1;
+    }
+    return pos == len;
+}
+
+fn pkg_r_uleb(*u8 b, int n, *int pos) => (bool, int) {
+    int p = *pos;
+    int res = 0;
+    int shift = 0;
+    while p < n {
+        int bv = b[p] as int;
+        p += 1;
+        res = res | ((bv & 127) << shift);
+        if (bv & 128) == 0 {
+            *pos = p;
+            return (true, res);
+        }
+        shift += 7;
+        if shift > 60 { return (false, 0); }
+    }
+    return (false, 0);
+}
+
+fn pkg_dep_is_std_name(str sp) => bool {
+    if pkg_starts_with(sp, "std/") { return true; }
+    if sp == "mem" || sp == "arena" || sp == "rc" || sp == "option" || sp == "result" || sp == "scope"
+        || sp == "vec" || sp == "collections" || sp == "sort"
+        || sp == "string" || sp == "regex" || sp == "charset" || sp == "i18n" || sp == "json"
+        || sp == "io" || sp == "console" || sp == "fs" || sp == "dir" || sp == "path"
+        || sp == "os" || sp == "sys" || sp == "process" || sp == "ffi" || sp == "net"
+        || sp == "thread" || sp == "sync" || sp == "async" || sp == "poll"
+        || sp == "time" || sp == "tzdata" || sp == "math" || sp == "rand" || sp == "entropy"
+        || sp == "dbg" || sp == "prof" {
+        return true;
+    }
+    if pkg_starts_with(sp, "core/") || pkg_starts_with(sp, "collections/") || pkg_starts_with(sp, "text/")
+        || pkg_starts_with(sp, "io/") || pkg_starts_with(sp, "sys/") || pkg_starts_with(sp, "net/")
+        || pkg_starts_with(sp, "sync/") || pkg_starts_with(sp, "time/") || pkg_starts_with(sp, "math/")
+        || pkg_starts_with(sp, "diag/") {
+        return true;
+    }
+    return false;
+}
+
+fn pkg_dep_head(str sp) => str {
+    int sl = pkg_find_byte(sp, 47, 0);
+    if sl > 0 { return pkg_slice(sp, 0, sl); }
+    return sp;
+}
+
+fn pkg_dep_merge(*PkgDepRecList out, PkgDepRec r) => void {
+    int i = 0;
+    while i < out.len {
+        if out.data[i].name == r.name {
+            out.data[i].flags = out.data[i].flags | r.flags;
+            if out.data[i].version.len == 0 && r.version.len > 0 { out.data[i].version = pkg_dup_str(r.version); }
+            if out.data[i].sha256.len == 0 && r.sha256.len == 64 { out.data[i].sha256 = pkg_dup_str(r.sha256); }
+            if r.kind == 1 { out.data[i].kind = 1; }
+            return;
+        }
+        i += 1;
+    }
+    pdl_push(out, PkgDepRec {
+        name: pkg_dup_str(r.name),
+        kind: r.kind,
+        version: pkg_dup_str(r.version),
+        sha256: pkg_dup_str(r.sha256),
+        flags: r.flags,
+    });
+}
+
+// Reads dependencies from a `.zp` buffer: prefers Section 3 `ZXD1` (zero decompression);
+// falls back to `ZXB1` header raw imports + `ZXA1` `manifest.zm` for legacy `.zp` archives.
+fn zpx1_extract_deps(*u8 work, int wlen, Zpx1Info info, *PkgDepRecList out) => (bool, str) {
+    if info.has_zxd1 != 0 {
+        if pkg_parse_zxd1(&work[info.zxd1_off], info.zxd1_len, out) {
+            return (true, "ZXD1");
+        }
+        return (false, "malformed ZXD1");
+    }
+    // Legacy fallback: decompress data chunk to inspect ZXB1 header imports & ZXA1 manifest.zm
+    ok_d, draw, derr = zhf_decompress(&work[info.data_off], info.data_comp_len, info.data_raw_len);
+    if !ok_d { return (false, derr); }
+    int dpos = 0;
+    bool used_fallback = false;
+    while dpos + 8 <= draw.len {
+        int ctag = zc_read_u32(draw.data, dpos);
+        int clen = zc_read_u32(draw.data, dpos + 4);
+        dpos += 8;
+        if clen < 0 || dpos + clen > draw.len { break; }
+        if ctag == 1 && clen >= 8 {
+            *u8 p = &draw.data[dpos];
+            if p[0] == 90 && p[1] == 88 && p[2] == 66 && p[3] == 49 {
+                int rp = 8;
+                oks, sc = pkg_r_uleb(p, clen, &rp);
+                if oks && sc >= 0 && sc <= clen {
+                    *str strs = if sc > 0 { alloc(sc * sizeof(str)) as *str } else { null };
+                    bool ok_s = true;
+                    int si = 0;
+                    while si < sc {
+                        okl, sl = pkg_r_uleb(p, clen, &rp);
+                        if !okl || sl < 0 || rp + sl > clen { ok_s = false; break; }
+                        strs[si] = if sl > 0 { str_from_parts(&p[rp], sl) } else { "" };
+                        rp += sl;
+                        si += 1;
+                    }
+                    if ok_s {
+                        okm, mc = pkg_r_uleb(p, clen, &rp);
+                        if okm && mc >= 0 && mc <= clen {
+                            int mi = 0;
+                            while mi < mc {
+                                ok1, _a = pkg_r_uleb(p, clen, &rp);
+                                ok2, _b = pkg_r_uleb(p, clen, &rp);
+                                if !ok1 || !ok2 { ok_s = false; break; }
+                                mi += 1;
+                            }
+                        } else { ok_s = false; }
+                    }
+                    if ok_s {
+                        oki, ic = pkg_r_uleb(p, clen, &rp);
+                        if oki && ic >= 0 && ic <= clen {
+                            used_fallback = true;
+                            int ii = 0;
+                            while ii < ic {
+                                ok1, _lm = pkg_r_uleb(p, clen, &rp);
+                                ok2, sp_id = pkg_r_uleb(p, clen, &rp);
+                                ok3, _al = pkg_r_uleb(p, clen, &rp);
+                                if !ok1 || !ok2 || !ok3 { break; }
+                                if sp_id >= 0 && sp_id < sc {
+                                    str sp = pkg_normalize_slashes(strs[sp_id]);
+                                    if sp.len > 0 && !pkg_starts_with(sp, "./") && !pkg_starts_with(sp, "../") {
+                                        bool is_s = pkg_dep_is_std_name(sp);
+                                        str dn = pkg_dup_str(if is_s { sp } else { pkg_dep_head(sp) });
+                                        pkg_dep_merge(out, PkgDepRec { name: dn, kind: if is_s { 1 } else { 0 }, version: "", sha256: "", flags: 2 });
+                                    }
+                                }
+                                ii += 1;
+                            }
+                        }
+                    }
+                    if strs != null { free(strs as *u8); }
+                }
+            }
+        } else if ctag == 2 {
+            ArchiveList ent = al_new();
+            ZcBuf one = zc_buf_with_cap(clen + 8);
+            zc_buf_push_u32(&one, 2);
+            zc_buf_push_u32(&one, clen);
+            zc_buf_push_bytes(&one, &draw.data[dpos], clen);
+            ok_z, has_z, _ze = zpx1_extract_zxa1_chunk(one.data, one.len, &ent);
+            zc_buf_free(&one);
+            if ok_z && has_z {
+                int ei = 0;
+                while ei < ent.len {
+                    if ent.data[ei].rel == "manifest.zm" {
+                        LockPkgList mdeps = lpl_new();
+                        pkg_parse_toml_deps(ent.data[ei].content, &mdeps);
+                        int mi = 0;
+                        while mi < mdeps.len {
+                            LockPkg md = mdeps.data[mi];
+                            pkg_dep_merge(out, PkgDepRec {
+                                name: pkg_dup_str(md.name), kind: 0,
+                                version: pkg_dup_str(md.version), sha256: pkg_dup_str(md.sha256), flags: 1,
+                            });
+                            mi += 1;
+                        }
+                        lpl_free(&mdeps);
+                        used_fallback = true;
+                        break;
+                    }
+                    ei += 1;
+                }
+            }
+            al_free(&ent);
+        }
+        dpos += clen;
+    }
+    zc_buf_free(&draw);
+    return (true, if used_fallback { "ZXB1/ZXA1-fallback" } else { "none" });
+}
+
+fn pkg_scan_source_imports_text(str src, *PkgDepRecList out, *PkgStrList raw_specs) => void {
+    int pos = 0;
+    while pos < src.len {
+        int s0 = pos;
+        while pos < src.len && src[pos] != 10 { pos += 1; }
+        int s1 = pos;
+        if pos < src.len { pos += 1; }
+        str line = pkg_trim(pkg_slice(src, s0, s1));
+        if pkg_starts_with(line, "//") || !pkg_starts_with(line, "import ") { continue; }
+        str rest = pkg_trim(pkg_slice(line, 7, line.len));
+        if rest.len == 0 { continue; }
+        if rest[0] == 34 {
+            int q1 = pkg_find_byte(rest, 34, 1);
+            if q1 > 1 {
+                str sp = pkg_normalize_slashes(pkg_slice(rest, 1, q1));
+                if raw_specs != null {
+                    if raw_specs.len >= raw_specs.cap {
+                        int nc = if raw_specs.cap == 0 { 16 } else { raw_specs.cap * 2 };
+                        raw_specs.data = realloc_bytes(raw_specs.data as *u8, nc * sizeof(str)) as *str;
+                        raw_specs.cap = nc;
+                    }
+                    raw_specs.data[raw_specs.len] = pkg_dup_str(sp);
+                    raw_specs.len += 1;
+                }
+                if !pkg_starts_with(sp, "./") && !pkg_starts_with(sp, "../") {
+                    bool is_s = pkg_dep_is_std_name(sp);
+                    str dn = if is_s { sp } else { pkg_dep_head(sp) };
+                    pkg_dep_merge(out, PkgDepRec { name: dn, kind: if is_s { 1 } else { 0 }, version: "", sha256: "", flags: 2 });
+                }
+            }
+        } else {
+            // Rust-style `import std::io::console;` or `import a::b;`
+            int end = 0;
+            while end < rest.len && rest[end] != 59 && rest[end] != 32 && rest[end] != 123 { end += 1; }
+            str rpath = pkg_trim(pkg_slice(rest, 0, end));
+            if rpath.len > 0 {
+                // Convert `::` to `/`
+                StrBuf sb = sb_new();
+                int ri = 0;
+                while ri < rpath.len {
+                    if rpath[ri] == 58 && ri + 1 < rpath.len && rpath[ri + 1] == 58 {
+                        sb_push_byte(&sb, 47); ri += 2;
+                    } else {
+                        sb_push_byte(&sb, rpath[ri]); ri += 1;
+                    }
+                }
+                str sp = sb_clone_str(&sb);
+                sb_free(&sb);
+                if raw_specs != null {
+                    if raw_specs.len >= raw_specs.cap {
+                        int nc = if raw_specs.cap == 0 { 16 } else { raw_specs.cap * 2 };
+                        raw_specs.data = realloc_bytes(raw_specs.data as *u8, nc * sizeof(str)) as *str;
+                        raw_specs.cap = nc;
+                    }
+                    raw_specs.data[raw_specs.len] = pkg_dup_str(sp);
+                    raw_specs.len += 1;
+                }
+                if !pkg_starts_with(sp, "./") && !pkg_starts_with(sp, "../") {
+                    bool is_s = pkg_dep_is_std_name(sp);
+                    str dn = if is_s { sp } else { pkg_dep_head(sp) };
+                    pkg_dep_merge(out, PkgDepRec { name: dn, kind: if is_s { 1 } else { 0 }, version: "", sha256: "", flags: 2 });
+                }
+            }
+        }
+    }
+}
+
+fn pkg_scan_dir_deps(str pkg_dir, *PkgDepRecList out, *PkgStrList raw_specs) => void {
+    str mf = pkg_join(pkg_dir, "manifest.zm");
+    ok_m, mtext = try_read_file(mf);
+    if ok_m {
+        LockPkgList mdeps = lpl_new();
+        pkg_parse_toml_deps(mtext, &mdeps);
+        int i = 0;
+        while i < mdeps.len {
+            pkg_dep_merge(out, PkgDepRec { name: mdeps.data[i].name, kind: 0, version: mdeps.data[i].version, sha256: mdeps.data[i].sha256, flags: 1 });
+            i += 1;
+        }
+        lpl_free(&mdeps);
+        str_free(mtext);
+    }
+    PkgStrList files = PkgStrList { data: null, len: 0, cap: 0 };
+    pkg_collect_dep_files(pkg_dir, "", &files);
+    int fi = 0;
+    while fi < files.len {
+        str rel = files.data[fi];
+        if pkg_ends_with(rel, ".zx") && !pkg_starts_with(rel, "deps/") {
+            ok_s, st = try_read_file(pkg_join(pkg_dir, rel));
+            if ok_s {
+                pkg_scan_source_imports_text(st, out, raw_specs);
+                str_free(st);
+            }
+        }
+        fi += 1;
+    }
+    if files.data != null { free(files.data as *u8); }
+}
+
+struct DepNode {
+    str name;
+    str version;
+    str sha256;
+    str scope_label;
+    str path;
+    str source_fmt;
+    int status; // 0=ok, 1=missing, 2=tampered, 3=corrupted, 4=std
+    bool scanned;
+    PkgDepRecList deps;
+}
+
+struct DepEdge {
+    int from_n;
+    int to_n;
+    str name;
+    int kind;
+    str req_ver;
+    str req_sha;
+    int flags;
+}
+
+struct DepIssue {
+    str code; // MISSING | CORRUPTED | TAMPERED | VERSION_MISMATCH | SHA_MISMATCH | CYCLE | CONFLICT | UNDECLARED | UNUSED_DECLARED | OPTIONAL_MISSING
+    str pkg;
+    str detail;
+    bool blocking;
+}
+
+struct DepGraph {
+    *DepNode nodes;
+    int nodes_len;
+    int nodes_cap;
+    *DepEdge edges;
+    int edges_len;
+    int edges_cap;
+    *DepIssue issues;
+    int issues_len;
+    int issues_cap;
+    int raw_edges;
+    int dedup_edges;
+    int std_count;
+}
+
+fn dg_new() => DepGraph {
+    return DepGraph {
+        nodes: null, nodes_len: 0, nodes_cap: 0,
+        edges: null, edges_len: 0, edges_cap: 0,
+        issues: null, issues_len: 0, issues_cap: 0,
+        raw_edges: 0, dedup_edges: 0, std_count: 0,
+    };
+}
+
+fn dg_find(*DepGraph g, str name) => int {
+    int i = 0;
+    while i < g.nodes_len {
+        if g.nodes[i].name == name { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn dg_add_node(*DepGraph g, DepNode n) => int {
+    int ex = dg_find(g, n.name);
+    if ex >= 0 { return ex; }
+    if g.nodes_len >= g.nodes_cap {
+        int nc = if g.nodes_cap == 0 { 32 } else { g.nodes_cap * 2 };
+        g.nodes = realloc_bytes(g.nodes as *u8, nc * sizeof(DepNode)) as *DepNode;
+        g.nodes_cap = nc;
+    }
+    int id = g.nodes_len;
+    g.nodes[id] = n;
+    g.nodes_len += 1;
+    return id;
+}
+
+fn dg_add_edge(*DepGraph g, DepEdge e) => void {
+    g.raw_edges += 1;
+    int i = 0;
+    while i < g.edges_len {
+        if g.edges[i].from_n == e.from_n && g.edges[i].name == e.name {
+            g.dedup_edges += 1;
+            g.edges[i].flags = g.edges[i].flags | e.flags;
+            if g.edges[i].req_ver.len == 0 && e.req_ver.len > 0 { g.edges[i].req_ver = e.req_ver; }
+            if g.edges[i].req_sha.len == 0 && e.req_sha.len == 64 { g.edges[i].req_sha = e.req_sha; }
+            return;
+        }
+        i += 1;
+    }
+    if g.edges_len >= g.edges_cap {
+        int nc = if g.edges_cap == 0 { 64 } else { g.edges_cap * 2 };
+        g.edges = realloc_bytes(g.edges as *u8, nc * sizeof(DepEdge)) as *DepEdge;
+        g.edges_cap = nc;
+    }
+    g.edges[g.edges_len] = e;
+    g.edges_len += 1;
+}
+
+fn dg_add_issue(*DepGraph g, str code, str pkg, str detail, bool blocking) => void {
+    // Dedup identical (code, pkg, detail)
+    int i = 0;
+    while i < g.issues_len {
+        if g.issues[i].code == code && g.issues[i].pkg == pkg && g.issues[i].detail == detail { return; }
+        i += 1;
+    }
+    if g.issues_len >= g.issues_cap {
+        int nc = if g.issues_cap == 0 { 32 } else { g.issues_cap * 2 };
+        g.issues = realloc_bytes(g.issues as *u8, nc * sizeof(DepIssue)) as *DepIssue;
+        g.issues_cap = nc;
+    }
+    g.issues[g.issues_len] = DepIssue { code: code, pkg: pkg, detail: detail, blocking: blocking };
+    g.issues_len += 1;
+}
+
+fn dg_free(*DepGraph g) => void {
+    int i = 0;
+    while i < g.nodes_len { pdl_free(&g.nodes[i].deps); i += 1; }
+    if g.nodes != null { free(g.nodes as *u8); g.nodes = null; }
+    if g.edges != null { free(g.edges as *u8); g.edges = null; }
+    if g.issues != null { free(g.issues as *u8); g.issues = null; }
+}
+
+// Locates a package across project -> user -> global (respecting `no_sys`).
+// Returns (found, scope_label, dir_or_zp, version, actual_sha, status: 0=ok|2=tampered|3=corrupted, src_fmt, deps)
+fn pkg_locate_installed(str name, int base_scope, str dir, bool no_sys, *PkgDepRecList out_deps) => (bool, str, str, str, str, int, str) {
+    int si = 0;
+    while si < 3 {
+        int sc = if si == 0 { base_scope } else if si == 1 { PKG_SCOPE_USER } else { PKG_SCOPE_GLOBAL };
+        if si > 0 && no_sys { break; }
+        if si > 0 && sc == base_scope { si += 1; continue; }
+        str root = pkg_scope_root(sc, dir);
+        if root.len == 0 { si += 1; continue; }
+        bool is_proj = sc == PKG_SCOPE_PROJECT;
+        str pdir = if is_proj { pkg_join(pkg_join(root, "deps"), name) } else { pkg_join(root, name) };
+        if !is_dir(pdir) { si += 1; continue; }
+        str slabel = pkg_scope_label(sc);
+        str ver = "";
+        str lock_sha = "";
+        str lpath = if is_proj { pkg_join(root, "zynx.lock") } else { pkg_join(root, "registry.lock") };
+        ok_l, ltxt = try_read_file(lpath);
+        if ok_l && pkg_is_toml_lock(ltxt) {
+            LockPkgList lps = lpl_new();
+            pkg_parse_toml_lock(ltxt, &lps);
+            int li = 0;
+            while li < lps.len {
+                if lps.data[li].name == name {
+                    ver = pkg_dup_str(lps.data[li].version);
+                    lock_sha = pkg_dup_str(lps.data[li].sha256);
+                    break;
+                }
+                li += 1;
+            }
+            lpl_free(&lps);
+            str_free(ltxt);
+        }
+        str zp_file = pkg_join(pdir, pkg_concat(name, ".zp"));
+        if is_file(zp_file) {
+            ok_r, raw = try_read_file(zp_file);
+            if !ok_r { return (true, slabel, zp_file, ver, "", 3, "unreadable"); }
+            Zpx1Info zi = zpx1_parse_header_and_footer(raw.ptr, raw.len);
+            if !zi.ok {
+                str_free(raw);
+                return (true, slabel, zp_file, ver, "", 3, zi.err);
+            }
+            *u8 dig = alloc(32);
+            xsha256_slice(raw.ptr, 0, zi.check_off, dig, 0);
+            bool intact = zpx1_bytes_eq32(dig, raw.ptr, zi.int_hash_off);
+            free(dig);
+            str actual_sha = pkg_hash_hex(raw);
+            if ver.len == 0 { ver = pkg_dup_str(zi.pkg_ver); }
+            int st = if !intact { 3 } else if lock_sha.len == 64 && actual_sha != lock_sha { 2 } else { 0 };
+            ok_d, fmt = zpx1_extract_deps(raw.ptr, raw.len, zi, out_deps);
+            str_free(raw);
+            return (true, slabel, zp_file, ver, actual_sha, st, fmt);
+        }
+        // Extracted ZXA1 source directory
+        str mf_path = pkg_join(pdir, "manifest.zm");
+        if ver.len == 0 && file_exists(mf_path) {
+            ok_m, mtxt = try_read_file(mf_path);
+            if ok_m {
+                mn, mv, mk = pkg_parse_manifest_meta(mtxt);
+                if mv.len > 0 { ver = mv; }
+                str_free(mtxt);
+            }
+        }
+        ok_cs, _cerr = pkg_verify_checksums_dir(pdir);
+        int st = if ok_cs { 0 } else { 2 };
+        pkg_scan_dir_deps(pdir, out_deps, null);
+        return (true, slabel, pdir, ver, lock_sha, st, "dir");
+    }
+    return (false, "", "", "", "", 1, "missing");
+}
+
+fn dg_detect_cycles(*DepGraph g) => void {
+    int n = g.nodes_len;
+    if n == 0 { return; }
+    *int color = alloc(n * 8) as *int; // 0=white, 1=gray, 2=black
+    *int stk = alloc((n + 4) * 8) as *int;
+    *int stk_ei = alloc((n + 4) * 8) as *int;
+    int i = 0;
+    while i < n { color[i] = 0; i += 1; }
+    int s = 0;
+    while s < n {
+        if color[s] != 0 || g.nodes[s].status == 4 { s += 1; continue; }
+        int sp = 1;
+        color[s] = 1;
+        stk[0] = s;
+        stk_ei[0] = 0;
+        while sp > 0 {
+            int u = stk[sp - 1];
+            int ei = stk_ei[sp - 1];
+            int found_e = -1;
+            while ei < g.edges_len {
+                if g.edges[ei].from_n == u && g.edges[ei].to_n >= 0 && g.edges[ei].kind == 0 {
+                    found_e = ei;
+                    break;
+                }
+                ei += 1;
+            }
+            if found_e < 0 {
+                color[u] = 2;
+                sp -= 1;
+                continue;
+            }
+            stk_ei[sp - 1] = found_e + 1;
+            int v = g.edges[found_e].to_n;
+            if color[v] == 1 {
+                int k = sp - 1;
+                while k >= 0 && stk[k] != v { k -= 1; }
+                StrBuf cb = sb_new();
+                int ci = if k >= 0 { k } else { 0 };
+                while ci < sp {
+                    if ci > (if k >= 0 { k } else { 0 }) { sb_push(&cb, " -> "); }
+                    sb_push(&cb, g.nodes[stk[ci]].name);
+                    ci += 1;
+                }
+                sb_push(&cb, " -> ");
+                sb_push(&cb, g.nodes[v].name);
+                dg_add_issue(g, "CYCLE", g.nodes[v].name, sb_clone_str(&cb), true);
+                sb_free(&cb);
+            } else if color[v] == 0 {
+                color[v] = 1;
+                stk[sp] = v;
+                stk_ei[sp] = 0;
+                sp += 1;
+            }
+        }
+        s += 1;
+    }
+    free(color as *u8);
+    free(stk as *u8);
+    free(stk_ei as *u8);
+}
+
+// Expands graph transitively via iterative BFS, validates completeness, SemVer ranges, SHA & diamond conflicts.
+fn dg_expand_and_validate(*DepGraph g, int base_scope, str dir, bool no_sys, bool strict) => void {
+    int qi = 0;
+    while qi < g.nodes_len {
+        if g.nodes[qi].scanned || g.nodes[qi].status == 4 { qi += 1; continue; }
+        g.nodes[qi].scanned = true;
+        int di = 0;
+        while di < g.nodes[qi].deps.len {
+            PkgDepRec dr = g.nodes[qi].deps.data[di];
+            di += 1;
+            if dr.kind == 1 {
+                g.std_count += 1;
+                int sn = dg_add_node(g, DepNode {
+                    name: dr.name, version: "std", sha256: "", scope_label: "std",
+                    path: dr.name, source_fmt: "implicit", status: 4, scanned: true, deps: pdl_new(),
+                });
+                dg_add_edge(g, DepEdge { from_n: qi, to_n: sn, name: dr.name, kind: 1, req_ver: "", req_sha: "", flags: dr.flags });
+                continue;
+            }
+            if (dr.flags & 2) != 0 && (dr.flags & 1) == 0 && dr.kind == 0 && qi == 0 {
+                // Only flag UNDECLARED for direct package manifests when manifest exists.
+                dg_add_issue(g, "UNDECLARED", dr.name, pkg_concat("imported by ", g.nodes[qi].name), strict);
+            }
+            if (dr.flags & 1) != 0 && (dr.flags & 2) == 0 && dr.kind == 0 {
+                dg_add_issue(g, "UNUSED_DECLARED", dr.name, pkg_concat("declared in ", g.nodes[qi].name), strict);
+            }
+            int tn = dg_find(g, dr.name);
+            if tn < 0 {
+                PkgDepRecList cdeps = pdl_new();
+                found, slbl, ppath, ver, sha, st, fmt = pkg_locate_installed(dr.name, base_scope, dir, no_sys, &cdeps);
+                if !found {
+                    tn = dg_add_node(g, DepNode {
+                        name: dr.name, version: "", sha256: "", scope_label: "missing",
+                        path: "", source_fmt: "missing", status: 1, scanned: true, deps: cdeps,
+                    });
+                    bool is_opt = dr.kind == 2 || (dr.flags & 4) != 0;
+                    if is_opt {
+                        dg_add_issue(g, "OPTIONAL_MISSING", dr.name, pkg_concat("optional @dep/@bind referenced by ", g.nodes[qi].name), false);
+                    } else {
+                        dg_add_issue(g, "MISSING", dr.name, pkg_concat("required by ", g.nodes[qi].name), true);
+                    }
+                } else {
+                    tn = dg_add_node(g, DepNode {
+                        name: dr.name, version: ver, sha256: sha, scope_label: slbl,
+                        path: ppath, source_fmt: fmt, status: st, scanned: false, deps: cdeps,
+                    });
+                    if st == 3 {
+                        dg_add_issue(g, "CORRUPTED", dr.name, fmt, true);
+                    } else if st == 2 {
+                        dg_add_issue(g, "TAMPERED", dr.name, ppath, true);
+                    }
+                }
+            }
+            dg_add_edge(g, DepEdge { from_n: qi, to_n: tn, name: dr.name, kind: dr.kind, req_ver: dr.version, req_sha: dr.sha256, flags: dr.flags });
+            // Check version range & SHA-256 against resolved target node.
+            DepNode tgt = g.nodes[tn];
+            if tgt.status == 0 || tgt.status == 2 {
+                if dr.version.len > 0 && tgt.version.len > 0 && !pkg_semver_satisfies(tgt.version, dr.version) {
+                    StrBuf db = sb_new();
+                    sb_push(&db, g.nodes[qi].name); sb_push(&db, " requires "); sb_push(&db, dr.version);
+                    sb_push(&db, ", installed "); sb_push(&db, tgt.version);
+                    dg_add_issue(g, "VERSION_MISMATCH", dr.name, sb_clone_str(&db), true);
+                    sb_free(&db);
+                }
+                if dr.sha256.len == 64 && tgt.sha256.len == 64 && dr.sha256 != tgt.sha256 {
+                    dg_add_issue(g, "SHA_MISMATCH", dr.name, pkg_concat("checksum required by ", g.nodes[qi].name), true);
+                }
+            }
+        }
+        qi += 1;
+    }
+
+    // Check diamond requirement conflicts (multiple parents requiring incompatible versions/SHAs for same node).
+    int ni = 0;
+    while ni < g.nodes_len {
+        if g.nodes[ni].status != 4 {
+            str seen_ver = "";
+            str seen_sha = "";
+            int ei = 0;
+            while ei < g.edges_len {
+                DepEdge e = g.edges[ei];
+                if e.to_n == ni && e.kind == 0 {
+                    if e.req_ver.len > 0 {
+                        if seen_ver.len > 0 && seen_ver != e.req_ver {
+                            if g.nodes[ni].version.len == 0 || !pkg_semver_satisfies(g.nodes[ni].version, e.req_ver) || !pkg_semver_satisfies(g.nodes[ni].version, seen_ver) {
+                                StrBuf cb = sb_new();
+                                sb_push(&cb, "incompatible version constraints: ");
+                                sb_push(&cb, seen_ver); sb_push(&cb, " vs "); sb_push(&cb, e.req_ver);
+                                dg_add_issue(g, "CONFLICT", g.nodes[ni].name, sb_clone_str(&cb), true);
+                                sb_free(&cb);
+                            }
+                        } else if seen_ver.len == 0 {
+                            seen_ver = e.req_ver;
+                        }
+                    }
+                    if e.req_sha.len == 64 {
+                        if seen_sha.len == 64 && seen_sha != e.req_sha {
+                            dg_add_issue(g, "CONFLICT", g.nodes[ni].name, "conflicting SHA-256 requirements", true);
+                        } else {
+                            seen_sha = e.req_sha;
+                        }
+                    }
+                }
+                ei += 1;
+            }
+        }
+        ni += 1;
+    }
+
+    dg_detect_cycles(g);
+}
+
+fn dg_has_blocking(*DepGraph g) => bool {
+    int i = 0;
+    while i < g.issues_len {
+        if g.issues[i].blocking { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn dg_print_tree_rec(*DepGraph g, int u, str prefix, bool is_last, *int seen, bool include_std) => void {
+    print(prefix);
+    if prefix.len > 0 { print(if is_last { "+- " } else { "|- " }); }
+    DepNode nd = g.nodes[u];
+    print(nd.name);
+    if nd.version.len > 0 && nd.version != "std" { print(" "); print(nd.version); }
+    if nd.status == 4 { print(" [std]"); }
+    else if nd.status == 1 { print(" [missing]"); }
+    else if nd.status == 2 { print(" [tampered]"); }
+    else if nd.status == 3 { print(" [corrupted]"); }
+    else if nd.scope_label.len > 0 && nd.scope_label != "root" { print(" ["); print(nd.scope_label); print("]"); }
+    if seen[u] == 1 { print(" [CYCLE]\n"); return; }
+    if seen[u] == 2 { print(" [dedup]\n"); return; }
+    print("\n");
+    seen[u] = 1;
+    // Count printable children
+    int total = 0;
+    int ei = 0;
+    while ei < g.edges_len {
+        DepEdge e = g.edges[ei];
+        if e.from_n == u && e.to_n >= 0 && (include_std || e.kind != 1) { total += 1; }
+        ei += 1;
+    }
+    int idx = 0;
+    str child_pfx = if prefix.len == 0 { "  " } else { pkg_concat(prefix, if is_last { "   " } else { "|  " }) };
+    ei = 0;
+    while ei < g.edges_len {
+        DepEdge e = g.edges[ei];
+        if e.from_n == u && e.to_n >= 0 && (include_std || e.kind != 1) {
+            idx += 1;
+            dg_print_tree_rec(g, e.to_n, child_pfx, idx == total, seen, include_std);
+        }
+        ei += 1;
+    }
+    seen[u] = 2;
+}
+
+fn dg_print_optimize_hints(*DepGraph g, *PkgStrList raw_specs) => void {
+    print("optimization hints:\n");
+    int hints = 0;
+    // 1. Equivalent / duplicate raw import specs
+    if raw_specs != null && raw_specs.len > 0 {
+        int i = 0;
+        while i < raw_specs.len {
+            int j = i + 1;
+            while j < raw_specs.len {
+                if raw_specs.data[i] == raw_specs.data[j] {
+                    print("  [dedup] duplicate import '"); print(raw_specs.data[i]); print("'; keep only one\n");
+                    hints += 1;
+                    break;
+                }
+                j += 1;
+            }
+            // Umbrella overlap hint (e.g. `std/core` + `std/core/mem`)
+            str si = raw_specs.data[i];
+            if si == "std/core" || si == "std/io" || si == "std/math" || si == "std/collections"
+                || si == "std/text" || si == "std/sys" || si == "std/net" || si == "std/sync"
+                || si == "std/time" || si == "std/diag" {
+                str pref = pkg_concat(si, "/");
+                int k = 0;
+                while k < raw_specs.len {
+                    if pkg_starts_with(raw_specs.data[k], pref) {
+                        print("  [umbrella] '"); print(raw_specs.data[k]); print("' is already covered by '"); print(si); print("'\n");
+                        hints += 1;
+                    }
+                    k += 1;
+                }
+                print("  [narrow] consider narrowing umbrella import '"); print(si); print("' to exact submodules (e.g. "); print(si); print("/<mod>)\n");
+                hints += 1;
+            }
+            i += 1;
+        }
+    }
+    // 2. Transitive reduction for declared-only root deps (`A -> B -> C` where A does NOT directly import C).
+    int ei = 0;
+    while ei < g.edges_len {
+        DepEdge e = g.edges[ei];
+        if e.from_n == 0 && e.kind == 0 && (e.flags & 1) != 0 && (e.flags & 2) == 0 && e.to_n >= 0 {
+            bool reachable_indirect = false;
+            int k = 0;
+            while k < g.edges_len {
+                DepEdge e2 = g.edges[k];
+                if e2.from_n == 0 && e2.to_n != e.to_n && e2.to_n >= 0 && e2.kind == 0 {
+                    // BFS from e2.to_n to see if e.to_n is reachable
+                    int n = g.nodes_len;
+                    *int vis = alloc(n * 8) as *int;
+                    *int q = alloc((n + 2) * 8) as *int;
+                    int vi = 0; while vi < n { vis[vi] = 0; vi += 1; }
+                    q[0] = e2.to_n; vis[e2.to_n] = 1;
+                    int qh = 0; int qt = 1;
+                    while qh < qt {
+                        int u = q[qh]; qh += 1;
+                        if u == e.to_n { reachable_indirect = true; break; }
+                        int m = 0;
+                        while m < g.edges_len {
+                            if g.edges[m].from_n == u && g.edges[m].to_n >= 0 && g.edges[m].kind == 0 && vis[g.edges[m].to_n] == 0 {
+                                vis[g.edges[m].to_n] = 1;
+                                q[qt] = g.edges[m].to_n; qt += 1;
+                            }
+                            m += 1;
+                        }
+                    }
+                    free(vis as *u8); free(q as *u8);
+                    if reachable_indirect { break; }
+                }
+                k += 1;
+            }
+            if reachable_indirect {
+                print("  [transitive] '"); print(e.name); print("' is already reachable via another dependency and not directly imported; safe to remove\n");
+                hints += 1;
+            }
+        }
+        ei += 1;
+    }
+    if hints == 0 { print("  (already minimal)\n"); }
+}
+
+fn dg_print_report(*DepGraph g, bool show_tree, bool show_opt, bool as_json, bool include_std, *PkgStrList raw_specs) => void {
+    bool incomplete = dg_has_blocking(g);
+    int pkg_nodes = 0;
+    int i = 0;
+    while i < g.nodes_len { if g.nodes[i].status != 4 { pkg_nodes += 1; } i += 1; }
+
+    if as_json {
+        JsonBuf jb = jb_new();
+        jb_raw(&jb, "{\n  \"complete\": ");
+        jb_raw(&jb, if incomplete { "false" } else { "true" });
+        jb_raw(&jb, ",\n  \"nodes\": ");
+        StrBuf nb = sb_new(); sb_push_int(&nb, pkg_nodes); jb_raw(&jb, sb_as_str(&nb)); sb_free(&nb);
+        jb_raw(&jb, ",\n  \"std_deps\": ");
+        nb = sb_new(); sb_push_int(&nb, g.std_count); jb_raw(&jb, sb_as_str(&nb)); sb_free(&nb);
+        jb_raw(&jb, ",\n  \"raw_edges\": ");
+        nb = sb_new(); sb_push_int(&nb, g.raw_edges); jb_raw(&jb, sb_as_str(&nb)); sb_free(&nb);
+        jb_raw(&jb, ",\n  \"minimal_edges\": ");
+        nb = sb_new(); sb_push_int(&nb, g.edges_len); jb_raw(&jb, sb_as_str(&nb)); sb_free(&nb);
+        jb_raw(&jb, ",\n  \"dedup_edges\": ");
+        nb = sb_new(); sb_push_int(&nb, g.dedup_edges); jb_raw(&jb, sb_as_str(&nb)); sb_free(&nb);
+        jb_raw(&jb, ",\n  \"issues\": [");
+        i = 0;
+        while i < g.issues_len {
+            if i > 0 { jb_raw(&jb, ", "); }
+            jb_raw(&jb, "{\"code\": "); jb_str(&jb, g.issues[i].code);
+            jb_raw(&jb, ", \"pkg\": "); jb_str(&jb, g.issues[i].pkg);
+            jb_raw(&jb, ", \"detail\": "); jb_str(&jb, g.issues[i].detail);
+            jb_raw(&jb, ", \"blocking\": "); jb_raw(&jb, if g.issues[i].blocking { "true}" } else { "false}" });
+            i += 1;
+        }
+        jb_raw(&jb, "]\n}\n");
+        print(jb_as_str(&jb));
+        jb_free(&jb);
+        return;
+    }
+
+    if show_tree && g.nodes_len > 0 {
+        *int seen = alloc(g.nodes_len * 8) as *int;
+        i = 0; while i < g.nodes_len { seen[i] = 0; i += 1; }
+        dg_print_tree_rec(g, 0, "", true, seen, include_std);
+        free(seen as *u8);
+    }
+
+    print("deps: nodes="); print_int(pkg_nodes);
+    print(" std="); print_int(g.std_count);
+    print(" edges="); print_int(g.raw_edges); print("->"); print_int(g.edges_len);
+    print(" (dedup="); print_int(g.dedup_edges); print(") status=");
+    print(if incomplete { "INCOMPLETE\n" } else { "COMPLETE\n" });
+
+    i = 0;
+    while i < g.issues_len {
+        DepIssue iss = g.issues[i];
+        print(if iss.blocking { "  [ERROR] " } else { "  [WARN]  " });
+        print(iss.code); print(" "); print(iss.pkg);
+        if iss.detail.len > 0 { print(": "); print(iss.detail); }
+        print("\n");
+        i += 1;
+    }
+    if show_opt {
+        dg_print_optimize_hints(g, raw_specs);
+    }
+}
+
+fn cmd_deps(str target, int scope, str dir, str lock_path, bool show_tree, bool show_opt, bool as_json, bool include_std, bool no_sys, bool strict) => int {
+    bool is_proj = scope == PKG_SCOPE_PROJECT;
+    str root = pkg_scope_root(scope, dir);
+    if scope == 3 {
+        int r0 = cmd_deps("", PKG_SCOPE_PROJECT, dir, lock_path, show_tree, show_opt, as_json, include_std, no_sys, strict);
+        int r1 = cmd_deps("", PKG_SCOPE_USER, dir, "", show_tree, show_opt, as_json, include_std, no_sys, strict);
+        int r2 = cmd_deps("", PKG_SCOPE_GLOBAL, dir, "", show_tree, show_opt, as_json, include_std, no_sys, strict);
+        if r0 != 0 { return r0; }
+        if r1 != 0 { return r1; }
+        return r2;
+    }
+    DepGraph g = dg_new();
+    PkgStrList raw_specs = PkgStrList { data: null, len: 0, cap: 0 };
+
+    if target.len > 0 && pkg_ends_with(target, ".zp") && file_exists(target) {
+        ok_r, raw = try_read_file(target);
+        if !ok_r { eprint("zxpkg: error: failed to read '"); eprint(target); eprint("'\n"); return 3; }
+        Zpx1Info zi = zpx1_parse_header_and_footer(raw.ptr, raw.len);
+        if !zi.ok { str_free(raw); eprint("zxpkg: error: "); eprint(zi.err); eprint("\n"); return 1; }
+        PkgDepRecList rdeps = pdl_new();
+        ok_d, fmt = zpx1_extract_deps(raw.ptr, raw.len, zi, &rdeps);
+        str rsha = pkg_hash_hex(raw);
+        str rname = pkg_dup_str(zi.pkg_name);
+        str rver = pkg_dup_str(zi.pkg_ver);
+        str_free(raw);
+        if !ok_d { pdl_free(&rdeps); eprint("zxpkg: error: failed to read deps: "); eprint(fmt); eprint("\n"); return 1; }
+        dg_add_node(&g, DepNode {
+            name: rname, version: rver, sha256: rsha, scope_label: "root",
+            path: target, source_fmt: fmt, status: 0, scanned: false, deps: rdeps,
+        });
+    } else if target.len > 0 {
+        PkgDepRecList rdeps = pdl_new();
+        found, slbl, ppath, ver, sha, st, fmt = pkg_locate_installed(target, scope, dir, no_sys, &rdeps);
+        if !found {
+            pdl_free(&rdeps); dg_free(&g);
+            eprint("zxpkg: error: package not found: "); eprint(target); eprint("\n");
+            return 1;
+        }
+        dg_add_node(&g, DepNode {
+            name: target, version: ver, sha256: sha, scope_label: slbl,
+            path: ppath, source_fmt: fmt, status: st, scanned: false, deps: rdeps,
+        });
+    } else {
+        PkgDepRecList rdeps = pdl_new();
+        if is_proj {
+            str zm_p = pkg_join(root, "zynx.zm");
+            ok_z, ztxt = try_read_file(zm_p);
+            if ok_z {
+                LockPkgList mds = lpl_new();
+                pkg_parse_toml_deps(ztxt, &mds);
+                int mi = 0;
+                while mi < mds.len {
+                    pkg_dep_merge(&rdeps, PkgDepRec { name: mds.data[mi].name, kind: 0, version: mds.data[mi].version, sha256: mds.data[mi].sha256, flags: 1 });
+                    mi += 1;
+                }
+                lpl_free(&mds);
+                str_free(ztxt);
+            }
+            str lpath = if lock_path.len > 0 { lock_path } else { pkg_join(root, "zynx.lock") };
+            ok_l, ltxt = try_read_file(lpath);
+            if ok_l && pkg_is_toml_lock(ltxt) {
+                LockPkgList lps = lpl_new();
+                pkg_parse_toml_lock(ltxt, &lps);
+                int li = 0;
+                while li < lps.len {
+                    pkg_dep_merge(&rdeps, PkgDepRec { name: lps.data[li].name, kind: 0, version: lps.data[li].version, sha256: lps.data[li].sha256, flags: 1 });
+                    li += 1;
+                }
+                lpl_free(&lps);
+                str_free(ltxt);
+            }
+            // Scan top-level project sources for raw imports & optimization hints
+            PkgStrList files = PkgStrList { data: null, len: 0, cap: 0 };
+            pkg_collect_dep_files(root, "", &files);
+            int fi = 0;
+            while fi < files.len {
+                str rel = files.data[fi];
+                if pkg_ends_with(rel, ".zx") && !pkg_starts_with(rel, "deps/") {
+                    ok_s, st = try_read_file(pkg_join(root, rel));
+                    if ok_s {
+                        pkg_scan_source_imports_text(st, &rdeps, &raw_specs);
+                        str_free(st);
+                    }
+                }
+                fi += 1;
+            }
+            if files.data != null { free(files.data as *u8); }
+            dg_add_node(&g, DepNode {
+                name: pkg_basename(root), version: "", sha256: "", scope_label: "project",
+                path: root, source_fmt: "project", status: 0, scanned: false, deps: rdeps,
+            });
+        } else {
+            str lpath = pkg_join(root, "registry.lock");
+            ok_l, ltxt = try_read_file(lpath);
+            if ok_l && pkg_is_toml_lock(ltxt) {
+                LockPkgList lps = lpl_new();
+                pkg_parse_toml_lock(ltxt, &lps);
+                int li = 0;
+                while li < lps.len {
+                    pkg_dep_merge(&rdeps, PkgDepRec { name: lps.data[li].name, kind: 0, version: lps.data[li].version, sha256: lps.data[li].sha256, flags: 1 });
+                    li += 1;
+                }
+                lpl_free(&lps);
+                str_free(ltxt);
+            }
+            dg_add_node(&g, DepNode {
+                name: pkg_scope_label(scope), version: "", sha256: "", scope_label: pkg_scope_label(scope),
+                path: root, source_fmt: "registry", status: 0, scanned: false, deps: rdeps,
+            });
+        }
+    }
+
+    dg_expand_and_validate(&g, if scope == 3 { PKG_SCOPE_PROJECT } else { scope }, dir, no_sys, strict);
+    dg_print_report(&g, show_tree, show_opt, as_json, include_std, &raw_specs);
+    bool incomplete = dg_has_blocking(&g);
+    if raw_specs.data != null { free(raw_specs.data as *u8); }
+    dg_free(&g);
+    return if incomplete { 1 } else { 0 };
+}
+
+fn cmd_install_scoped(str zp_path, int scope, str dir, str expected_sha, bool auto_repair, bool no_deps_check) => int {
     bool is_proj = scope == PKG_SCOPE_PROJECT;
     str slabel = pkg_scope_label(scope);
     str root = pkg_scope_root(scope, dir);
@@ -1825,9 +3070,13 @@ fn cmd_install_scoped(str zp_path, int scope, str dir, str expected_sha, bool au
     }
 
     str rel_entry = if is_proj { pkg_concat("deps/", m_name) } else { m_name };
+    str zm_path_inst = if is_proj { pkg_join(root, "zynx.zm") } else { "" };
+    bool has_old_zm = false;
+    str old_zm = "";
     bool ok_zm = true;
     if is_proj {
-        ok_zm = pkg_update_zynx_zm_dep(pkg_join(root, "zynx.zm"), m_name, m_ver);
+        has_old_zm, old_zm = try_read_file(zm_path_inst);
+        ok_zm = pkg_update_zynx_zm_dep(zm_path_inst, m_name, m_ver);
     }
     bool updated = false;
     int pi = 0;
@@ -1851,15 +3100,73 @@ fn cmd_install_scoped(str zp_path, int scope, str dir, str expected_sha, bool au
     }
     bool ok_lk = ok_zm && pkg_write_toml_lock(lpath, &locked_pkgs);
     lpl_free(&locked_pkgs);
-    if has_lock { str_free(old_lock); }
-    free(work);
-    str_free(raw);
     if !ok_lk {
+        if has_lock { str_free(old_lock); }
+        if is_proj {
+            if has_old_zm { write_file(zm_path_inst, old_zm); str_free(old_zm); }
+            else { pkg_rm_rf(zm_path_inst); }
+        }
+        free(work);
+        str_free(raw);
         pkg_rm_rf(final_dir);
         if had_prev { rename_file(bak_dir, final_dir); }
         eprint("zxpkg: error: install failed: could not update lockfile (rolled back)\n");
         return 3;
     }
+    // Validate transitive dependency completeness (optional @dep/@bind only warns; missing required blocks & rolls back).
+    if !no_deps_check {
+        DepGraph dg = dg_new();
+        PkgDepRecList rdeps = pdl_new();
+        ok_rd2, _rfmt = zpx1_extract_deps(work, wlen, info, &rdeps);
+        if ok_rd2 {
+            dg_add_node(&dg, DepNode {
+                name: m_name, version: m_ver, sha256: actual_sha, scope_label: slabel,
+                path: final_dir, source_fmt: "ZXD1", status: 0, scanned: false, deps: rdeps,
+            });
+            dg_expand_and_validate(&dg, scope, dir, false, false);
+            int ii = 0;
+            while ii < dg.issues_len {
+                DepIssue iss = dg.issues[ii];
+                if !iss.blocking && iss.code == "OPTIONAL_MISSING" {
+                    eprint("zxpkg: warning: optional dependency missing: "); eprint(iss.pkg); eprint("\n");
+                }
+                ii += 1;
+            }
+            if dg_has_blocking(&dg) {
+                eprint("zxpkg: error: install blocked due to incomplete dependencies (use --no-deps-check to override):\n");
+                ii = 0;
+                while ii < dg.issues_len {
+                    DepIssue iss = dg.issues[ii];
+                    if iss.blocking {
+                        eprint("  ["); eprint(iss.code); eprint("] "); eprint(iss.pkg);
+                        if iss.detail.len > 0 { eprint(": "); eprint(iss.detail); }
+                        eprint("\n");
+                    }
+                    ii += 1;
+                }
+                dg_free(&dg);
+                // Roll back staged installation and previous lockfile/manifest.
+                pkg_rm_rf(final_dir);
+                if had_prev { rename_file(bak_dir, final_dir); }
+                if has_lock { write_file(lpath, old_lock); str_free(old_lock); }
+                else { pkg_rm_rf(lpath); }
+                if is_proj {
+                    if has_old_zm { write_file(zm_path_inst, old_zm); str_free(old_zm); }
+                    else { pkg_rm_rf(zm_path_inst); }
+                }
+                free(work);
+                str_free(raw);
+                return 1;
+            }
+            dg_free(&dg);
+        } else {
+            pdl_free(&rdeps);
+        }
+    }
+    if has_old_zm { str_free(old_zm); }
+    if has_lock { str_free(old_lock); }
+    free(work);
+    str_free(raw);
     if had_prev { pkg_rm_rf(bak_dir); }
     if is_proj {
         print("zxpkg: imported ");
@@ -1912,6 +3219,27 @@ fn cmd_uninstall(str name, int scope, str dir) => int {
         if has_lock { str_free(old_lock); }
         eprint("zxpkg: error: package '"); eprint(name); eprint("' not installed in ["); eprint(slabel); eprint("]\n");
         return 1;
+    }
+    // Warn if other installed packages in this scope still depend on `name`.
+    int rdi = 0;
+    while rdi < locked_pkgs.len {
+        str other = locked_pkgs.data[rdi].name;
+        if other != name {
+            PkgDepRecList odeps = pdl_new();
+            found_o, _sl, _pp, _ov, _os, _ost, _ofmt = pkg_locate_installed(other, scope, dir, true, &odeps);
+            if found_o {
+                int od = 0;
+                while od < odeps.len {
+                    if odeps.data[od].name == name && odeps.data[od].kind == 0 {
+                        eprint("zxpkg: warning: package '"); eprint(other); eprint("' still depends on '"); eprint(name); eprint("'\n");
+                        break;
+                    }
+                    od += 1;
+                }
+            }
+            pdl_free(&odeps);
+        }
+        rdi += 1;
     }
     if had_dir {
         pkg_rm_rf(final_dir);
@@ -2009,6 +3337,26 @@ fn cmd_inspect(str zp_path) => int {
     } else {
         eprint("zxpkg: warning: could not decode ZXI1 interface table\n");
     }
+    PkgDepRecList ideps = pdl_new();
+    ok_dp, dfmt = zpx1_extract_deps(raw.ptr, raw.len, info, &ideps);
+    if ok_dp {
+        print("dependencies ("); print_int(ideps.len); print(", source="); print(dfmt); print("):\n");
+        int di = 0;
+        while di < ideps.len {
+            PkgDepRec dr = ideps.data[di];
+            print("  ");
+            print(if dr.kind == 1 { "[std]  " } else if dr.kind == 2 { "[attr] " } else { "[pkg]  " });
+            print(dr.name);
+            if dr.version.len > 0 { print(" "); print(dr.version); }
+            if (dr.flags & 1) != 0 { print(" declared"); }
+            if (dr.flags & 2) != 0 { print(" imported"); }
+            if (dr.flags & 4) != 0 { print(" optional"); }
+            if dr.sha256.len == 64 { print(" sha256="); print(pkg_slice(dr.sha256, 0, 12)); print("..."); }
+            print("\n");
+            di += 1;
+        }
+    }
+    pdl_free(&ideps);
     str_free(raw);
     return 0;
 }
@@ -2206,7 +3554,7 @@ fn cmd_lock(str dir, str lock_path) => int {
     return 0;
 }
 
-fn cmd_verify_scope(int scope, str dir, str lock_path, bool show_hdr) => int {
+fn cmd_verify_scope(int scope, str dir, str lock_path, bool show_hdr, bool no_deps_check, bool strict) => int {
     bool is_proj = scope == PKG_SCOPE_PROJECT;
     str slabel = pkg_scope_label(scope);
     str root = pkg_scope_root(scope, dir);
@@ -2265,10 +3613,11 @@ fn cmd_verify_scope(int scope, str dir, str lock_path, bool show_hdr) => int {
                 while di < mdeps.len {
                     if mdeps.data[di].name == p.name {
                         found_dep = true;
-                        if mdeps.data[di].version.len > 0 && mdeps.data[di].version != p.version {
+                        if mdeps.data[di].version.len > 0 && !pkg_semver_satisfies(p.version, mdeps.data[di].version) {
                             eprint("zxpkg: error: verify FAILED — manifest version mismatch for ");
                             eprint(p.name);
-                            eprint("\n");
+                            eprint(" (expected "); eprint(mdeps.data[di].version);
+                            eprint(", locked "); eprint(p.version); eprint(")\n");
                             lpl_free(&pkgs);
                             lpl_free(&mdeps);
                             return 1;
@@ -2326,13 +3675,60 @@ fn cmd_verify_scope(int scope, str dir, str lock_path, bool show_hdr) => int {
         int cnt = pkgs.len;
         lpl_free(&pkgs);
         lpl_free(&mdeps);
-        if ok_zm { str_free(zm_text); }
-        str_free(text);
         print("zxpkg: verified ");
         print_int(cnt);
         print(" package(s) in ");
         print(lpath);
-        print("\n");
+        if !no_deps_check {
+            DepGraph vg = dg_new();
+            PkgDepRecList vrdeps = pdl_new();
+            if is_proj {
+                LockPkgList vm = lpl_new();
+                if ok_zm { pkg_parse_toml_deps(zm_text, &vm); }
+                int vi = 0;
+                while vi < vm.len {
+                    pkg_dep_merge(&vrdeps, PkgDepRec { name: vm.data[vi].name, kind: 0, version: vm.data[vi].version, sha256: vm.data[vi].sha256, flags: 1 });
+                    vi += 1;
+                }
+                lpl_free(&vm);
+            } else {
+                LockPkgList vl = lpl_new();
+                pkg_parse_toml_lock(text, &vl);
+                int vi = 0;
+                while vi < vl.len {
+                    pkg_dep_merge(&vrdeps, PkgDepRec { name: vl.data[vi].name, kind: 0, version: vl.data[vi].version, sha256: vl.data[vi].sha256, flags: 1 });
+                    vi += 1;
+                }
+                lpl_free(&vl);
+            }
+            dg_add_node(&vg, DepNode {
+                name: pkg_basename(root), version: "", sha256: "", scope_label: slabel,
+                path: root, source_fmt: "verify", status: 0, scanned: false, deps: vrdeps,
+            });
+            dg_expand_and_validate(&vg, scope, dir, false, strict);
+            if dg_has_blocking(&vg) {
+                print(" (deps_complete=false)\n");
+                int ii = 0;
+                while ii < vg.issues_len {
+                    DepIssue iss = vg.issues[ii];
+                    eprint(if iss.blocking { "  [ERROR] " } else { "  [WARN]  " });
+                    eprint(iss.code); eprint(" "); eprint(iss.pkg);
+                    if iss.detail.len > 0 { eprint(": "); eprint(iss.detail); }
+                    eprint("\n");
+                    ii += 1;
+                }
+                dg_free(&vg);
+                if ok_zm { str_free(zm_text); }
+                str_free(text);
+                return 1;
+            }
+            print(" (deps_complete=true)\n");
+            dg_free(&vg);
+        } else {
+            print("\n");
+        }
+        if ok_zm { str_free(zm_text); }
+        str_free(text);
         return 0;
     }
 
@@ -2444,24 +3840,24 @@ fn cmd_verify_scope(int scope, str dir, str lock_path, bool show_hdr) => int {
     return 0;
 }
 
-fn cmd_verify(int scope, str dir, str lock_path) => int {
+fn cmd_verify(int scope, str dir, str lock_path, bool no_deps_check, bool strict) => int {
     if scope == 3 {
         int r0 = 0;
         str p_root = pkg_scope_root(PKG_SCOPE_PROJECT, dir);
         str p_lock = if lock_path.len > 0 { lock_path } else { pkg_join(p_root, "zynx.lock") };
         if file_exists(p_lock) {
-            r0 = cmd_verify_scope(PKG_SCOPE_PROJECT, dir, lock_path, true);
+            r0 = cmd_verify_scope(PKG_SCOPE_PROJECT, dir, lock_path, true, no_deps_check, strict);
         } else {
             print("[project] "); print(p_root); print("\n(no zynx.lock found)\n");
         }
-        int r1 = cmd_verify_scope(PKG_SCOPE_USER, dir, "", true);
-        int r2 = cmd_verify_scope(PKG_SCOPE_GLOBAL, dir, "", true);
+        int r1 = cmd_verify_scope(PKG_SCOPE_USER, dir, "", true, no_deps_check, strict);
+        int r2 = cmd_verify_scope(PKG_SCOPE_GLOBAL, dir, "", true, no_deps_check, strict);
         if r0 != 0 { return r0; }
         if r1 != 0 { return r1; }
         if r2 != 0 { return r2; }
         return 0;
     }
-    return cmd_verify_scope(scope, dir, lock_path, false);
+    return cmd_verify_scope(scope, dir, lock_path, false, no_deps_check, strict);
 }
 
 fn main() => int {
@@ -2476,7 +3872,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxpkg 0.7.0\n");
+        print("zxpkg 0.7.1\n");
         return 0;
     }
 
@@ -2572,6 +3968,7 @@ fn main() => int {
         str dir = "";
         str expected_sha = "";
         bool auto_repair = false;
+        bool no_deps_check = false;
         int scope = PKG_SCOPE_PROJECT;
         bool scope_set = false;
         int i = 3;
@@ -2580,6 +3977,7 @@ fn main() => int {
             if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
             else if a == "--sha256" && i + 1 < argc { expected_sha = arg_get(i + 1); i += 2; }
             else if a == "--auto-repair" { auto_repair = true; i += 1; }
+            else if a == "--no-deps-check" { no_deps_check = true; i += 1; }
             else if a == "--project" {
                 if scope_set && scope != PKG_SCOPE_PROJECT { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
                 scope = PKG_SCOPE_PROJECT; scope_set = true; i += 1;
@@ -2600,7 +3998,59 @@ fn main() => int {
             }
             else { i += 1; }
         }
-        return cmd_install_scoped(zp_file, scope, dir, expected_sha, auto_repair);
+        return cmd_install_scoped(zp_file, scope, dir, expected_sha, auto_repair, no_deps_check);
+    }
+
+    if cmd == "deps" {
+        str target = "";
+        str dir = "";
+        str lock_path = "";
+        bool show_tree = false;
+        bool show_opt = false;
+        bool as_json = false;
+        bool include_std = false;
+        bool no_sys = false;
+        bool strict = false;
+        int scope = PKG_SCOPE_PROJECT;
+        bool scope_set = false;
+        int i = 2;
+        while i < argc {
+            str a = arg_get(i);
+            if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
+            else if a == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            else if a == "--tree" { show_tree = true; i += 1; }
+            else if a == "--optimize" { show_opt = true; i += 1; }
+            else if a == "--json" { as_json = true; i += 1; }
+            else if a == "--include-std" { include_std = true; i += 1; }
+            else if a == "--no-system-pkgs" { no_sys = true; i += 1; }
+            else if a == "--strict" { strict = true; i += 1; }
+            else if a == "--check" { i += 1; }
+            else if a == "--project" {
+                if scope_set && scope != PKG_SCOPE_PROJECT { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_PROJECT; scope_set = true; i += 1;
+            }
+            else if a == "--user" {
+                if scope_set && scope != PKG_SCOPE_USER { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_USER; scope_set = true; i += 1;
+            }
+            else if a == "--global" {
+                if scope_set && scope != PKG_SCOPE_GLOBAL { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = PKG_SCOPE_GLOBAL; scope_set = true; i += 1;
+            }
+            else if a == "--all" {
+                if scope_set && scope != 3 { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = 3; scope_set = true; i += 1;
+            }
+            else if a == "--scope" && i + 1 < argc {
+                int ps = pkg_parse_scope_name(arg_get(i + 1));
+                if ps < 0 { eprint("zxpkg: error: invalid '--scope' (expected project, user, or global)\n"); return 2; }
+                if scope_set && scope != ps { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
+                scope = ps; scope_set = true; i += 2;
+            }
+            else if target.len == 0 && !pkg_starts_with(a, "-") { target = a; i += 1; }
+            else { i += 1; }
+        }
+        return cmd_deps(target, scope, dir, lock_path, show_tree, show_opt, as_json, include_std, no_sys, strict);
     }
 
     if cmd == "uninstall" {
@@ -2707,6 +4157,8 @@ fn main() => int {
     if cmd == "verify" {
         str dir = "";
         str lock_path = "";
+        bool no_deps_check = false;
+        bool strict = false;
         int scope = PKG_SCOPE_PROJECT;
         bool scope_set = false;
         int i = 2;
@@ -2714,6 +4166,8 @@ fn main() => int {
             str a = arg_get(i);
             if a == "--dir" && i + 1 < argc { dir = arg_get(i + 1); i += 2; }
             else if a == "--lock" && i + 1 < argc { lock_path = arg_get(i + 1); i += 2; }
+            else if a == "--no-deps-check" { no_deps_check = true; i += 1; }
+            else if a == "--strict" { strict = true; i += 1; }
             else if a == "--project" {
                 if scope_set && scope != PKG_SCOPE_PROJECT { eprint("zxpkg: error: conflicting scope flags\n"); return 2; }
                 scope = PKG_SCOPE_PROJECT; scope_set = true; i += 1;
@@ -2738,7 +4192,7 @@ fn main() => int {
             }
             else { i += 1; }
         }
-        return cmd_verify(scope, dir, lock_path);
+        return cmd_verify(scope, dir, lock_path, no_deps_check, strict);
     }
 
     eprint("zxpkg: error: unknown command '");

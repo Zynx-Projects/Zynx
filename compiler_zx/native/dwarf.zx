@@ -847,7 +847,7 @@ fn dw_encode(int text_vaddr, int code_len, bool is_arm64) => void {
     int addr_sz = if g_ptr_size == 4 { 4 } else { 8 };
     xb_push(&g_dw_sec_info, addr_sz as u8);     // address_size
 
-    int prod = dw_strtab_intern("zynxc 0.7.0");
+    int prod = dw_strtab_intern("zynxc 0.7.1");
     str cu_fname = if g_dw_files_len > 0 { g_dw_files[0] } else { "main.zx" };
     int cu_name = dw_strtab_intern(cu_fname);
     int comp_dir = dw_strtab_intern(".");

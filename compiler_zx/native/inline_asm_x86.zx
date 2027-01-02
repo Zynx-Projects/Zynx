@@ -1,0 +1,743 @@
+import "../inline_asm_scan";
+import "./x86_asm";
+
+// =========================================================================
+// Pure-Zynx Intel-syntax i386 (x86-32) inline assembler & validator (`@asm("x86")`).
+// Shared by `linux-x86` (ELF32) and `windows-x86` (PE32 ASLR).
+// Emits instructions 1:1 in written order with zero REX prefixes or optimization.
+// Uses `I86_REL_DATA` / `I86_REL_CODE` so PE32 `HIGHLOW` base relocations stay valid.
+// =========================================================================
+
+val int X32OP_NONE = 0;
+val int X32OP_REG = 1;
+val int X32OP_IMM = 2;
+val int X32OP_MEM = 3;
+val int X32OP_SYM = 4;
+
+struct X32AsmOp {
+    int kind;
+    int reg;        // 0..7
+    int bits;       // 0|8|16|32
+    int is_high8;   // 1 for ah/ch/dh/bh
+    int imm;
+    int mem_size;   // 0=unspecified, 1, 2, 4
+    int base;       // -1 or 0..7
+    int index;      // -1 or 0..7
+    int scale;      // 1, 2, 4, 8
+    int disp;
+    int sym_kind;   // 0=none, 1=local_lbl, 2=global, 3=fn
+    int sym_id;     // label id or data offset
+    str sym_name;
+    int line;
+    int col;
+}
+
+str g_x32asm_err = "";
+int g_x32asm_err_line = 0;
+int g_x32asm_err_col = 0;
+
+fn x32asm_fail(str msg, int line, int col) => bool {
+    g_x32asm_err = msg;
+    g_x32asm_err_line = line;
+    g_x32asm_err_col = col;
+    return false;
+}
+
+fn x32asm_fits_i8(int v) => bool { return v >= -128 && v <= 127; }
+
+fn x32asm_find_sym(*AsmResolvedSym syms, int syms_len, str name) => int {
+    int i = 0;
+    while i < syms_len {
+        if syms[i].name == name { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn x32asm_find_lbl(*str names, int len, str lower) => int {
+    int i = 0;
+    while i < len {
+        if names[i] == lower { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn x32asm_modrm(int mod, int reg, int rm) => void {
+    i86_b(((mod & 3) << 6) | ((reg & 7) << 3) | (rm & 7));
+}
+
+fn x32asm_sib(int scale, int idx, int base) => void {
+    int ss = 0;
+    if scale == 2 { ss = 1; }
+    else if scale == 4 { ss = 2; }
+    else if scale == 8 { ss = 3; }
+    i86_b((ss << 6) | ((idx & 7) << 3) | (base & 7));
+}
+
+fn x32asm_jcc_code(str m) => int {
+    if m == "jo" { return 0; }
+    if m == "jno" { return 1; }
+    if m == "jb" || m == "jnae" || m == "jc" { return 2; }
+    if m == "jae" || m == "jnb" || m == "jnc" { return 3; }
+    if m == "je" || m == "jz" { return 4; }
+    if m == "jne" || m == "jnz" { return 5; }
+    if m == "jbe" || m == "jna" { return 6; }
+    if m == "ja" || m == "jnbe" { return 7; }
+    if m == "js" { return 8; }
+    if m == "jns" { return 9; }
+    if m == "jp" || m == "jpe" { return 10; }
+    if m == "jnp" || m == "jpo" { return 11; }
+    if m == "jl" || m == "jnge" { return 12; }
+    if m == "jge" || m == "jnl" { return 13; }
+    if m == "jle" || m == "jng" { return 14; }
+    if m == "jg" || m == "jnle" { return 15; }
+    return -1;
+}
+
+fn x32asm_setcc_code(str m) => int {
+    if m == "seto" { return 0; }
+    if m == "setno" { return 1; }
+    if m == "setb" || m == "setnae" || m == "setc" { return 2; }
+    if m == "setae" || m == "setnb" || m == "setnc" { return 3; }
+    if m == "sete" || m == "setz" { return 4; }
+    if m == "setne" || m == "setnz" { return 5; }
+    if m == "setbe" || m == "setna" { return 6; }
+    if m == "seta" || m == "setnbe" { return 7; }
+    if m == "sets" { return 8; }
+    if m == "setns" { return 9; }
+    if m == "setp" || m == "setpe" { return 10; }
+    if m == "setnp" || m == "setpo" { return 11; }
+    if m == "setl" || m == "setnge" { return 12; }
+    if m == "setge" || m == "setnl" { return 13; }
+    if m == "setle" || m == "setng" { return 14; }
+    if m == "setg" || m == "setnle" { return 15; }
+    return -1;
+}
+
+fn x32asm_emit_rm(int reg_field, X32AsmOp rm) => void {
+    if rm.kind == X32OP_REG {
+        x32asm_modrm(3, reg_field, rm.reg);
+        return;
+    }
+    // 32-bit absolute [disp32] relocation for globals/functions (PE32 HIGHLOW / ELF32 abs)
+    if rm.sym_kind == 2 {
+        x32asm_modrm(0, reg_field, 5);
+        i86_add_reloc(i86_code_len, I86_REL_DATA, rm.sym_id);
+        i86_u32(0);
+        return;
+    }
+    if rm.sym_kind == 3 {
+        x32asm_modrm(0, reg_field, 5);
+        i86_add_reloc(i86_code_len, I86_REL_CODE, rm.sym_id);
+        i86_u32(0);
+        return;
+    }
+    if rm.base < 0 && rm.index < 0 {
+        x32asm_modrm(0, reg_field, 5);
+        i86_u32(rm.disp);
+        return;
+    }
+    int base = rm.base;
+    int idx = rm.index;
+    int mod = 0;
+    if base < 0 {
+        // [index*scale + disp32]
+        x32asm_modrm(0, reg_field, 4);
+        x32asm_sib(rm.scale, idx, 5);
+        i86_u32(rm.disp);
+        return;
+    }
+    if rm.disp == 0 && base != 5 { mod = 0; }
+    else if x32asm_fits_i8(rm.disp) { mod = 1; }
+    else { mod = 2; }
+    if idx >= 0 || base == 4 {
+        x32asm_modrm(mod, reg_field, 4);
+        x32asm_sib(rm.scale, if idx >= 0 { idx } else { 4 }, base);
+    } else {
+        x32asm_modrm(mod, reg_field, base);
+    }
+    if mod == 1 { i86_b(rm.disp); }
+    else if mod == 2 { i86_u32(rm.disp); }
+}
+
+fn x32asm_emit_imm(int bits, int v) => void {
+    if bits == 8 { i86_b(v); }
+    else if bits == 16 { i86_u16(v); }
+    else { i86_u32(v); }
+}
+
+fn x32asm_parse_op(int pos, *AsmResolvedSym syms, int syms_len, *str lbl_names, *int lbl_ids, int lbl_len) => (bool, X32AsmOp, int) {
+    AsmTok t0 = g_atoks[pos];
+    X32AsmOp op = X32AsmOp {
+        kind: X32OP_NONE, reg: -1, bits: 0, is_high8: 0, imm: 0,
+        mem_size: 0, base: -1, index: -1, scale: 1, disp: 0,
+        sym_kind: 0, sym_id: -1, sym_name: "", line: t0.line, col: t0.col,
+    };
+
+    // Optional size qualifier: byte/word/dword [ptr]
+    int sz_ov = 0;
+    if t0.kind == ATOK_IDENT {
+        int sk = xasm_is_size_kw(t0.lower);
+        if sk == 8 {
+            return (x32asm_fail("qword operand is not supported in 32-bit @asm(\"x86\")", t0.line, t0.col), op, pos);
+        }
+        if sk > 0 {
+            sz_ov = sk;
+            pos += 1;
+            if pos < g_atok_len && g_atoks[pos].kind == ATOK_IDENT && g_atoks[pos].lower == "ptr" { pos += 1; }
+            if pos >= g_atok_len { return (x32asm_fail("expected operand after size qualifier", t0.line, t0.col), op, pos); }
+            t0 = g_atoks[pos];
+            op.mem_size = sz_ov;
+        }
+    }
+
+    // Optional `offset <sym>` for address-of
+    if t0.kind == ATOK_IDENT && t0.lower == "offset" && pos + 1 < g_atok_len && g_atoks[pos + 1].kind == ATOK_IDENT {
+        pos += 1;
+        t0 = g_atoks[pos];
+        int si = x32asm_find_sym(syms, syms_len, t0.text);
+        if si < 0 { return (x32asm_fail(str_concat("unknown symbol after offset: ", t0.text), t0.line, t0.col), op, pos); }
+        op.kind = X32OP_SYM;
+        op.sym_kind = syms[si].kind;
+        op.sym_id = if syms[si].kind == 2 { syms[si].offset } else { syms[si].label_id };
+        op.sym_name = t0.text;
+        return (true, op, pos + 1);
+    }
+
+    // Immediate integer
+    if t0.kind == ATOK_INT || t0.kind == ATOK_MINUS || t0.kind == ATOK_PLUS {
+        int sign = 1;
+        if t0.kind == ATOK_MINUS { sign = -1; pos += 1; }
+        else if t0.kind == ATOK_PLUS { pos += 1; }
+        if pos >= g_atok_len || g_atoks[pos].kind != ATOK_INT {
+            return (x32asm_fail("expected integer immediate in @asm(\"x86\")", t0.line, t0.col), op, pos);
+        }
+        op.kind = X32OP_IMM;
+        op.imm = sign * g_atoks[pos].ival;
+        return (true, op, pos + 1);
+    }
+
+    // Memory operand `[base + index*scale + disp]` or `[global]`
+    if t0.kind == ATOK_LBRACKET {
+        op.kind = X32OP_MEM;
+        pos += 1;
+        int sign = 1;
+        bool need_term = true;
+        while pos < g_atok_len && g_atoks[pos].kind != ATOK_RBRACKET && g_atoks[pos].kind != ATOK_EOL && g_atoks[pos].kind != ATOK_EOF {
+            AsmTok tk = g_atoks[pos];
+            if tk.kind == ATOK_PLUS { sign = 1; pos += 1; need_term = true; continue; }
+            if tk.kind == ATOK_MINUS { sign = -1; pos += 1; need_term = true; continue; }
+            if !need_term { return (x32asm_fail("expected '+' or '-' in memory operand", tk.line, tk.col), op, pos); }
+            if tk.kind == ATOK_INT {
+                op.disp += sign * tk.ival;
+                pos += 1; need_term = false; sign = 1; continue;
+            }
+            if tk.kind == ATOK_IDENT {
+                rn, rb, rh = xasm32_reg_info(tk.lower);
+                if rb > 0 {
+                    if rb != 32 { return (x32asm_fail("memory base/index must be a 32-bit register in @asm(\"x86\")", tk.line, tk.col), op, pos); }
+                    if sign < 0 { return (x32asm_fail("negative register addressing is invalid in x86", tk.line, tk.col), op, pos); }
+                    pos += 1;
+                    int sc = 1;
+                    if pos < g_atok_len && g_atoks[pos].kind == ATOK_STAR {
+                        pos += 1;
+                        if pos >= g_atok_len || g_atoks[pos].kind != ATOK_INT {
+                            return (x32asm_fail("expected scale factor (1,2,4,8)", tk.line, tk.col), op, pos);
+                        }
+                        sc = g_atoks[pos].ival;
+                        if sc != 1 && sc != 2 && sc != 4 && sc != 8 {
+                            return (x32asm_fail("invalid SIB scale factor (expected 1, 2, 4, or 8)", g_atoks[pos].line, g_atoks[pos].col), op, pos);
+                        }
+                        pos += 1;
+                        if rn == 4 { return (x32asm_fail("esp cannot be used as an index register", tk.line, tk.col), op, pos); }
+                        if op.index >= 0 { return (x32asm_fail("duplicate index register in memory operand", tk.line, tk.col), op, pos); }
+                        op.index = rn; op.scale = sc;
+                    } else if op.base < 0 {
+                        op.base = rn;
+                    } else if op.index < 0 {
+                        if rn == 4 { return (x32asm_fail("esp cannot be used as an index register", tk.line, tk.col), op, pos); }
+                        op.index = rn; op.scale = 1;
+                    } else {
+                        return (x32asm_fail("too many registers in memory operand", tk.line, tk.col), op, pos);
+                    }
+                    need_term = false; sign = 1; continue;
+                }
+                int si = x32asm_find_sym(syms, syms_len, tk.text);
+                if si >= 0 {
+                    AsmResolvedSym rs = syms[si];
+                    if rs.kind == 1 {
+                        if op.base >= 0 { return (x32asm_fail("cannot combine local variable with explicit base register", tk.line, tk.col), op, pos); }
+                        op.base = 5; // EBP
+                        op.disp += rs.offset;
+                        if op.mem_size == 0 { op.mem_size = if rs.byte_size > 4 { 4 } else { rs.byte_size }; }
+                    } else if rs.kind == 2 {
+                        op.sym_kind = 2; op.sym_id = rs.offset; op.sym_name = rs.name;
+                        if op.mem_size == 0 { op.mem_size = if rs.byte_size > 4 { 4 } else { rs.byte_size }; }
+                    } else {
+                        op.sym_kind = 3; op.sym_id = rs.label_id; op.sym_name = rs.name;
+                        if op.mem_size == 0 { op.mem_size = 4; }
+                    }
+                    pos += 1; need_term = false; sign = 1; continue;
+                }
+                return (x32asm_fail(str_concat("unknown register or symbol in @asm(\"x86\"): ", tk.text), tk.line, tk.col), op, pos);
+            }
+            return (x32asm_fail("invalid token in memory operand", tk.line, tk.col), op, pos);
+        }
+        if pos >= g_atok_len || g_atoks[pos].kind != ATOK_RBRACKET {
+            return (x32asm_fail("expected ']' in memory operand", t0.line, t0.col), op, pos);
+        }
+        return (true, op, pos + 1);
+    }
+
+    if t0.kind == ATOK_IDENT {
+        // Explicitly catch x86-64 registers with clear diagnostic
+        r64n, r64b, r64h = xasm_reg_info(t0.lower);
+        rn, rb, rh = xasm32_reg_info(t0.lower);
+        if rb > 0 {
+            if sz_ov > 0 { return (x32asm_fail("size qualifier not allowed on register operand", t0.line, t0.col), op, pos); }
+            op.kind = X32OP_REG; op.reg = rn; op.bits = rb; op.is_high8 = rh;
+            return (true, op, pos + 1);
+        }
+        if r64b > 0 {
+            return (x32asm_fail(str_concat("64-bit/REX register not supported in @asm(\"x86\"): ", t0.text), t0.line, t0.col), op, pos);
+        }
+        int li = x32asm_find_lbl(lbl_names, lbl_len, t0.lower);
+        if li >= 0 {
+            op.kind = X32OP_SYM; op.sym_kind = 1; op.sym_id = lbl_ids[li]; op.sym_name = t0.text;
+            return (true, op, pos + 1);
+        }
+        int si = x32asm_find_sym(syms, syms_len, t0.text);
+        if si >= 0 {
+            AsmResolvedSym rs = syms[si];
+            if rs.kind == 1 {
+                op.kind = X32OP_MEM; op.base = 5; op.disp = rs.offset;
+                if op.mem_size == 0 { op.mem_size = if rs.byte_size > 4 { 4 } else { rs.byte_size }; }
+                op.sym_name = rs.name;
+                return (true, op, pos + 1);
+            }
+            if rs.kind == 2 {
+                op.kind = X32OP_MEM; op.sym_kind = 2; op.sym_id = rs.offset;
+                if op.mem_size == 0 { op.mem_size = if rs.byte_size > 4 { 4 } else { rs.byte_size }; }
+                op.sym_name = rs.name;
+                return (true, op, pos + 1);
+            }
+            op.kind = X32OP_SYM; op.sym_kind = 3; op.sym_id = rs.label_id; op.sym_name = rs.name;
+            return (true, op, pos + 1);
+        }
+        return (x32asm_fail(str_concat("unknown register, label, or symbol in @asm(\"x86\"): ", t0.text), t0.line, t0.col), op, pos);
+    }
+
+    return (x32asm_fail("invalid operand syntax in @asm(\"x86\")", t0.line, t0.col), op, pos);
+}
+
+fn x32asm_alu_ext(str m) => int {
+    if m == "add" { return 0; }
+    if m == "or" { return 1; }
+    if m == "adc" { return 2; }
+    if m == "sbb" { return 3; }
+    if m == "and" { return 4; }
+    if m == "sub" { return 5; }
+    if m == "xor" { return 6; }
+    if m == "cmp" { return 7; }
+    return -1;
+}
+
+fn x32asm_shift_ext(str m) => int {
+    if m == "rol" { return 0; }
+    if m == "ror" { return 1; }
+    if m == "shl" || m == "sal" { return 4; }
+    if m == "shr" { return 5; }
+    if m == "sar" { return 7; }
+    return -1;
+}
+
+fn x32asm_emit_block(str body, int start_line, int start_col, *AsmResolvedSym syms, int syms_len) => (bool, str, int, int) {
+    ok_t, terr, tl, tc = asm_tokenize(body, start_line, start_col);
+    if !ok_t { return (false, terr, tl, tc); }
+
+    // Pass 1: collect local labels.
+    int lcap = 16;
+    *str lbl_names = alloc(lcap * sizeof(str)) as *str;
+    *int lbl_ids = alloc(lcap * 8) as *int;
+    int lbl_len = 0;
+    int ti = 0;
+    bool at_bol = true;
+    while ti < g_atok_len {
+        AsmTok tk = g_atoks[ti];
+        if tk.kind == ATOK_EOL { at_bol = true; ti += 1; continue; }
+        if tk.kind == ATOK_EOF { break; }
+        if at_bol && tk.kind == ATOK_IDENT && ti + 1 < g_atok_len && g_atoks[ti + 1].kind == ATOK_COLON {
+            if x32asm_find_lbl(lbl_names, lbl_len, tk.lower) >= 0 {
+                free(lbl_names as *u8); free(lbl_ids as *u8);
+                return (false, str_concat("duplicate local label in @asm: ", tk.text), tk.line, tk.col);
+            }
+            if lbl_len >= lcap {
+                lcap = lcap * 2;
+                lbl_names = realloc_bytes(lbl_names as *u8, lcap * sizeof(str)) as *str;
+                lbl_ids = realloc_bytes(lbl_ids as *u8, lcap * 8) as *int;
+            }
+            lbl_names[lbl_len] = tk.lower;
+            lbl_ids[lbl_len] = i86_new_label();
+            lbl_len += 1;
+            ti += 2;
+            continue;
+        }
+        at_bol = false;
+        ti += 1;
+    }
+
+    // Pass 2: emit instructions 1:1.
+    bool ok = true;
+    ti = 0;
+    while ti < g_atok_len && ok {
+        while ti < g_atok_len && g_atoks[ti].kind == ATOK_EOL { ti += 1; }
+        if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOF { break; }
+        while ti + 1 < g_atok_len && g_atoks[ti].kind == ATOK_IDENT && g_atoks[ti + 1].kind == ATOK_COLON {
+            int li = x32asm_find_lbl(lbl_names, lbl_len, g_atoks[ti].lower);
+            if li >= 0 { i86_bind_label(lbl_ids[li]); }
+            ti += 2;
+        }
+        if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOL || g_atoks[ti].kind == ATOK_EOF { continue; }
+
+        AsmTok mtok = g_atoks[ti];
+        if mtok.kind == ATOK_DOT_IDENT {
+            str dir = mtok.lower;
+            ti += 1;
+            if dir == ".byte" || dir == ".word" || dir == ".dword" {
+                int dw = if dir == ".byte" { 1 } else if dir == ".word" { 2 } else { 4 };
+                while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                    int sign = 1;
+                    if g_atoks[ti].kind == ATOK_MINUS { sign = -1; ti += 1; }
+                    if ti >= g_atok_len || g_atoks[ti].kind != ATOK_INT {
+                        ok = x32asm_fail("expected integer literal in directive", mtok.line, mtok.col);
+                        break;
+                    }
+                    int v = sign * g_atoks[ti].ival;
+                    if dw == 1 { i86_b(v); } else if dw == 2 { i86_u16(v); } else { i86_u32(v); }
+                    ti += 1;
+                    if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+                }
+            } else if dir == ".align" {
+                if ti >= g_atok_len || g_atoks[ti].kind != ATOK_INT {
+                    ok = x32asm_fail("expected alignment integer", mtok.line, mtok.col); break;
+                }
+                int al = g_atoks[ti].ival; ti += 1;
+                if al <= 0 || (al & (al - 1)) != 0 {
+                    ok = x32asm_fail(".align must be a power of 2", mtok.line, mtok.col); break;
+                }
+                while (i86_code_len & (al - 1)) != 0 { i86_b(0x90); }
+            } else {
+                ok = x32asm_fail(str_concat("unsupported @asm(\"x86\") directive: ", mtok.text), mtok.line, mtok.col);
+            }
+            continue;
+        }
+
+        if mtok.kind != ATOK_IDENT {
+            ok = x32asm_fail(str_concat("expected instruction mnemonic, got: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+        str pfx = "";
+        str mnem = mtok.lower;
+        ti += 1;
+        if xasm_is_prefix_kw(mnem) {
+            pfx = mnem;
+            if ti >= g_atok_len || g_atoks[ti].kind != ATOK_IDENT {
+                ok = x32asm_fail("expected mnemonic after prefix", mtok.line, mtok.col); break;
+            }
+            mtok = g_atoks[ti];
+            mnem = mtok.lower;
+            ti += 1;
+        }
+
+        int nops = 0;
+        X32AsmOp op0 = X32AsmOp { kind: X32OP_NONE, reg: -1, bits: 0, is_high8: 0, imm: 0, mem_size: 0, base: -1, index: -1, scale: 1, disp: 0, sym_kind: 0, sym_id: -1, sym_name: "", line: mtok.line, col: mtok.col };
+        X32AsmOp op1 = op0;
+        X32AsmOp op2 = op0;
+        while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+            if nops >= 3 { ok = x32asm_fail("too many operands for x86 instruction", g_atoks[ti].line, g_atoks[ti].col); break; }
+            ok_p, parsed, np = x32asm_parse_op(ti, syms, syms_len, lbl_names, lbl_ids, lbl_len);
+            if !ok_p { ok = false; break; }
+            if nops == 0 { op0 = parsed; } else if nops == 1 { op1 = parsed; } else { op2 = parsed; }
+            nops += 1; ti = np;
+            if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+        }
+        if !ok { break; }
+        if ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+            ok = x32asm_fail("unexpected trailing token in @asm(\"x86\")", g_atoks[ti].line, g_atoks[ti].col); break;
+        }
+
+        // Reject x86-64-only mnemonics explicitly.
+        if mnem == "syscall" || mnem == "cqo" || mnem == "movsq" || mnem == "stosq" || mnem == "pushfq" || mnem == "popfq" {
+            ok = x32asm_fail(str_concat("x86-64-only instruction not valid in @asm(\"x86\"): ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        // Prefix byte
+        if pfx == "lock" { i86_b(0xF0); }
+        else if pfx == "rep" || pfx == "repe" || pfx == "repz" { i86_b(0xF3); }
+        else if pfx == "repne" || pfx == "repnz" { i86_b(0xF2); }
+
+        if nops == 0 {
+            if mnem == "nop" { i86_b(0x90); continue; }
+            if mnem == "pause" { i86_b(0xF3); i86_b(0x90); continue; }
+            if mnem == "ret" { i86_b(0xC3); continue; }
+            if mnem == "int3" { i86_b(0xCC); continue; }
+            if mnem == "hlt" { i86_b(0xF4); continue; }
+            if mnem == "cli" { i86_b(0xFA); continue; }
+            if mnem == "sti" { i86_b(0xFB); continue; }
+            if mnem == "clc" { i86_b(0xF8); continue; }
+            if mnem == "stc" { i86_b(0xF9); continue; }
+            if mnem == "cld" { i86_b(0xFC); continue; }
+            if mnem == "std" { i86_b(0xFD); continue; }
+            if mnem == "pushf" || mnem == "pushfd" { i86_b(0x9C); continue; }
+            if mnem == "popf" || mnem == "popfd" { i86_b(0x9D); continue; }
+            if mnem == "cdq" { i86_b(0x99); continue; }
+            if mnem == "cwde" { i86_b(0x98); continue; }
+            if mnem == "sysenter" { i86_b(0x0F); i86_b(0x34); continue; }
+            if mnem == "cpuid" { i86_b(0x0F); i86_b(0xA2); continue; }
+            if mnem == "rdtsc" { i86_b(0x0F); i86_b(0x31); continue; }
+            if mnem == "rdtscp" { i86_b(0x0F); i86_b(0x01); i86_b(0xF9); continue; }
+            if mnem == "lfence" { i86_b(0x0F); i86_b(0xAE); i86_b(0xE8); continue; }
+            if mnem == "mfence" { i86_b(0x0F); i86_b(0xAE); i86_b(0xF0); continue; }
+            if mnem == "sfence" { i86_b(0x0F); i86_b(0xAE); i86_b(0xF8); continue; }
+            if mnem == "movsb" { i86_b(0xA4); continue; }
+            if mnem == "movsd" { i86_b(0xA5); continue; }
+            if mnem == "stosb" { i86_b(0xAA); continue; }
+            if mnem == "stosd" { i86_b(0xAB); continue; }
+            if mnem == "ud2" { i86_b(0x0F); i86_b(0x0B); continue; }
+            ok = x32asm_fail(str_concat("unknown 0-operand @asm(\"x86\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 1 {
+            if mnem == "int" && op0.kind == X32OP_IMM {
+                if op0.imm == 3 { i86_b(0xCC); } else { i86_b(0xCD); i86_b(op0.imm); }
+                continue;
+            }
+            if mnem == "push" {
+                if op0.kind == X32OP_REG && op0.bits == 32 { i86_b(0x50 + op0.reg); continue; }
+                if op0.kind == X32OP_REG && op0.bits == 16 { i86_b(0x66); i86_b(0x50 + op0.reg); continue; }
+                if op0.kind == X32OP_IMM {
+                    if x32asm_fits_i8(op0.imm) { i86_b(0x6A); i86_b(op0.imm); }
+                    else { i86_b(0x68); i86_u32(op0.imm); }
+                    continue;
+                }
+                if op0.kind == X32OP_MEM {
+                    if op0.mem_size == 2 { i86_b(0x66); }
+                    i86_b(0xFF); x32asm_emit_rm(6, op0); continue;
+                }
+                if op0.kind == X32OP_SYM && op0.sym_kind == 2 {
+                    i86_b(0x68); i86_add_reloc(i86_code_len, I86_REL_DATA, op0.sym_id); i86_u32(0); continue;
+                }
+            }
+            if mnem == "pop" {
+                if op0.kind == X32OP_REG && op0.bits == 32 { i86_b(0x58 + op0.reg); continue; }
+                if op0.kind == X32OP_REG && op0.bits == 16 { i86_b(0x66); i86_b(0x58 + op0.reg); continue; }
+                if op0.kind == X32OP_MEM {
+                    if op0.mem_size == 2 { i86_b(0x66); }
+                    i86_b(0x8F); x32asm_emit_rm(0, op0); continue;
+                }
+            }
+            if mnem == "jmp" {
+                if op0.kind == X32OP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                    i86_b(0xE9); i86_add_fixup(i86_code_len, op0.sym_id); i86_u32(0); continue;
+                }
+                if (op0.kind == X32OP_REG && op0.bits == 32) || op0.kind == X32OP_MEM {
+                    i86_b(0xFF); x32asm_emit_rm(4, op0); continue;
+                }
+            }
+            if mnem == "call" {
+                if op0.kind == X32OP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                    i86_b(0xE8); i86_add_fixup(i86_code_len, op0.sym_id); i86_u32(0); continue;
+                }
+                if (op0.kind == X32OP_REG && op0.bits == 32) || op0.kind == X32OP_MEM {
+                    i86_b(0xFF); x32asm_emit_rm(2, op0); continue;
+                }
+            }
+            int jcc = x32asm_jcc_code(mnem);
+            if jcc >= 0 && op0.kind == X32OP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                i86_b(0x0F); i86_b(0x80 + jcc); i86_add_fixup(i86_code_len, op0.sym_id); i86_u32(0); continue;
+            }
+            int scc = x32asm_setcc_code(mnem);
+            if scc >= 0 && ((op0.kind == X32OP_REG && op0.bits == 8) || op0.kind == X32OP_MEM) {
+                i86_b(0x0F); i86_b(0x90 + scc); x32asm_emit_rm(0, op0); continue;
+            }
+            if mnem == "bswap" && op0.kind == X32OP_REG && op0.bits == 32 {
+                i86_b(0x0F); i86_b(0xC8 + op0.reg); continue;
+            }
+            int uext = -1;
+            int uopc = 0;
+            if mnem == "inc" { uext = 0; uopc = 0xFF; }
+            else if mnem == "dec" { uext = 1; uopc = 0xFF; }
+            else if mnem == "not" { uext = 2; uopc = 0xF7; }
+            else if mnem == "neg" { uext = 3; uopc = 0xF7; }
+            else if mnem == "mul" { uext = 4; uopc = 0xF7; }
+            else if mnem == "imul" { uext = 5; uopc = 0xF7; }
+            else if mnem == "div" { uext = 6; uopc = 0xF7; }
+            else if mnem == "idiv" { uext = 7; uopc = 0xF7; }
+            if uext >= 0 {
+                if (mnem == "inc" || mnem == "dec") && op0.kind == X32OP_REG && op0.bits == 32 {
+                    i86_b((if uext == 0 { 0x40 } else { 0x48 }) + op0.reg);
+                    continue;
+                }
+                int bsz = if op0.kind == X32OP_REG { op0.bits } else if op0.mem_size > 0 { op0.mem_size * 8 } else { 32 };
+                if bsz == 8 { i86_b(uopc - 1); x32asm_emit_rm(uext, op0); continue; }
+                if bsz == 16 { i86_b(0x66); }
+                i86_b(uopc); x32asm_emit_rm(uext, op0); continue;
+            }
+            ok = x32asm_fail(str_concat("invalid 1-operand @asm(\"x86\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 2 {
+            if mnem == "lea" && op0.kind == X32OP_REG && op0.bits == 32 {
+                if op1.kind == X32OP_MEM {
+                    if op1.sym_kind == 2 {
+                        i86_b(0xB8 + op0.reg); i86_add_reloc(i86_code_len, I86_REL_DATA, op1.sym_id); i86_u32(0); continue;
+                    }
+                    i86_b(0x8D); x32asm_emit_rm(op0.reg, op1); continue;
+                }
+                if op1.kind == X32OP_SYM && op1.sym_kind == 2 {
+                    i86_b(0xB8 + op0.reg); i86_add_reloc(i86_code_len, I86_REL_DATA, op1.sym_id); i86_u32(0); continue;
+                }
+                if op1.kind == X32OP_SYM && op1.sym_kind == 3 {
+                    i86_b(0xB8 + op0.reg); i86_add_reloc(i86_code_len, I86_REL_CODE, op1.sym_id); i86_u32(0); continue;
+                }
+            }
+            if mnem == "mov" {
+                if op0.kind == X32OP_REG && op1.kind == X32OP_IMM {
+                    if op0.bits == 8 { i86_b(0xB0 + op0.reg); i86_b(op1.imm); continue; }
+                    if op0.bits == 16 { i86_b(0x66); i86_b(0xB8 + op0.reg); i86_u16(op1.imm); continue; }
+                    i86_b(0xB8 + op0.reg); i86_u32(op1.imm); continue;
+                }
+                if op0.kind == X32OP_REG && op0.bits == 32 && op1.kind == X32OP_SYM {
+                    if op1.sym_kind == 2 {
+                        i86_b(0xB8 + op0.reg); i86_add_reloc(i86_code_len, I86_REL_DATA, op1.sym_id); i86_u32(0); continue;
+                    }
+                    if op1.sym_kind == 3 {
+                        i86_b(0xB8 + op0.reg); i86_add_reloc(i86_code_len, I86_REL_CODE, op1.sym_id); i86_u32(0); continue;
+                    }
+                }
+                if op0.kind == X32OP_REG && op1.kind == X32OP_REG && op0.bits == op1.bits {
+                    if op0.bits == 8 { i86_b(0x88); x32asm_emit_rm(op1.reg, op0); continue; }
+                    if op0.bits == 16 { i86_b(0x66); }
+                    i86_b(0x89); x32asm_emit_rm(op1.reg, op0); continue;
+                }
+                if op0.kind == X32OP_REG && op1.kind == X32OP_MEM {
+                    if op0.bits == 8 { i86_b(0x8A); x32asm_emit_rm(op0.reg, op1); continue; }
+                    if op0.bits == 16 { i86_b(0x66); }
+                    i86_b(0x8B); x32asm_emit_rm(op0.reg, op1); continue;
+                }
+                if op0.kind == X32OP_MEM && op1.kind == X32OP_REG {
+                    if op1.bits == 8 { i86_b(0x88); x32asm_emit_rm(op1.reg, op0); continue; }
+                    if op1.bits == 16 { i86_b(0x66); }
+                    i86_b(0x89); x32asm_emit_rm(op1.reg, op0); continue;
+                }
+                if op0.kind == X32OP_MEM && op1.kind == X32OP_IMM {
+                    int bsz = if op0.mem_size > 0 { op0.mem_size * 8 } else { 32 };
+                    if bsz == 8 { i86_b(0xC6); x32asm_emit_rm(0, op0); i86_b(op1.imm); continue; }
+                    if bsz == 16 { i86_b(0x66); }
+                    i86_b(0xC7); x32asm_emit_rm(0, op0); x32asm_emit_imm(bsz, op1.imm); continue;
+                }
+            }
+            if (mnem == "movzx" || mnem == "movsx") && op0.kind == X32OP_REG && (op0.bits == 16 || op0.bits == 32) {
+                int sbits = if op1.kind == X32OP_REG { op1.bits } else { op1.mem_size * 8 };
+                if sbits == 8 || sbits == 16 {
+                    if op0.bits == 16 { i86_b(0x66); }
+                    i86_b(0x0F);
+                    if mnem == "movzx" { i86_b(if sbits == 8 { 0xB6 } else { 0xB7 }); }
+                    else { i86_b(if sbits == 8 { 0xBE } else { 0xBF }); }
+                    x32asm_emit_rm(op0.reg, op1); continue;
+                }
+            }
+            if mnem == "xchg" {
+                if op0.kind == X32OP_REG && op1.kind == X32OP_REG && op0.bits == op1.bits {
+                    if op0.bits == 8 { i86_b(0x86); x32asm_emit_rm(op1.reg, op0); continue; }
+                    if op0.bits == 16 { i86_b(0x66); }
+                    i86_b(0x87); x32asm_emit_rm(op1.reg, op0); continue;
+                }
+                if op0.kind == X32OP_MEM && op1.kind == X32OP_REG {
+                    if op1.bits == 8 { i86_b(0x86); } else { if op1.bits == 16 { i86_b(0x66); } i86_b(0x87); }
+                    x32asm_emit_rm(op1.reg, op0); continue;
+                }
+            }
+            if (mnem == "xadd" || mnem == "cmpxchg") && op1.kind == X32OP_REG && (op0.kind == X32OP_REG || op0.kind == X32OP_MEM) {
+                int opb = if mnem == "xadd" { 0xC1 } else { 0xB1 };
+                if op1.bits == 8 { i86_b(0x0F); i86_b(opb - 1); }
+                else { if op1.bits == 16 { i86_b(0x66); } i86_b(0x0F); i86_b(opb); }
+                x32asm_emit_rm(op1.reg, op0); continue;
+            }
+            if mnem == "imul" && op0.kind == X32OP_REG && (op0.bits == 16 || op0.bits == 32) && (op1.kind == X32OP_REG || op1.kind == X32OP_MEM) {
+                if op0.bits == 16 { i86_b(0x66); }
+                i86_b(0x0F); i86_b(0xAF); x32asm_emit_rm(op0.reg, op1); continue;
+            }
+            if mnem == "test" {
+                if op1.kind == X32OP_REG && (op0.kind == X32OP_REG || op0.kind == X32OP_MEM) {
+                    if op1.bits == 8 { i86_b(0x84); } else { if op1.bits == 16 { i86_b(0x66); } i86_b(0x85); }
+                    x32asm_emit_rm(op1.reg, op0); continue;
+                }
+                if op1.kind == X32OP_IMM && (op0.kind == X32OP_REG || op0.kind == X32OP_MEM) {
+                    int bsz = if op0.kind == X32OP_REG { op0.bits } else if op0.mem_size > 0 { op0.mem_size * 8 } else { 32 };
+                    if bsz == 8 { i86_b(0xF6); x32asm_emit_rm(0, op0); i86_b(op1.imm); continue; }
+                    if bsz == 16 { i86_b(0x66); }
+                    i86_b(0xF7); x32asm_emit_rm(0, op0); x32asm_emit_imm(bsz, op1.imm); continue;
+                }
+            }
+            int shext = x32asm_shift_ext(mnem);
+            if shext >= 0 && (op0.kind == X32OP_REG || op0.kind == X32OP_MEM) {
+                int bsz = if op0.kind == X32OP_REG { op0.bits } else if op0.mem_size > 0 { op0.mem_size * 8 } else { 32 };
+                if op1.kind == X32OP_REG && op1.bits == 8 && op1.reg == 1 {
+                    if bsz == 8 { i86_b(0xD2); } else { if bsz == 16 { i86_b(0x66); } i86_b(0xD3); }
+                    x32asm_emit_rm(shext, op0); continue;
+                }
+                if op1.kind == X32OP_IMM {
+                    if bsz == 8 { i86_b(0xC0); } else { if bsz == 16 { i86_b(0x66); } i86_b(0xC1); }
+                    x32asm_emit_rm(shext, op0); i86_b(op1.imm); continue;
+                }
+            }
+            int aext = x32asm_alu_ext(mnem);
+            if aext >= 0 {
+                if op0.kind == X32OP_REG && op1.kind == X32OP_REG && op0.bits == op1.bits {
+                    if op0.bits == 8 { i86_b(aext * 8); }
+                    else { if op0.bits == 16 { i86_b(0x66); } i86_b(aext * 8 + 1); }
+                    x32asm_emit_rm(op1.reg, op0); continue;
+                }
+                if op0.kind == X32OP_REG && op1.kind == X32OP_MEM {
+                    if op0.bits == 8 { i86_b(aext * 8 + 2); }
+                    else { if op0.bits == 16 { i86_b(0x66); } i86_b(aext * 8 + 3); }
+                    x32asm_emit_rm(op0.reg, op1); continue;
+                }
+                if op0.kind == X32OP_MEM && op1.kind == X32OP_REG {
+                    if op1.bits == 8 { i86_b(aext * 8); }
+                    else { if op1.bits == 16 { i86_b(0x66); } i86_b(aext * 8 + 1); }
+                    x32asm_emit_rm(op1.reg, op0); continue;
+                }
+                if op1.kind == X32OP_IMM && (op0.kind == X32OP_REG || op0.kind == X32OP_MEM) {
+                    int bsz = if op0.kind == X32OP_REG { op0.bits } else if op0.mem_size > 0 { op0.mem_size * 8 } else { 32 };
+                    if bsz == 8 { i86_b(0x80); x32asm_emit_rm(aext, op0); i86_b(op1.imm); continue; }
+                    if bsz == 16 { i86_b(0x66); }
+                    if x32asm_fits_i8(op1.imm) { i86_b(0x83); x32asm_emit_rm(aext, op0); i86_b(op1.imm); continue; }
+                    i86_b(0x81); x32asm_emit_rm(aext, op0); x32asm_emit_imm(bsz, op1.imm); continue;
+                }
+            }
+            ok = x32asm_fail(str_concat("invalid 2-operand @asm(\"x86\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 3 && mnem == "imul" && op0.kind == X32OP_REG && (op0.bits == 16 || op0.bits == 32)
+            && (op1.kind == X32OP_REG || op1.kind == X32OP_MEM) && op2.kind == X32OP_IMM {
+            if op0.bits == 16 { i86_b(0x66); }
+            if x32asm_fits_i8(op2.imm) { i86_b(0x6B); x32asm_emit_rm(op0.reg, op1); i86_b(op2.imm); }
+            else { i86_b(0x69); x32asm_emit_rm(op0.reg, op1); x32asm_emit_imm(op0.bits, op2.imm); }
+            continue;
+        }
+
+        ok = x32asm_fail(str_concat("unsupported @asm(\"x86\") instruction: ", mtok.text), mtok.line, mtok.col);
+    }
+
+    free(lbl_names as *u8);
+    free(lbl_ids as *u8);
+    if !ok { return (false, g_x32asm_err, g_x32asm_err_line, g_x32asm_err_col); }
+    return (true, "", 0, 0);
+}

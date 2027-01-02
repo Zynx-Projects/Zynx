@@ -1,0 +1,428 @@
+import "../inline_asm_scan";
+import "./arm32_asm";
+
+// =========================================================================
+// Pure-Zynx ARMv7-A (A32) inline assembler & validator (`@asm("arm")`, `linux-arm`).
+// Emits fixed-width 32-bit A32 instructions 1:1 in written order.
+// =========================================================================
+
+val int A32OP_NONE = 0;
+val int A32OP_REG = 1;
+val int A32OP_IMM = 2;
+val int A32OP_MEM = 3;
+val int A32OP_SYM = 4;
+val int A32OP_REGLIST = 5;
+
+struct A32AsmOp {
+    int kind;
+    int reg;        // 0..15 or reglist bitmask
+    int imm;
+    int mem_base;
+    int mem_off;
+    int mem_mode;   // 0=[rn,#imm], 1=[rn,#imm]!, 2=[rn],#imm
+    int sym_kind;   // 1=local_lbl, 2=global, 3=fn, 4=local_var
+    int sym_id;     // label_id / data_off / fp_off
+    str sym_name;
+    int line;
+    int col;
+}
+
+str g_a32asm_err = "";
+int g_a32asm_err_line = 0;
+int g_a32asm_err_col = 0;
+
+fn a32asm_fail(str msg, int line, int col) => bool {
+    g_a32asm_err = msg;
+    g_a32asm_err_line = line;
+    g_a32asm_err_col = col;
+    return false;
+}
+
+fn a32asm_find_sym(*AsmResolvedSym syms, int syms_len, str name) => int {
+    int i = 0;
+    while i < syms_len { if syms[i].name == name { return i; } i += 1; }
+    return -1;
+}
+
+fn a32asm_find_lbl(*str names, int len, str lower) => int {
+    int i = 0;
+    while i < len { if names[i] == lower { return i; } i += 1; }
+    return -1;
+}
+
+fn a32asm_parse_imm(int pos) => (bool, int, int) {
+    if pos < g_atok_len && g_atoks[pos].kind == ATOK_HASH { pos += 1; }
+    int sign = 1;
+    if pos < g_atok_len && g_atoks[pos].kind == ATOK_MINUS { sign = -1; pos += 1; }
+    else if pos < g_atok_len && g_atoks[pos].kind == ATOK_PLUS { pos += 1; }
+    if pos >= g_atok_len || g_atoks[pos].kind != ATOK_INT { return (false, 0, pos); }
+    return (true, sign * g_atoks[pos].ival, pos + 1);
+}
+
+// Splits optional ARM condition suffix from known base mnemonics (e.g. `bne` -> `b`, cc=1; `addeq` -> `add`, cc=0).
+fn a32asm_split_cond(str m) => (str, int) {
+    if m.len >= 4 && m[0] == 98 && m[1] == 46 {
+        int cc = a32asm_cond_code(str_slice(m, 2, m.len));
+        if cc >= 0 { return ("b", cc); }
+    }
+    if m == "b" || m == "bl" || m == "bx" || m == "blx" || m == "bic" || m == "bkpt" || m == "clz" || m == "cmn" || m == "cmp"
+        || m == "add" || m == "adds" || m == "adc" || m == "sub" || m == "subs" || m == "sbc" || m == "rsb"
+        || m == "and" || m == "ands" || m == "orr" || m == "eor" || m == "mov" || m == "movw" || m == "movt" || m == "mvn"
+        || m == "mul" || m == "mla" || m == "lsl" || m == "lsr" || m == "asr" || m == "ror"
+        || m == "tst" || m == "teq" || m == "ldr" || m == "str" || m == "ldrb" || m == "strb" || m == "ldrh" || m == "strh"
+        || m == "ldrsb" || m == "ldrsh" || m == "ldrex" || m == "strex" || m == "push" || m == "pop" || m == "rev" || m == "adr" {
+        return (m, 14);
+    }
+    if m.len >= 3 {
+        str tail = str_slice(m, m.len - 2, m.len);
+        int cc = a32asm_cond_code(tail);
+        if cc >= 0 {
+            return (str_slice(m, 0, m.len - 2), cc);
+        }
+    }
+    return (m, 14);
+}
+
+fn a32asm_parse_op(int pos, *AsmResolvedSym syms, int syms_len, *str lbl_names, *int lbl_ids, int lbl_len) => (bool, A32AsmOp, int) {
+    AsmTok t0 = g_atoks[pos];
+    A32AsmOp op = A32AsmOp {
+        kind: A32OP_NONE, reg: -1, imm: 0, mem_base: -1, mem_off: 0, mem_mode: 0,
+        sym_kind: 0, sym_id: -1, sym_name: "", line: t0.line, col: t0.col,
+    };
+
+    if t0.kind == ATOK_LBRACKET {
+        op.kind = A32OP_MEM;
+        pos += 1;
+        if pos >= g_atok_len || g_atoks[pos].kind != ATOK_IDENT {
+            return (a32asm_fail("expected base register in ARM32 memory operand", t0.line, t0.col), op, pos);
+        }
+        rn, rb = a32asm_reg_info(g_atoks[pos].lower);
+        if rb != 32 { return (a32asm_fail("ARM32 memory base must be r0..r15/sp/fp", g_atoks[pos].line, g_atoks[pos].col), op, pos); }
+        op.mem_base = rn;
+        pos += 1;
+        if pos < g_atok_len && g_atoks[pos].kind == ATOK_COMMA {
+            pos += 1;
+            ok_i, iv, np = a32asm_parse_imm(pos);
+            if !ok_i { return (a32asm_fail("expected immediate offset in ARM32 memory operand", t0.line, t0.col), op, pos); }
+            op.mem_off = iv; pos = np;
+        }
+        if pos >= g_atok_len || g_atoks[pos].kind != ATOK_RBRACKET {
+            return (a32asm_fail("expected ']' in ARM32 memory operand", t0.line, t0.col), op, pos);
+        }
+        pos += 1;
+        if pos < g_atok_len && g_atoks[pos].kind == ATOK_BANG { op.mem_mode = 1; pos += 1; }
+        else if op.mem_off == 0 && pos < g_atok_len && g_atoks[pos].kind == ATOK_COMMA {
+            int save_p = pos;
+            ok_i, iv, np = a32asm_parse_imm(pos + 1);
+            if ok_i { op.mem_off = iv; op.mem_mode = 2; pos = np; }
+            else { pos = save_p; }
+        }
+        return (true, op, pos);
+    }
+
+    if t0.kind == ATOK_HASH || t0.kind == ATOK_INT || t0.kind == ATOK_MINUS || t0.kind == ATOK_PLUS {
+        ok_i, iv, np = a32asm_parse_imm(pos);
+        if !ok_i { return (a32asm_fail("expected integer immediate in @asm(\"arm\")", t0.line, t0.col), op, pos); }
+        op.kind = A32OP_IMM; op.imm = iv;
+        return (true, op, np);
+    }
+
+    if t0.kind == ATOK_IDENT {
+        rn, rb = a32asm_reg_info(t0.lower);
+        if rb == 32 {
+            op.kind = A32OP_REG; op.reg = rn;
+            return (true, op, pos + 1);
+        }
+        a64n, a64b, _sp, _zr = aasm_reg_info(t0.lower);
+        if a64b > 0 {
+            return (a32asm_fail(str_concat("ARM64 register not supported in @asm(\"arm\"): ", t0.text), t0.line, t0.col), op, pos);
+        }
+        int li = a32asm_find_lbl(lbl_names, lbl_len, t0.lower);
+        if li >= 0 {
+            op.kind = A32OP_SYM; op.sym_kind = 1; op.sym_id = lbl_ids[li]; op.sym_name = t0.text;
+            return (true, op, pos + 1);
+        }
+        int si = a32asm_find_sym(syms, syms_len, t0.text);
+        if si >= 0 {
+            AsmResolvedSym rs = syms[si];
+            op.kind = A32OP_SYM;
+            if rs.kind == 1 { op.sym_kind = 4; op.sym_id = rs.offset; }
+            else if rs.kind == 2 { op.sym_kind = 2; op.sym_id = rs.offset; }
+            else { op.sym_kind = 3; op.sym_id = rs.label_id; }
+            op.sym_name = rs.name;
+            return (true, op, pos + 1);
+        }
+        // Barrier option keyword (e.g. `ish`, `sy`)
+        if a32asm_barrier_opt(t0.lower) >= 0 {
+            op.kind = A32OP_SYM; op.sym_kind = 0; op.sym_name = t0.lower;
+            return (true, op, pos + 1);
+        }
+        return (a32asm_fail(str_concat("unknown register, label, or symbol in @asm(\"arm\"): ", t0.text), t0.line, t0.col), op, pos);
+    }
+
+    return (a32asm_fail("invalid operand syntax in @asm(\"arm\")", t0.line, t0.col), op, pos);
+}
+
+fn a32asm_emit_mem(int cond, int is_load, int bsz, int rt, int rn, int off, int mode, int ln, int cl) => bool {
+    int p = if mode == 2 { 0 } else { 1 };
+    int w = if mode == 1 { 1 } else { 0 };
+    int u = if off >= 0 { 1 } else { 0 };
+    int mag = if off >= 0 { off } else { -off };
+    if bsz == 1 || bsz == 4 {
+        if mag > 4095 { return a32asm_fail("ARM32 ldr/str immediate offset exceeds +-4095", ln, cl); }
+        int bbit = if bsz == 1 { 1 << 22 } else { 0 };
+        a32_insn(((cond & 15) << 28) | (1 << 26) | (p << 24) | (u << 23) | bbit | (w << 21) | (is_load << 20) | ((rn & 15) << 16) | ((rt & 15) << 12) | (mag & 0xFFF));
+        return true;
+    }
+    if mag > 255 { return a32asm_fail("ARM32 halfword/signed offset exceeds +-255", ln, cl); }
+    int sh = if bsz == 2 { 1 } else if bsz == -1 { 2 } else { 3 }; // -1=ldrsb, -2=ldrsh
+    int lbit = if bsz < 0 { 1 } else { is_load };
+    a32_insn(((cond & 15) << 28) | (p << 24) | (u << 23) | (1 << 22) | (w << 21) | (lbit << 20) | ((rn & 15) << 16) | ((rt & 15) << 12) | (((mag >> 4) & 15) << 8) | (1 << 7) | (sh << 5) | (1 << 4) | (mag & 15));
+    return true;
+}
+
+fn a32asm_emit_block(str body, int start_line, int start_col, *AsmResolvedSym syms, int syms_len) => (bool, str, int, int) {
+    ok_t, terr, tl, tc = asm_tokenize(body, start_line, start_col);
+    if !ok_t { return (false, terr, tl, tc); }
+
+    int lcap = 16;
+    *str lbl_names = alloc(lcap * sizeof(str)) as *str;
+    *int lbl_ids = alloc(lcap * 8) as *int;
+    int lbl_len = 0;
+    int ti = 0;
+    bool at_bol = true;
+    while ti < g_atok_len {
+        AsmTok tk = g_atoks[ti];
+        if tk.kind == ATOK_EOL { at_bol = true; ti += 1; continue; }
+        if tk.kind == ATOK_EOF { break; }
+        if at_bol && tk.kind == ATOK_IDENT && ti + 1 < g_atok_len && g_atoks[ti + 1].kind == ATOK_COLON {
+            if a32asm_find_lbl(lbl_names, lbl_len, tk.lower) >= 0 {
+                free(lbl_names as *u8); free(lbl_ids as *u8);
+                return (false, str_concat("duplicate local label in @asm: ", tk.text), tk.line, tk.col);
+            }
+            if lbl_len >= lcap {
+                lcap = lcap * 2;
+                lbl_names = realloc_bytes(lbl_names as *u8, lcap * sizeof(str)) as *str;
+                lbl_ids = realloc_bytes(lbl_ids as *u8, lcap * 8) as *int;
+            }
+            lbl_names[lbl_len] = tk.lower;
+            lbl_ids[lbl_len] = a32_new_label();
+            lbl_len += 1;
+            ti += 2;
+            continue;
+        }
+        at_bol = false;
+        ti += 1;
+    }
+
+    bool ok = true;
+    ti = 0;
+    while ti < g_atok_len && ok {
+        while ti < g_atok_len && g_atoks[ti].kind == ATOK_EOL { ti += 1; }
+        if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOF { break; }
+        while ti + 1 < g_atok_len && g_atoks[ti].kind == ATOK_IDENT && g_atoks[ti + 1].kind == ATOK_COLON {
+            int li = a32asm_find_lbl(lbl_names, lbl_len, g_atoks[ti].lower);
+            if li >= 0 { a32_bind_label(lbl_ids[li]); }
+            ti += 2;
+        }
+        if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOL || g_atoks[ti].kind == ATOK_EOF { continue; }
+
+        AsmTok mtok = g_atoks[ti];
+        if mtok.kind == ATOK_DOT_IDENT {
+            str dir = mtok.lower; ti += 1;
+            if dir == ".word" || dir == ".dword" || dir == ".inst" {
+                while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                    int sign = 1;
+                    if g_atoks[ti].kind == ATOK_MINUS { sign = -1; ti += 1; }
+                    if ti >= g_atok_len || g_atoks[ti].kind != ATOK_INT { ok = a32asm_fail("expected integer literal", mtok.line, mtok.col); break; }
+                    a32_insn(sign * g_atoks[ti].ival); ti += 1;
+                    if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+                }
+            } else if dir == ".byte" {
+                int bw = 0; int bc = 0;
+                while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                    if g_atoks[ti].kind != ATOK_INT { ok = a32asm_fail("expected byte integer", mtok.line, mtok.col); break; }
+                    bw = bw | ((g_atoks[ti].ival & 255) << (bc * 8)); bc += 1; ti += 1;
+                    if bc == 4 { a32_insn(bw); bw = 0; bc = 0; }
+                    if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+                }
+                if bc > 0 { a32_insn(bw); }
+            } else if dir == ".align" {
+                if ti >= g_atok_len || g_atoks[ti].kind != ATOK_INT { ok = a32asm_fail("expected alignment integer", mtok.line, mtok.col); break; }
+                int al = g_atoks[ti].ival; ti += 1;
+                if al <= 0 || (al & (al - 1)) != 0 { ok = a32asm_fail(".align must be power of 2", mtok.line, mtok.col); break; }
+                while (a32_code_len & (al - 1)) != 0 { a32_insn(0xE320F000); }
+            } else {
+                ok = a32asm_fail(str_concat("unsupported @asm(\"arm\") directive: ", mtok.text), mtok.line, mtok.col);
+            }
+            continue;
+        }
+
+        if mtok.kind != ATOK_IDENT {
+            ok = a32asm_fail(str_concat("expected ARM32 mnemonic, got: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+        mnem, cond = a32asm_split_cond(mtok.lower);
+        ti += 1;
+
+        int nops = 0;
+        A32AsmOp op0 = A32AsmOp { kind: A32OP_NONE, reg: -1, imm: 0, mem_base: -1, mem_off: 0, mem_mode: 0, sym_kind: 0, sym_id: -1, sym_name: "", line: mtok.line, col: mtok.col };
+        A32AsmOp op1 = op0; A32AsmOp op2 = op0; A32AsmOp op3 = op0;
+        while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+            if nops >= 4 { ok = a32asm_fail("too many operands for ARM32 instruction", g_atoks[ti].line, g_atoks[ti].col); break; }
+            ok_p, parsed, np = a32asm_parse_op(ti, syms, syms_len, lbl_names, lbl_ids, lbl_len);
+            if !ok_p { ok = false; break; }
+            if nops == 0 { op0 = parsed; } else if nops == 1 { op1 = parsed; } else if nops == 2 { op2 = parsed; } else { op3 = parsed; }
+            nops += 1; ti = np;
+            if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+        }
+        if !ok { break; }
+
+        if nops == 0 {
+            if mnem == "nop" { a32_insn(0xE320F000); continue; }
+            if mnem == "yield" { a32_insn(0xE320F001); continue; }
+            if mnem == "wfe" { a32_insn(0xE320F002); continue; }
+            if mnem == "wfi" { a32_insn(0xE320F003); continue; }
+            if mnem == "sev" { a32_insn(0xE320F004); continue; }
+            if mnem == "isb" { a32_insn(0xF57FF06F); continue; }
+            ok = a32asm_fail(str_concat("unknown 0-operand @asm(\"arm\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 1 {
+            if mnem == "b" && op0.kind == A32OP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                if cond == 14 { a32_b(op0.sym_id); } else { a32_bcc(cond, op0.sym_id); }
+                continue;
+            }
+            if mnem == "bl" && op0.kind == A32OP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                a32_bl(op0.sym_id); continue;
+            }
+            if mnem == "bx" && op0.kind == A32OP_REG { a32_insn(((cond & 15) << 28) | 0x012FFF10 | op0.reg); continue; }
+            if mnem == "blx" && op0.kind == A32OP_REG { a32_insn(((cond & 15) << 28) | 0x012FFF30 | op0.reg); continue; }
+            if mnem == "svc" && op0.kind == A32OP_IMM { a32_insn(((cond & 15) << 28) | 0x0F000000 | (op0.imm & 0xFFFFFF)); continue; }
+            if mnem == "bkpt" && op0.kind == A32OP_IMM {
+                int v = op0.imm & 0xFFFF;
+                a32_insn(0xE1200070 | (((v >> 4) & 0xFFF) << 8) | (v & 15)); continue;
+            }
+            if mnem == "dmb" && op0.kind == A32OP_SYM {
+                int bo = a32asm_barrier_opt(op0.sym_name);
+                if bo >= 0 { a32_insn(0xF57FF050 | bo); continue; }
+            }
+            if mnem == "dsb" && op0.kind == A32OP_SYM {
+                int bo = a32asm_barrier_opt(op0.sym_name);
+                if bo >= 0 { a32_insn(0xF57FF040 | bo); continue; }
+            }
+            if mnem == "push" && op0.kind == A32OP_REG { a32_push_r(op0.reg); continue; }
+            if mnem == "pop" && op0.kind == A32OP_REG { a32_pop_r(op0.reg); continue; }
+            ok = a32asm_fail(str_concat("invalid 1-operand @asm(\"arm\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 2 {
+            if mnem == "mov" && op0.kind == A32OP_REG {
+                if op1.kind == A32OP_REG { a32_dp_rr(cond, 13, 0, op0.reg, 0, op1.reg); continue; }
+                if op1.kind == A32OP_IMM {
+                    int v = op1.imm & 0xFFFFFFFF;
+                    if v >= 0 && v <= 255 { a32_dp_imm8(cond, 13, 0, op0.reg, 0, v); }
+                    else { a32_movw(op0.reg, v); if (v & 0xFFFF0000) != 0 { a32_movt(op0.reg, (v >> 16) & 0xFFFF); } }
+                    continue;
+                }
+            }
+            if mnem == "movw" && op0.kind == A32OP_REG && op1.kind == A32OP_IMM { a32_movw(op0.reg, op1.imm); continue; }
+            if mnem == "movt" && op0.kind == A32OP_REG && op1.kind == A32OP_IMM { a32_movt(op0.reg, op1.imm); continue; }
+            if mnem == "mvn" && op0.kind == A32OP_REG && op1.kind == A32OP_REG { a32_dp_rr(cond, 15, 0, op0.reg, 0, op1.reg); continue; }
+            if mnem == "clz" && op0.kind == A32OP_REG && op1.kind == A32OP_REG { a32_insn(((cond & 15) << 28) | 0x016F0F10 | (op0.reg << 12) | op1.reg); continue; }
+            if mnem == "rev" && op0.kind == A32OP_REG && op1.kind == A32OP_REG { a32_insn(((cond & 15) << 28) | 0x06BF0F30 | (op0.reg << 12) | op1.reg); continue; }
+            if mnem == "adr" && op0.kind == A32OP_REG && op1.kind == A32OP_SYM {
+                if op1.sym_kind == 2 { a32_mov_reloc(op0.reg, A32_REL_DATA, op1.sym_id); continue; }
+                if op1.sym_kind == 3 { a32_mov_reloc(op0.reg, A32_REL_CODE, op1.sym_id); continue; }
+                if op1.sym_kind == 4 {
+                    int off = op1.sym_id;
+                    if off >= 0 && off <= 255 { a32_dp_imm8(cond, 4, 0, op0.reg, A32_FP, off); continue; }
+                    if off < 0 && -off <= 255 { a32_dp_imm8(cond, 2, 0, op0.reg, A32_FP, -off); continue; }
+                    a32_mov_imm(A32_IP, off); a32_dp_rr(cond, 4, 0, op0.reg, A32_FP, A32_IP); continue;
+                }
+            }
+            if (mnem == "cmp" || mnem == "cmn" || mnem == "tst" || mnem == "teq") && op0.kind == A32OP_REG {
+                int opc = if mnem == "cmp" { 10 } else if mnem == "cmn" { 11 } else if mnem == "tst" { 8 } else { 9 };
+                if op1.kind == A32OP_REG { a32_dp_rr(cond, opc, 1, 0, op0.reg, op1.reg); continue; }
+                if op1.kind == A32OP_IMM && op1.imm >= 0 && op1.imm <= 255 { a32_dp_imm8(cond, opc, 1, 0, op0.reg, op1.imm); continue; }
+            }
+            if (mnem == "ldr" || mnem == "str" || mnem == "ldrb" || mnem == "strb" || mnem == "ldrh" || mnem == "strh" || mnem == "ldrsb" || mnem == "ldrsh")
+                && op0.kind == A32OP_REG {
+                int is_l = if mnem == "str" || mnem == "strb" || mnem == "strh" { 0 } else { 1 };
+                int bsz = 4;
+                if mnem == "ldrb" || mnem == "strb" { bsz = 1; }
+                else if mnem == "ldrh" || mnem == "strh" { bsz = 2; }
+                else if mnem == "ldrsb" { bsz = -1; }
+                else if mnem == "ldrsh" { bsz = -2; }
+                if op1.kind == A32OP_MEM {
+                    if !a32asm_emit_mem(cond, is_l, bsz, op0.reg, op1.mem_base, op1.mem_off, op1.mem_mode, mtok.line, mtok.col) { ok = false; break; }
+                    continue;
+                }
+                if op1.kind == A32OP_SYM && op1.sym_kind == 4 {
+                    if !a32asm_emit_mem(cond, is_l, bsz, op0.reg, A32_FP, op1.sym_id, 0, mtok.line, mtok.col) { ok = false; break; }
+                    continue;
+                }
+                if op1.kind == A32OP_SYM && op1.sym_kind == 2 {
+                    a32_mov_reloc(A32_IP, A32_REL_DATA, op1.sym_id);
+                    if !a32asm_emit_mem(cond, is_l, bsz, op0.reg, A32_IP, 0, 0, mtok.line, mtok.col) { ok = false; break; }
+                    continue;
+                }
+            }
+            if mnem == "ldrex" && op0.kind == A32OP_REG && op1.kind == A32OP_MEM {
+                a32_insn(((cond & 15) << 28) | 0x01900F9F | (op1.mem_base << 16) | (op0.reg << 12)); continue;
+            }
+            ok = a32asm_fail(str_concat("invalid 2-operand @asm(\"arm\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 3 {
+            if mnem == "strex" && op0.kind == A32OP_REG && op1.kind == A32OP_REG && op2.kind == A32OP_MEM {
+                a32_insn(((cond & 15) << 28) | 0x01800F90 | (op2.mem_base << 16) | (op0.reg << 12) | op1.reg); continue;
+            }
+            if mnem == "mul" && op0.kind == A32OP_REG && op1.kind == A32OP_REG && op2.kind == A32OP_REG {
+                a32_insn(((cond & 15) << 28) | 0x00000090 | (op0.reg << 16) | (op2.reg << 8) | op1.reg); continue;
+            }
+            if (mnem == "lsl" || mnem == "lsr" || mnem == "asr" || mnem == "ror") && op0.kind == A32OP_REG && op1.kind == A32OP_REG {
+                int sh = if mnem == "lsl" { 0 } else if mnem == "lsr" { 1 } else if mnem == "asr" { 2 } else { 3 };
+                if op2.kind == A32OP_IMM {
+                    a32_insn(((cond & 15) << 28) | (13 << 21) | (op0.reg << 12) | ((op2.imm & 31) << 7) | (sh << 5) | op1.reg); continue;
+                }
+                if op2.kind == A32OP_REG {
+                    a32_insn(((cond & 15) << 28) | (13 << 21) | (op0.reg << 12) | (op2.reg << 8) | (sh << 5) | (1 << 4) | op1.reg); continue;
+                }
+            }
+            int opc = -1; int sbit = 0;
+            if mnem == "and" { opc = 0; }
+            else if mnem == "ands" { opc = 0; sbit = 1; }
+            else if mnem == "eor" { opc = 1; }
+            else if mnem == "sub" { opc = 2; }
+            else if mnem == "subs" { opc = 2; sbit = 1; }
+            else if mnem == "rsb" { opc = 3; }
+            else if mnem == "add" { opc = 4; }
+            else if mnem == "adds" { opc = 4; sbit = 1; }
+            else if mnem == "adc" { opc = 5; }
+            else if mnem == "sbc" { opc = 6; }
+            else if mnem == "orr" { opc = 12; }
+            else if mnem == "bic" { opc = 14; }
+            if opc >= 0 && op0.kind == A32OP_REG && op1.kind == A32OP_REG {
+                if op2.kind == A32OP_REG { a32_dp_rr(cond, opc, sbit, op0.reg, op1.reg, op2.reg); continue; }
+                if op2.kind == A32OP_IMM && op2.imm >= 0 && op2.imm <= 255 { a32_dp_imm8(cond, opc, sbit, op0.reg, op1.reg, op2.imm); continue; }
+            }
+            ok = a32asm_fail(str_concat("invalid 3-operand @asm(\"arm\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+
+        if nops == 4 && mnem == "mla" && op0.kind == A32OP_REG && op1.kind == A32OP_REG && op2.kind == A32OP_REG && op3.kind == A32OP_REG {
+            a32_insn(((cond & 15) << 28) | 0x00200090 | (op0.reg << 16) | (op3.reg << 12) | (op2.reg << 8) | op1.reg); continue;
+        }
+
+        ok = a32asm_fail(str_concat("unsupported @asm(\"arm\") instruction: ", mtok.text), mtok.line, mtok.col);
+    }
+
+    free(lbl_names as *u8);
+    free(lbl_ids as *u8);
+    if !ok { return (false, g_a32asm_err, g_a32asm_err_line, g_a32asm_err_col); }
+    return (true, "", 0, 0);
+}

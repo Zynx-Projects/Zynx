@@ -1,0 +1,364 @@
+import "../inline_asm_scan";
+import "./thumb2_asm";
+
+// =========================================================================
+// Pure-Zynx ARMv7 Thumb-2 (T32) inline assembler (`@asm("arm")`, `windows-arm`).
+// Uses `t2_mov_reloc` (IMAGE_REL_BASED_THUMB_MOV32) & wide 32-bit T32 branches.
+// Non-branch conditional suffixes require an IT block (not in v1) and report E0411.
+// =========================================================================
+
+val int T2OP_NONE = 0;
+val int T2OP_REG = 1;
+val int T2OP_IMM = 2;
+val int T2OP_MEM = 3;
+val int T2OP_SYM = 4;
+
+struct T2AsmOp {
+    int kind;
+    int reg;
+    int imm;
+    int mem_base;
+    int mem_off;
+    int sym_kind;   // 1=local_lbl, 2=global, 3=fn, 4=local_var
+    int sym_id;
+    str sym_name;
+    int line;
+    int col;
+}
+
+str g_t2asm_err = "";
+int g_t2asm_err_line = 0;
+int g_t2asm_err_col = 0;
+
+fn t2asm_fail(str msg, int line, int col) => bool {
+    g_t2asm_err = msg;
+    g_t2asm_err_line = line;
+    g_t2asm_err_col = col;
+    return false;
+}
+
+fn t2asm_find_sym(*AsmResolvedSym syms, int syms_len, str name) => int {
+    int i = 0;
+    while i < syms_len { if syms[i].name == name { return i; } i += 1; }
+    return -1;
+}
+
+fn t2asm_find_lbl(*str names, int len, str lower) => int {
+    int i = 0;
+    while i < len { if names[i] == lower { return i; } i += 1; }
+    return -1;
+}
+
+fn t2asm_parse_imm(int pos) => (bool, int, int) {
+    if pos < g_atok_len && g_atoks[pos].kind == ATOK_HASH { pos += 1; }
+    int sign = 1;
+    if pos < g_atok_len && g_atoks[pos].kind == ATOK_MINUS { sign = -1; pos += 1; }
+    else if pos < g_atok_len && g_atoks[pos].kind == ATOK_PLUS { pos += 1; }
+    if pos >= g_atok_len || g_atoks[pos].kind != ATOK_INT { return (false, 0, pos); }
+    return (true, sign * g_atoks[pos].ival, pos + 1);
+}
+
+fn t2asm_parse_op(int pos, *AsmResolvedSym syms, int syms_len, *str lbl_names, *int lbl_ids, int lbl_len) => (bool, T2AsmOp, int) {
+    AsmTok t0 = g_atoks[pos];
+    T2AsmOp op = T2AsmOp {
+        kind: T2OP_NONE, reg: -1, imm: 0, mem_base: -1, mem_off: 0,
+        sym_kind: 0, sym_id: -1, sym_name: "", line: t0.line, col: t0.col,
+    };
+    if t0.kind == ATOK_LBRACKET {
+        op.kind = T2OP_MEM; pos += 1;
+        if pos >= g_atok_len || g_atoks[pos].kind != ATOK_IDENT {
+            return (t2asm_fail("expected base register in Thumb-2 memory operand", t0.line, t0.col), op, pos);
+        }
+        rn, rb = a32asm_reg_info(g_atoks[pos].lower);
+        if rb != 32 { return (t2asm_fail("Thumb-2 memory base must be r0..r15/sp/fp", g_atoks[pos].line, g_atoks[pos].col), op, pos); }
+        op.mem_base = rn; pos += 1;
+        if pos < g_atok_len && g_atoks[pos].kind == ATOK_COMMA {
+            pos += 1;
+            ok_i, iv, np = t2asm_parse_imm(pos);
+            if !ok_i { return (t2asm_fail("expected immediate offset in Thumb-2 memory operand", t0.line, t0.col), op, pos); }
+            op.mem_off = iv; pos = np;
+        }
+        if pos >= g_atok_len || g_atoks[pos].kind != ATOK_RBRACKET {
+            return (t2asm_fail("expected ']' in Thumb-2 memory operand", t0.line, t0.col), op, pos);
+        }
+        return (true, op, pos + 1);
+    }
+    if t0.kind == ATOK_HASH || t0.kind == ATOK_INT || t0.kind == ATOK_MINUS || t0.kind == ATOK_PLUS {
+        ok_i, iv, np = t2asm_parse_imm(pos);
+        if !ok_i { return (t2asm_fail("expected integer immediate in @asm(\"arm\")", t0.line, t0.col), op, pos); }
+        op.kind = T2OP_IMM; op.imm = iv;
+        return (true, op, np);
+    }
+    if t0.kind == ATOK_IDENT {
+        rn, rb = a32asm_reg_info(t0.lower);
+        if rb == 32 { op.kind = T2OP_REG; op.reg = rn; return (true, op, pos + 1); }
+        a64n, a64b, _sp, _zr = aasm_reg_info(t0.lower);
+        if a64b > 0 { return (t2asm_fail(str_concat("ARM64 register not supported in @asm(\"arm\"): ", t0.text), t0.line, t0.col), op, pos); }
+        int li = t2asm_find_lbl(lbl_names, lbl_len, t0.lower);
+        if li >= 0 { op.kind = T2OP_SYM; op.sym_kind = 1; op.sym_id = lbl_ids[li]; op.sym_name = t0.text; return (true, op, pos + 1); }
+        int si = t2asm_find_sym(syms, syms_len, t0.text);
+        if si >= 0 {
+            AsmResolvedSym rs = syms[si];
+            op.kind = T2OP_SYM;
+            if rs.kind == 1 { op.sym_kind = 4; op.sym_id = rs.offset; }
+            else if rs.kind == 2 { op.sym_kind = 2; op.sym_id = rs.offset; }
+            else { op.sym_kind = 3; op.sym_id = rs.label_id; }
+            op.sym_name = rs.name;
+            return (true, op, pos + 1);
+        }
+        if a32asm_barrier_opt(t0.lower) >= 0 {
+            op.kind = T2OP_SYM; op.sym_kind = 0; op.sym_name = t0.lower; return (true, op, pos + 1);
+        }
+        return (t2asm_fail(str_concat("unknown register, label, or symbol in @asm(\"arm\"): ", t0.text), t0.line, t0.col), op, pos);
+    }
+    return (t2asm_fail("invalid operand syntax in @asm(\"arm\")", t0.line, t0.col), op, pos);
+}
+
+fn t2asm_emit_mem(int is_load, int bsz, int rt, int rn, int off, int ln, int cl) => bool {
+    if off >= 0 && off <= 4095 {
+        int base_h = 0xF8C0;
+        if bsz == 1 { base_h = if is_load != 0 { 0xF890 } else { 0xF880 }; }
+        else if bsz == 2 { base_h = if is_load != 0 { 0xF8B0 } else { 0xF8A0 }; }
+        else { base_h = if is_load != 0 { 0xF8D0 } else { 0xF8C0 }; }
+        t2_w32(base_h | (rn & 15), ((rt & 15) << 12) | (off & 0xFFF));
+        return true;
+    }
+    if off < 0 && -off <= 255 {
+        int mag = -off;
+        int base_h = 0xF840;
+        if bsz == 1 { base_h = if is_load != 0 { 0xF810 } else { 0xF800 }; }
+        else if bsz == 2 { base_h = if is_load != 0 { 0xF830 } else { 0xF820 }; }
+        else { base_h = if is_load != 0 { 0xF850 } else { 0xF840 }; }
+        t2_w32(base_h | (rn & 15), ((rt & 15) << 12) | 0x0C00 | (mag & 0xFF));
+        return true;
+    }
+    return t2asm_fail("Thumb-2 ldr/str immediate offset out of range (-255..4095)", ln, cl);
+}
+
+fn t2asm_emit_block(str body, int start_line, int start_col, *AsmResolvedSym syms, int syms_len) => (bool, str, int, int) {
+    ok_t, terr, tl, tc = asm_tokenize(body, start_line, start_col);
+    if !ok_t { return (false, terr, tl, tc); }
+
+    int lcap = 16;
+    *str lbl_names = alloc(lcap * sizeof(str)) as *str;
+    *int lbl_ids = alloc(lcap * 8) as *int;
+    int lbl_len = 0;
+    int ti = 0;
+    bool at_bol = true;
+    while ti < g_atok_len {
+        AsmTok tk = g_atoks[ti];
+        if tk.kind == ATOK_EOL { at_bol = true; ti += 1; continue; }
+        if tk.kind == ATOK_EOF { break; }
+        if at_bol && tk.kind == ATOK_IDENT && ti + 1 < g_atok_len && g_atoks[ti + 1].kind == ATOK_COLON {
+            if t2asm_find_lbl(lbl_names, lbl_len, tk.lower) >= 0 {
+                free(lbl_names as *u8); free(lbl_ids as *u8);
+                return (false, str_concat("duplicate local label in @asm: ", tk.text), tk.line, tk.col);
+            }
+            if lbl_len >= lcap {
+                lcap = lcap * 2;
+                lbl_names = realloc_bytes(lbl_names as *u8, lcap * sizeof(str)) as *str;
+                lbl_ids = realloc_bytes(lbl_ids as *u8, lcap * 8) as *int;
+            }
+            lbl_names[lbl_len] = tk.lower;
+            lbl_ids[lbl_len] = t2_new_label();
+            lbl_len += 1;
+            ti += 2;
+            continue;
+        }
+        at_bol = false;
+        ti += 1;
+    }
+
+    bool ok = true;
+    ti = 0;
+    while ti < g_atok_len && ok {
+        while ti < g_atok_len && g_atoks[ti].kind == ATOK_EOL { ti += 1; }
+        if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOF { break; }
+        while ti + 1 < g_atok_len && g_atoks[ti].kind == ATOK_IDENT && g_atoks[ti + 1].kind == ATOK_COLON {
+            int li = t2asm_find_lbl(lbl_names, lbl_len, g_atoks[ti].lower);
+            if li >= 0 { t2_bind_label(lbl_ids[li]); }
+            ti += 2;
+        }
+        if ti >= g_atok_len || g_atoks[ti].kind == ATOK_EOL || g_atoks[ti].kind == ATOK_EOF { continue; }
+
+        AsmTok mtok = g_atoks[ti];
+        if mtok.kind == ATOK_DOT_IDENT {
+            str dir = mtok.lower; ti += 1;
+            if dir == ".word" || dir == ".dword" || dir == ".inst" {
+                while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                    int sign = 1;
+                    if g_atoks[ti].kind == ATOK_MINUS { sign = -1; ti += 1; }
+                    if ti >= g_atok_len || g_atoks[ti].kind != ATOK_INT { ok = t2asm_fail("expected integer literal", mtok.line, mtok.col); break; }
+                    int w = sign * g_atoks[ti].ival;
+                    t2_h16(w & 0xFFFF); t2_h16((w >> 16) & 0xFFFF); ti += 1;
+                    if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+                }
+            } else if dir == ".byte" {
+                int bw = 0; int bc = 0;
+                while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+                    if g_atoks[ti].kind != ATOK_INT { ok = t2asm_fail("expected byte integer", mtok.line, mtok.col); break; }
+                    bw = bw | ((g_atoks[ti].ival & 255) << (bc * 8)); bc += 1; ti += 1;
+                    if bc == 2 { t2_h16(bw); bw = 0; bc = 0; }
+                    if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+                }
+                if bc > 0 { t2_h16(bw); }
+            } else if dir == ".align" {
+                if ti >= g_atok_len || g_atoks[ti].kind != ATOK_INT { ok = t2asm_fail("expected alignment integer", mtok.line, mtok.col); break; }
+                int al = g_atoks[ti].ival; ti += 1;
+                if al <= 0 || (al & (al - 1)) != 0 { ok = t2asm_fail(".align must be power of 2", mtok.line, mtok.col); break; }
+                while (t2_code_len & (al - 1)) != 0 { t2_h16(0xBF00); }
+            } else {
+                ok = t2asm_fail(str_concat("unsupported @asm(\"arm\") directive: ", mtok.text), mtok.line, mtok.col);
+            }
+            continue;
+        }
+
+        if mtok.kind != ATOK_IDENT { ok = t2asm_fail(str_concat("expected Thumb-2 mnemonic, got: ", mtok.text), mtok.line, mtok.col); break; }
+        str mnem = mtok.lower;
+        int bcc = -1;
+        if mnem.len >= 4 && mnem[0] == 98 && mnem[1] == 46 {
+            bcc = a32asm_cond_code(str_slice(mnem, 2, mnem.len));
+            if bcc >= 0 { mnem = "b"; }
+        } else if mnem.len == 3 && mnem[0] == 98 && mnem != "blx" && mnem != "bic" {
+            int cc = a32asm_cond_code(str_slice(mnem, 1, 3));
+            if cc >= 0 { bcc = cc; mnem = "b"; }
+        }
+        ti += 1;
+
+        int nops = 0;
+        T2AsmOp op0 = T2AsmOp { kind: T2OP_NONE, reg: -1, imm: 0, mem_base: -1, mem_off: 0, sym_kind: 0, sym_id: -1, sym_name: "", line: mtok.line, col: mtok.col };
+        T2AsmOp op1 = op0; T2AsmOp op2 = op0; T2AsmOp op3 = op0;
+        while ti < g_atok_len && g_atoks[ti].kind != ATOK_EOL && g_atoks[ti].kind != ATOK_EOF {
+            if nops >= 4 { ok = t2asm_fail("too many operands for Thumb-2 instruction", g_atoks[ti].line, g_atoks[ti].col); break; }
+            ok_p, parsed, np = t2asm_parse_op(ti, syms, syms_len, lbl_names, lbl_ids, lbl_len);
+            if !ok_p { ok = false; break; }
+            if nops == 0 { op0 = parsed; } else if nops == 1 { op1 = parsed; } else if nops == 2 { op2 = parsed; } else { op3 = parsed; }
+            nops += 1; ti = np;
+            if ti < g_atok_len && g_atoks[ti].kind == ATOK_COMMA { ti += 1; } else { break; }
+        }
+        if !ok { break; }
+
+        if nops == 0 {
+            if mnem == "nop" { t2_nop(); continue; }
+            if mnem == "yield" { t2_w32(0xF3AF, 0x8001); continue; }
+            if mnem == "wfe" { t2_w32(0xF3AF, 0x8002); continue; }
+            if mnem == "wfi" { t2_w32(0xF3AF, 0x8003); continue; }
+            if mnem == "sev" { t2_w32(0xF3AF, 0x8004); continue; }
+            if mnem == "isb" { t2_w32(0xF3BF, 0x8F6F); continue; }
+            ok = t2asm_fail(str_concat("unknown 0-operand @asm(\"arm\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+        if nops == 1 {
+            if mnem == "b" && op0.kind == T2OP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) {
+                if bcc < 0 || bcc == 14 { t2_b(op0.sym_id); } else { t2_bcc(bcc, op0.sym_id); }
+                continue;
+            }
+            if mnem == "bl" && op0.kind == T2OP_SYM && (op0.sym_kind == 1 || op0.sym_kind == 3) { t2_bl(op0.sym_id); continue; }
+            if mnem == "bx" && op0.kind == T2OP_REG { t2_bx(op0.reg); continue; }
+            if mnem == "blx" && op0.kind == T2OP_REG { t2_blx(op0.reg); continue; }
+            if mnem == "svc" && op0.kind == T2OP_IMM { t2_h16(0xDF00 | (op0.imm & 0xFF)); continue; }
+            if mnem == "bkpt" && op0.kind == T2OP_IMM { t2_h16(0xBE00 | (op0.imm & 0xFF)); continue; }
+            if mnem == "dmb" && op0.kind == T2OP_SYM {
+                int bo = a32asm_barrier_opt(op0.sym_name);
+                if bo >= 0 { t2_w32(0xF3BF, 0x8F50 | bo); continue; }
+            }
+            if mnem == "dsb" && op0.kind == T2OP_SYM {
+                int bo = a32asm_barrier_opt(op0.sym_name);
+                if bo >= 0 { t2_w32(0xF3BF, 0x8F40 | bo); continue; }
+            }
+            if mnem == "push" && op0.kind == T2OP_REG { t2_push_mask(1 << op0.reg); continue; }
+            if mnem == "pop" && op0.kind == T2OP_REG { t2_pop_mask(1 << op0.reg); continue; }
+            ok = t2asm_fail(str_concat("invalid 1-operand @asm(\"arm\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+        if nops == 2 {
+            if mnem == "mov" && op0.kind == T2OP_REG {
+                if op1.kind == T2OP_REG { t2_mov_rr(op0.reg, op1.reg); continue; }
+                if op1.kind == T2OP_IMM { t2_mov_imm(op0.reg, op1.imm); continue; }
+            }
+            if mnem == "movw" && op0.kind == T2OP_REG && op1.kind == T2OP_IMM { t2_movw(op0.reg, op1.imm); continue; }
+            if mnem == "movt" && op0.kind == T2OP_REG && op1.kind == T2OP_IMM { t2_movt(op0.reg, op1.imm); continue; }
+            if mnem == "mvn" && op0.kind == T2OP_REG && op1.kind == T2OP_REG { t2_mvn_rr(op0.reg, op1.reg); continue; }
+            if mnem == "clz" && op0.kind == T2OP_REG && op1.kind == T2OP_REG { t2_w32(0xFAB0 | op1.reg, 0xF080 | (op0.reg << 8) | op1.reg); continue; }
+            if mnem == "rev" && op0.kind == T2OP_REG && op1.kind == T2OP_REG { t2_w32(0xFA90 | op1.reg, 0xF080 | (op0.reg << 8) | op1.reg); continue; }
+            if mnem == "adr" && op0.kind == T2OP_REG && op1.kind == T2OP_SYM {
+                if op1.sym_kind == 2 { t2_mov_reloc(op0.reg, T2_REL_DATA, op1.sym_id); continue; }
+                if op1.sym_kind == 3 { t2_mov_reloc(op0.reg, T2_REL_CODE, op1.sym_id); continue; }
+                if op1.sym_kind == 4 {
+                    if op1.sym_id >= 0 { t2_add_imm(op0.reg, T2_R11, op1.sym_id); } else { t2_sub_imm(op0.reg, T2_R11, -op1.sym_id); }
+                    continue;
+                }
+            }
+            if mnem == "cmp" && op0.kind == T2OP_REG {
+                if op1.kind == T2OP_REG { t2_cmp_rr(op0.reg, op1.reg); continue; }
+                if op1.kind == T2OP_IMM && op1.imm >= 0 && op1.imm <= 255 { t2_cmp_imm8(op0.reg, op1.imm); continue; }
+            }
+            if mnem == "cmn" && op0.kind == T2OP_REG && op1.kind == T2OP_REG { t2_w32(0xEB10 | op0.reg, 0x0F00 | op1.reg); continue; }
+            if mnem == "tst" && op0.kind == T2OP_REG && op1.kind == T2OP_REG { t2_w32(0xEA10 | op0.reg, 0x0F00 | op1.reg); continue; }
+            if mnem == "teq" && op0.kind == T2OP_REG && op1.kind == T2OP_REG { t2_w32(0xEA90 | op0.reg, 0x0F00 | op1.reg); continue; }
+            if (mnem == "ldr" || mnem == "str" || mnem == "ldrb" || mnem == "strb" || mnem == "ldrh" || mnem == "strh") && op0.kind == T2OP_REG {
+                int is_l = if mnem == "str" || mnem == "strb" || mnem == "strh" { 0 } else { 1 };
+                int bsz = if mnem == "ldrb" || mnem == "strb" { 1 } else if mnem == "ldrh" || mnem == "strh" { 2 } else { 4 };
+                if op1.kind == T2OP_MEM {
+                    if !t2asm_emit_mem(is_l, bsz, op0.reg, op1.mem_base, op1.mem_off, mtok.line, mtok.col) { ok = false; break; }
+                    continue;
+                }
+                if op1.kind == T2OP_SYM && op1.sym_kind == 4 {
+                    if !t2asm_emit_mem(is_l, bsz, op0.reg, T2_R11, op1.sym_id, mtok.line, mtok.col) { ok = false; break; }
+                    continue;
+                }
+                if op1.kind == T2OP_SYM && op1.sym_kind == 2 {
+                    t2_mov_reloc(T2_IP, T2_REL_DATA, op1.sym_id);
+                    if !t2asm_emit_mem(is_l, bsz, op0.reg, T2_IP, 0, mtok.line, mtok.col) { ok = false; break; }
+                    continue;
+                }
+            }
+            ok = t2asm_fail(str_concat("invalid 2-operand @asm(\"arm\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+        if nops == 3 && op0.kind == T2OP_REG && op1.kind == T2OP_REG {
+            if mnem == "add" && op2.kind == T2OP_REG { t2_add_rr(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "adds" && op2.kind == T2OP_REG { t2_adds_rr(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "adc" && op2.kind == T2OP_REG { t2_adc_rr(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "sub" && op2.kind == T2OP_REG { t2_sub_rr(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "subs" && op2.kind == T2OP_REG { t2_subs_rr(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "sbc" && op2.kind == T2OP_REG { t2_sbc_rr(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "and" && op2.kind == T2OP_REG { t2_and_rr(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "ands" && op2.kind == T2OP_REG { t2_w32(0xEA10 | op1.reg, (op0.reg << 8) | op2.reg); continue; }
+            if mnem == "orr" && op2.kind == T2OP_REG { t2_orr_rr(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "eor" && op2.kind == T2OP_REG { t2_eor_rr(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "bic" && op2.kind == T2OP_REG { t2_w32(0xEA20 | op1.reg, (op0.reg << 8) | op2.reg); continue; }
+            if mnem == "mul" && op2.kind == T2OP_REG { t2_mul(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "lsl" && op2.kind == T2OP_IMM { t2_lsl_imm(op0.reg, op1.reg, op2.imm); continue; }
+            if mnem == "lsr" && op2.kind == T2OP_IMM { t2_lsr_imm(op0.reg, op1.reg, op2.imm); continue; }
+            if mnem == "asr" && op2.kind == T2OP_IMM { t2_asr_imm(op0.reg, op1.reg, op2.imm); continue; }
+            if mnem == "lsl" && op2.kind == T2OP_REG { t2_lsl_rr(op0.reg, op1.reg, op2.reg); continue; }
+            if mnem == "lsr" && op2.kind == T2OP_REG { t2_w32(0xFA20 | op1.reg, 0xF000 | (op0.reg << 8) | op2.reg); continue; }
+            if mnem == "asr" && op2.kind == T2OP_REG { t2_w32(0xFA40 | op1.reg, 0xF000 | (op0.reg << 8) | op2.reg); continue; }
+            if mnem == "ror" && op2.kind == T2OP_REG { t2_w32(0xFA60 | op1.reg, 0xF000 | (op0.reg << 8) | op2.reg); continue; }
+            if op2.kind == T2OP_IMM && op2.imm >= 0 && op2.imm <= 255 {
+                int iv = op2.imm & 255;
+                if mnem == "add" { t2_w32(0xF100 | op1.reg, (op0.reg << 8) | iv); continue; }
+                if mnem == "adds" { t2_w32(0xF110 | op1.reg, (op0.reg << 8) | iv); continue; }
+                if mnem == "sub" { t2_w32(0xF1A0 | op1.reg, (op0.reg << 8) | iv); continue; }
+                if mnem == "subs" { t2_w32(0xF1B0 | op1.reg, (op0.reg << 8) | iv); continue; }
+                if mnem == "and" { t2_w32(0xF000 | op1.reg, (op0.reg << 8) | iv); continue; }
+                if mnem == "orr" { t2_w32(0xF040 | op1.reg, (op0.reg << 8) | iv); continue; }
+                if mnem == "eor" { t2_w32(0xF080 | op1.reg, (op0.reg << 8) | iv); continue; }
+                if mnem == "bic" { t2_w32(0xF020 | op1.reg, (op0.reg << 8) | iv); continue; }
+                if mnem == "rsb" { t2_w32(0xF1C0 | op1.reg, (op0.reg << 8) | iv); continue; }
+            }
+            ok = t2asm_fail(str_concat("invalid 3-operand @asm(\"arm\") instruction: ", mtok.text), mtok.line, mtok.col);
+            break;
+        }
+        if nops == 4 && mnem == "mla" && op0.kind == T2OP_REG && op1.kind == T2OP_REG && op2.kind == T2OP_REG && op3.kind == T2OP_REG {
+            t2_mla(op0.reg, op1.reg, op2.reg, op3.reg); continue;
+        }
+        ok = t2asm_fail(str_concat("unsupported @asm(\"arm\") instruction: ", mtok.text), mtok.line, mtok.col);
+    }
+
+    free(lbl_names as *u8);
+    free(lbl_ids as *u8);
+    if !ok { return (false, g_t2asm_err, g_t2asm_err_line, g_t2asm_err_col); }
+    return (true, "", 0, 0);
+}

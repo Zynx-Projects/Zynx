@@ -12,6 +12,7 @@ import "std/core/option";
 import "std/sys/os";
 import "std/core/result";
 import "std/text/string";
+import "std/time/time";
 
 val int LINUX_SYS_CLOSE = 3;
 val int LINUX_SYS_POLL = 7;
@@ -52,6 +53,26 @@ fn netSysListen() => int => if arch_id() == ARCH_ARM64 { 201 } else if arch_id()
 fn netSysSetsockopt() => int => if arch_id() == ARCH_ARM64 { 208 } else if arch_id() == ARCH_X86 { 366 } else if arch_id() == ARCH_ARM { 294 } else { LINUX_SYS_SETSOCKOPT };
 fn netSysGetsockopt() => int => if arch_id() == ARCH_ARM64 { 209 } else if arch_id() == ARCH_X86 { 365 } else if arch_id() == ARCH_ARM { 295 } else { LINUX_SYS_GETSOCKOPT };
 fn netSysFcntl() => int => if arch_id() == ARCH_ARM64 { 25 } else if arch_id() == ARCH_X86 || arch_id() == ARCH_ARM { 55 } else { LINUX_SYS_FCNTL };
+fn netSysShutdown() => int => if arch_id() == ARCH_ARM64 { 210 } else if arch_id() == ARCH_X86 { 373 } else if arch_id() == ARCH_ARM { 293 } else { 48 };
+fn netSysGetsockname() => int => if arch_id() == ARCH_ARM64 { 204 } else if arch_id() == ARCH_X86 { 367 } else if arch_id() == ARCH_ARM { 286 } else { 51 };
+fn netSysGetpeername() => int => if arch_id() == ARCH_ARM64 { 205 } else if arch_id() == ARCH_X86 { 368 } else if arch_id() == ARCH_ARM { 287 } else { 52 };
+
+val int LINUX_SO_KEEPALIVE = 9;
+val int LINUX_AF_INET6 = 10;
+val int LINUX_IPV6_V6ONLY = 26;
+val int BSD_SO_REUSEADDR = 0x0004;
+val int BSD_SO_KEEPALIVE = 0x0008;
+val int BSD_AF_INET6 = 30;
+val int WIN_AF_INET6 = 23;
+val int BSD_WIN_IPV6_V6ONLY = 27;
+val int NET_IPPROTO_IPV6 = 41;
+val int NET_TCP_NODELAY = 1;
+/// Shutdown reading side of a socket (`SHUT_RD` / `SD_RECEIVE`).
+pub val int SHUT_RD = 0;
+/// Shutdown writing side of a socket (`SHUT_WR` / `SD_SEND`).
+pub val int SHUT_WR = 1;
+/// Shutdown both reading and writing sides of a socket (`SHUT_RDWR` / `SD_BOTH`).
+pub val int SHUT_RDWR = 2;
 
 val int BSD_SOL_SOCKET = 0xFFFF;
 val int BSD_SO_SNDTIMEO = 0x1005;
@@ -97,6 +118,13 @@ pub val int ETH_P_ALL = 0x0003;
 
 /// IPv4 address family (`AF_INET`).
 pub val int AF_INET = 2;
+/// OS-specific IPv6 address family (`AF_INET6`).
+pub fn afInet6() => int {
+    int os = os_id();
+    if os == OS_WINDOWS { return WIN_AF_INET6; }
+    if os == OS_MACOS { return BSD_AF_INET6; }
+    return LINUX_AF_INET6;
+}
 /// Stream TCP socket type (`SOCK_STREAM`).
 pub val int SOCK_STREAM = 1;
 /// Datagram UDP socket type (`SOCK_DGRAM`).
@@ -133,6 +161,9 @@ struct NetApi {
     *u8 fnIfNameToIndex;
     *u8 fnGetIfAddrs;
     *u8 fnFreeIfAddrs;
+    *u8 fnShutdown;
+    *u8 fnGetSockName;
+    *u8 fnGetPeerName;
 }
 
 NetApi gNet = NetApi {
@@ -161,6 +192,9 @@ NetApi gNet = NetApi {
     fnIfNameToIndex: null,
     fnGetIfAddrs: null,
     fnFreeIfAddrs: null,
+    fnShutdown: null,
+    fnGetSockName: null,
+    fnGetPeerName: null,
 };
 
 /// Lazily initializes Winsock2 (Windows), direct syscalls (Linux), or libSystem sockets (macOS).
@@ -212,6 +246,9 @@ pub fn netInit() => bool {
         gNet.fnGetSockOpt = dl_sym(lib, "getsockopt");
         gNet.fnIoctlSocket = dl_sym(lib, "ioctlsocket");
         gNet.fnPoll = dl_sym(lib, "WSAPoll");
+        gNet.fnShutdown = dl_sym(lib, "shutdown");
+        gNet.fnGetSockName = dl_sym(lib, "getsockname");
+        gNet.fnGetPeerName = dl_sym(lib, "getpeername");
         gNet.ready = gNet.fnSocket != null && gNet.fnBind != null && gNet.fnListen != null
         && gNet.fnAccept != null && gNet.fnConnect != null && gNet.fnSend != null
         && gNet.fnRecv != null && gNet.fnClose != null;
@@ -245,6 +282,9 @@ pub fn netInit() => bool {
         gNet.fnIfNameToIndex = dl_sym(lib, "if_nametoindex");
         gNet.fnGetIfAddrs = dl_sym(lib, "getifaddrs");
         gNet.fnFreeIfAddrs = dl_sym(lib, "freeifaddrs");
+        gNet.fnShutdown = dl_sym(lib, "shutdown");
+        gNet.fnGetSockName = dl_sym(lib, "getsockname");
+        gNet.fnGetPeerName = dl_sym(lib, "getpeername");
         gNet.ready = gNet.fnSocket != null && gNet.fnBind != null && gNet.fnListen != null
         && gNet.fnAccept != null && gNet.fnConnect != null && gNet.fnSend != null
         && gNet.fnRecv != null && gNet.fnClose != null;
@@ -284,10 +324,7 @@ fn netSocket(int domain, int sockType, int proto) => int {
 }
 
 fn netSetReuseAddr(int fd) => void {
-    if os_id() == OS_LINUX {
-        int one = 1;
-        linux_syscall6(netSysSetsockopt(), fd, LINUX_SOL_SOCKET, LINUX_SO_REUSEADDR, (&one) as int, 4, 0);
-    }
+    setSocketReuseAddr(fd, true);
 }
 
 fn netBind(int fd, *u8 addr, int addrLen) => int {
@@ -362,18 +399,36 @@ fn netClose(int fd) => void {
 /// - Owns OS socket handle `fd`; `~TcpStream()` closes it when `fd >= 0`.
 pub class TcpStream {
     private int fd;
+    private *u8 rxBuf;
+    private int rxPos;
+    private int rxLen;
+    private int rxCap;
 
     /// Wraps an already-connected OS socket handle (`-1` for invalid/closed).
     pub TcpStream(int handle) {
         this.fd = handle;
+        this.rxBuf = null;
+        this.rxPos = 0;
+        this.rxLen = 0;
+        this.rxCap = 0;
     }
 
     ~TcpStream() {
         this.close();
+        if this.rxBuf != null {
+            free(this.rxBuf);
+            this.rxBuf = null;
+        }
+        this.rxPos = 0;
+        this.rxLen = 0;
+        this.rxCap = 0;
     }
 
     /// Returns the raw socket handle (`-1` if closed).
     pub fn rawFd() => int => this.fd;
+
+    /// Returns `true` if the underlying socket descriptor is open.
+    pub fn isOpen() => bool => this.fd >= 0;
 
     /// Sends up to `data.len` bytes. Returns bytes sent, or `-1` on failure.
     pub fn send(str data) => int {
@@ -383,7 +438,56 @@ pub class TcpStream {
         return netSend(this.fd, data.ptr, data.len);
     }
 
+    /// Sends all `len` bytes from `ptr`, retrying partial writes until complete.
+    ///
+    /// # Safety
+    /// - `ptr` must point to at least `len` readable bytes when `len > 0`.
+    pub fn sendAllRaw(*u8 ptr, int len, int timeoutMs) => Result<int, IoError> {
+        if this.fd < 0 || !netInit() {
+            return Result::Err(IoError::Other("socket is closed"));
+        }
+        if len < 0 || (len > 0 && ptr == null) {
+            return Result::Err(IoError::Other("invalid send buffer"));
+        }
+        if len == 0 {
+            return Result::Ok(0);
+        }
+        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
+        int sent = 0;
+        while sent < len {
+            if deadlineNs > 0 {
+                int remMs = (deadlineNs - monotonicNs()) / 1000000;
+                if remMs <= 0 {
+                    return Result::Err(IoError::Other("send timed out"));
+                }
+                int rev = pollOne(this.fd, POLL_OUT, remMs);
+                if rev == 0 { return Result::Err(IoError::Other("send timed out")); }
+                if rev < 0 { return Result::Err(IoError::Other("poll failed during send")); }
+            }
+            int n = netSend(this.fd, &ptr[sent], len - sent);
+            if n <= 0 {
+                return Result::Err(IoError::Other("send() failed"));
+            }
+            sent += n;
+        }
+        return Result::Ok(sent);
+    }
+
+    /// Sends the entire string `data`, handling partial socket writes.
+    pub fn sendAll(str data) => Result<int, IoError> {
+        return this.sendAllTimeout(data, 0);
+    }
+
+    /// Sends the entire string `data` with a monotonic timeout in milliseconds (`0` = socket setting).
+    pub fn sendAllTimeout(str data, int timeoutMs) => Result<int, IoError> {
+        if data.len == 0 {
+            return Result::Ok(0);
+        }
+        return this.sendAllRaw(data.ptr, data.len, timeoutMs);
+    }
+
     /// Receives up to `maxLen` bytes into `buf`. Returns bytes read, `0` on EOF, or `-1` on error.
+    /// Drains any bytes buffered by prior `readLine()` calls before reading from the OS socket.
     ///
     /// # Safety
     /// - `buf` must point to at least `maxLen` writable bytes.
@@ -391,7 +495,148 @@ pub class TcpStream {
         if this.fd < 0 || buf == null || maxLen <= 0 || !netInit() {
             return -1;
         }
+        if this.rxPos < this.rxLen {
+            int avail = this.rxLen - this.rxPos;
+            int take = if avail < maxLen { avail } else { maxLen };
+            copy_bytes(buf, &this.rxBuf[this.rxPos], take);
+            this.rxPos += take;
+            if this.rxPos >= this.rxLen {
+                this.rxPos = 0;
+                this.rxLen = 0;
+            }
+            return take;
+        }
         return netRecv(this.fd, buf, maxLen);
+    }
+
+    /// Receives up to `maxLen` bytes with monotonic `timeoutMs` (`0` uses socket setting).
+    pub fn recvSome(*u8 buf, int maxLen, int timeoutMs) => Result<int, IoError> {
+        if this.fd < 0 || !netInit() {
+            return Result::Err(IoError::Other("socket is closed"));
+        }
+        if buf == null || maxLen <= 0 {
+            return Result::Err(IoError::Other("invalid recv buffer"));
+        }
+        if this.rxPos < this.rxLen {
+            return Result::Ok(this.recv(buf, maxLen));
+        }
+        if timeoutMs > 0 {
+            int rev = pollOne(this.fd, POLL_IN, timeoutMs);
+            if rev == 0 { return Result::Err(IoError::Other("recv timed out")); }
+            if rev < 0 { return Result::Err(IoError::Other("poll failed during recv")); }
+        }
+        int n = netRecv(this.fd, buf, maxLen);
+        if n < 0 {
+            return Result::Err(IoError::Other("recv() failed"));
+        }
+        return Result::Ok(n);
+    }
+
+    /// Reads exactly `need` bytes into `buf`, looping across short reads until complete or EOF/timeout.
+    pub fn recvExact(*u8 buf, int need, int timeoutMs) => Result<int, IoError> {
+        if need < 0 || (need > 0 && buf == null) {
+            return Result::Err(IoError::Other("invalid recvExact buffer"));
+        }
+        if need == 0 {
+            return Result::Ok(0);
+        }
+        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
+        int got = 0;
+        while got < need {
+            int remMs = 0;
+            if deadlineNs > 0 {
+                remMs = (deadlineNs - monotonicNs()) / 1000000;
+                if remMs <= 0 {
+                    return Result::Err(IoError::Other("recvExact timed out"));
+                }
+            }
+            int n = match this.recvSome(&buf[got], need - got, remMs) {
+                Ok(v) => v,
+                Err(e) => { return Result::Err(e); },
+            };
+            if n == 0 {
+                return Result::Err(IoError::Other("unexpected EOF"));
+            }
+            got += n;
+        }
+        return Result::Ok(got);
+    }
+
+    /// Reads one LF- or CRLF-terminated line into `out` (stripping line endings).
+    /// Returns `Ok(true)` if a line was read (including empty lines), `Ok(false)` on clean EOF
+    /// before any byte was read, or `Err` on timeout / line exceeding `maxBytes` / I/O error.
+    pub fn readLine(*StringBuilder out, int maxBytes, int timeoutMs) => Result<bool, IoError> {
+        if this.fd < 0 || out == null || maxBytes <= 0 || !netInit() {
+            return Result::Err(IoError::Other("invalid readLine arguments or closed socket"));
+        }
+        if this.rxBuf == null {
+            this.rxBuf = alloc(4096);
+            if this.rxBuf == null { return Result::Err(IoError::Other("out of memory")); }
+            this.rxCap = 4096;
+            this.rxPos = 0;
+            this.rxLen = 0;
+        }
+        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
+        int emitted = 0;
+        bool sawAny = false;
+        bool prevCr = false;
+        loop {
+            while this.rxPos < this.rxLen {
+                u8 ch = this.rxBuf[this.rxPos];
+                this.rxPos += 1;
+                sawAny = true;
+                if ch == 10 {
+                    if this.rxPos >= this.rxLen {
+                        this.rxPos = 0;
+                        this.rxLen = 0;
+                    }
+                    return Result::Ok(true);
+                }
+                if prevCr {
+                    if emitted >= maxBytes {
+                        return Result::Err(IoError::Other("line exceeds maxBytes"));
+                    }
+                    out.append_byte(13);
+                    emitted += 1;
+                    prevCr = false;
+                }
+                if ch == 13 {
+                    prevCr = true;
+                    continue;
+                }
+                if emitted >= maxBytes {
+                    return Result::Err(IoError::Other("line exceeds maxBytes"));
+                }
+                out.append_byte(ch);
+                emitted += 1;
+            }
+            this.rxPos = 0;
+            this.rxLen = 0;
+            int remMs = 0;
+            if deadlineNs > 0 {
+                remMs = (deadlineNs - monotonicNs()) / 1000000;
+                if remMs <= 0 {
+                    return Result::Err(IoError::Other("readLine timed out"));
+                }
+                int rev = pollOne(this.fd, POLL_IN, remMs);
+                if rev == 0 { return Result::Err(IoError::Other("readLine timed out")); }
+                if rev < 0 { return Result::Err(IoError::Other("poll failed during readLine")); }
+            }
+            int n = netRecv(this.fd, this.rxBuf, this.rxCap);
+            if n < 0 {
+                return Result::Err(IoError::Other("recv() failed during readLine"));
+            }
+            if n == 0 {
+                if prevCr {
+                    if emitted >= maxBytes {
+                        return Result::Err(IoError::Other("line exceeds maxBytes"));
+                    }
+                    out.append_byte(13);
+                }
+                return Result::Ok(sawAny);
+            }
+            this.rxLen = n;
+        }
     }
 
     /// Closes the underlying socket handle (idempotent).
@@ -400,6 +645,17 @@ pub class TcpStream {
             netClose(this.fd);
             this.fd = -1;
         }
+        this.rxPos = 0;
+        this.rxLen = 0;
+    }
+
+    /// Configures both receive and send timeouts (`timeoutMs <= 0` clears both).
+    pub fn setTimeout(int timeoutMs) => Result<int, IoError> {
+        match setSocketRecvTimeout(this.fd, timeoutMs) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        return setSocketSendTimeout(this.fd, timeoutMs);
     }
 
     /// Configures receive timeout (`timeoutMs <= 0` clears timeout).
@@ -411,6 +667,35 @@ pub class TcpStream {
     pub fn setSendTimeout(int timeoutMs) => Result<int, IoError> {
         return setSocketSendTimeout(this.fd, timeoutMs);
     }
+
+    /// Enables or disables Nagle's algorithm (`TCP_NODELAY`).
+    pub fn setNoDelay(bool enabled) => Result<int, IoError> {
+        return setSocketNoDelay(this.fd, enabled);
+    }
+
+    /// Enables or disables TCP keep-alive probes (`SO_KEEPALIVE`).
+    pub fn setKeepAlive(bool enabled) => Result<int, IoError> {
+        return setSocketKeepAlive(this.fd, enabled);
+    }
+
+    /// Half-closes the write side of the TCP connection (`SHUT_WR`).
+    pub fn shutdownWrite() => Result<int, IoError> {
+        return shutdownSocket(this.fd, SHUT_WR);
+    }
+
+    /// Returns the local bound socket address (`getsockname`).
+    pub fn localAddr() => Result<SocketAddr, IoError> => getSocketLocalAddr(this.fd);
+
+    /// Returns the local bound TCP port (`-1` on failure).
+    pub fn localPort() => int {
+        return match getSocketLocalAddr(this.fd) {
+            Ok(sa) => sa.port,
+            Err(_) => -1,
+        };
+    }
+
+    /// Returns the remote peer socket address (`getpeername`).
+    pub fn peerAddr() => Result<SocketAddr, IoError> => getSocketPeerAddr(this.fd);
 
     /// Enables or disables non-blocking mode on this socket.
     pub fn setNonBlocking(bool enabled) => Result<int, IoError> {
@@ -467,6 +752,100 @@ pub class TcpListener {
             return -1;
         }
         return netAccept(this.fd);
+    }
+
+    /// Binds to an IPv6 address and port and begins listening (sets `IPV6_V6ONLY = 1`).
+    pub fn bindAndListenV6(Ipv6Addr ip, int port, int backlog) => Result<int, IoError> {
+        if !netInit() {
+            return Result::Err(IoError::Other("networking unavailable on this target"));
+        }
+        int sock = netSocket(afInet6(), SOCK_STREAM, IPPROTO_TCP);
+        if sock < 0 {
+            return Result::Err(IoError::Other("IPv6 socket() failed"));
+        }
+        setSocketReuseAddr(sock, true);
+        int one = 1;
+        *u8 opt = allocZeroed<u8>(4);
+        if opt != null {
+            netWriteU32Le(opt, 0, one);
+            netSetSockOptRaw(sock, NET_IPPROTO_IPV6, if os_id() == OS_LINUX { LINUX_IPV6_V6ONLY } else { BSD_WIN_IPV6_V6ONLY }, opt, 4);
+            free(opt);
+        }
+        *u8 addr = allocZeroed<u8>(28);
+        if addr == null {
+            netClose(sock);
+            return Result::Err(IoError::Other("out of memory"));
+        }
+        encodeSockAddrV6(addr, ip, port);
+        int brc = netBind(sock, addr, 28);
+        free(addr);
+        if brc != 0 {
+            netClose(sock);
+            return Result::Err(IoError::Other("IPv6 bind() failed"));
+        }
+        int lrc = netListen(sock, if backlog < 1 { 16 } else { backlog });
+        if lrc != 0 {
+            netClose(sock);
+            return Result::Err(IoError::Other("IPv6 listen() failed"));
+        }
+        this.fd = sock;
+        return Result::Ok(sock);
+    }
+
+    /// Binds to a parsed IPv4 or IPv6 `SocketAddr` and begins listening.
+    pub fn bindAddr(SocketAddr sa, int backlog) => Result<int, IoError> {
+        return match sa.ip {
+            V4(v4) => this.bindAndListen(v4.a, v4.b, v4.c, v4.d, sa.port, backlog),
+            V6(v6) => this.bindAndListenV6(v6, sa.port, backlog),
+        };
+    }
+
+    /// Binds to a literal endpoint string (`"127.0.0.1:0"` or `"[::1]:8080"`) with backlog 16.
+    pub fn bind(str addrStr) => Result<int, IoError> {
+        return this.bindWithBacklog(addrStr, 16);
+    }
+
+    /// Binds to a literal endpoint string (`"127.0.0.1:0"` or `"[::1]:8080"`) and explicit backlog.
+    pub fn bindWithBacklog(str addrStr, int backlog) => Result<int, IoError> {
+        SocketAddr sa = match parseSocketAddr(addrStr) {
+            Ok(v) => v,
+            Err(e) => { return Result::Err(e); },
+        };
+        return this.bindAddr(sa, backlog);
+    }
+
+    /// Accepts one incoming TCP connection wrapped in an owned `*TcpStream`.
+    /// When `timeoutMs > 0`, polls first and returns an error on timeout.
+    pub fn acceptStream(int timeoutMs) => Result<*TcpStream, IoError> {
+        if this.fd < 0 || !netInit() {
+            return Result::Err(IoError::Other("listener is closed"));
+        }
+        if timeoutMs > 0 {
+            int rev = pollOne(this.fd, POLL_IN, timeoutMs);
+            if rev == 0 { return Result::Err(IoError::Other("accept timed out")); }
+            if rev < 0 { return Result::Err(IoError::Other("poll failed during accept")); }
+        }
+        int cfd = netAccept(this.fd);
+        if cfd < 0 {
+            return Result::Err(IoError::Other("accept() failed"));
+        }
+        *TcpStream s = new TcpStream(cfd);
+        if s == null {
+            netClose(cfd);
+            return Result::Err(IoError::Other("out of memory"));
+        }
+        return Result::Ok(s);
+    }
+
+    /// Returns the local bound socket address (`getsockname`).
+    pub fn localAddr() => Result<SocketAddr, IoError> => getSocketLocalAddr(this.fd);
+
+    /// Returns the local bound listening port (`-1` if unbound/closed; useful after binding port `0`).
+    pub fn localPort() => int {
+        return match getSocketLocalAddr(this.fd) {
+            Ok(sa) => sa.port,
+            Err(_) => -1,
+        };
     }
 
     /// Returns the raw listener socket descriptor (`-1` if unbound/closed).
@@ -539,6 +918,112 @@ pub class UdpSocket {
         }
         this.fd = sock;
         return Result::Ok(sock);
+    }
+
+    /// Opens and binds an IPv6 UDP socket on `ip:port` (`IPV6_V6ONLY = 1`).
+    pub fn bindV6(Ipv6Addr ip, int port) => Result<int, IoError> {
+        if !netInit() {
+            return Result::Err(IoError::Other("networking unavailable on this target"));
+        }
+        int sock = netSocket(afInet6(), SOCK_DGRAM, IPPROTO_UDP);
+        if sock < 0 {
+            return Result::Err(IoError::Other("IPv6 udp socket() failed"));
+        }
+        *u8 opt = allocZeroed<u8>(4);
+        if opt != null {
+            netWriteU32Le(opt, 0, 1);
+            netSetSockOptRaw(sock, NET_IPPROTO_IPV6, if os_id() == OS_LINUX { LINUX_IPV6_V6ONLY } else { BSD_WIN_IPV6_V6ONLY }, opt, 4);
+            free(opt);
+        }
+        *u8 addr = allocZeroed<u8>(28);
+        if addr == null {
+            netClose(sock);
+            return Result::Err(IoError::Other("out of memory"));
+        }
+        encodeSockAddrV6(addr, ip, port);
+        int brc = netBind(sock, addr, 28);
+        free(addr);
+        if brc != 0 {
+            netClose(sock);
+            return Result::Err(IoError::Other("IPv6 udp bind() failed"));
+        }
+        this.fd = sock;
+        return Result::Ok(sock);
+    }
+
+    /// Opens and binds a UDP socket on a parsed IPv4 or IPv6 `SocketAddr`.
+    pub fn bindAddr(SocketAddr sa) => Result<int, IoError> {
+        return match sa.ip {
+            V4(v4) => this.bind(v4.a, v4.b, v4.c, v4.d, sa.port),
+            V6(v6) => this.bindV6(v6, sa.port),
+        };
+    }
+
+    /// Opens and binds a UDP socket on a literal endpoint string (`"127.0.0.1:0"` or `"[::1]:0"`).
+    pub fn bindStr(str addrStr) => Result<int, IoError> {
+        SocketAddr sa = match parseSocketAddr(addrStr) {
+            Ok(v) => v,
+            Err(e) => { return Result::Err(e); },
+        };
+        return this.bindAddr(sa);
+    }
+
+    /// Sends a UDP datagram to an IPv6 destination.
+    pub fn sendToV6(str data, Ipv6Addr ip, int port) => int {
+        if this.fd < 0 || !netInit() {
+            return -1;
+        }
+        *u8 addr = allocZeroed<u8>(28);
+        if addr == null { return -1; }
+        encodeSockAddrV6(addr, ip, port);
+        int sent = netSendTo(this.fd, data.ptr, data.len, addr, 28);
+        free(addr);
+        return sent;
+    }
+
+    /// Sends a UDP datagram to a `SocketAddr` (IPv4 or IPv6).
+    pub fn sendToAddr(SocketAddr sa, str data) => int {
+        return match sa.ip {
+            V4(v4) => this.sendTo(data, v4.a, v4.b, v4.c, v4.d, sa.port),
+            V6(v6) => this.sendToV6(data, v6, sa.port),
+        };
+    }
+
+    /// Receives an IPv4 or IPv6 UDP datagram into `buf` and writes the sender address to `srcOut`.
+    pub fn recvFromAddr(*u8 buf, int maxLen, *SocketAddr srcOut) => int {
+        if this.fd < 0 || buf == null || maxLen <= 0 || !netInit() {
+            return -1;
+        }
+        *u8 addr = allocZeroed<u8>(32);
+        *u8 lenBuf = allocZeroed<u8>(4);
+        if addr == null || lenBuf == null {
+            if addr != null { free(addr); }
+            if lenBuf != null { free(lenBuf); }
+            return -1;
+        }
+        netWriteU32Le(lenBuf, 0, 32);
+        int n = netRecvFromAddr(this.fd, buf, maxLen, addr, lenBuf);
+        if n >= 0 && srcOut != null {
+            int alen = (lenBuf[0] as int) | ((lenBuf[1] as int) << 8) | ((lenBuf[2] as int) << 16) | ((lenBuf[3] as int) << 24);
+            match decodeSockAddr(addr, alen) {
+                Ok(sa) => { *srcOut = sa; },
+                Err(_) => {},
+            }
+        }
+        free(addr);
+        free(lenBuf);
+        return n;
+    }
+
+    /// Returns the local bound UDP socket address (`getsockname`).
+    pub fn localAddr() => Result<SocketAddr, IoError> => getSocketLocalAddr(this.fd);
+
+    /// Returns the local bound UDP port (`-1` if unbound/closed).
+    pub fn localPort() => int {
+        return match getSocketLocalAddr(this.fd) {
+            Ok(sa) => sa.port,
+            Err(_) => -1,
+        };
     }
 
     /// Sends a UDP datagram to `(a, b, c, d):port`.
@@ -692,6 +1177,19 @@ fn netSetTimeoutOpt(int fd, int timeoutMs, bool isRecv) => Result<int, IoError> 
         int rc = netSetSockOptRaw(fd, BSD_SOL_SOCKET, optName, opt, 4);
         free(opt);
         if rc != 0 { return Result::Err(IoError::Other("setsockopt timeout failed")); }
+        return Result::Ok(0);
+    }
+    if os == OS_LINUX && (arch_id() == ARCH_X86 || arch_id() == ARCH_ARM) {
+        *u8 tv = allocZeroed<u8>(8);
+        if tv == null { return Result::Err(IoError::Other("out of memory")); }
+        netWriteU32Le(tv, 0, ms / 1000);
+        netWriteU32Le(tv, 4, (ms % 1000) * 1000);
+        int optName = if isRecv { LINUX_SO_RCVTIMEO } else { LINUX_SO_SNDTIMEO };
+        int rc = netSetSockOptRaw(fd, LINUX_SOL_SOCKET, optName, tv, 8);
+        free(tv);
+        if rc != 0 {
+            return Result::Err(IoError::Other("setsockopt timeout failed"));
+        }
         return Result::Ok(0);
     }
     *u8 tv = allocZeroed<u8>(16);
@@ -1934,3 +2432,254 @@ pub fn formatMac(MacAddr m, bool upper, u8 sep) => str {
 /// Formats a `MacAddr` as lowercase colon-separated hex (`"aa:bb:cc:dd:ee:ff"`).
 /// Caller owns returned `str` (`str_free`).
 pub fn formatMacColon(MacAddr m) => str => formatMac(m, false, 58);
+
+// =========================================================================
+// Ergonomic socket helpers: IPv6, SO_REUSEADDR, TCP_NODELAY, SO_KEEPALIVE,
+// shutdown, getsockname / getpeername, SocketAddr connect
+// =========================================================================
+
+/// Encodes a 28-byte IPv6 `sockaddr_in6` into `out` in network byte order.
+///
+/// # Safety
+/// - `out` must point to at least 28 writable bytes.
+pub fn encodeSockAddrV6(*u8 out, Ipv6Addr ip, int port) => void {
+    zeroBytes(out, 28);
+    int fam = afInet6();
+    if os_id() == OS_MACOS {
+        out[0] = 28;
+        out[1] = fam as u8;
+    } else {
+        out[0] = (fam & 0xFF) as u8;
+        out[1] = ((fam >> 8) & 0xFF) as u8;
+    }
+    out[2] = ((port >> 8) & 0xFF) as u8;
+    out[3] = (port & 0xFF) as u8;
+    int s0 = ip.s0 as int; out[8] = ((s0 >> 8) & 0xFF) as u8; out[9] = (s0 & 0xFF) as u8;
+    int s1 = ip.s1 as int; out[10] = ((s1 >> 8) & 0xFF) as u8; out[11] = (s1 & 0xFF) as u8;
+    int s2 = ip.s2 as int; out[12] = ((s2 >> 8) & 0xFF) as u8; out[13] = (s2 & 0xFF) as u8;
+    int s3 = ip.s3 as int; out[14] = ((s3 >> 8) & 0xFF) as u8; out[15] = (s3 & 0xFF) as u8;
+    int s4 = ip.s4 as int; out[16] = ((s4 >> 8) & 0xFF) as u8; out[17] = (s4 & 0xFF) as u8;
+    int s5 = ip.s5 as int; out[18] = ((s5 >> 8) & 0xFF) as u8; out[19] = (s5 & 0xFF) as u8;
+    int s6 = ip.s6 as int; out[20] = ((s6 >> 8) & 0xFF) as u8; out[21] = (s6 & 0xFF) as u8;
+    int s7 = ip.s7 as int; out[22] = ((s7 >> 8) & 0xFF) as u8; out[23] = (s7 & 0xFF) as u8;
+}
+
+/// Decodes a raw OS `sockaddr_in` (16 bytes) or `sockaddr_in6` (28 bytes) into `SocketAddr`.
+pub fn decodeSockAddr(*u8 raw, int len) => Result<SocketAddr, IoError> {
+    if raw == null || len < 16 {
+        return Result::Err(IoError::Other("sockaddr buffer too small"));
+    }
+    int fam = if os_id() == OS_MACOS {
+        raw[1] as int
+    } else {
+        (raw[0] as int) | ((raw[1] as int) << 8)
+    };
+    int port = netReadU16Be(raw, 2);
+    if fam == AF_INET {
+        Ipv4Addr v4 = Ipv4Addr { a: raw[4], b: raw[5], c: raw[6], d: raw[7] };
+        return Result::Ok(SocketAddr { ip: IpAddr::V4(v4), port: port });
+    }
+    if fam == afInet6() && len >= 28 {
+        Ipv6Addr v6 = Ipv6Addr {
+            s0: netReadU16Be(raw, 8) as u16,
+            s1: netReadU16Be(raw, 10) as u16,
+            s2: netReadU16Be(raw, 12) as u16,
+            s3: netReadU16Be(raw, 14) as u16,
+            s4: netReadU16Be(raw, 16) as u16,
+            s5: netReadU16Be(raw, 18) as u16,
+            s6: netReadU16Be(raw, 20) as u16,
+            s7: netReadU16Be(raw, 22) as u16,
+        };
+        return Result::Ok(SocketAddr { ip: IpAddr::V6(v6), port: port });
+    }
+    return Result::Err(IoError::Other("unsupported sockaddr family"));
+}
+
+fn netSetIntSockOpt(int fd, int level, int optName, bool enabled) => Result<int, IoError> {
+    if fd < 0 || !netInit() {
+        return Result::Err(IoError::Other("invalid socket or networking unavailable"));
+    }
+    *u8 opt = allocZeroed<u8>(4);
+    if opt == null { return Result::Err(IoError::Other("out of memory")); }
+    netWriteU32Le(opt, 0, if enabled { 1 } else { 0 });
+    int rc = netSetSockOptRaw(fd, level, optName, opt, 4);
+    free(opt);
+    if rc != 0 {
+        return Result::Err(IoError::Other("setsockopt() failed"));
+    }
+    return Result::Ok(0);
+}
+
+/// Enables or disables `SO_REUSEADDR` on all supported OS platforms.
+pub fn setSocketReuseAddr(int fd, bool enabled) => Result<int, IoError> {
+    int os = os_id();
+    int level = if os == OS_LINUX { LINUX_SOL_SOCKET } else { BSD_SOL_SOCKET };
+    int opt = if os == OS_LINUX { LINUX_SO_REUSEADDR } else { BSD_SO_REUSEADDR };
+    return netSetIntSockOpt(fd, level, opt, enabled);
+}
+
+/// Enables or disables `TCP_NODELAY` (disables Nagle's algorithm when `true`).
+pub fn setSocketNoDelay(int fd, bool enabled) => Result<int, IoError> {
+    return netSetIntSockOpt(fd, IPPROTO_TCP, NET_TCP_NODELAY, enabled);
+}
+
+/// Enables or disables `SO_KEEPALIVE`.
+pub fn setSocketKeepAlive(int fd, bool enabled) => Result<int, IoError> {
+    int os = os_id();
+    int level = if os == OS_LINUX { LINUX_SOL_SOCKET } else { BSD_SOL_SOCKET };
+    int opt = if os == OS_LINUX { LINUX_SO_KEEPALIVE } else { BSD_SO_KEEPALIVE };
+    return netSetIntSockOpt(fd, level, opt, enabled);
+}
+
+/// Half-closes or fully shuts down socket `fd` (`SHUT_RD`, `SHUT_WR`, or `SHUT_RDWR`).
+pub fn shutdownSocket(int fd, int how) => Result<int, IoError> {
+    if fd < 0 || !netInit() {
+        return Result::Err(IoError::Other("invalid socket or networking unavailable"));
+    }
+    int rc = -1;
+    if os_id() == OS_LINUX {
+        rc = linux_syscall6(netSysShutdown(), fd, how, 0, 0, 0, 0);
+    } else if gNet.fnShutdown != null {
+        rc = ffiCall2(gNet.fnShutdown, fd, how);
+    }
+    if rc != 0 {
+        return Result::Err(IoError::Other("shutdown() failed"));
+    }
+    return Result::Ok(0);
+}
+
+fn netQuerySockAddr(int fd, bool peer) => Result<SocketAddr, IoError> {
+    if fd < 0 || !netInit() {
+        return Result::Err(IoError::Other("invalid socket or networking unavailable"));
+    }
+    *u8 addr = allocZeroed<u8>(32);
+    *u8 lenBuf = allocZeroed<u8>(4);
+    if addr == null || lenBuf == null {
+        if addr != null { free(addr); }
+        if lenBuf != null { free(lenBuf); }
+        return Result::Err(IoError::Other("out of memory"));
+    }
+    netWriteU32Le(lenBuf, 0, 32);
+    int rc = -1;
+    if os_id() == OS_LINUX {
+        int sys = if peer { netSysGetpeername() } else { netSysGetsockname() };
+        rc = linux_syscall6(sys, fd, addr as int, lenBuf as int, 0, 0, 0);
+    } else {
+        *u8 fnPtr = if peer { gNet.fnGetPeerName } else { gNet.fnGetSockName };
+        if fnPtr != null {
+            rc = ffiCall3(fnPtr, fd, addr as int, lenBuf as int);
+        }
+    }
+    if rc != 0 {
+        free(addr);
+        free(lenBuf);
+        return Result::Err(IoError::Other(if peer { "getpeername() failed" } else { "getsockname() failed" }));
+    }
+    int alen = (lenBuf[0] as int) | ((lenBuf[1] as int) << 8) | ((lenBuf[2] as int) << 16) | ((lenBuf[3] as int) << 24);
+    Result<SocketAddr, IoError> out = decodeSockAddr(addr, alen);
+    free(addr);
+    free(lenBuf);
+    return out;
+}
+
+/// Queries the local address and port bound to socket `fd` (`getsockname`).
+pub fn getSocketLocalAddr(int fd) => Result<SocketAddr, IoError> => netQuerySockAddr(fd, false);
+
+/// Queries the remote peer address and port of socket `fd` (`getpeername`).
+pub fn getSocketPeerAddr(int fd) => Result<SocketAddr, IoError> => netQuerySockAddr(fd, true);
+
+/// Connects a TCP socket to an IPv6 endpoint (`ip:port`).
+pub fn tcpConnectV6(Ipv6Addr ip, int port) => Result<int, IoError> {
+    if !netInit() {
+        return Result::Err(IoError::Other("networking unavailable on this target"));
+    }
+    int sock = netSocket(afInet6(), SOCK_STREAM, IPPROTO_TCP);
+    if sock < 0 {
+        return Result::Err(IoError::Other("IPv6 socket() failed"));
+    }
+    *u8 addr = allocZeroed<u8>(28);
+    if addr == null {
+        netClose(sock);
+        return Result::Err(IoError::Other("out of memory"));
+    }
+    encodeSockAddrV6(addr, ip, port);
+    int crc = netConnect(sock, addr, 28);
+    free(addr);
+    if crc != 0 {
+        netClose(sock);
+        return Result::Err(IoError::Other("IPv6 connect() failed"));
+    }
+    return Result::Ok(sock);
+}
+
+/// Connects a TCP socket to an IPv6 endpoint with a monotonic connect timeout in milliseconds.
+pub fn tcpConnectV6Timeout(Ipv6Addr ip, int port, int timeoutMs) => Result<int, IoError> {
+    if timeoutMs <= 0 {
+        return tcpConnectV6(ip, port);
+    }
+    if !netInit() {
+        return Result::Err(IoError::Other("networking unavailable on this target"));
+    }
+    int sock = netSocket(afInet6(), SOCK_STREAM, IPPROTO_TCP);
+    if sock < 0 {
+        return Result::Err(IoError::Other("IPv6 socket() failed"));
+    }
+    match setNonBlocking(sock, true) {
+        Ok(_) => {},
+        Err(e) => { netClose(sock); return Result::Err(e); },
+    }
+    *u8 addr = allocZeroed<u8>(28);
+    if addr == null {
+        netClose(sock);
+        return Result::Err(IoError::Other("out of memory"));
+    }
+    encodeSockAddrV6(addr, ip, port);
+    int crc = netConnect(sock, addr, 28);
+    free(addr);
+    if crc != 0 {
+        int ready = pollOne(sock, POLL_OUT, timeoutMs);
+        if ready == 0 {
+            netClose(sock);
+            return Result::Err(IoError::Other("connect() timed out"));
+        }
+        if ready < 0 || netGetSocketError(sock) != 0 {
+            netClose(sock);
+            return Result::Err(IoError::Other("connect() failed"));
+        }
+    }
+    match setNonBlocking(sock, false) {
+        Ok(_) => {},
+        Err(e) => { netClose(sock); return Result::Err(e); },
+    }
+    return Result::Ok(sock);
+}
+
+/// Connects a TCP socket to a `SocketAddr` (IPv4 or IPv6) and returns an owned `*TcpStream`.
+pub fn tcpConnectSocketAddr(SocketAddr sa, int timeoutMs = 10000) => Result<*TcpStream, IoError> {
+    Result<int, IoError> fdRes = match sa.ip {
+        V4(v4) => tcpConnectTimeout(v4.a, v4.b, v4.c, v4.d, sa.port, timeoutMs),
+        V6(v6) => tcpConnectV6Timeout(v6, sa.port, timeoutMs),
+    };
+    return match fdRes {
+        Ok(fd) => {
+            *TcpStream s = new TcpStream(fd);
+            if s == null {
+                netClose(fd);
+                Result::Err(IoError::Other("out of memory"))
+            } else {
+                Result::Ok(s)
+            }
+        },
+        Err(e) => Result::Err(e),
+    };
+}
+
+/// Connects a TCP socket to a literal endpoint string (`"127.0.0.1:8080"` or `"[::1]:8080"`).
+/// Returns an owned `*TcpStream` (release with `delete`).
+pub fn tcpConnectAddr(str addrStr, int timeoutMs = 10000) => Result<*TcpStream, IoError> {
+    SocketAddr sa = match parseSocketAddr(addrStr) {
+        Ok(v) => v,
+        Err(e) => { return Result::Err(e); },
+    };
+    return tcpConnectSocketAddr(sa, timeoutMs: timeoutMs);
+}

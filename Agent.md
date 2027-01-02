@@ -15,7 +15,7 @@
 > | 版本号（SemVer 2.0.0）、五阶段发布与 `Zynx-Seed` 兼容 | [docs/release.md](docs/release.md) |
 > | 性能测量记录 | [docs/performance.md](docs/performance.md) |
 >
-> 最后更新：2026-12-31；当前版本：**Zynx v0.7.0**。
+> 最后更新：2027-01-02；当前版本：**Zynx v0.7.1**。
 
 ## 1. 项目概览
 
@@ -25,7 +25,7 @@ Zynx 是面向系统底层开发、独立原生工具链与可复现自举构建
 - Linux x86-64 与 ARM64 的静态 ELF64 可执行文件；
 - macOS Apple Silicon（ARM64）的 Mach-O 可执行文件（内置确定性 SHA-256 ad-hoc 签名）；
 - WebAssembly（`wasm32-browser` / `wasm32-wasi`）的 `.wasm` 模块（配套 `web/` 宿主运行时与自托管 `zynxc.wasm`）；
-- 32 位原生可执行文件：`windows-x86`（PE32 `0x014C`，已通过 WOW64 实机自举与工具链验证）、`linux-x86`（ELF32 `EM_386`）、`linux-arm`（ELF32 `EM_ARM`）、`windows-arm`（PE32 `0x01C4` Thumb-2）（后三者已完成产物结构与 DWARF 校验，待原生宿主/CI 实机验证）；
+- 32 位原生可执行文件：`windows-x86`（PE32 `0x014C`，已通过 WOW64 实机自举、工具链与 `@asm("x86")` 验证）、`linux-x86`（ELF32 `EM_386`）、`linux-arm`（ELF32 `EM_ARM`，已补充 `clone`/`futex` 线程、`run_capture`、`ffi`/`dl`、OOP RTTI、`Result` `main`、`try`/`defer` 与 64 位浮点转换）、`windows-arm`（PE32 `0x01C4` Thumb-2）（后三者及 `@asm("x86"|"arm")` 交叉产物已完成结构与 DWARF 校验，待原生宿主/QEMU/CI 实机验证）；
 - 以及 `.o`/`.obj`、`.a`/`.lib`、`.so`/`.dylib`/`.dll` 与 `.zp` 原生包。
 
 整个过程不调用外部 C 编译器、汇编器、链接器或 `codesign`。
@@ -56,11 +56,12 @@ CLI 严格要求源码参数带 `.zx` 或 `.zm` 后缀；不带后缀且不是�
 │   ├── async_lower.zx    # 上下文 async fn / .await 状态机降级
 │   ├── opt.zx            # -O1/-O2/-O3 AST 优化管线（对含 ST_ASM 函数整体跳过）
 │   ├── zir.zx            # 可选 ZIR 块参数 SSA IR、优化与 LSRA（--zir / --emit=zir）
-│   ├── inline_asm_scan.zx # @asm 裸块共享词法扫描与寄存器表
-│   ├── module.zx         # .zm 清单、import 解析、ZXA1 虚拟归档与外部 std/ 加载
-│   └── native/           # 布局、x64/ARM64 代码生成、inline_asm_{x64,arm64}.zx、运行时桩、PE/ELF/Mach-O、对象/库等
+│   ├── inline_asm_scan.zx # @asm 裸块共享词法扫描与寄存器表（x64/arm64/x86/arm）
+│   ├── import_plan.zx    # 三阶段非递归导入规划器与 O(1) 缓存（Scan -> Optimize -> Materialize）
+│   ├── module.zx         # .zm 清单、三阶段 import 加载、std/ 内部 W0108 豁免、ZXA1 归档与外部 std/ 加载
+│   └── native/           # 布局、x64/ARM64/x86/ARM32/Thumb-2/WASM 代码生成、inline_asm_{x64,arm64,x86,arm32,thumb2}.zx、运行时桩、PE/ELF/Mach-O、对象/库与 ZPX1/ZXD1 等
 ├── lib/                  # 工具共享纯 Zynx 库：zynx_syntax、zynx_binfmt（含 DWARF 读取与纯 Zynx 格式校验器 verify.zx）、zynx_compress、zynx_pkg
-├── std/                  # 外置纯 Zynx 标准库（38 个模块，按 10 大类组织，见 std/std.zm）
+├── std/                  # 外置纯 Zynx 标准库（38 个 .zx 模块、11 个 .zm 清单，按 10 大类组织，见 std/std.zm）
 ├── tools/                # zxtest / zxfmt / zxdoc / zxdb / zxprof / zxpkg
 ├── benchmarks/           # matmul_1024.zx / tcp_echo.zx / poll_echo.zx
 ├── scripts/              # bootstrap_selfhosted.{sh,ps1}、ddc_check.sh 等
@@ -107,7 +108,7 @@ ZYNX_SEED_DIR=../Zynx-Seed bash scripts/ddc_check.sh
 
 ```text
 entry (.zx/.zm)
-  └─ module.zx：读清单、递归展开 import、合并为单个 Program
+  └─ module.zx + import_plan.zx：读清单、三阶段非递归导入（Scan -> Optimize -> Materialize，默认保守裁剪 std/*/mod.zm 伞模块子项，--no-import-opt / --import-plan）、合并为单个 Program
        └─ lexer.zx（共享 lib/zynx_syntax/lexer.zx）→ parser.zx → ast.zx
             └─ sema.zx：类型检查、单态化、重载/变参/any、OOP、defer 清理计划
                  └─ async_lower.zx（上下文 async fn / .await -> Future 状态机）
@@ -119,7 +120,7 @@ entry (.zx/.zm)
                       binfmt.zx        → PE32+ / ELF64 封装
                       macho.zx+sha256  → Mach-O 与 ad-hoc 签名
                       obj_writer.zx / linker.zx / dynlib.zx → 对象、静态/动态库、链接
-                      dwarf.zx / zp.zx → DWARF v4 与 ZPX1 原生包
+                      dwarf.zx / zp.zx → DWARF v4 与 ZPX1 原生包（含向后兼容非关键 ZXD1 依赖 TLV）
   └─ main.zx：参数解析、目标分派、输出
 ```
 

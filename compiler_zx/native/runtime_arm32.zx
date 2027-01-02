@@ -77,6 +77,7 @@ int ra32_irem64 = -1;
 int ra32_shl64 = -1;
 int ra32_shr_u64 = -1;
 int ra32_shr_s64 = -1;
+int ra32_i64_to_f64 = -1;
 int ra32_u64_to_f64 = -1;
 int ra32_f64_to_i64 = -1;
 int ra32_f64_to_u64 = -1;
@@ -155,6 +156,7 @@ fn ra32_allocate() => void {
     ra32_shl64 = a32_new_label();
     ra32_shr_u64 = a32_new_label();
     ra32_shr_s64 = a32_new_label();
+    ra32_i64_to_f64 = a32_new_label();
     ra32_u64_to_f64 = a32_new_label();
     ra32_f64_to_i64 = a32_new_label();
     ra32_f64_to_u64 = a32_new_label();
@@ -405,24 +407,67 @@ fn ra32_emit_i64_helpers() => void {
         a32_bx(A32_LR);
     }
 
-    // Float <-> 64-bit integer helpers using VFPv3-D16 (covers exact 32-bit range + sign-scaled high word).
+    // Full-range 64-bit integer <-> IEEE-754 f64 helpers using VFPv3-D16.
+    // ra32_i64_to_f64 / ra32_u64_to_f64(alo@0, ahi@4) -> D0
     {
-        a32_bind_label(ra32_u64_to_f64);
-        a32_ldr(A32_R0, A32_SP, 0);
-        a32_vmov_s_r(0, A32_R0);
-        a32_vcvt_f64_s32(0, 0);
-        a32_bx(A32_LR);
-    }
-    {
+        *u8 two32 = alloc(8);
+        a32_put_u32(two32, 0, 0);
+        a32_put_u32(two32, 4, 0x41F00000); // 4294967296.0 (2^32)
+        int two32_off = a32_alloc_rodata_bytes(two32, 8, 8);
+        a32_put_u32(two32, 0, 0);
+        a32_put_u32(two32, 4, 0x3DF00000); // 2^-32
+        int inv32_off = a32_alloc_rodata_bytes(two32, 8, 8);
+        free(two32);
+
+        int fm = 0;
+        while fm < 2 {
+            a32_bind_label(if fm == 0 { ra32_i64_to_f64 } else { ra32_u64_to_f64 });
+            a32_ldr(A32_R0, A32_SP, 0); // lo
+            a32_ldr(A32_R1, A32_SP, 4); // hi
+            a32_vmov_s_r(0, A32_R1);
+            if fm == 0 { a32_vcvt_f64_s32(0, 0); } else { a32_vcvt_f64_u32(0, 0); }
+            a32_mov_reloc(A32_IP, A32_REL_RODATA, two32_off);
+            a32_ldr(A32_R2, A32_IP, 0); a32_ldr(A32_R3, A32_IP, 4);
+            a32_vmov_d_rr(1, A32_R2, A32_R3);
+            a32_vmul_d(0, 0, 1);
+            a32_vmov_s_r(4, A32_R0);
+            a32_vcvt_f64_u32(2, 4);
+            a32_vadd_d(0, 0, 2);
+            a32_bx(A32_LR);
+            fm += 1;
+        }
+
+        // ra32_f64_to_i64(dlo@0, dhi@4) -> R1:R0
+        int pos = a32_new_label(); int dn = a32_new_label();
         a32_bind_label(ra32_f64_to_i64);
-        a32_ldr(A32_R0, A32_SP, 0); a32_ldr(A32_R1, A32_SP, 4);
+        a32_ldr(A32_R0, A32_SP, 0);
+        a32_ldr(A32_R1, A32_SP, 4);
+        a32_lsr_imm(A32_IP, A32_R1, 31); // sign flag (0 or 1)
+        a32_push_r(A32_IP);
+        a32_mov_imm(A32_R2, 0x7FFFFFFF);
+        a32_and_rr(A32_R1, A32_R1, A32_R2); // |d|
         a32_vmov_d_rr(0, A32_R0, A32_R1);
-        a32_vcvt_s32_f64(0, 0);
-        a32_vmov_r_s(A32_R0, 0);
-        a32_asr_imm(A32_R1, A32_R0, 31);
+        a32_mov_reloc(A32_IP, A32_REL_RODATA, inv32_off);
+        a32_ldr(A32_R2, A32_IP, 0); a32_ldr(A32_R3, A32_IP, 4);
+        a32_vmov_d_rr(1, A32_R2, A32_R3);
+        a32_vmul_d(1, 0, 1);
+        a32_vcvt_u32_f64(4, 1);
+        a32_vmov_r_s(A32_R1, 4); // hi = trunc(|d| / 2^32)
+        a32_vcvt_f64_u32(1, 4);
+        a32_mov_reloc(A32_IP, A32_REL_RODATA, two32_off);
+        a32_ldr(A32_R2, A32_IP, 0); a32_ldr(A32_R3, A32_IP, 4);
+        a32_vmov_d_rr(2, A32_R2, A32_R3);
+        a32_vmul_d(1, 1, 2);
+        a32_vsub_d(0, 0, 1);
+        a32_vcvt_u32_f64(0, 0);
+        a32_vmov_r_s(A32_R0, 0); // lo = trunc(|d| - hi * 2^32)
+        a32_pop_r(A32_IP);
+        a32_cmp_imm8(A32_IP, 0); a32_bcc(A32_CC_EQ, pos);
+        a32_rsbs_imm0(A32_R0, A32_R0); a32_rsc_imm0(A32_R1, A32_R1);
+        a32_bind_label(pos); a32_bind_label(dn);
         a32_bx(A32_LR);
-    }
-    {
+
+        // ra32_f64_to_u64(dlo@0, dhi@4) -> R1:R0
         a32_bind_label(ra32_f64_to_u64);
         a32_b(ra32_f64_to_i64);
     }
@@ -517,31 +562,30 @@ fn ra32_emit_mem_str_primitives() => void {
     // str_concat(sret@0, a@4..19, b@20..35)
     {
         a32_bind_label(ra32_str_concat);
-        a32_push_mask(0x48F0); // r4-r7, fp, lr (24B)
-        a32_ldr(A32_R4, A32_SP, 24); // sret
-        a32_ldr(A32_R5, A32_SP, 36); // la
-        a32_ldr(A32_R6, A32_SP, 52); // lb
+        a32_push_mask(0x49F0); // r4-r8, fp, lr (28B)
+        a32_ldr(A32_R4, A32_SP, 28); // sret
+        a32_ldr(A32_R5, A32_SP, 40); // la
+        a32_ldr(A32_R6, A32_SP, 56); // lb
         a32_add_rr(A32_R7, A32_R5, A32_R6);
         a32_sub_imm(A32_SP, A32_SP, 16);
         a32_add_imm(A32_R0, A32_R7, 1); a32_str(A32_R0, A32_SP, 0);
         a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4);
         a32_bl(ra32_alloc);
-        a32_mov_rr(A32_R2, A32_R0); // buf
-        a32_str(A32_R2, A32_SP, 0);
-        a32_ldr(A32_R1, A32_SP, 44); a32_str(A32_R1, A32_SP, 4); // a.ptr
+        a32_mov_rr(A32_R8, A32_R0); // buf (callee-saved across copy_bytes)
+        a32_str(A32_R8, A32_SP, 0);
+        a32_ldr(A32_R1, A32_SP, 48); a32_str(A32_R1, A32_SP, 4); // a.ptr
         a32_str(A32_R5, A32_SP, 8); a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 12);
         a32_bl(ra32_copy_bytes);
-        a32_add_rr(A32_R2, A32_R2, A32_R5);
+        a32_add_rr(A32_R2, A32_R8, A32_R5);
         a32_str(A32_R2, A32_SP, 0);
-        a32_ldr(A32_R1, A32_SP, 60); a32_str(A32_R1, A32_SP, 4); // b.ptr
-        a32_str(A32_R6, A32_SP, 8);
+        a32_ldr(A32_R1, A32_SP, 64); a32_str(A32_R1, A32_SP, 4); // b.ptr
+        a32_str(A32_R6, A32_SP, 8); a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 12);
         a32_bl(ra32_copy_bytes);
-        a32_ldr(A32_R0, A32_SP, 0); a32_sub_rr(A32_R0, A32_R0, A32_R5);
-        a32_mov_imm(A32_R1, 0); a32_add_rr(A32_R2, A32_R0, A32_R7); a32_strb(A32_R1, A32_R2, 0);
-        a32_str(A32_R0, A32_R4, 0); a32_str(A32_R1, A32_R4, 4);
+        a32_mov_imm(A32_R1, 0); a32_add_rr(A32_R2, A32_R8, A32_R7); a32_strb(A32_R1, A32_R2, 0);
+        a32_str(A32_R8, A32_R4, 0); a32_str(A32_R1, A32_R4, 4);
         a32_str(A32_R7, A32_R4, 8); a32_str(A32_R1, A32_R4, 12);
         a32_add_imm(A32_SP, A32_SP, 16);
-        a32_pop_mask(0x88F0);
+        a32_pop_mask(0x89F0);
     }
 
     // atomic_add(ptr@0, dlo@4, dhi@8) -> R1:R0 (64-bit ldrexd/strexd)
@@ -651,13 +695,73 @@ fn ra32_emit_mem_str_primitives() => void {
 
     // panic_loc(reason_lo@0, reason_hi@4, file_ptr@8, file_len_lo@12, file_len_hi@16, line_lo@20, line_hi@24)
     {
-        int msg = a32_alloc_rodata("panic: runtime safety check failed\n");
+        int r0 = a32_alloc_rodata("panic: index out of bounds at ");
+        int r1 = a32_alloc_rodata("panic: division by zero at ");
+        int r2 = a32_alloc_rodata("panic: integer overflow at ");
+        int r3 = a32_alloc_rodata("panic: unwrap on null pointer or slice at ");
+        int r4 = a32_alloc_rodata("panic: unwrap on None at ");
+        int col = a32_alloc_rodata(":");
+        int nl = a32_alloc_rodata("\n");
         a32_bind_label(ra32_panic_loc);
-        a32_push_mask(0x4800);
-        a32_sub_imm(A32_SP, A32_SP, 16);
-        a32_mov_reloc(A32_R0, A32_REL_RODATA, msg); a32_str(A32_R0, A32_SP, 0);
+        a32_push_mask(0x48F0); // r4-r7, fp, lr (24B)
+        a32_add_imm(A32_FP, A32_SP, 16); // incoming args at [fp + 8..]
+        a32_sub_imm(A32_SP, A32_SP, 64); // [fp - 48 .. fp - 17] digit buffer, [sp + 0..15] call args
+        a32_ldr(A32_R0, A32_FP, 8);
+        a32_mov_reloc(A32_R4, A32_REL_RODATA, r0); a32_mov_imm(A32_R5, 30);
+        int s1 = a32_new_label(); a32_cmp_imm8(A32_R0, 1); a32_bcc(A32_CC_NE, s1);
+        a32_mov_reloc(A32_R4, A32_REL_RODATA, r1); a32_mov_imm(A32_R5, 27); a32_bind_label(s1);
+        int s2 = a32_new_label(); a32_cmp_imm8(A32_R0, 2); a32_bcc(A32_CC_NE, s2);
+        a32_mov_reloc(A32_R4, A32_REL_RODATA, r2); a32_mov_imm(A32_R5, 27); a32_bind_label(s2);
+        int s3 = a32_new_label(); a32_cmp_imm8(A32_R0, 3); a32_bcc(A32_CC_NE, s3);
+        a32_mov_reloc(A32_R4, A32_REL_RODATA, r3); a32_mov_imm(A32_R5, 42); a32_bind_label(s3);
+        int s4 = a32_new_label(); a32_cmp_imm8(A32_R0, 4); a32_bcc(A32_CC_NE, s4);
+        a32_mov_reloc(A32_R4, A32_REL_RODATA, r4); a32_mov_imm(A32_R5, 25); a32_bind_label(s4);
+        a32_str(A32_R4, A32_SP, 0); a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4);
+        a32_str(A32_R5, A32_SP, 8); a32_str(A32_R0, A32_SP, 12);
+        a32_bl(ra32_eprint);
+        a32_ldr(A32_R0, A32_FP, 16); a32_str(A32_R0, A32_SP, 0);
         a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4);
-        a32_mov_imm(A32_R0, 35); a32_str(A32_R0, A32_SP, 8);
+        a32_ldr(A32_R0, A32_FP, 20); a32_str(A32_R0, A32_SP, 8);
+        a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 12);
+        a32_bl(ra32_eprint);
+        a32_mov_reloc(A32_R0, A32_REL_RODATA, col); a32_str(A32_R0, A32_SP, 0);
+        a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4);
+        a32_mov_imm(A32_R0, 1); a32_str(A32_R0, A32_SP, 8);
+        a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 12);
+        a32_bl(ra32_eprint);
+        // Format decimal line backwards from [fp - 17].
+        a32_add_imm(A32_R6, A32_FP, -17);
+        a32_ldr(A32_R4, A32_FP, 28);
+        int lp_pos = a32_new_label(); int lp_done = a32_new_label();
+        a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_GT, lp_pos);
+        a32_sub_imm(A32_R6, A32_R6, 1); a32_mov_imm(A32_R0, 48); a32_strb(A32_R0, A32_R6, 0);
+        a32_b(lp_done);
+        a32_bind_label(lp_pos);
+        a32_mov_imm(A32_R5, 0);
+        a32_bind_label(a32_new_label());
+        int dlp = a32_new_label();
+        a32_bind_label(dlp);
+        // Unsigned divide R4 by 10 via reciprocal multiply (0xCCCCCCCD >> 35).
+        a32_mov_imm(A32_R2, 0xCCCCCCCD);
+        a32_umull(A32_R0, A32_R1, A32_R4, A32_R2);
+        a32_lsr_imm(A32_R0, A32_R1, 3); // q = R4 / 10
+        a32_mov_imm(A32_R2, 10);
+        a32_mul(A32_R3, A32_R0, A32_R2);
+        a32_sub_rr(A32_R3, A32_R4, A32_R3); // r = R4 - q * 10
+        a32_add_imm(A32_R3, A32_R3, 48);
+        a32_sub_imm(A32_R6, A32_R6, 1);
+        a32_strb(A32_R3, A32_R6, 0);
+        a32_mov_rr(A32_R4, A32_R0);
+        a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_NE, dlp);
+        a32_bind_label(lp_done);
+        a32_add_imm(A32_R5, A32_FP, -17);
+        a32_sub_rr(A32_R5, A32_R5, A32_R6);
+        a32_str(A32_R6, A32_SP, 0); a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4);
+        a32_str(A32_R5, A32_SP, 8); a32_str(A32_R0, A32_SP, 12);
+        a32_bl(ra32_eprint);
+        a32_mov_reloc(A32_R0, A32_REL_RODATA, nl); a32_str(A32_R0, A32_SP, 0);
+        a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4);
+        a32_mov_imm(A32_R0, 1); a32_str(A32_R0, A32_SP, 8);
         a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 12);
         a32_bl(ra32_eprint);
         a32_mov_imm(A32_R0, 101); a32_str(A32_R0, A32_SP, 0);

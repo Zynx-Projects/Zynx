@@ -1,6 +1,6 @@
 # 模块加载器、`.zm` 清单与跨文档仲裁规范（SSOT）
 
-本文件是 Zynx `v0.7.0` 标准库查找路径、`.zm` 清单语义、`std_hash` 信任边界与跨文档一致性的**单一事实来源**。若其他文档的表述与本文件冲突，以本文件及 `compiler_zx/module.zx` / `scripts/bootstrap_selfhosted.sh` 的实际行为为准；修改加载规则时只修改本文件与实现/测试。
+本文件是 Zynx `v0.7.1` 标准库查找路径、`.zm` 清单语义、`std_hash` 信任边界与跨文档一致性的**单一事实来源**。若其他文档的表述与本文件冲突，以本文件及 `compiler_zx/module.zx` / `scripts/bootstrap_selfhosted.sh` 的实际行为为准；修改加载规则时只修改本文件与实现/测试。
 
 ## 1. 跨文档权威索引
 
@@ -24,7 +24,7 @@
 4. 编译器可执行文件所在目录及其最多 4 级父目录中的 `std/`（`argv[0]` 目录先查，共最多 5 个候选）；
 5. 当前工作目录下的 `./std`。
 
-> **分类目录与 `mod.zm` 聚合（方案 A2 升级）**：`std/` 顶层保留 `std.zm` 与 10 个分类目录（`core`、`collections`、`text`、`io`、`sys`、`net`、`sync`、`time`、`math`、`diag`），每个分类目录均含 `mod.zm` 聚合清单。`import "std/core";` / `import std::core;` 或 `import "std/math";` / `import std::math;` 直接命中 `<cat>/mod.zm` 自动导入并透传子模块别名（**零 `W0108`**）；`import "std/core" as {mem, result};` 则不读取 `mod.zm` 而按需解析子模块（严格限定于该目录下，不存在则报 `E0107`）。非分类旧扁平模块名（如 `import "std/mem";`、`import "mem";` 或 `@bind("std/math")`）仍由 `mod_legacy_std_alias` 映射并**发出 `W0108` 弃用警告**。
+> **分类目录与 `mod.zm` 聚合（方案 A2 升级）**：`std/` 顶层保留 `std.zm` 与 10 个分类目录（`core`、`collections`、`text`、`io`、`sys`、`net`、`sync`、`time`、`math`、`diag`），每个分类目录均含 `mod.zm` 聚合清单。`import "std/core";` / `import std::core;` 或 `import "std/math";` / `import std::math;` 直接命中 `<cat>/mod.zm` 自动导入并透传子模块别名（**零 `W0108`**）；`import "std/core" as {mem, result};` 则不读取 `mod.zm` 而按需解析子模块（严格限定于该目录下，不存在则报 `E0107`）。非分类旧扁平模块名（如 `import "std/mem";`、`import "mem";` 或 `@bind("std/math")`）仍由 `mod_legacy_std_alias` 映射并**发出 `W0108` 弃用警告**；仅对非 `std/` 来源的用户源码发出，`std/` 内部模块（含 `mod.zm` 与隐式 prelude 及其传递依赖）自身的旧路径兼容导入不向用户泄露 `W0108`（位于名为 `std` 目录下的用户项目仍正常发出 `W0108`）。
 >
 > **隐式 Prelude**：默认在入口前自动载入 `std/core/mem`、`std/core/option`、`std/core/result`（若 `std/` 不可达则静默跳过，不会打包进 `.zp`）。用户同名定义静默优先（不发 `W0203`），显式导入自动去重。可通过 `--no-prelude` 或 `ZYNX_NO_PRELUDE=1` 关闭（自举脚本默认开启）。`.zp` 库名默认别名会自动将 `-` 规范为 `_`（如 `import "zx-ui";` → `zx_ui`），但不做 `_` ↔ `-` 文件名模糊匹配。
 
@@ -61,7 +61,7 @@
 | 指令 | 适用文件 | 语义 |
 | --- | --- | --- |
 | `module IDENT;` | 全部 `.zm` | 声明模块/包名 |
-| `version STRING;` | 全部 `.zm` | 声明版本号（如 `"0.7.0"`） |
+| `version STRING;` | 全部 `.zm` | 声明版本号（如 `"0.7.1"`） |
 | `entry STRING;` | `zynx.zm` | 声明默认入口文件（相对清单目录） |
 | `std STRING;` | `zynx.zm` | 指定项目级标准库目录（第 3 级优先级） |
 | `dep IDENT STRING;` | `zynx.zm` | 注册本地依赖别名 `dep foo "../foo";` |
@@ -71,6 +71,15 @@
 - 相对路径导入：`import "./helper";`（可省略 `.zx`）依次查找 `<dir>/helper.zx` 与 `<dir>/helper/mod.zm`。
 - 依赖别名导入：`import "foo/bar";` 命中 `dep foo "<root>";` 后按 `<root>/bar.zx` 或 `<root>/bar/mod.zm` 解析；`import "foo";` 查找 `<root>/mod.zm`、`<root>/src/lib.zx` 或 `<root>.zx`。
 - 规范路径去重与循环检测：同一规范路径仅加载一次；检测到导入环或缺失文件时统一报 `E0107`。
+
+## 4.1 三阶段非递归导入优化管线与 `ZXD1` 依赖元数据
+
+- **`compiler_zx/import_plan.zx`（`Scan -> Optimize -> Materialize`）**：
+  - 将 `mod_find_by_key`、`mod_find_alias`、`g_mod_visited`、`g_mod_loading`、`g_zm_map_key` 全部升级为开放寻址哈希索引（O(1) 均摊），并对 `env_get`、`self_exe_dir`、`mod_resolve_under`、`mod_find_std_file_raw`、`mod_find_third_party_pkg` 与 `mod_verify_dep_lock` 建立单次编译期正/负缓存，消除重复 syscall 与 O(V² + E·V) 退化。
+  - 阶段 1 用显式工作队列迭代扫描 `.zx` 头部（`import`/`@dep`/`@bind`）、`.zm` 与 `.zp` Header/`ZXD1` TLV（不建 AST、不解压 `.zp` 正文），并设硬护栏：`IMP_MAX_NODES=4096`、`IMP_MAX_EDGES=16384`、`IMP_MAX_DEPTH=128`。
+  - 阶段 2 执行 Zero-AST 环检测（输出完整确定性环路径）、`.zp` 版本/SHA 冲突检测、等价边去重、Prelude 折叠与拓扑序排序；可执行文件构建默认对未被引用的 `std/*/mod.zm` 伞模块子模块启用保守裁剪（可通过 `--no-import-opt` 关闭，`--import-plan` 打印规划与缓存统计；`.zp` 打包与 `--lib=*` 禁用裁剪）。
+  - 阶段 3 按拓扑序线性物化，复用扫描阶段缓存的源码文本并原地压缩 `g_items`，每个规范节点仅读盘、解压、解析 1 次。
+- **`ZPX1` Section 3 非关键 TLV `ZXD1`（`tag = 1`）**：保持 `ZP_ABI_VERSION = 1` 向后兼容（旧校验器/加载器自动跳过），记录规范化的包依赖、版本/范围约束、可选 SHA-256 与 `declared`/`imported`/`optional` 标记。`zxpkg deps [--tree|--optimize|--json|--strict|--include-std|--no-system-pkgs]` 基于 `ZXD1`（老包回退 `ZXB1`/`ZXA1`）支持 SemVer 2.0 范围匹配（`^`, `~`, `>=`, `<=`, `>`, `<`, `=`, `*`）、跨作用域完整性判定与最小导入建议；`zxpkg install`/`import` 默认在必选依赖不完整时回滚并阻断安装（可选 `@dep`/`@bind` 仅警告，`--no-deps-check` 可跳过）。
 
 ## 5. WASM 运行时前置模块与 `web/` 宿主查找
 

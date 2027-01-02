@@ -877,8 +877,84 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
             ai += 1;
         }
         sv_free(&opp_cases);
+        // Verify 32-bit asm/x86 and asm/arm are rejected with E0251 on 64-bit targets,
+        // and cross-build cleanly on their matching 32-bit targets (with E0411 on invalid cases).
+        int t32_i = 0;
+        while t32_i < 2 {
+            str sub32 = if t32_i == 0 { "x86" } else { "arm" };
+            str tgt32a = if t32_i == 0 { "windows-x86" } else { "linux-arm" };
+            str tgt32b = if t32_i == 0 { "linux-x86" } else { "windows-arm" };
+            str d32 = join_path(root, s_cat("tests/asm/", sub32));
+            StrVec c32 = sv_new();
+            collect_direct_zx(d32, &c32);
+            str_free(d32);
+            int ci = 0;
+            while ci < c32.len {
+                str oout = join_path(work_dir, "asm_32_rej.bin");
+                orc, ob_out, ob_err = build_with_zynxc(zynxc, std_dir, target, c32.data[ci], oout);
+                str ocomb = s_cat(ob_out, ob_err);
+                if orc != 0 && s_contains(ocomb, "E0251") {
+                    record_pass(stats, s_cat3("asm/", sub32, " rejected on 64-bit -> E0251"));
+                } else {
+                    record_fail(stats, s_cat3("asm/", sub32, " rejected on 64-bit"), "expected E0251");
+                }
+                str_free(ocomb); str_free(ob_out); str_free(ob_err);
+                brc1, b1o, b1e = build_with_zynxc(zynxc, std_dir, tgt32a, c32.data[ci], oout);
+                if brc1 == 0 { record_pass(stats, s_cat5("asm/", sub32, " cross-build ", tgt32a, " ok")); }
+                else { record_fail(stats, s_cat5("asm/", sub32, " cross-build ", tgt32a, ""), b1e); }
+                str_free(b1o); str_free(b1e);
+                brc2, b2o, b2e = build_with_zynxc(zynxc, std_dir, tgt32b, c32.data[ci], oout);
+                if brc2 == 0 { record_pass(stats, s_cat5("asm/", sub32, " cross-build ", tgt32b, " ok")); }
+                else { record_fail(stats, s_cat5("asm/", sub32, " cross-build ", tgt32b, ""), b2e); }
+                str_free(b2o); str_free(b2e);
+                str_free(oout);
+                ci += 1;
+            }
+            sv_free(&c32);
+            str dinv32 = join_path(root, s_cat("tests/asm/invalid_", sub32));
+            check_invalid_dir(zynxc, std_dir, tgt32a, work_dir, dinv32, s_cat3("asm_invalid_", sub32, "/"), stats);
+            str_free(dinv32);
+            t32_i += 1;
+        }
+    } else if host_aid == 3 || host_aid == 4 {
+        str asm_sub = if host_aid == 4 { "arm" } else { "x86" };
+        str d_asm_pos = join_path(root, s_cat("tests/asm/", asm_sub));
+        StrVec asm_cases = sv_new();
+        collect_direct_zx(d_asm_pos, &asm_cases);
+        str_free(d_asm_pos);
+        int ai = 0;
+        while ai < asm_cases.len {
+            check_positive_fixture_mode(zynxc, std_dir, target, root, work_dir, asm_cases.data[ai], "asm/", ai, false, false, stats);
+            ai += 1;
+        }
+        sv_free(&asm_cases);
+        str d_asm_inv = join_path(root, s_cat("tests/asm/invalid_", asm_sub));
+        check_invalid_dir(zynxc, std_dir, target, work_dir, d_asm_inv, "asm_invalid/", stats);
+        str_free(d_asm_inv);
+        int si = 0;
+        while si < 3 {
+            str rej_sub = if si == 0 { "x64" } else if si == 1 { "arm64" } else if host_aid == 3 { "arm" } else { "x86" };
+            str d_asm_rej = join_path(root, s_cat("tests/asm/", rej_sub));
+            StrVec rej_cases = sv_new();
+            collect_direct_zx(d_asm_rej, &rej_cases);
+            str_free(d_asm_rej);
+            ai = 0;
+            while ai < rej_cases.len {
+                str oout = join_path(work_dir, "asm_cross_fail.bin");
+                orc, ob_out, ob_err = build_with_zynxc(zynxc, std_dir, target, rej_cases.data[ai], oout);
+                str ocomb = s_cat(ob_out, ob_err);
+                if orc != 0 && s_contains(ocomb, "E0251") {
+                    record_pass(stats, s_cat3("asm/", rej_sub, " rejected -> E0251"));
+                } else {
+                    record_fail(stats, s_cat3("asm/", rej_sub, " rejected"), "expected non-zero exit with E0251");
+                }
+                str_free(ocomb); str_free(ob_out); str_free(ob_err); str_free(oout);
+                ai += 1;
+            }
+            sv_free(&rej_cases);
+            si += 1;
+        }
     } else {
-        // 32-bit hosts have no @asm("x64"|"arm64") backend; confirm both are rejected with E0251.
         int si = 0;
         while si < 2 {
             str rej_sub = if si == 0 { "x64" } else { "arm64" };
@@ -1012,6 +1088,127 @@ fn run_invalid_suite(str zynxc, str std_dir, str target, str root, str work_dir,
     }
     str_free(l_out);
     str_free(l_err);
+
+    // Verify W0108 is suppressed for imports/attrs originating inside std/,
+    // including when std/ itself uses legacy flat paths, while user code under
+    // a directory literally named `std/` still emits W0108.
+    str fake_std = join_path(work_dir, "fake_std");
+    str fake_core = join_path(fake_std, "core");
+    str fake_io = join_path(fake_std, "io");
+    str fake_math = join_path(fake_std, "math");
+    mkdir_all(fake_core);
+    mkdir_all(fake_io);
+    mkdir_all(fake_math);
+    write_file(join_path(fake_std, "std.zm"), "module std;\nversion \"0.7.0-alpha.2\";\n");
+    write_file(join_path(fake_core, "mem.zx"), "pub fn std_mem_ping() => int { return 7; }\n");
+    write_file(join_path(fake_math, "math.zx"), "pub fn std_math_ping() => int { return 3; }\n");
+    write_file(join_path(fake_io, "console.zx"),
+        "import \"std/mem\";\nimport \"mem\" as m2;\n@bind(\"std/math\")\npub fn std_con_ok() => int { return mem::std_mem_ping() + m2::std_mem_ping() - 14; }\n");
+    str fstd_src = join_path(work_dir, "use_fake_std.zx");
+    str fstd_out = join_path(work_dir, s_cat("use_fake_std", exe_suffix()));
+    write_file(fstd_src, "import \"std/io/console\";\nfn main() => int { return console::std_con_ok(); }\n");
+    str fstd_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --no-prelude --std-dir ", quote_arg(fake_std)), " ", s_cat3(quote_arg(fstd_src), " -o ", quote_arg(fstd_out)));
+    fs_rc, fs_out, fs_err = run_capture(fstd_cmd);
+    str_free(fstd_cmd);
+    bool fstd_ok = false;
+    if fs_rc == 0 && !s_contains(fs_err, "W0108") {
+        fr_rc, fr_out, fr_err = run_capture(quote_arg(fstd_out));
+        str_free(fr_out);
+        str_free(fr_err);
+        fstd_ok = fr_rc == 0;
+    }
+    remove_file(fstd_src);
+    remove_file(fstd_out);
+    remove_dir_all(fake_std);
+    str_free(fake_std);
+    str_free(fake_core);
+    str_free(fake_io);
+    str_free(fake_math);
+    str_free(fstd_src);
+    str_free(fstd_out);
+    if fstd_ok {
+        stats.passed += 1;
+        println("  [PASS] std-internal legacy imports exempt from W0108");
+    } else {
+        stats.failed += 1;
+        println("  [FAIL] std-internal legacy imports leaked W0108 or failed");
+        println(fs_err);
+    }
+    str_free(fs_out);
+    str_free(fs_err);
+
+    // User source placed under a directory named `std/` must still emit W0108.
+    str ustd_dir = join_path(work_dir, "std");
+    mkdir_all(ustd_dir);
+    str ustd_src = join_path(ustd_dir, "user_app.zx");
+    str ustd_out = join_path(work_dir, s_cat("user_app", exe_suffix()));
+    write_file(ustd_src, "import \"std/mem\";\nfn main() => int { return 0; }\n");
+    str ustd_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --std-dir ", quote_arg(std_dir)), " ", s_cat3(quote_arg(ustd_src), " -o ", quote_arg(ustd_out)));
+    us_rc, us_out, us_err = run_capture(ustd_cmd);
+    str_free(ustd_cmd);
+    bool ustd_ok = us_rc == 0 && s_contains(us_err, "W0108");
+    remove_file(ustd_src);
+    remove_file(ustd_out);
+    remove_dir_all(ustd_dir);
+    str_free(ustd_dir);
+    str_free(ustd_src);
+    str_free(ustd_out);
+    if ustd_ok {
+        stats.passed += 1;
+        println("  [PASS] user source under .../std/ still emits W0108");
+    } else {
+        stats.failed += 1;
+        println("  [FAIL] user source under .../std/ lost W0108");
+        println(us_err);
+    }
+    str_free(us_out);
+    str_free(us_err);
+
+    // Verify all repository std/ category modules import with zero W0108 warnings.
+    str all_std_src = join_path(work_dir, "all_std_no_w0108.zx");
+    str all_std_out = join_path(work_dir, s_cat("all_std_no_w0108", exe_suffix()));
+    StrVec std_files = sv_new();
+    collect_zx_recursive(std_dir, &std_files);
+    sv_sort(&std_files);
+    str all_buf = s_dup("");
+    int si = 0;
+    while si < std_files.len {
+        str rel_m = std_rel_module(std_dir, std_files.data[si]);
+        if s_contains(rel_m, "/") && rel_m != "sys/wasm_rt" {
+            str al = s_cat("m", s_int(si));
+            str line = s_cat5("import \"std/", rel_m, "\" as ", al, ";\n");
+            str nxt = s_cat(all_buf, line);
+            str_free(all_buf);
+            str_free(line);
+            str_free(al);
+            all_buf = nxt;
+        }
+        str_free(rel_m);
+        si += 1;
+    }
+    sv_free(&std_files);
+    str all_final = s_cat(all_buf, "fn main() => int { return 0; }\n");
+    str_free(all_buf);
+    write_file(all_std_src, all_final);
+    str_free(all_final);
+    str as_cmd = s_cat3(s_cat3(quote_arg(zynxc), " build --std-dir ", quote_arg(std_dir)), " ", s_cat3(quote_arg(all_std_src), " -o ", quote_arg(all_std_out)));
+    as_rc, as_out, as_err = run_capture(as_cmd);
+    str_free(as_cmd);
+    bool as_ok = as_rc == 0 && !s_contains(as_err, "W0108");
+    remove_file(all_std_src);
+    remove_file(all_std_out);
+    str_free(all_std_src);
+    str_free(all_std_out);
+    if as_ok {
+        stats.passed += 1;
+        println("  [PASS] all repo std/ modules import with zero W0108");
+    } else {
+        stats.failed += 1;
+        println("  [FAIL] repo std/ modules leaked W0108 or failed");
+        println(as_err);
+    }
+    str_free(as_out);
+    str_free(as_err);
 }
 
 fn run_cross_target_determinism(str zynxc, str std_dir, str root, str work_dir, *SuiteStats stats) => void {
@@ -1574,7 +1771,7 @@ fn main() => int {
             str_free(root); str_free(std_dir); str_free(zynxc);
             return run_verify_binfmt_cli(i + 1, argc);
         } else if arg == "-h" || arg == "--help" {
-            println("zxtest 0.7.0 - Pure Zynx native test runner");
+            println("zxtest 0.7.1 - Pure Zynx native test runner");
             println("");
             println("Usage:");
             println("  zxtest [--root <dir>] [--std-dir <dir>] [--zynxc <path>] [--opt] [--binfmt-verify] [--fixed-point]");

@@ -370,6 +370,10 @@ try {
             if ($LASTEXITCODE -ne 0) {
                 throw "zxtest --verify-binfmt failed on zxpkg pack .zp (ZXA1) smoke artifact"
             }
+            $SmokeInsp = (& $ZxPkgStage2Exe inspect $SmokeZp) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or ($SmokeInsp -notmatch 'source=ZXD1')) {
+                throw "zxpkg inspect missing ZXD1 on smoke artifact: $SmokeInsp"
+            }
         } finally {
             Remove-Item -Recurse -Force $ZpSmokeDir -ErrorAction SilentlyContinue
         }

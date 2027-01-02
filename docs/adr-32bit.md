@@ -78,10 +78,11 @@
 - `lib/zynx_binfmt/` 的读取器与格式校验器覆盖 ELF32（`EM_386`、`EM_ARM`）与 PE32（`0x14C`、`0x1C4`）。
 - `tools/zxdb` 完整支持 32 位目标的 `inspect`/`symbols`/`addr2line` 与 `run`（i386/ARM32 `ptrace` 寄存器布局与 Win32 `CONTEXT`）。
 - 首版 32 位目标仍对 `--emit=obj`、`--lib=static|dynamic` 与 `--zir` 报 `E0412`，待可执行文件与工具链自举稳定后补齐。
+- 32 位内联汇编已落地：`@asm("x86")`（`inline_asm_x86.zx`，`linux-x86`/`windows-x86` 共用，保留 PE32 `HIGHLOW` `.reloc`）与 `@asm("arm")`（`inline_asm_arm32.zx` 对应 `linux-arm` A32，`inline_asm_thumb2.zx` 对应 `windows-arm` Thumb-2 T32 + `THUMB_MOV32` 重定位）。
 
 ## 8. 当前验证边界
 
-- **`windows-x86`（PE32 `0x014C`）**：已通过 WOW64 实机验证——三阶段自举不动点 `gen1 == gen2 == gen3`、全部 7 个工具链交叉编译、49 项运行测试及 `zxdb run --break main` 断点调试通过。
-- **`linux-x86`（ELF32 `EM_386`）**：已在 Debian 13 `x86_64`（`CONFIG_IA32_EMULATION=y`）实机通过——三阶段自举不动点（`s1 == s2 == s3 == 3ce13d4f...`）、`clone`/`futex` 多线程运行时与 `r86_alloc` 共享 slab 自旋锁（`009_concurrency_threads_async` 连跑 5/5 稳定通过）、全部 7 个工具运行（`zxfmt`、`zxdoc`、`zxprof`、`zxpkg`、`zxdb run --break sum_list`），以及完整 `zxtest --opt --binfmt-verify` **`214 passed, 0 failed`**（184/184 词法/语法、65/65 正例 `-O0` 与 `-O` 全过、全部负例/诊断/4 项跨目标确定性/文档测试通过；32 位下 `asm/{x64,arm64}` 正例按契约以 `E0251` 拒绝；`dl_*` 在静态 ELF32 下按契约返回不可用错误）。
-- **`linux-arm`（ELF32 `EM_ARM` EABI5 硬浮点）**：已完成全部 7 个工具链生成、`zxtest --verify-binfmt`（`ELF32-arm`）与 `-g` DWARF v4 结构校验；待 ARMv7 Linux 宿主或 QEMU 实机验证。
-- **`windows-arm`（PE32 `0x01C4` Thumb-2）**：已完成全部 7 个工具链生成、`zxtest --verify-binfmt`（`PE32-arm`，含 `IMAGE_REL_BASED_THUMB_MOV32` type 7 重定位与入口 LSB=1 校验）与 `-g` DWARF-in-PE 结构校验；当前 `runtime_windows_arm.zx` 覆盖启动、控制台 I/O、堆分配与 64 位算术，文件系统/目录/环境/动态库/FFI/线程暂为桩实现，待 ARMv7 Windows 宿主实机验证与补齐。
+- **`windows-x86`（PE32 `0x014C`）**：已通过 WOW64 实机验证——三阶段自举不动点 `gen1 == gen2 == gen3`、全部 7 个工具链交叉编译、49 项运行测试、`@asm("x86")` 实跑（`55 / 0 / 0 / x86-asm: OK`）及 `zxdb run --break main` 断点调试通过。
+- **`linux-x86`（ELF32 `EM_386`）**：已在 Debian 13 `x86_64`（`CONFIG_IA32_EMULATION=y`）实机通过——三阶段自举不动点（`s1 == s2 == s3 == 3ce13d4f...`）、`clone`/`futex` 多线程运行时与 `r86_alloc` 共享 slab 自旋锁（`009_concurrency_threads_async` 连跑 5/5 稳定通过）、全部 7 个工具运行（`zxfmt`、`zxdoc`、`zxprof`、`zxpkg`、`zxdb run --break sum_list`），以及完整 `zxtest --opt --binfmt-verify` **`214 passed, 0 failed`**（184/184 词法/语法、65/65 正例 `-O0` 与 `-O` 全过、全部负例/诊断/4 项跨目标确定性/文档测试通过；32 位下 `asm/{x64,arm64}` 正例按契约以 `E0251` 拒绝；`dl_*` 在静态 ELF32 下按契约返回不可用错误）。新增 `@asm("x86")` 的 `linux-x86` 交叉产物已通过 `ELF32-x86` 结构校验，待 Linux 宿主实机运行。
+- **`linux-arm`（ELF32 `EM_ARM` EABI5 硬浮点）**：已完成全部 7 个工具链生成、`zxtest --verify-binfmt`（`ELF32-arm`）、`@asm("arm")` A32 交叉构建与 `-g` DWARF v4 结构校验；合并远端 `38ca423` 后已补齐 `clone`/`futex` 线程、`run_capture`、`ffi`/`dl`、OOP RTTI、`Result` `main`、`try`/`defer` 与 64 位浮点转换，待 ARMv7 Linux 宿主或 QEMU 实机验证。
+- **`windows-arm`（PE32 `0x01C4` Thumb-2）**：已完成全部 7 个工具链生成、`zxtest --verify-binfmt`（`PE32-arm`，含 `IMAGE_REL_BASED_THUMB_MOV32` type 7 重定位与入口 LSB=1 校验）、`@asm("arm")` Thumb-2 T32 交叉构建与 `-g` DWARF-in-PE 结构校验；当前 `runtime_windows_arm.zx` 覆盖启动、控制台 I/O、堆分配与 64 位算术，文件系统/目录/环境/动态库/FFI/线程暂为桩实现，待 ARMv7 Windows 宿主实机验证与补齐。

@@ -259,6 +259,7 @@ fn a32_dp_imm8(int cond, int op, int s, int rd, int rn, int imm8) => void {
 }
 
 fn a32_nop() => void { a32_insn(0xE320F000); }
+fn a32_yield() => void { a32_insn(0xE320F001); }
 fn a32_udf() => void { a32_insn(0xE7F000F0); }
 fn a32_svc0() => void { a32_insn(0xEF000000); }
 fn a32_dmb_ish() => void { a32_insn(0xF57FF05B); }
@@ -401,7 +402,9 @@ fn a32_bcc(int cc, int lbl) => void {
 fn a32_bx(int rm) => void { a32_insn(0xE12FFF10 | (rm & 15)); }
 fn a32_blx(int rm) => void { a32_insn(0xE12FFF30 | (rm & 15)); }
 
-// ARMv7 64-bit atomics (`LDREXD`/`STREXD` require even-odd register pair).
+// ARMv7 32-bit/64-bit atomics (`LDREXD`/`STREXD` require even-odd register pair).
+fn a32_ldrex(int rt, int rn) => void { a32_insn(0xE1900F9F | ((rn & 15) << 16) | ((rt & 15) << 12)); }
+fn a32_strex(int rd_status, int rt, int rn) => void { a32_insn(0xE1800F90 | ((rn & 15) << 16) | ((rd_status & 15) << 12) | (rt & 15)); }
 fn a32_ldrexd(int rt_even, int rn) => void { a32_insn(0xE1B00F9F | ((rn & 15) << 16) | ((rt_even & 15) << 12)); }
 fn a32_strexd(int rd_status, int rt_even, int rn) => void { a32_insn(0xE1A00F90 | ((rn & 15) << 16) | ((rd_status & 15) << 12) | (rt_even & 15)); }
 
@@ -423,5 +426,7 @@ fn a32_vcmp_s(int sd, int sm) => void { a32_insn(0xEEB40A40 | ((sd & 1) << 22) |
 fn a32_vmrs_apsr() => void { a32_insn(0xEEF1FA10); }
 fn a32_vcvt_f64_f32(int dd, int sm) => void { a32_insn(0xEEB70AC0 | ((dd & 15) << 12) | ((sm & 1) << 5) | ((sm >> 1) & 15)); }
 fn a32_vcvt_f32_f64(int sd, int dm) => void { a32_insn(0xEEB70BC0 | ((sd & 1) << 22) | (((sd >> 1) & 15) << 12) | (dm & 15)); }
-fn a32_vcvt_f64_s32(int dd, int sm) => void { a32_insn(0xEEB80BC0 | ((dd & 15) << 12) | ((sm & 1) << 5) | ((sm >> 1) & 15)); }
+fn a32_vcvt_f64_s32(int dd, int sm) => void { a32_insn(0xEEB80BC0 | ((dd & 15) << 12) | ((sm & 15) >> 1) | (((sm & 1) << 5))); }
+fn a32_vcvt_f64_u32(int dd, int sm) => void { a32_insn(0xEEB80B40 | ((dd & 15) << 12) | ((sm & 15) >> 1) | (((sm & 1) << 5))); }
 fn a32_vcvt_s32_f64(int sd, int dm) => void { a32_insn(0xEEBD0BC0 | ((sd & 1) << 22) | (((sd >> 1) & 15) << 12) | (dm & 15)); }
+fn a32_vcvt_u32_f64(int sd, int dm) => void { a32_insn(0xEEBC0BC0 | ((sd & 1) << 22) | (((sd >> 1) & 15) << 12) | (dm & 15)); }

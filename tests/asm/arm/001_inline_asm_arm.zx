@@ -1,0 +1,45 @@
+import "std/io/console";
+
+i32 g_arm_val = 7 as i32;
+
+fn sum_to(i32 n) => i32 {
+    i32 out = 0 as i32;
+    @asm("arm") {
+        ldr r1, n
+        mov r0, #0
+    loop_head:
+        add r0, r0, r1
+        subs r1, r1, #1
+        b.ne loop_head
+        str r0, out
+        nop
+    }
+    return out;
+}
+
+fn test_global_and_ops() => i32 {
+    i32 dst = 0 as i32;
+    i32 x = 0x00000005 as i32;
+    @asm("arm") {
+        adr r2, g_arm_val
+        ldr r0, [r2]
+        ldr r1, x
+        lsl r1, r1, #1
+        add r0, r0, r1
+        push r0
+        pop r3
+        dmb ish
+        str r3, dst
+    }
+    return dst;
+}
+
+fn main() => int {
+    printf("{}\n", sum_to(10 as i32) as int);
+    printf("{}\n", test_global_and_ops() as int);
+    if (sum_to(10 as i32) as int) != 55 || (test_global_and_ops() as int) != 17 {
+        return 1;
+    }
+    println("arm-asm: OK");
+    return 0;
+}

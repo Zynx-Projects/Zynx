@@ -408,6 +408,76 @@ int g_imp_cap = 0;
 *int g_mod_is_prelude = null;
 int g_mod_is_prelude_cap = 0;
 
+// O(1) open-addressing hash indexes for module keys and `(owner_mod, alias)` pairs.
+// Stores `idx + 1` (0 = empty slot) so registration order and `mod_id` stay deterministic.
+*int g_mods_ht = null;
+int g_mods_ht_cap = 0;
+*int g_imp_ht = null;
+int g_imp_ht_cap = 0;
+
+fn mod_hash_str(str s) => int {
+    int h = 2166136261 & 0x7FFFFFFF;
+    int i = 0;
+    while i < s.len {
+        h = ((h ^ (s[i] as int)) * 16777619) & 0x7FFFFFFF;
+        i += 1;
+    }
+    return h;
+}
+
+fn mod_hash_pair(int owner_mod, str alias) => int {
+    int h = ((owner_mod * 2654435761) & 0x7FFFFFFF) ^ mod_hash_str(alias);
+    return h & 0x7FFFFFFF;
+}
+
+fn mod_ht_clear(*int ht, int cap) => void {
+    if ht == null || cap <= 0 { return; }
+    int i = 0;
+    while i < cap {
+        ht[i] = 0;
+        i += 1;
+    }
+}
+
+fn mod_hash_reset() => void {
+    mod_ht_clear(g_mods_ht, g_mods_ht_cap);
+    mod_ht_clear(g_imp_ht, g_imp_ht_cap);
+}
+
+fn mod_mods_ht_grow(int min_cap) => void {
+    int ncap = if g_mods_ht_cap == 0 { 64 } else { g_mods_ht_cap };
+    while ncap < min_cap { ncap = ncap * 2; }
+    if g_mods_ht != null { free(g_mods_ht as *u8); }
+    g_mods_ht = alloc(ncap * 8) as *int;
+    g_mods_ht_cap = ncap;
+    mod_ht_clear(g_mods_ht, ncap);
+    int mask = ncap - 1;
+    int i = 0;
+    while i < g_mods_len {
+        int slot = mod_hash_str(g_mods_key[i]) & mask;
+        while g_mods_ht[slot] != 0 { slot = (slot + 1) & mask; }
+        g_mods_ht[slot] = i + 1;
+        i += 1;
+    }
+}
+
+fn mod_imp_ht_grow(int min_cap) => void {
+    int ncap = if g_imp_ht_cap == 0 { 128 } else { g_imp_ht_cap };
+    while ncap < min_cap { ncap = ncap * 2; }
+    if g_imp_ht != null { free(g_imp_ht as *u8); }
+    g_imp_ht = alloc(ncap * 8) as *int;
+    g_imp_ht_cap = ncap;
+    mod_ht_clear(g_imp_ht, ncap);
+    int mask = ncap - 1;
+    int i = 0;
+    while i < g_imp_len {
+        int slot = mod_hash_pair(g_imp_owner[i], g_imp_alias[i]) & mask;
+        while g_imp_ht[slot] != 0 { slot = (slot + 1) & mask; }
+        g_imp_ht[slot] = i + 1;
+        i += 1;
+    }
+}
+
 fn mod_mark_prelude(int mid) => void {
     if mid < 0 { return; }
     if mid >= g_mod_is_prelude_cap {
@@ -431,6 +501,36 @@ fn mod_prelude_reset() => void {
     int i = 0;
     while i < g_mod_is_prelude_cap {
         g_mod_is_prelude[i] = 0;
+        i += 1;
+    }
+}
+
+*int g_mod_is_std = null;
+int g_mod_is_std_cap = 0;
+
+fn mod_mark_std(int mid) => void {
+    if mid < 0 { return; }
+    if mid >= g_mod_is_std_cap {
+        int ncap = if g_mod_is_std_cap == 0 { 64 } else { g_mod_is_std_cap };
+        while ncap <= mid { ncap = ncap * 2; }
+        int old_cap = g_mod_is_std_cap;
+        g_mod_is_std = realloc_bytes(g_mod_is_std as *u8, ncap * 8) as *int;
+        int i = old_cap;
+        while i < ncap { g_mod_is_std[i] = 0; i += 1; }
+        g_mod_is_std_cap = ncap;
+    }
+    g_mod_is_std[mid] = 1;
+}
+
+fn mod_is_std(int mid) => bool {
+    if mid < 0 || mid >= g_mod_is_std_cap { return false; }
+    return g_mod_is_std[mid] != 0;
+}
+
+fn mod_std_reset() => void {
+    int i = 0;
+    while i < g_mod_is_std_cap {
+        g_mod_is_std[i] = 0;
         i += 1;
     }
 }
@@ -846,17 +946,21 @@ fn mod_default_alias(str path_in) => str {
 }
 
 fn mod_find_by_key(str key) => int {
-    int i = 0;
-    while i < g_mods_len {
-        if g_mods_key[i] == key {
-            return i;
+    if g_mods_len == 0 || g_mods_ht_cap == 0 { return -1; }
+    int mask = g_mods_ht_cap - 1;
+    int slot = mod_hash_str(key) & mask;
+    while g_mods_ht[slot] != 0 {
+        int idx = g_mods_ht[slot] - 1;
+        if idx >= 0 && idx < g_mods_len && g_mods_key[idx] == key {
+            return idx;
         }
-        i += 1;
+        slot = (slot + 1) & mask;
     }
     return -1;
 }
 
 fn mod_register(str key, str def_alias) => int {
+    if g_mods_len == 0 && g_mods_ht_cap > 0 { mod_ht_clear(g_mods_ht, g_mods_ht_cap); }
     int existing = mod_find_by_key(key);
     if existing >= 0 {
         return existing;
@@ -873,21 +977,33 @@ fn mod_register(str key, str def_alias) => int {
     g_mods_def_alias[id] = def_alias;
     g_mods_rel[id] = "";
     g_mods_len += 1;
+    if g_mods_ht_cap == 0 || (g_mods_len * 4 >= g_mods_ht_cap * 3) {
+        mod_mods_ht_grow(if g_mods_ht_cap == 0 { 64 } else { g_mods_ht_cap * 2 });
+    } else {
+        int mask = g_mods_ht_cap - 1;
+        int slot = mod_hash_str(key) & mask;
+        while g_mods_ht[slot] != 0 { slot = (slot + 1) & mask; }
+        g_mods_ht[slot] = id + 1;
+    }
     return id;
 }
 
 fn mod_find_alias(int owner_mod, str alias) => int {
-    int i = 0;
-    while i < g_imp_len {
-        if g_imp_owner[i] == owner_mod && g_imp_alias[i] == alias {
-            return g_imp_target[i];
+    if g_imp_len == 0 || g_imp_ht_cap == 0 { return -1; }
+    int mask = g_imp_ht_cap - 1;
+    int slot = mod_hash_pair(owner_mod, alias) & mask;
+    while g_imp_ht[slot] != 0 {
+        int idx = g_imp_ht[slot] - 1;
+        if idx >= 0 && idx < g_imp_len && g_imp_owner[idx] == owner_mod && g_imp_alias[idx] == alias {
+            return g_imp_target[idx];
         }
-        i += 1;
+        slot = (slot + 1) & mask;
     }
     return -1;
 }
 
 fn mod_alias_register(int owner_mod, str alias, int target_mod) => int {
+    if g_imp_len == 0 && g_imp_ht_cap > 0 { mod_ht_clear(g_imp_ht, g_imp_ht_cap); }
     int existing = mod_find_alias(owner_mod, alias);
     if existing >= 0 {
         return existing;
@@ -899,10 +1015,19 @@ fn mod_alias_register(int owner_mod, str alias, int target_mod) => int {
         g_imp_target = realloc_bytes(g_imp_target as *u8, ncap * sizeof(int)) as *int;
         g_imp_cap = ncap;
     }
-    g_imp_owner[g_imp_len] = owner_mod;
-    g_imp_alias[g_imp_len] = alias;
-    g_imp_target[g_imp_len] = target_mod;
+    int idx = g_imp_len;
+    g_imp_owner[idx] = owner_mod;
+    g_imp_alias[idx] = alias;
+    g_imp_target[idx] = target_mod;
     g_imp_len += 1;
+    if g_imp_ht_cap == 0 || (g_imp_len * 4 >= g_imp_ht_cap * 3) {
+        mod_imp_ht_grow(if g_imp_ht_cap == 0 { 128 } else { g_imp_ht_cap * 2 });
+    } else {
+        int mask = g_imp_ht_cap - 1;
+        int slot = mod_hash_pair(owner_mod, alias) & mask;
+        while g_imp_ht[slot] != 0 { slot = (slot + 1) & mask; }
+        g_imp_ht[slot] = idx + 1;
+    }
     return -1;
 }
 

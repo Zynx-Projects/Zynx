@@ -1,0 +1,6 @@
+fn main() => int {
+    @asm("arm") {
+        bogus_insn r0
+    }
+    return 0;
+}

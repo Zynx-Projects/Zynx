@@ -1,4 +1,4 @@
-# Zynx 架构与设计（v0.7.0）
+# Zynx 架构与设计（v0.7.1）
 
 本文件描述当前主仓库（纯 Zynx 实现，`compiler_zx/` + `lib/` + `std/` + `tools/`）的编译管线、模块划分、原生后端、错误码和验证策略。
 
@@ -21,7 +21,7 @@
 ```text
 zynxc (compiler_zx/main.zx)
   ├─ CLI 参数解析、目标校验、输出路径
-  ├─ module.zx：入口 (.zx/.zm)、最近 zynx.zm、import 递归展开与 ZXA1 内存归档
+  ├─ module.zx + import_plan.zx：入口 (.zx/.zm)、最近 zynx.zm、三阶段非递归导入规划（Scan -> Optimize -> Materialize）与 ZXA1 内存归档
   │    └─ parser.zx → ast.zx，词法由 lib/zynx_syntax/lexer.zx 提供（含 TK_ASM_BODY）
   ├─ async_lower.zx：上下文 async fn / .await 状态机降级
   ├─ sema.zx：类型检查、单态化、重载/变参/any、OOP、defer 清理计划、@asm 架构与符号校验
@@ -29,20 +29,20 @@ zynxc (compiler_zx/main.zx)
   ├─ zir.zx：可选 ZIR 块参数 SSA（--zir / --emit=zir；含 ST_ASM 函数回退直降）
   └─ native/*：
        ├─ layout.zx                          类型大小/对齐/字段偏移
-       ├─ inline_asm_x64.zx / inline_asm_arm64.zx  1:1 无优化 @asm 汇编检查与机器码生成
+       ├─ inline_asm_{x64,arm64,x86,arm32,thumb2}.zx  1:1 无优化 @asm 汇编检查与机器码生成
        ├─ codegen_x64.zx + runtime_x64.zx           x86-64 公共原语（搭配 runtime_linux_x64.zx / runtime_windows_x64.zx）
        ├─ codegen_arm64.zx + runtime_arm64.zx       ARM64 公共原语（搭配 runtime_macos_arm64.zx / runtime_linux_arm64.zx）
        ├─ runtime_macos_arm64.zx / runtime_linux_arm64.zx  ARM64 系统运行时
        ├─ runtime_linux_x64.zx / runtime_windows_x64.zx    x86-64 系统运行时
-       ├─ binfmt.zx                          PE32+ / ELF64 封装
+       ├─ binfmt.zx                          PE32+ / ELF64 / PE32 / ELF32 封装
        ├─ macho.zx + sha256.zx               Mach-O + ad-hoc 签名
        ├─ obj_writer.zx / linker.zx / dynlib.zx  对象、静态/动态库、链接
        ├─ dwarf.zx                           DWARF v4
        ├─ ast_bin.zx                         ZXI1 显式接口表与 ZXB1 优化预编译二进制 AST 序列化
-       └─ zp.zx                              8 段式 ZPX1 原生包（ZHF1 范式哈夫曼压缩 + ZXC1 三重 SHA-256 与 RS-GF256 1%–10% 恢复记录 + ZPE1 结尾声明）
+       └─ zp.zx                              8 段式 ZPX1 原生包（含非关键 TLV ZXD1 依赖元数据 + ZHF1 范式哈夫曼压缩 + ZXC1 三重 SHA-256 与 RS-GF256 1%–10% 恢复记录 + ZPE1 结尾声明）
 ```
 
-模块 loader 先把所有 import 文件递归展开：每个 `.zx` 只解析一次并按依赖后序把声明追加进全局 AST arena；`import` 项不进入语义分析。随后 `sema_analyze()` 在全程序上运行，`main.zx` 再按目标分派到 x64 或 ARM64 代码生成与封装器。
+模块 loader 通过 `import_plan.zx` 以三阶段非递归流程（`Scan -> Optimize -> Materialize`）展开依赖：阶段 1 迭代扫描 `.zx` 头部、`.zm` 与 `.zp` Header/`ZXD1`（不建 AST、不解压正文）；阶段 2 做去重、Zero-AST 环检测、冲突检测与默认保守伞模块裁剪（可执行产物；`--no-import-opt` 可关闭）；阶段 3 按拓扑序每个规范节点仅解析一次并原地压缩 `g_items`，`import` 项不进入语义分析。随后 `sema_analyze()` 在全程序上运行，`main.zx` 再按目标分派到对应后端与封装器。
 
 支持的默认 64 位目标固定为四个：`windows-x64`（PE32+）、`linux-x64`（静态 ELF64，`EM_X86_64`）、`linux-arm64`（静态 ELF64，`EM_AARCH64`，`p_align = 0x10000`）、`macos-arm64`（Mach-O）。新增目标见 [adr-wasm.md](./adr-wasm.md) 与 [adr-32bit.md](./adr-32bit.md)：`wasm32-browser`（别名 `wasm32`/`wasm`）、`wasm32-wasi`（别名 `wasi`）、`linux-x86`、`windows-x86`、`linux-arm`、`windows-arm`。其它主机/目标组合必须显式传 `--target`；`run` 仅运行本机（或兼容宿主，如 WOW64 / Node WASM）目标。
 
@@ -134,7 +134,7 @@ error: aborting due to 1 error
 | `E0248` | 按值拷贝或捕获带析构函数的类型（未标注 `@allow("copy")`；已由 `W0205` 升级为默认错误） |
 | `E0249` | 泛型 `where` 约束不满足、未知类型参数或未知约束名 |
 | `E0250` | 非法 `async`/`await` 用法（`async fn main`、泛型 `async fn`、`await` 位于 `async fn` 外或非直接调用位置、`defer` 位于分支/循环内等） |
-| `E0251` | 非法 `@asm` 架构声明（缺失或非 `"x64"`/`"arm64"`）或跨架构编译（如 `"x64"` 编译到 `arm64`、`"arm64"` 编译到 `x64`、同单元混写两种架构） |
+| `E0251` | 非法 `@asm` 架构声明（缺失或非 `"x64"`/`"arm64"`/`"x86"`/`"arm"`）或跨架构编译（如 `"x64"` 编译到 `arm64`/`x86`、`"x86"` 编译到 `x64`、`"arm"` 编译到 `arm64`、同单元混写多种架构） |
 | `E0252` | use-after-move（move-only 局部变量移动或 `dropInPlace` 后再用，或在循环内移动外层变量） |
 | `E0253` | 返回局部栈变量/值参地址（含值字段/值数组索引、`if`/`match` 分支尾、1 跳局部别名与 `async fn` 内 `&local`） |
 | `E0254` | 逃逸闭包捕获裸 `this`（含 `match`/聚合体/`as` 包装；已由 `W0202` 升级为硬错误） |
@@ -173,7 +173,7 @@ error: aborting due to 1 error
 
 | 码 | 含义 |
 | --- | --- |
-| `W0108` | 使用已分类迁移的旧扁平标准库路径（如 `import "std/mem";`、`import "mem";` 或 `@bind("std/math")`）时发出 `W0108` 弃用警告，并自动解析至对应 `std/<category>/<mod>.zx` 规范模块 |
+| `W0108` | 使用已分类迁移的旧扁平标准库路径（如 `import "std/mem";`、`import "mem";` 或 `@bind("std/math")`）时发出 `W0108` 弃用警告，并自动解析至对应 `std/<category>/<mod>.zx` 规范模块（仅对非 `std/` 用户源码发出；`std/` 内部来源豁免） |
 | `W0201` | `printf` 在未使用 `%` 格式说明符的前提下混用 `{name}` 与 `{}`（推荐统一使用 `{name}`） |
 | `W0202` | （已于 `v0.6.1` 系列升级为硬错误 `E0254`，不再作为警告发出） |
 | `W0203` | 无 `@bind`（且非 `@bind("local")`）时，本地顶层定义遮蔽了已直接 import 的同名声明 |
@@ -236,14 +236,14 @@ error: aborting due to 1 error
 - 纯 Zynx 格式校验器 [lib/zynx_binfmt/verify.zx](../lib/zynx_binfmt/verify.zx)（零 Python、零第三方依赖、独立于 `compiler_zx/` 与已弃用 `std/crypto`）对 ELF64/PE32+/COFF/Mach-O（含 `LC_CODE_SIGNATURE` 逐页 SHA-256 重算）/静态归档/`.zp`（含 `ZPX1`、`ZXA1` 归档、防 Zip-Slip、符号链接拒绝与 `CHECKSUMS` 逐项重算）做严格结构、W^X、`PT_GNU_STACK`、ASLR/`.reloc` 与 SHA-256 校验，已直接接入 `zxtest --binfmt-verify`、`zxtest --verify-binfmt` 与 `bootstrap_selfhosted.{sh,ps1}`（含临时 `zxpkg pack` + `.zp` 冒烟门禁）。`scripts/verify_binfmt.py` 仅作为可选的独立跨语言 CI 对照脚本保留。
 - `obj_writer.zx`：生成 COFF/ELF64/Mach-O 目标文件；`linker.zx`：合并对象与静态库、解析符号、报 `E0400`/`E0401`/`E0410`；`dynlib.zx`：动态库封装。
 - `--lib=static` 产出 `.a`/`.lib` archive，`--lib=dynamic`（别名 `--lib=shared`）产出 `.so`/`.dylib`/`.dll`，`--emit=obj` 产出 `.o`/`.obj`。
-- `--lib=zp` / `--emit=zp` 执行完整流水线：`解析/async_lower/sema → opt.zx 包级优化（默认 -O2，prune_fns=false，禁跨包/std 内联）→ ZXI1 显式接口表 + ZXB1 预编译优化 AST（可选 --with-source 附带 ZXA1 源码分块）→ lib/zynx_compress/huffman.zx（ZHF1 范式哈夫曼树压缩）→ lib/zynx_compress/rs.zx（ZXC1 三重 SHA-256 + RS-GF256 1%–10% 交错恢复记录，默认 5%，--recovery 1..10）→ 28B 定长 ZPE1 文件结尾声明`。所有 `std/*` 视为工具链隐式依赖，不打入 `.zp`。加载时直接将 `ZXB1` 注入 AST arena（跳过词法/语法分析）；旧未压缩 `.zp` 直接报 `E0108`。`dynlib`/`linker` 当前未实现 COMDAT/弱符号去重，重复强符号会报 `E0410`。
+- `--lib=zp` / `--emit=zp` 执行完整流水线：`解析/async_lower/sema → opt.zx 包级优化（默认 -O2，prune_fns=false，禁跨包/std 内联）→ ZXI1 显式接口表 + ZXB1 预编译优化 AST + 非关键 Header Ext TLV ZXD1（tag = 1 依赖元数据，可选 --with-source 附带 ZXA1 源码分块）→ lib/zynx_compress/huffman.zx（ZHF1 范式哈夫曼树压缩）→ lib/zynx_compress/rs.zx（ZXC1 三重 SHA-256 + RS-GF256 1%–10% 交错恢复记录，默认 5%，--recovery 1..10）→ 28B 定长 ZPE1 文件结尾声明`。所有 `std/*` 视为工具链隐式依赖，不打入 `.zp`。加载时直接将 `ZXB1` 注入 AST arena（跳过词法/语法分析）；旧未压缩 `.zp` 直接报 `E0108`。`dynlib`/`linker` 当前未实现 COMDAT/弱符号去重，重复强符号会报 `E0410`。
 - 包查找顺序、依赖别名等见 [module-loader.md](./module-loader.md)。
 
 ### 4.3 调试、分析与打包
 
 - `-g`/`--debug` 生成 DWARF v4（`dwarf.zx`）；`zxdb` 只依赖标准 DWARF 与 `lib/zynx_binfmt` 读取器。
 - `--profile <trace>` 写出 `ZPROF1` 追踪；`zxprof` 的 `chrome`/`flamegraph`/`summary` 消费该格式。
-- `zxpkg` 是随主安装包分发的**离线本地 `.zp` 库包工具**（仅支持 `lib`，不含任何网络功能），提供 `pack`（复用 `zynxc build --lib=zp`，透传 `-L <dir>`/`-O0..O3`/`--with-source`/`--recovery 1..10`）、`install` / `import <file.zp> [--project|--user|--global|--scope <s>] [--sha256 <hex>] [--auto-repair]`（三层级安装，纯 `ZXB1` 包原子存入 `<scope>/<name>/<name>.zp` 不落盘明文 `.zx`；含 `ZXA1` 源码包在项目/用户/全局三层均解包、防路径穿越、拒绝 `0xA000` 符号链接并核验 `CHECKSUMS`；项目层维护 `zynx.zm` + `zynx.lock`，用户/全局层维护 `registry.lock`）、`uninstall <name>`、`inspect <file.zp>`（无需解压数据段即读取 `ZXI1` 显式接口表与恢复参数）、`repair <damaged.zp> [-o <out.zp>]`（利用交错 `RS-GF256` 恢复记录修复并复核 `integrity_sha256`）、`verify` 与 `list`（均支持 `--project`/`--user`/`--global`/`--all`），同时保留 `init`/`build`/`lock` 本地增量缓存命令。锁文件写入端采用 TOML `ZYNXLOCK2`（`lock_version = 2` + `[[package]]`），读取端与 `compiler_zx/module.zx` 均兼容旧行式 `ZYNXLOCK1`/`ZYNXLOCK2`（`dep:<alias>=<sha256>`，复用 `compiler_zx/native/sha256.zx`）。
+- `zxpkg` 是随主安装包分发的**离线本地 `.zp` 库包工具**（仅支持 `lib`，不含任何网络功能），提供 `pack`（复用 `zynxc build --lib=zp`，透传 `-L <dir>`/`-O0..O3`/`--with-source`/`--recovery 1..10`）、`install` / `import <file.zp> [--project|--user|--global|--scope <s>] [--sha256 <hex>] [--auto-repair] [--no-deps-check]`（三层级安装，默认基于 `ZXD1`/SemVer 2.0 范围校验完整性并在必选依赖缺失/冲突时回滚阻断，可选 `@dep`/`@bind` 仅警告；纯 `ZXB1` 包原子存入 `<scope>/<name>/<name>.zp` 不落盘明文 `.zx`；含 `ZXA1` 源码包在项目/用户/全局三层均解包、防路径穿越、拒绝 `0xA000` 符号链接并核验 `CHECKSUMS`；项目层维护 `zynx.zm` + `zynx.lock`，用户/全局层维护 `registry.lock`）、`uninstall <name>`（提示反向依赖）、`deps [<name|file.zp>] [--tree|--optimize|--json|--include-std|--no-system-pkgs|--strict|--check]`（依赖图完整性、环/冲突检测与最小导入建议，老包回退 `ZXB1`/`ZXA1`）、`inspect <file.zp>`（无需解压数据段即读取 `ZXI1` 接口表、`ZXD1` 依赖与恢复参数）、`repair <damaged.zp> [-o <out.zp>]`（利用交错 `RS-GF256` 恢复记录修复并复核 `integrity_sha256`）、`verify [--no-deps-check] [--strict]` 与 `list`（均支持 `--project`/`--user`/`--global`/`--all`），同时保留 `init`/`build`/`lock` 本地增量缓存命令。锁文件写入端采用 TOML `ZYNXLOCK2`（`lock_version = 2` + `[[package]]`），读取端与 `compiler_zx/module.zx` 均兼容旧行式 `ZYNXLOCK1`/`ZYNXLOCK2`（`dep:<alias>=<sha256>`，复用 `compiler_zx/native/sha256.zx`）。
 - `zynxc build/run --no-dep-lock` 仅用于开发调试：跳过 `@dep` 的 `zynx.lock` 哈希校验时每次构建必向 stderr 打印警告，严禁进入 CI 默认配置或发布构建。
 - `zxfmt` 支持多路径输入与 `--recursive`（`-r`）目录递归（跳过符号链接）。
 - `zxfmt` 使用共享 CST，提供 `--check`/`--write`/`--verify`（lossless、幂等、注释保留）。
@@ -254,7 +254,7 @@ error: aborting due to 1 error
 zynxc lex     <file.zx>
 zynxc parse   <file.zx>
 zynxc explain <code>
-zynxc build   [--std-dir <dir>] [--target <name>] [--diag=short] ... <file.zx|file.zm> [-o <out>]
+zynxc build   [--std-dir <dir>] [--target <name>] [--diag=short] [--no-import-opt] [--import-plan] ... <file.zx|file.zm> [-o <out>]
 zynxc run     [--std-dir <dir>] [--target <name>] [--diag=short] ... <file.zx|file.zm> [-- <args...>]
 zynxc --help | --version
 ```
@@ -291,7 +291,7 @@ zynxc --help | --version
 - `zxfmt --verify/--check`：验证 CST 无损、格式化幂等与注释保留。
 - `zxdb inspect/symbols/addr2line/run`：在 Mach-O、ELF64 与 DWARF-in-PE 上做端到端检查。
 - `zxprof chrome/flamegraph/summary`：从真实 `--profile` trace 生成三种输出。
-- `zxpkg pack/import/verify/list` 与 `init/build/lock`：离线 `.zp` 确定性打包、原子导入校验、增量缓存命中与双格式 lockfile 校验。
+- `zxpkg pack/install/import/uninstall/deps/inspect/verify/list` 与 `init/build/lock`：离线 `.zp`（含 `ZXD1`）确定性打包、依赖完整性校验与缺依赖回滚、原子导入校验、增量缓存命中与双格式 lockfile 校验。
 - 归档种子的对照在 `Zynx-Seed` 进行；`scripts/ddc_check.sh` 提供跨链复核。
 
 `docs/performance.md` 中的性能数字是带日期的历史测量，不是 CI 阈值。
@@ -310,5 +310,5 @@ zynxc --help | --version
 ## 9. 历史
 
 - 初始版本先有 Rust 宿主编译器（`bootstrap_rs/`，仅用标准库、禁用 unsafe）与 C99 后端；随后以 Zynx 重写为 `compiler_zx/` 并完成三阶段不动点。
-- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.7.0` 发布线不同。
+- 早期历史中的 `v0.2`–`v0.5` 里程碑（原生后端、自举、模块系统、控制流/UTF-8、去 Rust 化）曾合并归档于 `v0.1.0` 基线；对应历史文档已归档到 `.agents/docs/`，与当前 `v0.7.1` 发布线不同。
 - 需要审计旧实现时请访问 [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git)；历史上跟踪的 C99 错误码/阶段编号不属于当前错误码表。

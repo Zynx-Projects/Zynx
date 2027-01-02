@@ -1,0 +1,6 @@
+fn main() => int {
+    @asm("x86") {
+        syscall
+    }
+    return 0;
+}

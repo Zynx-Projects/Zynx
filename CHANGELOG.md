@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.1] - 2027-01-02
+
+### Added
+- **3-stage non-recursive import optimization pipeline** (`compiler_zx/{import_plan,ast,parser,module,main}.zx`, `docs/module-loader.md`):
+  - Replaced linear module/alias/visited/loading/manifest lookups with O(1) open-addressing hash indexes (preserving deterministic registration order) and added single-compile positive/negative caches for env vars, executable dir, path probes, `std/` lookup, third-party package lookup, and `zynx.lock` hashes.
+  - Added iterative `Scan -> Optimize -> Materialize` loading with hard guardrails (`IMP_MAX_NODES=4096`, `IMP_MAX_EDGES=16384`, `IMP_MAX_DEPTH=128`), zero-AST deterministic cycle reporting, `.zp` header-only conflict detection, prelude folding, in-place `g_items` compaction, and conservative `std/*/mod.zm` umbrella pruning (default ON for executables; opt out with `--no-import-opt`; inspect with `--import-plan`; disabled for `.zp` and `--lib=*`).
+- **`ZPX1` `ZXD1` dependency metadata & `zxpkg` completeness analysis** (`compiler_zx/native/zp.zx`, `lib/zynx_binfmt/verify.zx`, `tools/zxpkg/main.zx`):
+  - Added backward-compatible non-critical `ZPX1` Section 3 Header Ext TLV `ZXD1` (`tag = 1`, verified in `bv_verify_zxd1`) with legacy `ZXB1`/`ZXA1` fallback.
+  - Added `zxpkg deps [--tree|--optimize|--json|--include-std|--no-system-pkgs|--strict|--check]` with SemVer 2.0 range expressions (`^`, `~`, `>=`, `<=`, `>`, `<`, `=`, `==`, `*`, comma/space AND), cycle/conflict/tamper checks, and minimal-import suggestions.
+  - `zxpkg install`/`import` now block and roll back directory, `zynx.lock`, and `zynx.zm` updates on missing/incompatible required dependencies (optional `@dep`/`@bind` warn only; override with `--no-deps-check`); `zxpkg verify` gained `--no-deps-check`/`--strict`; `zxpkg uninstall` warns on reverse dependents; `zxpkg inspect` reports `ZXD1` dependencies.
+- **32-bit inline `@asm("x86"|"arm")` support** (`compiler_zx/{inline_asm_scan,parser,explain,sema}.zx`, `compiler_zx/native/{inline_asm_x86,inline_asm_arm32,inline_asm_thumb2,codegen_x86,codegen_arm32,codegen_thumb2}.zx`, `tests/asm/{x86,arm,invalid_x86,invalid_arm}/`, `tools/zxtest/main.zx`, `docs/{adr-32bit,design,grammar}.md`):
+  - Added i386 `@asm("x86")` (live-verified on WOW64 `windows-x86`; `linux-x86` ELF32 structurally verified) and ARMv7 `@asm("arm")` (A32 `linux-arm` and Thumb-2 T32 `windows-arm`, structurally and DWARF verified), with core integer/control-flow/memory/barrier ops and raw directives (`.byte`/`.word`/`.dword`/`.inst`/`.align`).
+- **`linux-arm` runtime & codegen upgrades (`38ca423`)** (`compiler_zx/native/{arm32_asm,codegen_arm32,runtime_arm32,runtime_linux_arm}.zx`): implemented `clone`/`futex` threads, `run_capture`, `ffi`/`dl`, OOP RTTI, `Result` `main`, `try`/`defer`, and 64-bit float casts (pending ARMv7 Linux host/QEMU runtime verification).
+
+### Fixed
+- **Std-internal `W0108` exemption, 32-bit `timeval`, ARM `copy_mem`, and `E0401` attribution (`2467388`)** (`compiler_zx/{ast,module}.zx`, `compiler_zx/native/{codegen_arm32,codegen_arm64,codegen_thumb2,codegen_x64}.zx`, `std/net/net.zx`, `tools/zxtest/main.zx`): exempted `std/`-internal legacy compatibility imports (including `mod.zm`, implicit prelude, transitive `std/` deps, and `imp_plan_run` Stage 3 materialization with `diag_set_mod` attribution) from leaking `W0108` while keeping `W0108` active for user files under directories named `std/`; added 8-byte `timeval` on 32-bit Linux; fixed `dst_reg == R9` aliasing in ARM32/Thumb-2 `copy_mem`; added `diag_set_mod` for `E0401` on x64/ARM64.
+- **Win64 `xrt_rename_file` return value** (`compiler_zx/native/runtime_windows_x64.zx`): fixed fallthrough into `rn_bad` (`rax = 0`) after successful `MoveFileExW` by returning `1` and jumping to `rn_out`.
+- **Deep-copy slices in `zxpkg` dependency graph** (`tools/zxpkg/main.zx`): prevented use-after-free garbage bytes and false `SHA_MISMATCH` reports after temporary buffer release.
+- **Self-compile `imp_opt` short-circuit** (`compiler_zx/import_plan.zx`): skipped live-symbol harvesting when no `std/*/mod.zm` umbrella exists.
+
 ## [0.7.0] - 2026-12-31
 
 > **Release summary**: Consolidates `0.7.0-alpha.1` and `0.7.0-alpha.2` plus all WASM32, 32-bit, overflow-safety, diagnostic UX, library-mode, DWARF, and formatter improvements into the formal **`v0.7.0`** release.

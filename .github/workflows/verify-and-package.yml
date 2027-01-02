@@ -245,6 +245,49 @@ jobs:
             "fn add(int a, int b) => int { return a + b; }`n" | Set-Content -Encoding UTF8 "$pd/lib.zx"
             & "$bin/zxpkg.exe" pack "$pd/lib.zx" -o "$tmp/demo.zp" --zynxc "$bin/zynxc.exe" --std-dir std
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$tmp/demo.zp")) { throw "zxpkg pack failed" }
+            # --import-plan & --no-import-opt umbrella pruning checks
+            $impSrc = "$tmp/imp_umb.zx"
+            "import `"std/io`";`nfn main() => int { printf(`"ok\n`"); return 0; }`n" | Set-Content -Encoding UTF8 $impSrc
+            $ipOpt = (& "$bin/zynxc.exe" build --std-dir std --import-plan $impSrc -o "$tmp/imp_opt.exe" 2>&1) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $ipOpt -notmatch 'pruned=[1-9]' -or $ipOpt -notmatch 'unused_umbrella_child') { throw "expected umbrella pruning: $ipOpt" }
+            $ipNo = (& "$bin/zynxc.exe" build --std-dir std --no-import-opt --import-plan $impSrc -o "$tmp/imp_no.exe" 2>&1) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $ipNo -notmatch 'pruned=0') { throw "expected pruned=0 with --no-import-opt: $ipNo" }
+            # ZXD1 dependency completeness & blocking rollback checks
+            $dRoot = "$tmp/zxpkg_deps"
+            New-Item -ItemType Directory -Force -Path "$dRoot/a/src","$dRoot/b/src","$dRoot/app" | Out-Null
+            "name = `"lib_a`"`nversion = `"1.2.0`"`nkind = `"lib`"`nexports = [`"src/lib.zx`"]`n`n[dependencies]`n" | Set-Content -Encoding UTF8 "$dRoot/a/manifest.zm"
+            "pub fn a_val() => int { return 42; }`n" | Set-Content -Encoding UTF8 "$dRoot/a/src/lib.zx"
+            "name = `"lib_b`"`nversion = `"0.1.0`"`nkind = `"lib`"`nexports = [`"src/lib.zx`"]`n`n[dependencies]`nlib_a = { version = `"^1.0.0`" }`n" | Set-Content -Encoding UTF8 "$dRoot/b/manifest.zm"
+            "import `"lib_a`";`npub fn b_val() => int { return lib_a::a_val(); }`n" | Set-Content -Encoding UTF8 "$dRoot/b/src/lib.zx"
+            & "$bin/zxpkg.exe" pack --dir "$dRoot/a" -o "$dRoot/lib_a.zp" --zynxc "$bin/zynxc.exe" --std-dir std
+            if ($LASTEXITCODE -ne 0) { throw "zxpkg pack lib_a failed" }
+            & "$bin/zxpkg.exe" pack --dir "$dRoot/b" -L $dRoot -o "$dRoot/lib_b.zp" --zynxc "$bin/zynxc.exe" --std-dir std
+            if ($LASTEXITCODE -ne 0) { throw "zxpkg pack lib_b failed" }
+            & "$bin/zxtest.exe" --verify-binfmt -q "$dRoot/lib_b.zp"
+            if ($LASTEXITCODE -ne 0) { throw "verify-binfmt failed on ZXD1 lib_b.zp" }
+            $inspB = (& "$bin/zxpkg.exe" inspect "$dRoot/lib_b.zp" | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $inspB -notmatch 'source=ZXD1' -or $inspB -notmatch 'lib_a') { throw "zxpkg inspect ZXD1 failed: $inspB" }
+            "name = `"app`"`nversion = `"0.1.0`"`n" | Set-Content -Encoding UTF8 "$dRoot/app/zynx.zm"
+            "fn main() => int { return 0; }`n" | Set-Content -Encoding UTF8 "$dRoot/app/main.zx"
+            & "$bin/zxpkg.exe" install "$dRoot/lib_b.zp" --dir "$dRoot/app" 2>$null
+            if ($LASTEXITCODE -eq 0 -or (Test-Path "$dRoot/app/deps/lib_b")) { throw "expected blocked install rollback for missing lib_a" }
+            & "$bin/zxpkg.exe" install "$dRoot/lib_a.zp" --dir "$dRoot/app"
+            if ($LASTEXITCODE -ne 0) { throw "zxpkg install lib_a failed" }
+            & "$bin/zxpkg.exe" install "$dRoot/lib_b.zp" --dir "$dRoot/app"
+            if ($LASTEXITCODE -ne 0) { throw "zxpkg install lib_b failed" }
+            $depsJson = (& "$bin/zxpkg.exe" deps --dir "$dRoot/app" --tree --optimize --json | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $depsJson -notmatch '"complete"\s*:\s*true') { throw "zxpkg deps failed: $depsJson" }
+            # 32-bit @asm cross-build structure & DWARF verification
+            & "$bin/zynxc.exe" build --std-dir std --target windows-x86 tests/asm/x86/001_inline_asm_x86.zx -o "$tmp/asm_w32.exe"
+            if ($LASTEXITCODE -ne 0) { throw "asm windows-x86 build failed" }
+            & "$bin/zynxc.exe" build --std-dir std --target linux-x86 tests/asm/x86/001_inline_asm_x86.zx -o "$tmp/asm_l32"
+            if ($LASTEXITCODE -ne 0) { throw "asm linux-x86 build failed" }
+            & "$bin/zynxc.exe" build -g --std-dir std --target linux-arm tests/asm/arm/001_inline_asm_arm.zx -o "$tmp/asm_larm"
+            if ($LASTEXITCODE -ne 0) { throw "asm linux-arm -g build failed" }
+            & "$bin/zynxc.exe" build -g --std-dir std --target windows-arm tests/asm/arm/001_inline_asm_arm.zx -o "$tmp/asm_warm.exe"
+            if ($LASTEXITCODE -ne 0) { throw "asm windows-arm -g build failed" }
+            & "$bin/zxtest.exe" --verify-binfmt -q "$tmp/asm_w32.exe" "$tmp/asm_l32" "$tmp/asm_larm" "$tmp/asm_warm.exe"
+            if ($LASTEXITCODE -ne 0) { throw "verify-binfmt failed on 32-bit @asm binaries" }
           } finally {
             Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
           }
@@ -541,6 +584,43 @@ jobs:
           printf 'fn add(int a, int b) => int { return a + b; }\n' > "$tmp/pkg/lib.zx"
           "$bin/zxpkg" pack "$tmp/pkg/lib.zx" -o "$tmp/demo.zp" --zynxc "$bin/zynxc" --std-dir std
           test -f "$tmp/demo.zp"
+          # --import-plan & --no-import-opt umbrella pruning checks
+          printf 'import "std/io";\nfn main() => int { printf("ok\\n"); return 0; }\n' > "$tmp/imp_umb.zx"
+          ip_opt="$("$bin/zynxc" build --std-dir std --import-plan "$tmp/imp_umb.zx" -o "$tmp/imp_opt" 2>&1)"
+          printf '%s\n' "$ip_opt" | grep -qE 'pruned=[1-9]'
+          printf '%s\n' "$ip_opt" | grep -q 'unused_umbrella_child'
+          ip_no="$("$bin/zynxc" build --std-dir std --no-import-opt --import-plan "$tmp/imp_umb.zx" -o "$tmp/imp_no" 2>&1)"
+          printf '%s\n' "$ip_no" | grep -q 'pruned=0'
+          # ZXD1 dependency completeness & blocking rollback checks
+          droot="$tmp/zxpkg_deps"
+          mkdir -p "$droot/a/src" "$droot/b/src" "$droot/app"
+          printf 'name = "lib_a"\nversion = "1.2.0"\nkind = "lib"\nexports = ["src/lib.zx"]\n\n[dependencies]\n' > "$droot/a/manifest.zm"
+          printf 'pub fn a_val() => int { return 42; }\n' > "$droot/a/src/lib.zx"
+          printf 'name = "lib_b"\nversion = "0.1.0"\nkind = "lib"\nexports = ["src/lib.zx"]\n\n[dependencies]\nlib_a = { version = "^1.0.0" }\n' > "$droot/b/manifest.zm"
+          printf 'import "lib_a";\npub fn b_val() => int { return lib_a::a_val(); }\n' > "$droot/b/src/lib.zx"
+          "$bin/zxpkg" pack --dir "$droot/a" -o "$droot/lib_a.zp" --zynxc "$bin/zynxc" --std-dir std
+          "$bin/zxpkg" pack --dir "$droot/b" -L "$droot" -o "$droot/lib_b.zp" --zynxc "$bin/zynxc" --std-dir std
+          "$bin/zxtest" --verify-binfmt -q "$droot/lib_b.zp"
+          insp_b="$("$bin/zxpkg" inspect "$droot/lib_b.zp")"
+          printf '%s\n' "$insp_b" | grep -q 'source=ZXD1'
+          printf '%s\n' "$insp_b" | grep -q 'lib_a'
+          printf 'name = "app"\nversion = "0.1.0"\n' > "$droot/app/zynx.zm"
+          printf 'fn main() => int { return 0; }\n' > "$droot/app/main.zx"
+          if "$bin/zxpkg" install "$droot/lib_b.zp" --dir "$droot/app" 2>/dev/null; then
+            echo "error: expected blocked install for missing lib_a" >&2
+            exit 1
+          fi
+          test ! -e "$droot/app/deps/lib_b"
+          "$bin/zxpkg" install "$droot/lib_a.zp" --dir "$droot/app"
+          "$bin/zxpkg" install "$droot/lib_b.zp" --dir "$droot/app"
+          deps_json="$("$bin/zxpkg" deps --dir "$droot/app" --tree --optimize --json)"
+          printf '%s\n' "$deps_json" | grep -qE '"complete"[[:space:]]*:[[:space:]]*true'
+          # 32-bit @asm cross-build structure & DWARF verification
+          "$bin/zynxc" build --std-dir std --target windows-x86 tests/asm/x86/001_inline_asm_x86.zx -o "$tmp/asm_w32.exe"
+          "$bin/zynxc" build --std-dir std --target linux-x86 tests/asm/x86/001_inline_asm_x86.zx -o "$tmp/asm_l32"
+          "$bin/zynxc" build -g --std-dir std --target linux-arm tests/asm/arm/001_inline_asm_arm.zx -o "$tmp/asm_larm"
+          "$bin/zynxc" build -g --std-dir std --target windows-arm tests/asm/arm/001_inline_asm_arm.zx -o "$tmp/asm_warm.exe"
+          "$bin/zxtest" --verify-binfmt -q "$tmp/asm_w32.exe" "$tmp/asm_l32" "$tmp/asm_larm" "$tmp/asm_warm.exe"
 
       - name: Create POSIX portable archive & stage0 binary
         if: ${{ !matrix.is_windows && inputs.upload_artifacts }}

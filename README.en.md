@@ -5,7 +5,7 @@
 **Zynx** (`/zɪŋks/`) is a statically compiled systems programming language without a garbage collector. It targets developers who want **direct memory and layout control, fast standalone native binaries, and no heavy cross-platform toolchain to maintain**—CLI tools, system daemons, low-level libraries, and socket primitives.
 
 - **File extensions**: `.zx` (source) · `.zm` (manifests `zynx.zm` / `mod.zm` / `std.zm`) · `.zp` (offline library package)
-- **Current version**: `v0.7.0` (centered on `zynxc`; see [CLI & Companion Tools](#cli--companion-tools))
+- **Current version**: `v0.7.1` (centered on `zynxc`; see [CLI & Companion Tools](#cli--companion-tools))
 
 ---
 
@@ -41,13 +41,13 @@ Zynx aims at a narrower middle ground:
   - **Linux ARM64 (static ELF64)**: Emits `EM_AARCH64` static ELF64 binaries with default `64 KiB` page alignment (configurable via `--page-size 4096|16384|65536`) and non-executable `PT_GNU_STACK`, with **no libc and no `ld-linux`**, using direct `linux_syscall6` (`asm-generic` syscall numbers) and `vDSO DT_GNU_HASH`. As on Linux x64, `std/net/net` uses direct `syscall`s while `std/sys/ffi`'s `dl_open`/`dl_sym` cannot load shared libraries.
   - **macOS ARM64 (Mach-O)**: Emits 16 KiB-aligned Mach-O binaries (`LC_DYLD_CHAINED_FIXUPS` and built-in SHA-256 ad-hoc `LC_CODE_SIGNATURE`) linking only `/usr/lib/libSystem.B.dylib`; `std/net/net` resolves `libSystem` symbols through `std/sys/ffi` (`dlopen`/`dlsym`).
   - **WebAssembly (`wasm32-browser` / `wasm32-wasi`)**: Emits zero-dependency `.wasm` modules and self-hosted `zynxc.wasm` (verified `gen2 == gen3` fixed point, with `TypeInfo`/`EX_IS`, vtables, exit-`101` safety traps, and `Result` `main`), paired with `web/` (`zynx-host.mjs`, `zynx-run.mjs`, and Web Worker `playground/` with module cache, Stop/Timeout, `#code=` sharing, and `?embed=1` mode).
-  - **Pure 32-bit native targets**: Adds `windows-x86` (PE32 `0x014C`, live-verified on WOW64 with `gen1 == gen2 == gen3` fixed point, all 7 tools built, 49 runtime tests, and `zxdb run` breakpoint debugging), `linux-x86` (static ELF32 `EM_386`, live-verified on Debian 13 `x86_64` `CONFIG_IA32_EMULATION=y` with `clone`/`futex` threads, fixed-point bootstrap, and `zxtest --opt --binfmt-verify` 214/0), `linux-arm` (static ELF32 `EM_ARM` EABI5 hard-float), and `windows-arm` (Thumb-2 PE32 `0x01C4` with `IMAGE_REL_BASED_THUMB_MOV32` relocations and Thumb LSB=1 entry); the latter two are structurally verified (headers, relocations, and DWARF) pending native ARMv7 host or QEMU/CI execution. The 32-bit `stage0` anchor baseline targets `v0.7.0` (see `bootstrap/README.md`).
+  - **Pure 32-bit native targets**: Adds `windows-x86` (PE32 `0x014C`, live-verified on WOW64 with `gen1 == gen2 == gen3` fixed point, all 7 tools built, 49 runtime tests, native `@asm("x86")` execution, and `zxdb run` breakpoint debugging), `linux-x86` (static ELF32 `EM_386`, live-verified on Debian 13 `x86_64` `CONFIG_IA32_EMULATION=y` with `clone`/`futex` threads, fixed-point bootstrap, and `zxtest --opt --binfmt-verify` 214/0), `linux-arm` (static ELF32 `EM_ARM` EABI5 hard-float, expanded with `clone`/`futex` threads, `run_capture`, `ffi`/`dl`, OOP RTTI, `Result` `main`, `try`/`defer`, and 64-bit float casts), and `windows-arm` (Thumb-2 PE32 `0x01C4` with `IMAGE_REL_BASED_THUMB_MOV32` relocations and Thumb LSB=1 entry); `@asm("x86")` and `@asm("arm")` (A32/T32) are implemented, with `linux-x86`/`linux-arm`/`windows-arm` runtime upgrades and `@asm` cross-builds structurally verified (headers, relocations, and DWARF) pending native host or QEMU/CI execution. The 32-bit `stage0` anchor baseline targets `v0.7.0` (see `bootstrap/README.md`).
 - **Inspectable, independently updatable `std/`**: Console formatting, generic containers, filesystem/process helpers, concurrency, networking, regex, charset transcoding, and localization live in `std/` as Zynx source so they can be audited or updated without rebuilding the compiler. Search order, `.zm` manifests, implicit prelude, and the `std_hash` trust boundary are defined solely in [docs/module-loader.md](docs/module-loader.md).
 - **C-level directness with modern systems ergonomics**:
-  - 43 keywords cover fixed-width numbers (`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`, aliases `i64`/`f64`), `@repr(C)`, raw `*T`, slices `[]T`, tagged `enum`s with exhaustive `match`, tuple multi-returns and destructuring `val (a, b) = ...;`, monomorphized generics, `class`/`interface`, capturing closures `Fn`, variadic `...T`, boxed `any`, default/named arguments, `this`-receiver extensions, postfix `!!` unwrap, multiline raw strings (`r"..."`/`r#"..."#`) and `\uXXXX`/`\u{H...}` Unicode escapes, Rust/C dual `import` syntax with `mod.zm` directory re-exports, contextual `async fn`/`.await`, unrestricted MSVC-style inline assembly blocks `@asm("x64"|"arm64") { ... }`, and `@error("EUXXX", "msg");`.
+  - 43 keywords cover fixed-width numbers (`i8`/`i16`/`i32`/`u16`/`u32`/`u64`/`f32`, aliases `i64`/`f64`), `@repr(C)`, raw `*T`, slices `[]T`, tagged `enum`s with exhaustive `match`, tuple multi-returns and destructuring `val (a, b) = ...;`, monomorphized generics, `class`/`interface`, capturing closures `Fn`, variadic `...T`, boxed `any`, default/named arguments, `this`-receiver extensions, postfix `!!` unwrap, multiline raw strings (`r"..."`/`r#"..."#`) and `\uXXXX`/`\u{H...}` Unicode escapes, Rust/C dual `import` syntax with `mod.zm` directory re-exports (backed by a 3-stage non-recursive import planner with conservative umbrella pruning enabled by default; opt out via `--no-import-opt` or inspect with `--import-plan`), contextual `async fn`/`.await`, unrestricted MSVC-style inline assembly blocks `@asm("x64"|"arm64"|"x86"|"arm") { ... }`, and `@error("EUXXX", "msg");`.
   - Normal returns and `try` propagation run LIFO `defer` and RAII destructors; runtime traps (exit **101**) and `panic` (exit **1**) do **not** unwind the stack.
   - `--strict` forbids implicit variable declarations (`E0243`); static safety analysis flags obvious double deletes (`E0244`), use-after-delete (`E0245`), use-after-move (`E0252`, with runtime drop flags), returning local stack addresses (`E0253`), and escaping bare `this` captures (`E0254`).
-  - Offline packages use the 8-section `ZPX1` format (`ZXB1` precompiled optimized AST, `ZXI1` interface table, `ZHF1` compression, `ZXC1` triple SHA-256 with 1%–10% `RS-GF256` recovery records, and `ZPE1` footer) with project/user/global scopes.
+  - Offline packages use the 8-section `ZPX1` format (`ZXB1` precompiled optimized AST, `ZXI1` interface table, non-critical `ZXD1` dependency TLV, `ZHF1` compression, `ZXC1` triple SHA-256 with 1%–10% `RS-GF256` recovery records, and `ZPE1` footer) with project/user/global scopes, SemVer range completeness checks (`zxpkg deps`), and rollback on missing required dependencies.
   - Progressive `camelCase` conventions sit alongside C-style freedom (see [docs/style.md](docs/style.md) and [docs/comments.md](docs/comments.md)).
 - **Reproducible builds**: Routine builds run a 3-stage fixed-point bootstrap from the pinned `bootstrap/stage0/` anchor without Rust or a C compiler; optional Diverse Double-Compilation checks against the archived Rust seed in [`Zynx-Seed`](https://github.com/Zynx-Projects/Seed.git) are available via `scripts/ddc_check.sh`.
 
@@ -128,7 +128,7 @@ The script verifies `stage0 → zynxc_1 → zynxc_2 == zynxc_3` and runs the acc
 
 ## Standard Library Modules
 
-Standard modules live in `std/` as Zynx source—37 `.zx` modules and 11 `.zm` manifests (`std.zm` plus 10 category `mod.zm` files)—loaded via `import "std/<category>/<name>";`, Rust-style path groups, or directory `mod.zm` re-exports (legacy flat paths remain supported and emit deprecation warning `W0108`). An implicit `std/core/{mem,option,result}` prelude is loaded by default (user definitions silently shadow it; opt out with `--no-prelude` or `ZYNX_NO_PRELUDE=1`). See [docs/stdlib.md](docs/stdlib.md) for error/ownership semantics and platform matrices, and [docs/module-loader.md](docs/module-loader.md) for search order and the `std_hash` trust boundary.
+Standard modules live in `std/` as Zynx source—38 `.zx` modules and 11 `.zm` manifests (`std.zm` plus 10 category `mod.zm` files)—loaded via `import "std/<category>/<name>";`, Rust-style path groups, or directory `mod.zm` re-exports (legacy flat paths remain supported and emit deprecation warning `W0108` for non-`std/` user code only; `std/` internals are exempt). An implicit `std/core/{mem,option,result}` prelude is loaded by default (user definitions silently shadow it; opt out with `--no-prelude` or `ZYNX_NO_PRELUDE=1`). See [docs/stdlib.md](docs/stdlib.md) for error/ownership semantics and platform matrices, and [docs/module-loader.md](docs/module-loader.md) for search order, 3-stage import optimization, and the `std_hash` trust boundary.
 
 ```text
 import std::{math as m, sys::os, text::string, time};
@@ -160,7 +160,7 @@ Local modules resolve `.zx` files or `mod.zm` directory manifests (e.g., `import
 ## CLI & Companion Tools
 
 ```text
-zynxc build   [--std-dir <dir>] [--target <name>] [--diag=short] ... <file.zx|file.zm> [-o <out>]
+zynxc build   [--std-dir <dir>] [--target <name>] [--diag=short] [--no-import-opt] [--import-plan] ... <file.zx|file.zm> [-o <out>]
 zynxc run     [--std-dir <dir>] [--target <name>] [--diag=short] ... <file.zx|file.zm> [-- <args...>]
 zynxc lex     <file.zx>
 zynxc parse   <file.zx>
@@ -174,7 +174,7 @@ zxfmt   [--write|--check|--verify] [--recursive|-r] <path...>                   
 zxdoc   [--check|--deny-missing|--check-markers] <path> [-o <dir>]                            # API doc extractor & marker checker
 zxdb    inspect|symbols|addr2line|run|dap ...                                                 # DWARF v4 debugger & DAP server
 zxprof  chrome|flamegraph|summary <trace.zprof>                                               # Chrome Trace / FlameGraph profiler
-zxpkg   pack|install|import|uninstall|inspect|repair|verify|list|init|build|lock ...          # Offline local .zp tool (--project|--user|--global|--scope|--all; no network)
+zxpkg   pack|install|import|uninstall|deps|inspect|repair|verify|list|init|build|lock ...     # Offline local .zp tool (ZXD1 dep analysis, SemVer ranges, rollback on missing deps; no network)
 ```
 
 > Note: Source inputs must explicitly end in `.zx` or `.zm`; extensionless tokens are treated as commands and fail with exit code `2` if unknown. `run` accepts the host target only and forwards program arguments after `-- <args...>` (`--strict` and `--unchecked` are `build`-only). Optimization defaults to `-O0` (`-O` aliases `-O2`); `-g` forces `-O0`. Pass `--reproducible` for reproducible PE32+/COFF timestamps.
@@ -211,9 +211,9 @@ zxpkg   pack|install|import|uninstall|inspect|repair|verify|list|init|build|lock
 ```text
 .
 ├── bootstrap/             # stage0 lock manifest (bootstrap.lock) & guide (binaries are not committed; download from Release)
-├── compiler_zx/           # Compiler source (`zynx.zm` + core/diag/lexer/ast/parser/sema/async_lower/module/opt/zir/inline_asm_scan/native/* + main.zx)
+├── compiler_zx/           # Compiler source (`zynx.zm` + core/diag/lexer/ast/parser/sema/async_lower/import_plan/module/opt/zir/inline_asm_scan/native/* + main.zx)
 ├── lib/                   # Shared tool libraries (`zynx_syntax` CST/parser, `zynx_binfmt` reader/verifier, `zynx_compress` Huffman/RS-GF256, `zynx_pkg` paths)
-├── std/                   # External standard library (37 `.zx` modules and 11 `.zm` manifests across 10 categories)
+├── std/                   # External standard library (38 `.zx` modules and 11 `.zm` manifests across 10 categories)
 ├── tools/                 # Companion tool sources (see CLI & Companion Tools)
 ├── benchmarks/            # Workload benchmarks (`matmul_1024.zx`, `tcp_echo.zx`, `poll_echo.zx`)
 ├── scripts/               # Bootstrap scripts, optional cross-check `scripts/verify_binfmt.py`, and DDC helpers

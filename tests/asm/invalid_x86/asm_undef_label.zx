@@ -1,0 +1,6 @@
+fn main() => int {
+    @asm("x86") {
+        jmp missing_lbl
+    }
+    return 0;
+}

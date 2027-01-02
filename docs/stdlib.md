@@ -2,7 +2,7 @@
 
 本文档描述 `std/` 的公开 API、错误语义、字符串所有权与平台差异，只对应原生后端（Windows x64、Linux x64、Linux ARM64、macOS ARM64）。早期 C99 后端已归档至 `Zynx-Seed`，不属于当前 CLI。
 
-标准库是外置纯 Zynx 源码。通过 `import "std/<分类>/<名称>";` 导入（旧扁平路径 `import "std/<名称>";` 仍由编译器别名表兼容并发出 `W0108` 弃用警告），查找优先级与 `std_hash` 完整性边界见 [module-loader.md](./module-loader.md)。
+标准库是外置纯 Zynx 源码。通过 `import "std/<分类>/<名称>";` 导入（用户源码中的旧扁平路径 `import "std/<名称>";` 仍由编译器别名表兼容并发出 `W0108` 弃用警告，`std/` 内部豁免），查找优先级与 `std_hash` 完整性边界见 [module-loader.md](./module-loader.md)。
 
 ## 错误模型
 
@@ -288,7 +288,7 @@ import "std/sys/os";
 
 ### WASM 与 32 位平台能力矩阵
 
-| 模块/原语 | 64 位原生 | `wasm32-browser` | `wasm32-wasi` | 32 位原生（规划中） |
+| 模块/原语 | 64 位原生 | `wasm32-browser` | `wasm32-wasi` | 32 位原生 |
 | --- | :---: | :---: | :---: | :---: |
 | `std/core/*`、`std/collections/*`、`std/text/*`、`std/math/math` | 支持 | 支持 | 支持 | 支持 |
 | `std/io/console`（`print`/`eprint`/`read_byte`） | 支持 | 支持（宿主回调） | 支持（`fd_write`/`fd_read`） | 支持 |
@@ -301,7 +301,7 @@ import "std/sys/os";
 
 ### 体积预算说明
 
-当前 `std/` 分为 10 个分类目录（`core`/`collections`/`text`/`io`/`sys`/`net`/`sync`/`time`/`math`/`diag`），合计 38 个模块（不含 11 个 `.zm` 清单）；标准库体积预算为 **50,000 行**。旧扁平路径通过 `compiler_zx/module.zx` 的只读别名表兼容并发出 `W0108` 弃用警告，且不引入离线代码生成脚本，`std/time/tzdata.zx`、`std/text/charset_tables.zx`、`std/text/i18n_data.zx` 均为人工可直接审阅维护的纯 Zynx 数据模块。
+当前 `std/` 分为 10 个分类目录（`core`/`collections`/`text`/`io`/`sys`/`net`/`sync`/`time`/`math`/`diag`），合计 38 个模块（不含 11 个 `.zm` 清单）；标准库体积预算为 **50,000 行**。旧扁平路径通过 `compiler_zx/module.zx` 的只读别名表兼容（仅对非 `std/` 用户源码发出 `W0108` 弃用警告，`std/` 内部豁免），且不引入离线代码生成脚本，`std/time/tzdata.zx`、`std/text/charset_tables.zx`、`std/text/i18n_data.zx` 均为人工可直接审阅维护的纯 Zynx 数据模块。
 
 ### Phase A 新增 L2 封装与 `camelCase` API
 

@@ -4,6 +4,7 @@
 //! targeting Thumb-2 T32 encodings with `IMAGE_REL_BASED_THUMB_MOV32` (type 7) relocations
 //! and LSB=1 interworking targets for Windows ARMv7.
 
+import "./inline_asm_thumb2";
 import "./layout";
 import "./dwarf";
 import "./runtime_windows_arm";
@@ -114,8 +115,15 @@ fn t2g_copy_mem(int dst_reg, int dst_off, int src_reg, int src_off, int sz) => v
         }
         return;
     }
-    t2_add_imm(T2_R9, src_reg, src_off); t2_push_r(T2_R9);
-    t2_add_imm(T2_R8, dst_reg, dst_off); t2_pop_r(T2_R9);
+    if dst_reg == T2_R9 {
+        t2_push_r(src_reg);
+        t2_add_imm(T2_R8, dst_reg, dst_off);
+        t2_pop_r(T2_R9);
+        t2_add_imm(T2_R9, T2_R9, src_off);
+    } else {
+        t2_add_imm(T2_R9, src_reg, src_off);
+        t2_add_imm(T2_R8, dst_reg, dst_off);
+    }
     int i = 0;
     while i + 4 <= sz { t2_ldr(T2_IP, T2_R9, i); t2_str(T2_IP, T2_R8, i); i += 4; }
     while i < sz { t2_ldrb(T2_IP, T2_R9, i); t2_strb(T2_IP, T2_R8, i); i += 1; }
@@ -420,7 +428,40 @@ fn t2g_stmt(int sid) => void {
     StmtNode s = g_stmts[sid];
     if g_dwarf_enabled && s.line > 0 { dw_add_line(t2_code_len, t2g_cur_file_idx, s.line, s.col); }
     int k = s.kind;
-    if k == ST_ASM { diag_error("E0251", "inline @asm is not yet supported on windows-arm", s.line, s.col); t2g_failed = 1; return; }
+    if k == ST_ASM {
+        int asm_id = s.a;
+        if asm_id < 0 || asm_id >= g_asm_stmts_len { return; }
+        AsmStmt a = g_asm_stmts[asm_id];
+        if a.target != "arm" {
+            diag_error("E0411", str_concat("backend target mismatch for @asm target: ", a.target), s.line, s.col);
+            t2g_failed = 1;
+            return;
+        }
+        *AsmResolvedSym rsyms = null;
+        if a.ref_len > 0 {
+            rsyms = alloc(a.ref_len * sizeof(AsmResolvedSym)) as *AsmResolvedSym;
+            int ri = 0;
+            while ri < a.ref_len {
+                AsmSymRef rf = g_asm_refs[a.ref_start + ri];
+                int roff = 0;
+                int rlbl = -1;
+                if rf.kind == ASM_REF_VAR { roff = t2g_sym_slot(rf.sym_id); }
+                else if rf.kind == ASM_REF_GLOBAL { roff = t2g_global_off[rf.sym_id]; }
+                else { rlbl = t2g_fn_lbl[rf.sym_id]; }
+                rsyms[ri] = AsmResolvedSym {
+                    name: rf.name, kind: rf.kind, offset: roff, label_id: rlbl, byte_size: rf.byte_size,
+                };
+                ri += 1;
+            }
+        }
+        ok_a, aerr, al, ac = t2asm_emit_block(a.body, a.line, a.col, rsyms, a.ref_len);
+        if rsyms != null { free(rsyms as *u8); }
+        if !ok_a {
+            diag_error("E0411", aerr, al, ac);
+            t2g_failed = 1;
+        }
+        return;
+    }
     if k == ST_BLOCK { t2g_block(s.a, 0); return; }
     if k == ST_EXPR { if s.a >= 0 { t2g_expr(s.a, 0); } return; }
     if k == ST_LET || (k == ST_ASSIGN && s.assign_is_decl == 1) {

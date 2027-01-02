@@ -1,0 +1,6 @@
+fn main() => int {
+    @asm("arm") {
+        b missing_lbl
+    }
+    return 0;
+}

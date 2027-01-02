@@ -4,6 +4,10 @@ import "./runtime_arm32";
 
 int la32_slab_cur = 0;
 int la32_slab_end = 0;
+int la32_slab_lock = 0;
+int la32_main_sret_sz = 0;
+int la32_dl_err_ptr = 0;
+int la32_dl_err_len = 0;
 int la32_to_cstr = -1;
 
 fn la32_emit_mmap_anon(int size_reg) => void {
@@ -50,6 +54,9 @@ fn la32_emit(int init_globals_label, int main_label, bool main_returns_int) => v
     ra32_emit_common_data();
     la32_slab_cur = a32_alloc_data(4, 4);
     la32_slab_end = a32_alloc_data(4, 4);
+    la32_slab_lock = a32_alloc_data(4, 4);
+    la32_dl_err_ptr = a32_alloc_data(4, 4);
+    la32_dl_err_len = a32_alloc_data(4, 4);
 
     // `_start`: [sp]=argc, [sp+4]=argv[0], ..., NULL, envp...
     a32_bind_label(ra32_entry_start);
@@ -85,8 +92,23 @@ fn la32_emit(int init_globals_label, int main_label, bool main_returns_int) => v
     a32_mov_imm(A32_FP, 0);
     a32_mov_imm(A32_IP, -8); a32_and_rr(A32_SP, A32_SP, A32_IP);
     a32_bl(init_globals_label);
-    a32_bl(main_label);
-    if !main_returns_int { a32_mov_imm(A32_R0, 0); }
+    if la32_main_sret_sz > 0 {
+        int sret_sz = a32_align_up(la32_main_sret_sz, 8);
+        a32_sub_imm(A32_SP, A32_SP, sret_sz);
+        a32_mov_rr(A32_R4, A32_SP);
+        a32_sub_imm(A32_SP, A32_SP, 8);
+        a32_str(A32_R4, A32_SP, 0);
+        a32_bl(main_label);
+        a32_ldr(A32_R0, A32_R4, 0); // tag: 0=Ok -> exit 0, non-zero=Err -> exit 1
+        a32_cmp_imm8(A32_R0, 0);
+        int ok_e = a32_new_label(); a32_bcc(A32_CC_EQ, ok_e);
+        a32_mov_imm(A32_R0, 1);
+        a32_bind_label(ok_e);
+        a32_add_imm(A32_SP, A32_SP, 8 + sret_sz);
+    } else {
+        a32_bl(main_label);
+        if !main_returns_int { a32_mov_imm(A32_R0, 0); }
+    }
     a32_mov_imm(A32_R7, 1); // SYS_exit
     a32_svc0();
     a32_udf();
@@ -139,26 +161,41 @@ fn la32_emit(int init_globals_label, int main_label, bool main_returns_int) => v
         a32_add_imm(A32_SP, A32_SP, 8); a32_pop_mask(0x0080); a32_bx(A32_LR);
     }
 
-    // alloc(bytes_lo@0, bytes_hi@4) -> R0 (16B aligned slab/mmap2 allocator)
+    // alloc(bytes_lo@0, bytes_hi@4) -> R0 (16B aligned slab/mmap2 allocator with spinlock)
     {
         int ok = a32_new_label(); int big = a32_new_label(); int take = a32_new_label();
-        int oom = a32_new_label(); int dn = a32_new_label();
+        int oom_unlock = a32_new_label(); int oom = a32_new_label(); int dn = a32_new_label();
+        int spin_lk = a32_new_label(); int spin_yield = a32_new_label(); int got_lk = a32_new_label();
         a32_bind_label(ra32_alloc);
-        a32_push_mask(0x4870); // r4-r6, fp, lr (20B)
-        a32_ldr(A32_R4, A32_SP, 20);
+        a32_push_mask(0x49F0); // r4-r8, fp, lr (28B)
+        a32_ldr(A32_R4, A32_SP, 28);
         a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_GT, ok);
         a32_mov_imm(A32_R4, 1);
         a32_bind_label(ok);
         a32_add_imm(A32_R4, A32_R4, 31);
         a32_mov_imm(A32_IP, -16); a32_and_rr(A32_R4, A32_R4, A32_IP);
         a32_mov_imm(A32_IP, 65536); a32_cmp_rr(A32_R4, A32_IP); a32_bcc(A32_CC_GT, big);
+        // Acquire spinlock protecting shared slab bump pointers across clone() threads.
+        a32_mov_reloc(A32_R8, A32_REL_DATA, la32_slab_lock);
+        a32_bind_label(spin_lk);
+        a32_ldrex(A32_IP, A32_R8);
+        a32_cmp_imm8(A32_IP, 0); a32_bcc(A32_CC_NE, spin_yield);
+        a32_mov_imm(A32_IP, 1);
+        a32_strex(A32_R0, A32_IP, A32_R8);
+        a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, got_lk);
+        a32_b(spin_lk);
+        a32_bind_label(spin_yield);
+        a32_yield();
+        a32_b(spin_lk);
+        a32_bind_label(got_lk);
+        a32_dmb_ish();
         ra32_load_data_w(A32_R5, la32_slab_cur);
         ra32_load_data_w(A32_R6, la32_slab_end);
         a32_add_rr(A32_R0, A32_R5, A32_R4);
         a32_cmp_rr(A32_R0, A32_R6); a32_bcc(A32_CC_LS, take);
         a32_mov_imm(A32_R0, 1048576);
         la32_emit_mmap_anon(A32_R0);
-        a32_mov_imm(A32_IP, -4096); a32_cmp_rr(A32_R0, A32_IP); a32_bcc(A32_CC_CS, oom);
+        a32_mov_imm(A32_IP, -4096); a32_cmp_rr(A32_R0, A32_IP); a32_bcc(A32_CC_CS, oom_unlock);
         a32_mov_rr(A32_R5, A32_R0);
         a32_mov_imm(A32_IP, 1048576); a32_add_rr(A32_R6, A32_R0, A32_IP);
         ra32_store_data_w(la32_slab_cur, A32_R5);
@@ -166,6 +203,8 @@ fn la32_emit(int init_globals_label, int main_label, bool main_returns_int) => v
         a32_bind_label(take);
         a32_add_rr(A32_R0, A32_R5, A32_R4);
         ra32_store_data_w(la32_slab_cur, A32_R0);
+        a32_dmb_ish();
+        a32_mov_imm(A32_IP, 0); a32_str(A32_IP, A32_R8, 0);
         a32_sub_imm(A32_R4, A32_R4, 16);
         a32_str(A32_R4, A32_R5, 0); a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_R5, 4);
         a32_add_imm(A32_R0, A32_R5, 16); a32_b(dn);
@@ -177,8 +216,11 @@ fn la32_emit(int init_globals_label, int main_label, bool main_returns_int) => v
         a32_sub_imm(A32_R4, A32_R4, 16);
         a32_str(A32_R4, A32_R0, 0); a32_mov_imm(A32_R1, 1); a32_str(A32_R1, A32_R0, 4);
         a32_add_imm(A32_R0, A32_R0, 16); a32_b(dn);
+        a32_bind_label(oom_unlock);
+        a32_dmb_ish();
+        a32_mov_imm(A32_IP, 0); a32_str(A32_IP, A32_R8, 0);
         a32_bind_label(oom); a32_mov_imm(A32_R0, 0);
-        a32_bind_label(dn); a32_pop_mask(0x8870);
+        a32_bind_label(dn); a32_pop_mask(0x89F0);
     }
 
     // free(ptr@0)
@@ -499,7 +541,7 @@ fn la32_emit(int init_globals_label, int main_label, bool main_returns_int) => v
         a32_ldr(A32_R0, A32_SP, 40); a32_str(A32_R0, A32_SP, 0);
         a32_ldr(A32_R0, A32_SP, 48); a32_str(A32_R0, A32_SP, 4);
         a32_bl(la32_to_cstr); a32_mov_rr(A32_R4, A32_R0);
-        a32_mov_imm(A32_R1, 0x10000); a32_mov_imm(A32_R2, 0);
+        a32_mov_imm(A32_R1, 0x4000); a32_mov_imm(A32_R2, 0); // ARM32 O_DIRECTORY = 040000
         a32_mov_imm(A32_R7, 5); a32_svc0(); a32_mov_rr(A32_R5, A32_R0);
         a32_str(A32_R4, A32_SP, 0); a32_bl(ra32_free);
         a32_cmp_imm8(A32_R5, 0); a32_bcc(A32_CC_LT, fail);
@@ -607,30 +649,438 @@ fn la32_emit(int init_globals_label, int main_label, bool main_returns_int) => v
         a32_mov_imm(A32_R7, 11); a32_svc0(); // execve
         a32_mov_imm(A32_R0, 127); a32_mov_imm(A32_R7, 1); a32_svc0();
         a32_bind_label(parent);
-        a32_add_imm(A32_R1, A32_SP, 12); a32_mov_imm(A32_R2, 0);
-        a32_mov_imm(A32_R7, 7); a32_svc0(); // waitpid
+        a32_mov_imm(A32_R1, 0); a32_str(A32_R1, A32_SP, 12);
+        a32_add_imm(A32_R1, A32_SP, 12); a32_mov_imm(A32_R2, 0); a32_mov_imm(A32_R3, 0);
+        a32_mov_imm(A32_R7, 114); a32_svc0(); // wait4 (ARM32 EABI has no waitpid)
         a32_str(A32_R4, A32_SP, 0); a32_bl(ra32_free);
-        a32_ldr(A32_R0, A32_SP, 12); a32_lsr_imm(A32_R0, A32_R0, 8); a32_and_imm8(A32_R0, A32_R0, 255);
-        a32_mov_imm(A32_R1, 0);
+        a32_ldr(A32_R0, A32_SP, 12);
+        a32_and_imm8(A32_R1, A32_R0, 0x7F);
+        int r_sig = a32_new_label();
+        a32_cmp_imm8(A32_R1, 0); a32_bcc(A32_CC_NE, r_sig);
+        a32_lsr_imm(A32_R0, A32_R0, 8); a32_and_imm8(A32_R0, A32_R0, 255);
+        a32_mov_imm(A32_R1, 0); a32_b(dn);
+        a32_bind_label(r_sig);
+        a32_add_imm(A32_R0, A32_R1, 128); a32_mov_imm(A32_R1, 0);
         a32_bind_label(dn); a32_add_imm(A32_SP, A32_SP, 32); a32_pop_mask(0x88F0);
     }
 
-    // Static-ELF32 stubs matching linux-x86 / linux-arm64 contract.
-    a32_bind_label(ra32_run_cmd_capture_raw);
-    a32_mov_imm(A32_R0, -1); a32_mov_imm(A32_R1, -1); a32_bx(A32_LR);
-    a32_bind_label(ra32_dl_open); a32_mov_imm(A32_R0, 0); a32_bx(A32_LR);
-    a32_bind_label(ra32_dl_sym); a32_mov_imm(A32_R0, 0); a32_bx(A32_LR);
-    a32_bind_label(ra32_dl_close); a32_mov_imm(A32_R0, 0); a32_bx(A32_LR);
-    a32_bind_label(ra32_dl_error);
-    a32_ldr(A32_R0, A32_SP, 0); a32_mov_imm(A32_R1, 0);
-    a32_str(A32_R1, A32_R0, 0); a32_str(A32_R1, A32_R0, 4);
-    a32_str(A32_R1, A32_R0, 8); a32_str(A32_R1, A32_R0, 12); a32_bx(A32_LR);
-    a32_bind_label(ra32_ffi_call6); a32_mov_imm(A32_R0, 0); a32_mov_imm(A32_R1, 0); a32_bx(A32_LR);
-    a32_bind_label(ra32_ffi_call_abi); a32_mov_imm(A32_R0, 0); a32_mov_imm(A32_R1, 0); a32_bx(A32_LR);
-    a32_bind_label(ra32_ffi_call_abi_f64);
-    a32_mov_imm(A32_R0, 0); a32_mov_imm(A32_R1, 0); a32_vmov_d_rr(0, A32_R0, A32_R1); a32_bx(A32_LR);
-    a32_bind_label(ra32_thread_spawn); a32_mov_imm(A32_R0, 0); a32_mov_imm(A32_R1, 0); a32_bx(A32_LR);
-    a32_bind_label(ra32_thread_join); a32_mov_imm(A32_R0, 0); a32_mov_imm(A32_R1, 0); a32_bx(A32_LR);
+    // run_cmd_capture_raw(cmd@8..23, clear_path@24, stdout_out@28, stderr_out@32) -> R1:R0
+    {
+        int sh_path = a32_alloc_rodata("/bin/sh");
+        int dash_c = a32_alloc_rodata("-c");
+        int empty_path = a32_alloc_rodata("PATH=");
+        int fail_early = a32_new_label(); int fail_out = a32_new_label(); int fail_all = a32_new_label();
+        int no_clear = a32_new_label(); int child = a32_new_label(); int parent = a32_new_label();
+        int dn = a32_new_label();
+        a32_bind_label(ra32_run_cmd_capture_raw);
+        a32_push_mask(0x4BF0); // r4-r9, fp, lr (32B)
+        a32_add_imm(A32_FP, A32_SP, 24);
+        a32_sub_imm(A32_SP, A32_SP, 1184);
+        // Zero output strings.
+        a32_mov_imm(A32_R0, 0);
+        a32_ldr(A32_R1, A32_FP, 28);
+        a32_str(A32_R0, A32_R1, 0); a32_str(A32_R0, A32_R1, 4); a32_str(A32_R0, A32_R1, 8); a32_str(A32_R0, A32_R1, 12);
+        a32_ldr(A32_R1, A32_FP, 32);
+        a32_str(A32_R0, A32_R1, 0); a32_str(A32_R0, A32_R1, 4); a32_str(A32_R0, A32_R1, 8); a32_str(A32_R0, A32_R1, 12);
+        // Stack slots relative to FP (saved r4 starts at [fp - 24]):
+        //  -28 ccmd, -32 child_envp, -36 free_envp, -44..-40 p_out[2], -52..-48 p_err[2]
+        //  -56 pid, -60 status, -76..-64 argv[4]
+        //  -80 out_buf, -84 out_len, -88 out_cap
+        //  -92 err_buf, -96 err_len, -100 err_cap
+        //  -120..-105 pollfd[2] (8B each: fd@0, events@4, revents@6)
+        //  -1148..-125 scratch (1024B)
+        a32_str(A32_R0, A32_FP, -28);
+        a32_str(A32_R0, A32_FP, -36);
+        ra32_load_data_w(A32_R1, ra32_envp_off);
+        a32_str(A32_R1, A32_FP, -32);
+        a32_str(A32_R0, A32_FP, -80); a32_str(A32_R0, A32_FP, -84); a32_str(A32_R0, A32_FP, -88);
+        a32_str(A32_R0, A32_FP, -92); a32_str(A32_R0, A32_FP, -96); a32_str(A32_R0, A32_FP, -100);
+
+        // Copy cmd to NUL-terminated C-string.
+        a32_ldr(A32_R0, A32_FP, 8); a32_str(A32_R0, A32_SP, 0);
+        a32_ldr(A32_R0, A32_FP, 16); a32_str(A32_R0, A32_SP, 4);
+        a32_bl(la32_to_cstr);
+        a32_str(A32_R0, A32_FP, -28);
+        a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, fail_early);
+
+        // If clear_path != 0, clone envp removing PATH=... and appending "PATH=".
+        a32_ldrb(A32_R0, A32_FP, 24);
+        a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, no_clear);
+        ra32_load_data_w(A32_R4, ra32_envp_off);
+        a32_mov_imm(A32_R5, 0);
+        int ec_lp = a32_new_label(); int ec_dn = a32_new_label();
+        a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_EQ, ec_dn);
+        a32_bind_label(ec_lp);
+        a32_ldr(A32_R0, A32_R4, 0);
+        a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, ec_dn);
+        a32_add_imm(A32_R4, A32_R4, 4); a32_add_imm(A32_R5, A32_R5, 1); a32_b(ec_lp);
+        a32_bind_label(ec_dn);
+        a32_add_imm(A32_R5, A32_R5, 2); a32_lsl_imm(A32_R5, A32_R5, 2);
+        a32_str(A32_R5, A32_SP, 0); a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4);
+        a32_bl(ra32_alloc);
+        a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, no_clear);
+        a32_str(A32_R0, A32_FP, -32); a32_str(A32_R0, A32_FP, -36);
+        a32_mov_rr(A32_R5, A32_R0);
+        ra32_load_data_w(A32_R4, ra32_envp_off);
+        int cp_lp = a32_new_label(); int cp_keep = a32_new_label();
+        int cp_nxt = a32_new_label(); int cp_dn = a32_new_label();
+        a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_EQ, cp_dn);
+        a32_bind_label(cp_lp);
+        a32_ldr(A32_R6, A32_R4, 0);
+        a32_cmp_imm8(A32_R6, 0); a32_bcc(A32_CC_EQ, cp_dn);
+        a32_ldrb(A32_R0, A32_R6, 0); a32_cmp_imm8(A32_R0, 80); a32_bcc(A32_CC_NE, cp_keep);
+        a32_ldrb(A32_R0, A32_R6, 1); a32_cmp_imm8(A32_R0, 65); a32_bcc(A32_CC_NE, cp_keep);
+        a32_ldrb(A32_R0, A32_R6, 2); a32_cmp_imm8(A32_R0, 84); a32_bcc(A32_CC_NE, cp_keep);
+        a32_ldrb(A32_R0, A32_R6, 3); a32_cmp_imm8(A32_R0, 72); a32_bcc(A32_CC_NE, cp_keep);
+        a32_ldrb(A32_R0, A32_R6, 4); a32_cmp_imm8(A32_R0, 61); a32_bcc(A32_CC_EQ, cp_nxt);
+        a32_bind_label(cp_keep);
+        a32_str(A32_R6, A32_R5, 0); a32_add_imm(A32_R5, A32_R5, 4);
+        a32_bind_label(cp_nxt);
+        a32_add_imm(A32_R4, A32_R4, 4); a32_b(cp_lp);
+        a32_bind_label(cp_dn);
+        a32_mov_reloc(A32_R0, A32_REL_RODATA, empty_path); a32_str(A32_R0, A32_R5, 0);
+        a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_R5, 4);
+        a32_bind_label(no_clear);
+
+        // pipe2(p_out, 0), pipe2(p_err, 0) via R7=359.
+        a32_add_imm(A32_R0, A32_FP, -44); a32_mov_imm(A32_R1, 0); a32_mov_imm(A32_R7, 359); a32_svc0();
+        a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_LT, fail_early);
+        a32_add_imm(A32_R0, A32_FP, -52); a32_mov_imm(A32_R1, 0); a32_mov_imm(A32_R7, 359); a32_svc0();
+        a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_LT, fail_out);
+
+        // fork() via R7=2.
+        a32_mov_imm(A32_R7, 2); a32_svc0();
+        a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_EQ, child);
+        a32_bcc(A32_CC_GT, parent);
+        a32_b(fail_all);
+
+        // Child: dup2 stdout/stderr, close pipe fds, execve("/bin/sh", ["/bin/sh", "-c", ccmd, NULL], envp).
+        a32_bind_label(child);
+        a32_ldr(A32_R0, A32_FP, -40); a32_mov_imm(A32_R1, 1); a32_mov_imm(A32_R7, 63); a32_svc0();
+        a32_ldr(A32_R0, A32_FP, -48); a32_mov_imm(A32_R1, 2); a32_mov_imm(A32_R7, 63); a32_svc0();
+        a32_ldr(A32_R0, A32_FP, -44); a32_mov_imm(A32_R7, 6); a32_svc0();
+        a32_ldr(A32_R0, A32_FP, -40); a32_mov_imm(A32_R7, 6); a32_svc0();
+        a32_ldr(A32_R0, A32_FP, -52); a32_mov_imm(A32_R7, 6); a32_svc0();
+        a32_ldr(A32_R0, A32_FP, -48); a32_mov_imm(A32_R7, 6); a32_svc0();
+        a32_mov_reloc(A32_R0, A32_REL_RODATA, sh_path); a32_str(A32_R0, A32_FP, -76);
+        a32_mov_reloc(A32_R1, A32_REL_RODATA, dash_c); a32_str(A32_R1, A32_FP, -72);
+        a32_ldr(A32_R1, A32_FP, -28); a32_str(A32_R1, A32_FP, -68);
+        a32_mov_imm(A32_R1, 0); a32_str(A32_R1, A32_FP, -64);
+        a32_add_imm(A32_R1, A32_FP, -76);
+        a32_ldr(A32_R2, A32_FP, -32);
+        a32_mov_imm(A32_R7, 11); a32_svc0();
+        a32_mov_imm(A32_R0, 127); a32_mov_imm(A32_R7, 1); a32_svc0();
+
+        // Parent: close write ends, allocate initial out/err buffers, poll until both EOF.
+        a32_bind_label(parent);
+        a32_str(A32_R0, A32_FP, -56);
+        a32_ldr(A32_R0, A32_FP, -40); a32_mov_imm(A32_R7, 6); a32_svc0();
+        a32_ldr(A32_R0, A32_FP, -48); a32_mov_imm(A32_R7, 6); a32_svc0();
+
+        a32_mov_imm(A32_R0, 4096); a32_str(A32_R0, A32_SP, 0);
+        a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4);
+        a32_bl(ra32_alloc); a32_str(A32_R0, A32_FP, -80);
+        a32_mov_imm(A32_R0, 4096); a32_str(A32_R0, A32_FP, -88);
+        a32_str(A32_R0, A32_SP, 0);
+        a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 4);
+        a32_bl(ra32_alloc); a32_str(A32_R0, A32_FP, -92);
+        a32_mov_imm(A32_R0, 4096); a32_str(A32_R0, A32_FP, -100);
+
+        int poll_lp = a32_new_label(); int poll_dn = a32_new_label(); int any_open = a32_new_label();
+        a32_bind_label(poll_lp);
+        a32_ldr(A32_R0, A32_FP, -44);
+        a32_ldr(A32_R1, A32_FP, -52);
+        a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_GE, any_open);
+        a32_cmp_imm8(A32_R1, 0); a32_bcc(A32_CC_LT, poll_dn);
+        a32_bind_label(any_open);
+        a32_str(A32_R0, A32_FP, -120); a32_mov_imm(A32_R2, 1); a32_str(A32_R2, A32_FP, -116);
+        a32_str(A32_R1, A32_FP, -112); a32_str(A32_R2, A32_FP, -108);
+        a32_add_imm(A32_R0, A32_FP, -120); a32_mov_imm(A32_R1, 2); a32_mov_imm(A32_R2, -1);
+        a32_mov_imm(A32_R7, 168); a32_svc0(); // SYS_poll
+        a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_LT, poll_dn);
+
+        int fi = 0;
+        while fi < 2 {
+            int pfd_off = if fi == 0 { -120 } else { -112 };
+            int fd_slot = if fi == 0 { -44 } else { -52 };
+            int buf_slot = if fi == 0 { -80 } else { -92 };
+            int len_slot = if fi == 0 { -84 } else { -96 };
+            int cap_slot = if fi == 0 { -88 } else { -100 };
+            int skip_f = a32_new_label(); int close_f = a32_new_label();
+            int g_lp = a32_new_label(); int grow_ok = a32_new_label();
+            a32_ldr(A32_R0, A32_FP, fd_slot);
+            a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_LT, skip_f);
+            a32_ldrh(A32_R1, A32_FP, pfd_off + 6);
+            a32_cmp_imm8(A32_R1, 0); a32_bcc(A32_CC_EQ, skip_f);
+            a32_add_imm(A32_R1, A32_FP, -1148); a32_mov_imm(A32_R2, 1024);
+            a32_mov_imm(A32_R7, 3); a32_svc0(); // SYS_read
+            a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_LE, close_f);
+            a32_mov_rr(A32_R4, A32_R0); // nread
+            a32_ldr(A32_R5, A32_FP, len_slot);
+            a32_add_rr(A32_R6, A32_R5, A32_R4); a32_add_imm(A32_R6, A32_R6, 1);
+            a32_ldr(A32_R8, A32_FP, cap_slot);
+            a32_cmp_rr(A32_R6, A32_R8); a32_bcc(A32_CC_LS, grow_ok);
+            a32_bind_label(g_lp);
+            a32_lsl_imm(A32_R8, A32_R8, 1);
+            a32_cmp_rr(A32_R6, A32_R8); a32_bcc(A32_CC_HI, g_lp);
+            a32_str(A32_R8, A32_FP, cap_slot);
+            a32_ldr(A32_R0, A32_FP, buf_slot); a32_str(A32_R0, A32_SP, 0);
+            a32_str(A32_R8, A32_SP, 4); a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_SP, 8);
+            a32_bl(ra32_realloc_bytes);
+            a32_str(A32_R0, A32_FP, buf_slot);
+            a32_bind_label(grow_ok);
+            a32_ldr(A32_R0, A32_FP, buf_slot); a32_add_rr(A32_R0, A32_R0, A32_R5);
+            a32_str(A32_R0, A32_SP, 0);
+            a32_add_imm(A32_R1, A32_FP, -1148); a32_str(A32_R1, A32_SP, 4);
+            a32_str(A32_R4, A32_SP, 8); a32_mov_imm(A32_R1, 0); a32_str(A32_R1, A32_SP, 12);
+            a32_bl(ra32_copy_bytes);
+            a32_add_rr(A32_R5, A32_R5, A32_R4);
+            a32_str(A32_R5, A32_FP, len_slot);
+            a32_b(skip_f);
+            a32_bind_label(close_f);
+            a32_ldr(A32_R0, A32_FP, fd_slot); a32_mov_imm(A32_R7, 6); a32_svc0();
+            a32_mov_imm(A32_R0, -1); a32_str(A32_R0, A32_FP, fd_slot);
+            a32_bind_label(skip_f);
+            fi += 1;
+        }
+        a32_b(poll_lp);
+
+        a32_bind_label(poll_dn);
+        int c1 = a32_new_label(); int c2 = a32_new_label();
+        a32_ldr(A32_R0, A32_FP, -44); a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_LT, c1);
+        a32_mov_imm(A32_R7, 6); a32_svc0(); a32_bind_label(c1);
+        a32_ldr(A32_R0, A32_FP, -52); a32_cmp_imm8(A32_R0, 0); a32_bcc(A32_CC_LT, c2);
+        a32_mov_imm(A32_R7, 6); a32_svc0(); a32_bind_label(c2);
+
+        fi = 0;
+        while fi < 2 {
+            int out_arg = if fi == 0 { 28 } else { 32 };
+            int buf_slot = if fi == 0 { -80 } else { -92 };
+            int len_slot = if fi == 0 { -84 } else { -96 };
+            a32_ldr(A32_R0, A32_FP, buf_slot);
+            a32_ldr(A32_R1, A32_FP, len_slot);
+            a32_add_rr(A32_R2, A32_R0, A32_R1);
+            a32_mov_imm(A32_R3, 0); a32_strb(A32_R3, A32_R2, 0);
+            a32_ldr(A32_R2, A32_FP, out_arg);
+            a32_str(A32_R0, A32_R2, 0); a32_str(A32_R1, A32_R2, 8);
+            fi += 1;
+        }
+
+        // wait4(pid, &status, 0, NULL) via R7=114 (ARM32 EABI has no waitpid).
+        a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_FP, -60);
+        a32_ldr(A32_R0, A32_FP, -56);
+        a32_add_imm(A32_R1, A32_FP, -60);
+        a32_mov_imm(A32_R2, 0);
+        a32_mov_imm(A32_R3, 0);
+        a32_mov_imm(A32_R7, 114); a32_svc0();
+
+        // Free ccmd and optional cloned envp.
+        a32_ldr(A32_R0, A32_FP, -28); a32_str(A32_R0, A32_SP, 0); a32_bl(ra32_free);
+        a32_ldr(A32_R0, A32_FP, -36); a32_cmp_imm8(A32_R0, 0);
+        int nfe = a32_new_label(); a32_bcc(A32_CC_EQ, nfe);
+        a32_str(A32_R0, A32_SP, 0); a32_bl(ra32_free); a32_bind_label(nfe);
+
+        // Decode wait status.
+        a32_ldr(A32_R0, A32_FP, -60);
+        a32_and_imm8(A32_R1, A32_R0, 0x7F);
+        int sig_exit = a32_new_label();
+        a32_cmp_imm8(A32_R1, 0); a32_bcc(A32_CC_NE, sig_exit);
+        a32_lsr_imm(A32_R0, A32_R0, 8); a32_and_imm8(A32_R0, A32_R0, 0xFF);
+        a32_mov_imm(A32_R1, 0); a32_b(dn);
+        a32_bind_label(sig_exit);
+        a32_add_imm(A32_R0, A32_R1, 128); a32_mov_imm(A32_R1, 0); a32_b(dn);
+
+        a32_bind_label(fail_all);
+        a32_ldr(A32_R0, A32_FP, -52); a32_mov_imm(A32_R7, 6); a32_svc0();
+        a32_ldr(A32_R0, A32_FP, -48); a32_mov_imm(A32_R7, 6); a32_svc0();
+        a32_bind_label(fail_out);
+        a32_ldr(A32_R0, A32_FP, -44); a32_mov_imm(A32_R7, 6); a32_svc0();
+        a32_ldr(A32_R0, A32_FP, -40); a32_mov_imm(A32_R7, 6); a32_svc0();
+        a32_bind_label(fail_early);
+        a32_ldr(A32_R0, A32_FP, -28); a32_cmp_imm8(A32_R0, 0);
+        int nfc = a32_new_label(); a32_bcc(A32_CC_EQ, nfc);
+        a32_str(A32_R0, A32_SP, 0); a32_bl(ra32_free); a32_bind_label(nfc);
+        a32_ldr(A32_R0, A32_FP, -36); a32_cmp_imm8(A32_R0, 0);
+        int nfe2 = a32_new_label(); a32_bcc(A32_CC_EQ, nfe2);
+        a32_str(A32_R0, A32_SP, 0); a32_bl(ra32_free); a32_bind_label(nfe2);
+        a32_mov_imm(A32_R0, -1); a32_mov_imm(A32_R1, -1);
+
+        a32_bind_label(dn);
+        a32_sub_imm(A32_SP, A32_FP, 24);
+        a32_pop_mask(0x8BF0);
+    }
+
+    // Dynamic loading is unavailable in static Linux ELF32 binaries (matches linux-x86 contract).
+    {
+        str dl_msg_open = "dynamic loading is unavailable in static Linux ELF32 binaries (use in-process ffi_call6 or linux_syscall6)";
+        int dl_off_open = a32_alloc_rodata(dl_msg_open);
+        str dl_msg_sym = "dynamic loading is unavailable in static Linux ELF32 binaries (invalid library handle)";
+        int dl_off_sym = a32_alloc_rodata(dl_msg_sym);
+        a32_bind_label(ra32_dl_open);
+        a32_mov_reloc(A32_R0, A32_REL_RODATA, dl_off_open);
+        ra32_store_data_w(la32_dl_err_ptr, A32_R0);
+        a32_mov_imm(A32_R0, dl_msg_open.len);
+        ra32_store_data_w(la32_dl_err_len, A32_R0);
+        a32_mov_imm(A32_R0, 0); a32_bx(A32_LR);
+        a32_bind_label(ra32_dl_sym);
+        a32_mov_reloc(A32_R0, A32_REL_RODATA, dl_off_sym);
+        ra32_store_data_w(la32_dl_err_ptr, A32_R0);
+        a32_mov_imm(A32_R0, dl_msg_sym.len);
+        ra32_store_data_w(la32_dl_err_len, A32_R0);
+        a32_mov_imm(A32_R0, 0); a32_bx(A32_LR);
+        a32_bind_label(ra32_dl_close);
+        a32_mov_imm(A32_R0, 0); a32_bx(A32_LR);
+        a32_bind_label(ra32_dl_error);
+        a32_ldr(A32_R2, A32_SP, 0);
+        ra32_load_data_w(A32_R0, la32_dl_err_ptr);
+        a32_str(A32_R0, A32_R2, 0);
+        a32_mov_imm(A32_R0, 0); a32_str(A32_R0, A32_R2, 4);
+        ra32_load_data_w(A32_R1, la32_dl_err_len);
+        a32_str(A32_R1, A32_R2, 8);
+        a32_str(A32_R0, A32_R2, 12);
+        a32_bx(A32_LR);
+    }
+
+    // ffi_call6(fn@0, a0@4..11, a1@12..19, a2@20..27, a3@28..35, a4@36..43, a5@44..51) -> R1:R0
+    {
+        a32_bind_label(ra32_ffi_call6);
+        a32_push_mask(0x4BF0); // r4-r9, fp, lr (32B)
+        a32_add_imm(A32_FP, A32_SP, 24);
+        a32_mov_rr(A32_R9, A32_SP);
+        int k = 5;
+        while k >= 0 {
+            a32_ldr(A32_R0, A32_FP, 12 + k * 8);
+            a32_push_r(A32_R0);
+            k -= 1;
+        }
+        a32_ldr(A32_R0, A32_FP, 8);
+        a32_blx(A32_R0);
+        a32_mov_rr(A32_SP, A32_R9);
+        a32_asr_imm(A32_R1, A32_R0, 31);
+        a32_pop_mask(0x8BF0);
+    }
+
+    // ffi_call_abi / ffi_call_abi_f64(fn@0, args@4, kinds@8, count@12..19) -> R1:R0 / D0
+    int am = 0;
+    while am < 2 {
+        int bad = a32_new_label(); int nz = a32_new_label();
+        int plp = a32_new_label(); int call_it = a32_new_label(); int dn = a32_new_label();
+        a32_bind_label(if am == 0 { ra32_ffi_call_abi } else { ra32_ffi_call_abi_f64 });
+        a32_push_mask(0x4BF0); // r4-r9, fp, lr (32B)
+        a32_add_imm(A32_FP, A32_SP, 24);
+        a32_ldr(A32_R7, A32_FP, 8);  // fn
+        a32_cmp_imm8(A32_R7, 0); a32_bcc(A32_CC_EQ, bad);
+        a32_ldr(A32_R4, A32_FP, 20); // count
+        a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_LT, bad);
+        a32_cmp_imm8(A32_R4, 16); a32_bcc(A32_CC_GT, bad);
+        a32_ldr(A32_R5, A32_FP, 12); // args
+        a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_EQ, nz);
+        a32_cmp_imm8(A32_R5, 0); a32_bcc(A32_CC_EQ, bad);
+        a32_bind_label(nz);
+        a32_mov_rr(A32_R9, A32_SP);
+        a32_bind_label(plp);
+        a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_EQ, call_it);
+        a32_sub_imm(A32_R4, A32_R4, 1);
+        a32_lsl_imm(A32_R6, A32_R4, 3);
+        a32_add_rr(A32_R6, A32_R5, A32_R6);
+        a32_ldr(A32_R0, A32_R6, 4); a32_push_r(A32_R0);
+        a32_ldr(A32_R0, A32_R6, 0); a32_push_r(A32_R0);
+        a32_b(plp);
+        a32_bind_label(call_it);
+        a32_blx(A32_R7);
+        a32_mov_rr(A32_SP, A32_R9);
+        a32_b(dn);
+        a32_bind_label(bad);
+        a32_mov_imm(A32_R0, 0); a32_mov_imm(A32_R1, 0);
+        if am != 0 { a32_vmov_d_rr(0, A32_R0, A32_R1); }
+        a32_bind_label(dn);
+        a32_pop_mask(0x8BF0);
+        am += 1;
+    }
+
+    // thread_spawn(fn@0, arg@4) -> R1:R0 via Linux ARM32 SYS_clone (120).
+    // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID = 0x250F00.
+    // ARM32 EABI clone(flags=R0, stack=R1, ptid=R2, tls=R3, ctid=R4).
+    // Stack block (1 MiB): tid@0 (=1 until kernel clears & futex-wakes on exit), pad@4, entry@8, arg@12.
+    {
+        int ts_child = a32_new_label(); int ts_fail_unmap = a32_new_label();
+        int ts_fail_nomap = a32_new_label(); int ts_done = a32_new_label();
+        a32_bind_label(ra32_thread_spawn);
+        a32_push_mask(0x48F0); // r4-r7, fp, lr (24B)
+        a32_ldr(A32_R5, A32_SP, 24); // fn
+        a32_ldr(A32_R6, A32_SP, 28); // arg
+        a32_mov_imm(A32_R0, 1048576);
+        la32_emit_mmap_anon(A32_R0);
+        a32_mov_imm(A32_IP, -4096); a32_cmp_rr(A32_R0, A32_IP); a32_bcc(A32_CC_CS, ts_fail_nomap);
+        a32_mov_rr(A32_R4, A32_R0); // handle / ctid
+        a32_mov_imm(A32_R1, 1); a32_str(A32_R1, A32_R4, 0);
+        a32_mov_imm(A32_R1, 0); a32_str(A32_R1, A32_R4, 4);
+        a32_str(A32_R5, A32_R4, 8);
+        a32_str(A32_R6, A32_R4, 12);
+        a32_mov_imm(A32_IP, 1048560);
+        a32_add_rr(A32_R1, A32_R4, A32_IP); // 16B aligned top slot
+        a32_str(A32_R4, A32_R1, 0);
+        a32_mov_imm(A32_R0, 0x250F00);
+        a32_mov_imm(A32_R2, 0);
+        a32_mov_imm(A32_R3, 0);
+        a32_mov_imm(A32_R7, 120); // SYS_clone
+        a32_svc0();
+        a32_cmp_imm8(A32_R0, 0);
+        a32_bcc(A32_CC_EQ, ts_child);
+        a32_bcc(A32_CC_LT, ts_fail_unmap);
+        a32_mov_rr(A32_R0, A32_R4); a32_mov_imm(A32_R1, 0); a32_b(ts_done);
+        a32_bind_label(ts_child);
+        a32_pop_r(A32_R4);
+        a32_ldr(A32_R5, A32_R4, 8);
+        a32_ldr(A32_R6, A32_R4, 12);
+        a32_mov_imm(A32_FP, 0);
+        a32_mov_imm(A32_IP, -8); a32_and_rr(A32_SP, A32_SP, A32_IP);
+        a32_sub_imm(A32_SP, A32_SP, 8);
+        a32_str(A32_R6, A32_SP, 0);
+        a32_blx(A32_R5);
+        a32_mov_imm(A32_R0, 0); a32_mov_imm(A32_R7, 1); a32_svc0();
+        a32_udf();
+        a32_bind_label(ts_fail_unmap);
+        a32_mov_rr(A32_R0, A32_R4); a32_mov_imm(A32_R1, 1048576);
+        a32_mov_imm(A32_R7, 91); a32_svc0(); // SYS_munmap
+        a32_bind_label(ts_fail_nomap);
+        a32_mov_imm(A32_R0, 0); a32_mov_imm(A32_R1, 0);
+        a32_bind_label(ts_done);
+        a32_pop_mask(0x88F0);
+    }
+
+    // thread_join(handle_lo@0, handle_hi@4) -> R1:R0 via SYS_futex(240, FUTEX_WAIT) + SYS_munmap(91).
+    {
+        int tj_wait = a32_new_label(); int tj_free = a32_new_label();
+        int tj_fail = a32_new_label(); int tj_done = a32_new_label();
+        a32_bind_label(ra32_thread_join);
+        a32_push_mask(0x48F0); // r4-r7, fp, lr (24B)
+        a32_ldr(A32_R4, A32_SP, 24);
+        a32_ldr(A32_R5, A32_SP, 28);
+        a32_cmp_imm8(A32_R4, 0); a32_bcc(A32_CC_EQ, tj_fail);
+        a32_cmp_imm8(A32_R5, 0); a32_bcc(A32_CC_NE, tj_fail);
+        a32_bind_label(tj_wait);
+        a32_ldr(A32_R2, A32_R4, 0);
+        a32_cmp_imm8(A32_R2, 0); a32_bcc(A32_CC_EQ, tj_free);
+        a32_mov_rr(A32_R0, A32_R4);
+        a32_mov_imm(A32_R1, 0); // FUTEX_WAIT
+        a32_mov_imm(A32_R3, 0); // timeout = NULL
+        a32_mov_rr(A32_R6, A32_R4); // save handle in r6 while r4=0
+        a32_mov_imm(A32_R4, 0);
+        a32_mov_imm(A32_R5, 0);
+        a32_mov_imm(A32_R7, 240); // SYS_futex
+        a32_svc0();
+        a32_mov_rr(A32_R4, A32_R6);
+        a32_b(tj_wait);
+        a32_bind_label(tj_free);
+        a32_mov_rr(A32_R0, A32_R4); a32_mov_imm(A32_R1, 1048576);
+        a32_mov_imm(A32_R7, 91); a32_svc0(); // SYS_munmap
+        a32_mov_imm(A32_R0, 1); a32_mov_imm(A32_R1, 0); a32_b(tj_done);
+        a32_bind_label(tj_fail);
+        a32_mov_imm(A32_R0, 0); a32_mov_imm(A32_R1, 0);
+        a32_bind_label(tj_done);
+        a32_pop_mask(0x88F0);
+    }
     a32_bind_label(ra32_os_id); a32_mov_imm(A32_R0, 1); a32_mov_imm(A32_R1, 0); a32_bx(A32_LR);
     a32_bind_label(ra32_arch_id); a32_mov_imm(A32_R0, 4); a32_mov_imm(A32_R1, 0); a32_bx(A32_LR);
 }

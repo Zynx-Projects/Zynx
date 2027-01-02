@@ -7,6 +7,7 @@
 //!   trailing `env` ptr for capturing closures, `EDX:EAX` for 64-bit int returns, `XMM0` for floats.
 //! - Relocations support both fixed-base ELF32 (`0x08048000`) and ASLR PE32 (`HIGHLOW`).
 
+import "./inline_asm_x86";
 import "./layout";
 import "./dwarf";
 import "./runtime_linux_x86";
@@ -1829,7 +1830,40 @@ fn x86_stmt(int sid) => void {
         dw_add_line(i86_code_len, x86_cur_file_idx, s.line, s.col);
     }
     int k = s.kind;
-    if k == ST_ASM { diag_error("E0251", "inline @asm is not yet supported on 32-bit x86 targets", s.line, s.col); x86_failed = 1; return; }
+    if k == ST_ASM {
+        int asm_id = s.a;
+        if asm_id < 0 || asm_id >= g_asm_stmts_len { return; }
+        AsmStmt a = g_asm_stmts[asm_id];
+        if a.target != "x86" {
+            diag_error("E0411", str_concat("backend target mismatch for @asm target: ", a.target), s.line, s.col);
+            x86_failed = 1;
+            return;
+        }
+        *AsmResolvedSym rsyms = null;
+        if a.ref_len > 0 {
+            rsyms = alloc(a.ref_len * sizeof(AsmResolvedSym)) as *AsmResolvedSym;
+            int ri = 0;
+            while ri < a.ref_len {
+                AsmSymRef rf = g_asm_refs[a.ref_start + ri];
+                int roff = 0;
+                int rlbl = -1;
+                if rf.kind == ASM_REF_VAR { roff = x86_sym_slot(rf.sym_id); }
+                else if rf.kind == ASM_REF_GLOBAL { roff = x86_global_off[rf.sym_id]; }
+                else { rlbl = x86_fn_lbl[rf.sym_id]; }
+                rsyms[ri] = AsmResolvedSym {
+                    name: rf.name, kind: rf.kind, offset: roff, label_id: rlbl, byte_size: rf.byte_size,
+                };
+                ri += 1;
+            }
+        }
+        ok_a, aerr, al, ac = x32asm_emit_block(a.body, a.line, a.col, rsyms, a.ref_len);
+        if rsyms != null { free(rsyms as *u8); }
+        if !ok_a {
+            diag_error("E0411", aerr, al, ac);
+            x86_failed = 1;
+        }
+        return;
+    }
     if k == ST_LABEL { i86_bind_label(x86_ensure_goto(s.sym_id)); return; }
     if k == ST_GOTO { x86_emit_dplan(DEF_GOTO, sid); i86_jmp_label(x86_ensure_goto(s.sym_id)); return; }
     if k == ST_BLOCK { x86_block(s.a, 0); x86_emit_dplan(DEF_BLOCK, sid); return; }
