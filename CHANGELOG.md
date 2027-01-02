@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.2] - 2027-01-02
+
+### Changed / Removed
+- **Strict `std/net/net` vs `zx-net` boundary** (`std/net/net.zx`, `scripts/check_net_boundary.py`, `tests/cases/051_std_net_ergonomics.{zx,out}`, `Agent.md`, `docs/stdlib.md`):
+  - Restricted `std/net/net.zx` strictly to lowest-level OS socket, `sockaddr`, option, `shutdown`, `poll`, L2 Ethernet/BPF, and stateless IP/CIDR/MAC primitives (`2,685 -> 2,381` lines); dropped hidden `TcpStream` line-buffer state and `std/time/time` import.
+  - **Breaking removal** (shipped as `0.7.2` per maintainer release-tag override; SemVer `0.y.z` nominal recommendation is `0.8.0`): removed `TcpStream.{sendAllRaw,sendAll,sendAllTimeout,recvSome,recvExact,readLine,localPort}`, `TcpListener.{bind,bindWithBacklog,acceptStream,localPort}`, `UdpSocket.{bindStr,localPort}`, `tcpConnectSocketAddr`, and `tcpConnectAddr`. High-level application networking belongs in `Zynx-Packages/packages/zx-net`.
+  - Added `scripts/check_net_boundary.py` allowlist checker (144 scoped `pub` symbols).
+- Updated `bootstrap/bootstrap.lock` `std_hash` to match the updated `std/` tree.
+
 ## [0.7.1] - 2027-01-02
 
 ### Added

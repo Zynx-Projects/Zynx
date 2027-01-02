@@ -183,12 +183,18 @@ import "std/sys/os";
 
 ### `std/net/net`
 
-`std/net/net.zx` **仅提供基础 C/S、TCP/UDP 协议与二层（Ethernet / data-link）原语**，不包含 DNS 客户端或新的 HTTP 能力：
+`std/net/net.zx` 是**最底层跨平台网络原语模块**，面向自定义协议实现与底层网络通信（灵活性最高）；**禁止**在其中加入 DNS、HTTP/TLS、缓冲流、行读取、连接池或应用层便利 API（公开符号白名单由 `scripts/check_net_boundary.py` 检查）。快速开发网络应用请使用官方包 `Zynx-Packages/packages/zx-net`（封装更方便、更智能，但底层灵活性不如 `std/net/net`）。
 
-- **传输层与 C/S**：`TcpListener`（新增 `rawFd`/`setNonBlocking`）、`TcpStream`（新增 `setRecvTimeout`/`setSendTimeout`/`setNonBlocking`）、`UdpSocket`（新增 `rawFd`/`recvFrom`/`setRecvTimeout`/`setNonBlocking`）、`tcpConnectFd`、`tcpConnectTimeout`、`parseIpv4`、`setSocketRecvTimeout`、`setSocketSendTimeout`、`setNonBlocking`、`PollFd`（`POLL_IN`/`POLL_OUT`/`POLL_ERR`/`POLL_HUP`/`POLL_NVAL`）、`pollFds`/`pollOne`。
-- **二层原语**：`ETH_HDR_LEN`/`ETH_TYPE_IPV4`/`ETH_TYPE_ARP`/`ETH_TYPE_IPV6`/`ETH_P_ALL`、`MacAddr`、`EthHeader`、`parseMac`、`encodeEthHeader`/`decodeEthHeader`、`ifaceIndex`、`ifaceMacAddr`、RAII `L2Socket`（Linux `AF_PACKET` + `SOCK_RAW`；macOS `/dev/bpfN` + 非变参 `__ioctl(BIOCSETIF)`，读取结果含 BPF 头前缀；Windows Winsock2 无内置原始二层套接字，需 Npcap/NDIS，返回不支持错误）。
+- **允许与保留范围**：
+  - OS 常量与初始化：`SHUT_{RD,WR,RDWR}`、`POLL_*`、`ETH_*`、`AF_INET`、`afInet6()`、`SOCK_*`、`IPPROTO_*`、`netInit()`；
+  - `sockaddr` 与选项/查询：`encodeSockAddrV4`/`encodeSockAddrV6`/`decodeSockAddr`、`setSocketRecvTimeout`/`SendTimeout`/`ReuseAddr`/`NoDelay`/`KeepAlive`、`setNonBlocking`、`shutdownSocket`、`getSocketLocalAddr`/`PeerAddr`；
+  - 底层连接与就绪等待：`tcpConnectFd`/`tcpConnectTimeout`/`tcpConnectV6`/`tcpConnectV6Timeout`、`PollFd`/`pollFds`/`pollOne`；
+  - 原始 RAII 句柄：`TcpStream`（仅持 `fd`，无隐藏缓冲：`rawFd`/`isOpen`/`send`/`recv`/`close`/`set*`/`shutdownWrite`/`localAddr`/`peerAddr`）、`TcpListener`（`bindAndListen*`/`bindAddr`/`acceptFd`/`localAddr`/`rawFd`/`setNonBlocking`/`close`）、`UdpSocket`（`bind`/`bindV6`/`bindAddr`/`sendTo*`/`recvFrom*`/`localAddr`/`rawFd`/`setRecvTimeout`/`setNonBlocking`/`close`）；
+  - 二层原语与无状态地址类型：`MacAddr`/`EthHeader`/`parseMac`/`encodeEthHeader`/`decodeEthHeader`/`ifaceIndex`/`ifaceMacAddr`/`L2Socket`，以及 `Ipv4Addr`/`Ipv6Addr`/`IpAddr`/`Ipv4Cidr`/`Ipv6Cidr`/`SocketAddr` 纯值类型与解析/格式化函数。
 - **平台实现**：Windows x64 基于 `std/sys/ffi` 动态加载 `ws2_32.dll`（`WSAPoll`/`ioctlsocket`），Linux x64 / ARM64 静态 ELF64 直接通过 `std/sys/os::linux_syscall6` 调用内核 syscall（无需动态链接器；ARM64 使用 `asm-generic` 系统调用号及 `ppoll`），macOS ARM64 基于 `std/sys/ffi` 解析 `libSystem`（`setNonBlocking`/`L2Socket` 显式使用非变参 `__fcntl`/`__ioctl` 绕开 Apple Silicon 变参栈传递差异）。
-- **已迁出**：`HttpRequestLine` / `parseHttpRequestLine` 已从 `std/net/net` 迁出至官方包仓库 `Zynx-Packages` 中的 `zx-http`。DNS 客户端不在 `std/net/net` 范围内（规划为独立包 `zx-dns`）。
+- **已移除/迁出至 `Zynx-Packages`**：
+  - 高层缓冲与便利封装（`TcpStream.{sendAllRaw,sendAll,sendAllTimeout,recvSome,recvExact,readLine,localPort}`、`TcpListener.{bind,bindWithBacklog,acceptStream,localPort}`、`UdpSocket.{bindStr,localPort}`、`tcpConnectSocketAddr`、`tcpConnectAddr`）已从 `std/net/net` 移除，统一由 `zx-net`（`NetStream`/`NetListener`/`NetUdp`/`Endpoint`）提供；
+  - `HttpRequestLine`/`parseHttpRequestLine` 已迁出至 `zx-http`；DNS 客户端由 `zx-dns` 提供。
 
 ## 平台能力矩阵
 

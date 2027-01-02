@@ -4,7 +4,6 @@ import "std/core/result";
 import "std/net/net";
 import "std/sync/sync";
 import "std/sync/thread";
-import "std/text/string";
 
 struct EchoState {
     int port;
@@ -12,49 +11,66 @@ struct EchoState {
     int ok;
 }
 
+fn sendAllLoop(*TcpStream s, str data) => bool {
+    int sent = 0;
+    while sent < data.len {
+        int n = s.send(str_from_parts(&data.ptr[sent], data.len - sent));
+        if n <= 0 { return false; }
+        sent += n;
+    }
+    return true;
+}
+
+fn recvExactLoop(*TcpStream s, *u8 buf, int need) => bool {
+    int got = 0;
+    while got < need {
+        int rev = pollOne(s.rawFd(), POLL_IN, 2000);
+        if rev <= 0 { return false; }
+        int n = s.recv(&buf[got], need - got);
+        if n <= 0 { return false; }
+        got += n;
+    }
+    return true;
+}
+
 fn serverTask(*u8 arg) => void {
     *EchoState st = arg as *EchoState;
     TcpListener ln = TcpListener();
-    match ln.bind("127.0.0.1:0") {
+    match ln.bindAndListen(127, 0, 0, 1, 0, 16) {
         Ok(_) => {},
         Err(_) => {
             atomic_add(&st.ready, 1);
             return;
         },
     }
-    st.port = ln.localPort();
+    int port = match ln.localAddr() { Ok(sa) => sa.port, Err(_) => -1 };
+    st.port = port;
     atomic_add(&st.ready, 1);
-    if st.port <= 0 {
+    if port <= 0 {
         return;
     }
-    match ln.acceptStream(3000) {
-        Ok(conn) => {
-            conn.setTimeout(2000);
-            conn.setNoDelay(true);
-            StringBuilder line = StringBuilder();
-            bool gotLine = match conn.readLine(&line, 1024, 2000) {
-                Ok(v) => v,
-                Err(_) => false,
-            };
-            *u8 exact = allocZeroed<u8>(4);
-            bool gotExact = match conn.recvExact(exact, 4, 2000) {
-                Ok(n) => n == 4,
-                Err(_) => false,
-            };
-            if gotLine && line.view() == "hello world" && gotExact && str_from_parts(exact, 4) == "PING" {
-                conn.sendAllTimeout("OK\r\nPONG", 2000);
-                conn.shutdownWrite();
-                st.ok = 1;
-            }
-            free(exact);
-            delete conn;
-        },
-        Err(_) => {},
+    if pollOne(ln.rawFd(), POLL_IN, 3000) <= 0 {
+        return;
     }
+    int cfd = ln.acceptFd();
+    if cfd < 0 {
+        return;
+    }
+    TcpStream conn = TcpStream(cfd);
+    conn.setTimeout(2000);
+    conn.setNoDelay(true);
+    *u8 rx = allocZeroed<u8>(4);
+    if recvExactLoop(&conn, rx, 4) && str_from_parts(rx, 4) == "PING" {
+        if sendAllLoop(&conn, "PONG") {
+            conn.shutdownWrite();
+            st.ok = 1;
+        }
+    }
+    free(rx);
 }
 
 fn main() => int {
-    // Verify IPv6 sockaddr encoding/decoding round-trip.
+    // 1. Verify IPv6 sockaddr encoding/decoding round-trip.
     Ipv6Addr v6 = match parseIpv6("::1") { Ok(v) => v, Err(_) => { return 1; }, };
     *u8 raw6 = allocZeroed<u8>(28);
     encodeSockAddrV6(raw6, v6, 8443);
@@ -68,24 +84,25 @@ fn main() => int {
     free(raw6);
     if !v6CodecOk { return 2; }
 
-    // Verify UDP bindStr + localPort + sendToAddr + recvFromAddr.
+    // 2. Verify UDP bindAddr + localAddr + sendToAddr + recvFromAddr.
+    SocketAddr lo = match parseSocketAddr("127.0.0.1:0") { Ok(v) => v, Err(_) => { return 3; }, };
     UdpSocket uSrv = UdpSocket();
     UdpSocket uCli = UdpSocket();
-    if !result_is_ok(uSrv.bindStr("127.0.0.1:0")) { return 3; }
-    if !result_is_ok(uCli.bindStr("127.0.0.1:0")) { return 4; }
-    int uPort = uSrv.localPort();
-    if uPort <= 0 { return 5; }
+    if !result_is_ok(uSrv.bindAddr(lo)) { return 4; }
+    if !result_is_ok(uCli.bindAddr(lo)) { return 5; }
     SocketAddr dst = match uSrv.localAddr() { Ok(a) => a, Err(_) => { return 6; }, };
+    SocketAddr cliLocal = match uCli.localAddr() { Ok(a) => a, Err(_) => { return 7; }, };
+    if dst.port <= 0 || cliLocal.port <= 0 { return 8; }
     uSrv.setRecvTimeout(1000);
-    if uCli.sendToAddr(dst, "hi-udp") != 6 { return 7; }
+    if uCli.sendToAddr(dst, "hi-udp") != 6 { return 9; }
     *u8 ubuf = allocZeroed<u8>(16);
     SocketAddr from = SocketAddr { ip: IpAddr::V4(Ipv4Addr { a: 0, b: 0, c: 0, d: 0 }), port: 0 };
     int un = uSrv.recvFromAddr(ubuf, 16, &from);
-    bool udpOk = un == 6 && str_from_parts(ubuf, 6) == "hi-udp" && from.port == uCli.localPort();
+    bool udpOk = un == 6 && str_from_parts(ubuf, 6) == "hi-udp" && from.port == cliLocal.port;
     free(ubuf);
-    if !udpOk { return 8; }
+    if !udpOk { return 10; }
 
-    // Verify TCP bind("127.0.0.1:0"), localPort, acceptStream, tcpConnectAddr, readLine, recvExact, sendAll, shutdownWrite.
+    // 3. Verify low-level TCP bindAndListen/acceptFd/tcpConnectTimeout/pollOne/send/recv/options/shutdownWrite.
     EchoState st = EchoState { port: 0, ready: 0, ok: 0 };
     Thread t = spawn_thread(serverTask, (&st) as *u8);
     int spins = 0;
@@ -95,38 +112,29 @@ fn main() => int {
     }
     if st.port <= 0 {
         join_thread(t);
-        return 9;
+        return 11;
     }
-    StringBuilder ep = StringBuilder();
-    ep.append("127.0.0.1:");
-    ep.append_int(st.port);
-    bool tcpOk = false;
-    match tcpConnectAddr(ep.view(), timeoutMs: 2000) {
-        Ok(cli) => {
-            bool optOk = cli.isOpen() && cli.localPort() > 0
-                && result_is_ok(cli.setNoDelay(true))
-                && result_is_ok(cli.setKeepAlive(true))
-                && result_is_ok(cli.setTimeout(2000));
-            bool sendOk = result_is_ok(cli.sendAllTimeout("hello world\r\nPING", 2000));
-            StringBuilder rline = StringBuilder();
-            bool rlineOk = match cli.readLine(&rline, 1024, 2000) {
-                Ok(has) => has && rline.view() == "OK",
-                Err(_) => false,
-            };
-            *u8 rex = allocZeroed<u8>(4);
-            bool rexOk = match cli.recvExact(rex, 4, 2000) {
-                Ok(n) => n == 4 && str_from_parts(rex, 4) == "PONG",
-                Err(_) => false,
-            };
-            free(rex);
-            tcpOk = optOk && sendOk && rlineOk && rexOk;
-            delete cli;
-        },
-        Err(_) => {},
-    }
+    int cfd = match tcpConnectTimeout(127, 0, 0, 1, st.port, 2000) {
+        Ok(fd) => fd,
+        Err(_) => { join_thread(t); return 12; },
+    };
+    TcpStream cli = TcpStream(cfd);
+    bool optOk = cli.isOpen()
+        && result_is_ok(cli.localAddr())
+        && result_is_ok(cli.peerAddr())
+        && result_is_ok(setSocketReuseAddr(cli.rawFd(), true))
+        && result_is_ok(cli.setNoDelay(true))
+        && result_is_ok(cli.setKeepAlive(true))
+        && result_is_ok(cli.setTimeout(2000));
+    bool sendOk = sendAllLoop(&cli, "PING");
+    *u8 rex = allocZeroed<u8>(4);
+    bool rexOk = recvExactLoop(&cli, rex, 4) && str_from_parts(rex, 4) == "PONG";
+    free(rex);
+    bool tcpOk = optOk && sendOk && rexOk;
+    cli.close();
     join_thread(t);
-    if !tcpOk || st.ok != 1 { return 10; }
+    if !tcpOk || st.ok != 1 { return 13; }
 
-    println("std_net_ergonomics: OK");
+    println("std_net_primitives: OK");
     return 0;
 }

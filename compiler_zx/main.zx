@@ -89,7 +89,7 @@ fn cli_wall_clock_unix_sec() => int {
 }
 
 fn print_usage() => void {
-    print("zynxc 0.7.1 - Zynx native compiler\n\n");
+    print("zynxc 0.7.2 - Zynx native compiler\n\n");
     print("Commands:\n");
     print("  build <file.zx|file.zm> [options]    Compile to executable, library, or wasm\n");
     print("  run <file.zx|file.zm> [options] --   Compile and run locally\n");
@@ -1056,7 +1056,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zynxc 0.7.1\n");
+        print("zynxc 0.7.2\n");
         return 0;
     }
     if cmd == "explain" {

@@ -5,7 +5,7 @@
 **Zynx** (`/zɪŋks/`) is a statically compiled systems programming language without a garbage collector. It targets developers who want **direct memory and layout control, fast standalone native binaries, and no heavy cross-platform toolchain to maintain**—CLI tools, system daemons, low-level libraries, and socket primitives.
 
 - **File extensions**: `.zx` (source) · `.zm` (manifests `zynx.zm` / `mod.zm` / `std.zm`) · `.zp` (offline library package)
-- **Current version**: `v0.7.1` (centered on `zynxc`; see [CLI & Companion Tools](#cli--companion-tools))
+- **Current version**: `v0.7.2` (centered on `zynxc`; see [CLI & Companion Tools](#cli--companion-tools))
 
 ---
 

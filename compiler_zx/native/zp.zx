@@ -795,7 +795,7 @@ fn zp_emit_v1_huff_with_deps(
     *ZcBuf zxa1,
     *ZcBuf zxd1
 ) => XByteBuf {
-    str comp_ver = "zynxc-0.7.1";
+    str comp_ver = "zynxc-0.7.2";
     int eff_rec = if recovery_pct < 1 { 1 } else if recovery_pct > 10 { 10 } else { recovery_pct };
 
     // Assemble Section 5 raw chunk stream: [tag=1, len, ZXB1] (+ optional [tag=2, len, ZXA1]).

@@ -372,7 +372,7 @@ fn pkg_build_zxa1(*ArchiveList entries) => str {
 }
 
 fn pkg_emit_zpx1(str pkg_name, str source_lf, str bundle_zxa1) => str {
-    str comp_ver = "zynxc-0.7.1";
+    str comp_ver = "zynxc-0.7.2";
     // interface_sha256 = sha256(abi_version || target_id=0 || source)
     StrBuf iface_in = sb_new();
     pkg_push_u32(&iface_in, 1);
@@ -1105,7 +1105,7 @@ fn pkg_resolve_dep_hash_target(str root, str raw_dir) => str {
 // =========================================================================
 
 fn print_usage() => void {
-    print("zxpkg 0.7.1 - Offline local .zp library package tool (lib-only; no network features)\n\n");
+    print("zxpkg 0.7.2 - Offline local .zp library package tool (lib-only; no network features)\n\n");
     print("Usage:\n");
     print("  zxpkg pack [<entry.zx>] [--dir <dir>] [-o <out.zp>] [-L <dir>...] [-O0|-O1|-O2|-O3] [--with-source] [--recovery <1..10>] [--zynxc <bin>] [--std-dir <dir>] [--lock <file>]\n");
     print("  zxpkg install <file.zp> [--project|--user|--global|--scope <s>] [--dir <dir>] [--sha256 <hex>] [--auto-repair] [--no-deps-check]\n");
@@ -3872,7 +3872,7 @@ fn main() => int {
         return 0;
     }
     if cmd == "--version" || cmd == "-V" {
-        print("zxpkg 0.7.1\n");
+        print("zxpkg 0.7.2\n");
         return 0;
     }
 

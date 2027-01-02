@@ -15,7 +15,7 @@
 > | 版本号（SemVer 2.0.0）、五阶段发布与 `Zynx-Seed` 兼容 | [docs/release.md](docs/release.md) |
 > | 性能测量记录 | [docs/performance.md](docs/performance.md) |
 >
-> 最后更新：2027-01-02；当前版本：**Zynx v0.7.1**。
+> 最后更新：2027-01-02；当前版本：**Zynx v0.7.2**。
 
 ## 1. 项目概览
 
@@ -198,7 +198,7 @@ entry (.zx/.zm)
 
 ## 8. 已知边界与后续方向
 
-- `std/net/net` 已支持三平台 TCP/UDP（线程每连接）：Windows x64（`ws2_32.dll`）、Linux x64 / ARM64 静态 ELF64（直接经 `linux_syscall6` 调用内核 syscall，无需动态链接器）与 macOS ARM64（`libSystem`）。
+- `std/net/net` 是**最底层网络原语层**（仅限原始 socket、`sockaddr`、选项、`shutdown`、`poll`、二层 `L2Socket` 与无状态 IP/CIDR/MAC 类型，已移除高层缓冲/行读取/字面量绑定等便利封装，并由 `scripts/check_net_boundary.py` 锁定公开符号白名单），支持三平台 TCP/UDP（线程每连接）：Windows x64（`ws2_32.dll`）、Linux x64 / ARM64 静态 ELF64（直接经 `linux_syscall6` 调用内核 syscall，无需动态链接器）与 macOS ARM64（`libSystem`）。需要更快上手网络应用开发时请使用官方包 `Zynx-Packages/packages/zx-net`（更方便、更省心，但底层灵活性不如 `std/net/net`）。
 - 仅 Windows x64、Linux x64、Linux ARM64、macOS ARM64 有默认目标；其它主机/组合必须显式 `--target`，`run` 只执行本机目标，并通过 `-- <args...>` 转发用户程序参数（`--strict`/`--unchecked` 仅限 `build`）。
 - Phase F 已用脏列表追踪替换 `codegen_x64`/`codegen_arm64` 的全量清零循环（Windows x64 `codegen` -51.6%）；随后在 `codegen_x64.zx`/`x64_asm.zx` 加入内层标量 `while` 寄存器提升（mini-LSRA + SIB + SSE2 `movsd`）并优化 `Matrix.mulInto`（现已迁至独立包 `zx-matrix`）4 行分块外提，使 `matmul_1024` 由 `105,163 ms` 降至 **`1.35–1.56 s`**（约 **70–78×**）；已实现可选标量 `ZIR` 原型（`--zir` / `--emit=zir`），但尚无聚合体 IR/SSA 优化器与跨平台峰值内存基线，见 [docs/performance.md](docs/performance.md)。
 - 后续工作（网络、优化器等）先更新 `docs/design.md` 与相关 ADR，再实现；不要把规划写成已完成事实。

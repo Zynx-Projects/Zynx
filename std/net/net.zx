@@ -1,8 +1,11 @@
-//! Zynx Standard Library: Basic C/S, TCP/UDP & Layer-2 Networking (`import "std/net/net";`).
-//! Scope: socket-level client/server, TCP/UDP transport, and Layer-2 Ethernet/data-link
-//! primitives only. No DNS client or HTTP expansion (DNS/HTTP live in external packages).
+//! Zynx Standard Library: Lowest-Level C/S, TCP/UDP & Layer-2 Networking (`import "std/net/net";`).
+//! Scope: raw OS sockets, sockaddr codecs, socket options, shutdown, poll, L2 Ethernet/BPF,
+//! and stateless IP/CIDR/MAC value types & parsers. Intended for custom protocol implementations
+//! and low-level networking with maximum control.
+//! Do NOT add DNS, HTTP/TLS, buffered streams, line reading, pooling, or app-level convenience helpers here;
+//! use `zx-net` (from `Zynx-Packages`) for high-level application networking.
 //! - Windows x64: dynamically loads `ws2_32.dll` via `std/sys/ffi` (no built-in raw L2 without Npcap/NDIS).
-//! - Linux x64 (static ELF64): direct syscalls via `linux_syscall6` (`AF_INET` TCP/UDP + `AF_PACKET` L2).
+//! - Linux x64 / ARM64 (static ELF64): direct syscalls via `linux_syscall6` (`AF_INET`/`AF_INET6` TCP/UDP + `AF_PACKET` L2).
 //! - macOS ARM64: resolves `libSystem.B.dylib` symbols via `std/sys/ffi` (sockets, non-variadic `__fcntl`/`__ioctl`, BPF L2).
 //! Concurrency model: thread-per-connection with `std/sync/thread`, plus portable `pollFds`/`pollOne`.
 
@@ -12,7 +15,6 @@ import "std/core/option";
 import "std/sys/os";
 import "std/core/result";
 import "std/text/string";
-import "std/time/time";
 
 val int LINUX_SYS_CLOSE = 3;
 val int LINUX_SYS_POLL = 7;
@@ -399,29 +401,14 @@ fn netClose(int fd) => void {
 /// - Owns OS socket handle `fd`; `~TcpStream()` closes it when `fd >= 0`.
 pub class TcpStream {
     private int fd;
-    private *u8 rxBuf;
-    private int rxPos;
-    private int rxLen;
-    private int rxCap;
 
     /// Wraps an already-connected OS socket handle (`-1` for invalid/closed).
     pub TcpStream(int handle) {
         this.fd = handle;
-        this.rxBuf = null;
-        this.rxPos = 0;
-        this.rxLen = 0;
-        this.rxCap = 0;
     }
 
     ~TcpStream() {
         this.close();
-        if this.rxBuf != null {
-            free(this.rxBuf);
-            this.rxBuf = null;
-        }
-        this.rxPos = 0;
-        this.rxLen = 0;
-        this.rxCap = 0;
     }
 
     /// Returns the raw socket handle (`-1` if closed).
@@ -431,6 +418,7 @@ pub class TcpStream {
     pub fn isOpen() => bool => this.fd >= 0;
 
     /// Sends up to `data.len` bytes. Returns bytes sent, or `-1` on failure.
+    /// Partial writes are possible; loop in caller code or use `zx-net::NetStream.sendAll`.
     pub fn send(str data) => int {
         if this.fd < 0 || !netInit() {
             return -1;
@@ -438,56 +426,7 @@ pub class TcpStream {
         return netSend(this.fd, data.ptr, data.len);
     }
 
-    /// Sends all `len` bytes from `ptr`, retrying partial writes until complete.
-    ///
-    /// # Safety
-    /// - `ptr` must point to at least `len` readable bytes when `len > 0`.
-    pub fn sendAllRaw(*u8 ptr, int len, int timeoutMs) => Result<int, IoError> {
-        if this.fd < 0 || !netInit() {
-            return Result::Err(IoError::Other("socket is closed"));
-        }
-        if len < 0 || (len > 0 && ptr == null) {
-            return Result::Err(IoError::Other("invalid send buffer"));
-        }
-        if len == 0 {
-            return Result::Ok(0);
-        }
-        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
-        int sent = 0;
-        while sent < len {
-            if deadlineNs > 0 {
-                int remMs = (deadlineNs - monotonicNs()) / 1000000;
-                if remMs <= 0 {
-                    return Result::Err(IoError::Other("send timed out"));
-                }
-                int rev = pollOne(this.fd, POLL_OUT, remMs);
-                if rev == 0 { return Result::Err(IoError::Other("send timed out")); }
-                if rev < 0 { return Result::Err(IoError::Other("poll failed during send")); }
-            }
-            int n = netSend(this.fd, &ptr[sent], len - sent);
-            if n <= 0 {
-                return Result::Err(IoError::Other("send() failed"));
-            }
-            sent += n;
-        }
-        return Result::Ok(sent);
-    }
-
-    /// Sends the entire string `data`, handling partial socket writes.
-    pub fn sendAll(str data) => Result<int, IoError> {
-        return this.sendAllTimeout(data, 0);
-    }
-
-    /// Sends the entire string `data` with a monotonic timeout in milliseconds (`0` = socket setting).
-    pub fn sendAllTimeout(str data, int timeoutMs) => Result<int, IoError> {
-        if data.len == 0 {
-            return Result::Ok(0);
-        }
-        return this.sendAllRaw(data.ptr, data.len, timeoutMs);
-    }
-
     /// Receives up to `maxLen` bytes into `buf`. Returns bytes read, `0` on EOF, or `-1` on error.
-    /// Drains any bytes buffered by prior `readLine()` calls before reading from the OS socket.
     ///
     /// # Safety
     /// - `buf` must point to at least `maxLen` writable bytes.
@@ -495,148 +434,7 @@ pub class TcpStream {
         if this.fd < 0 || buf == null || maxLen <= 0 || !netInit() {
             return -1;
         }
-        if this.rxPos < this.rxLen {
-            int avail = this.rxLen - this.rxPos;
-            int take = if avail < maxLen { avail } else { maxLen };
-            copy_bytes(buf, &this.rxBuf[this.rxPos], take);
-            this.rxPos += take;
-            if this.rxPos >= this.rxLen {
-                this.rxPos = 0;
-                this.rxLen = 0;
-            }
-            return take;
-        }
         return netRecv(this.fd, buf, maxLen);
-    }
-
-    /// Receives up to `maxLen` bytes with monotonic `timeoutMs` (`0` uses socket setting).
-    pub fn recvSome(*u8 buf, int maxLen, int timeoutMs) => Result<int, IoError> {
-        if this.fd < 0 || !netInit() {
-            return Result::Err(IoError::Other("socket is closed"));
-        }
-        if buf == null || maxLen <= 0 {
-            return Result::Err(IoError::Other("invalid recv buffer"));
-        }
-        if this.rxPos < this.rxLen {
-            return Result::Ok(this.recv(buf, maxLen));
-        }
-        if timeoutMs > 0 {
-            int rev = pollOne(this.fd, POLL_IN, timeoutMs);
-            if rev == 0 { return Result::Err(IoError::Other("recv timed out")); }
-            if rev < 0 { return Result::Err(IoError::Other("poll failed during recv")); }
-        }
-        int n = netRecv(this.fd, buf, maxLen);
-        if n < 0 {
-            return Result::Err(IoError::Other("recv() failed"));
-        }
-        return Result::Ok(n);
-    }
-
-    /// Reads exactly `need` bytes into `buf`, looping across short reads until complete or EOF/timeout.
-    pub fn recvExact(*u8 buf, int need, int timeoutMs) => Result<int, IoError> {
-        if need < 0 || (need > 0 && buf == null) {
-            return Result::Err(IoError::Other("invalid recvExact buffer"));
-        }
-        if need == 0 {
-            return Result::Ok(0);
-        }
-        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
-        int got = 0;
-        while got < need {
-            int remMs = 0;
-            if deadlineNs > 0 {
-                remMs = (deadlineNs - monotonicNs()) / 1000000;
-                if remMs <= 0 {
-                    return Result::Err(IoError::Other("recvExact timed out"));
-                }
-            }
-            int n = match this.recvSome(&buf[got], need - got, remMs) {
-                Ok(v) => v,
-                Err(e) => { return Result::Err(e); },
-            };
-            if n == 0 {
-                return Result::Err(IoError::Other("unexpected EOF"));
-            }
-            got += n;
-        }
-        return Result::Ok(got);
-    }
-
-    /// Reads one LF- or CRLF-terminated line into `out` (stripping line endings).
-    /// Returns `Ok(true)` if a line was read (including empty lines), `Ok(false)` on clean EOF
-    /// before any byte was read, or `Err` on timeout / line exceeding `maxBytes` / I/O error.
-    pub fn readLine(*StringBuilder out, int maxBytes, int timeoutMs) => Result<bool, IoError> {
-        if this.fd < 0 || out == null || maxBytes <= 0 || !netInit() {
-            return Result::Err(IoError::Other("invalid readLine arguments or closed socket"));
-        }
-        if this.rxBuf == null {
-            this.rxBuf = alloc(4096);
-            if this.rxBuf == null { return Result::Err(IoError::Other("out of memory")); }
-            this.rxCap = 4096;
-            this.rxPos = 0;
-            this.rxLen = 0;
-        }
-        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
-        int emitted = 0;
-        bool sawAny = false;
-        bool prevCr = false;
-        loop {
-            while this.rxPos < this.rxLen {
-                u8 ch = this.rxBuf[this.rxPos];
-                this.rxPos += 1;
-                sawAny = true;
-                if ch == 10 {
-                    if this.rxPos >= this.rxLen {
-                        this.rxPos = 0;
-                        this.rxLen = 0;
-                    }
-                    return Result::Ok(true);
-                }
-                if prevCr {
-                    if emitted >= maxBytes {
-                        return Result::Err(IoError::Other("line exceeds maxBytes"));
-                    }
-                    out.append_byte(13);
-                    emitted += 1;
-                    prevCr = false;
-                }
-                if ch == 13 {
-                    prevCr = true;
-                    continue;
-                }
-                if emitted >= maxBytes {
-                    return Result::Err(IoError::Other("line exceeds maxBytes"));
-                }
-                out.append_byte(ch);
-                emitted += 1;
-            }
-            this.rxPos = 0;
-            this.rxLen = 0;
-            int remMs = 0;
-            if deadlineNs > 0 {
-                remMs = (deadlineNs - monotonicNs()) / 1000000;
-                if remMs <= 0 {
-                    return Result::Err(IoError::Other("readLine timed out"));
-                }
-                int rev = pollOne(this.fd, POLL_IN, remMs);
-                if rev == 0 { return Result::Err(IoError::Other("readLine timed out")); }
-                if rev < 0 { return Result::Err(IoError::Other("poll failed during readLine")); }
-            }
-            int n = netRecv(this.fd, this.rxBuf, this.rxCap);
-            if n < 0 {
-                return Result::Err(IoError::Other("recv() failed during readLine"));
-            }
-            if n == 0 {
-                if prevCr {
-                    if emitted >= maxBytes {
-                        return Result::Err(IoError::Other("line exceeds maxBytes"));
-                    }
-                    out.append_byte(13);
-                }
-                return Result::Ok(sawAny);
-            }
-            this.rxLen = n;
-        }
     }
 
     /// Closes the underlying socket handle (idempotent).
@@ -645,8 +443,6 @@ pub class TcpStream {
             netClose(this.fd);
             this.fd = -1;
         }
-        this.rxPos = 0;
-        this.rxLen = 0;
     }
 
     /// Configures both receive and send timeouts (`timeoutMs <= 0` clears both).
@@ -685,14 +481,6 @@ pub class TcpStream {
 
     /// Returns the local bound socket address (`getsockname`).
     pub fn localAddr() => Result<SocketAddr, IoError> => getSocketLocalAddr(this.fd);
-
-    /// Returns the local bound TCP port (`-1` on failure).
-    pub fn localPort() => int {
-        return match getSocketLocalAddr(this.fd) {
-            Ok(sa) => sa.port,
-            Err(_) => -1,
-        };
-    }
 
     /// Returns the remote peer socket address (`getpeername`).
     pub fn peerAddr() => Result<SocketAddr, IoError> => getSocketPeerAddr(this.fd);
@@ -800,53 +588,8 @@ pub class TcpListener {
         };
     }
 
-    /// Binds to a literal endpoint string (`"127.0.0.1:0"` or `"[::1]:8080"`) with backlog 16.
-    pub fn bind(str addrStr) => Result<int, IoError> {
-        return this.bindWithBacklog(addrStr, 16);
-    }
-
-    /// Binds to a literal endpoint string (`"127.0.0.1:0"` or `"[::1]:8080"`) and explicit backlog.
-    pub fn bindWithBacklog(str addrStr, int backlog) => Result<int, IoError> {
-        SocketAddr sa = match parseSocketAddr(addrStr) {
-            Ok(v) => v,
-            Err(e) => { return Result::Err(e); },
-        };
-        return this.bindAddr(sa, backlog);
-    }
-
-    /// Accepts one incoming TCP connection wrapped in an owned `*TcpStream`.
-    /// When `timeoutMs > 0`, polls first and returns an error on timeout.
-    pub fn acceptStream(int timeoutMs) => Result<*TcpStream, IoError> {
-        if this.fd < 0 || !netInit() {
-            return Result::Err(IoError::Other("listener is closed"));
-        }
-        if timeoutMs > 0 {
-            int rev = pollOne(this.fd, POLL_IN, timeoutMs);
-            if rev == 0 { return Result::Err(IoError::Other("accept timed out")); }
-            if rev < 0 { return Result::Err(IoError::Other("poll failed during accept")); }
-        }
-        int cfd = netAccept(this.fd);
-        if cfd < 0 {
-            return Result::Err(IoError::Other("accept() failed"));
-        }
-        *TcpStream s = new TcpStream(cfd);
-        if s == null {
-            netClose(cfd);
-            return Result::Err(IoError::Other("out of memory"));
-        }
-        return Result::Ok(s);
-    }
-
     /// Returns the local bound socket address (`getsockname`).
     pub fn localAddr() => Result<SocketAddr, IoError> => getSocketLocalAddr(this.fd);
-
-    /// Returns the local bound listening port (`-1` if unbound/closed; useful after binding port `0`).
-    pub fn localPort() => int {
-        return match getSocketLocalAddr(this.fd) {
-            Ok(sa) => sa.port,
-            Err(_) => -1,
-        };
-    }
 
     /// Returns the raw listener socket descriptor (`-1` if unbound/closed).
     pub fn rawFd() => int => this.fd;
@@ -959,15 +702,6 @@ pub class UdpSocket {
         };
     }
 
-    /// Opens and binds a UDP socket on a literal endpoint string (`"127.0.0.1:0"` or `"[::1]:0"`).
-    pub fn bindStr(str addrStr) => Result<int, IoError> {
-        SocketAddr sa = match parseSocketAddr(addrStr) {
-            Ok(v) => v,
-            Err(e) => { return Result::Err(e); },
-        };
-        return this.bindAddr(sa);
-    }
-
     /// Sends a UDP datagram to an IPv6 destination.
     pub fn sendToV6(str data, Ipv6Addr ip, int port) => int {
         if this.fd < 0 || !netInit() {
@@ -1017,14 +751,6 @@ pub class UdpSocket {
 
     /// Returns the local bound UDP socket address (`getsockname`).
     pub fn localAddr() => Result<SocketAddr, IoError> => getSocketLocalAddr(this.fd);
-
-    /// Returns the local bound UDP port (`-1` if unbound/closed).
-    pub fn localPort() => int {
-        return match getSocketLocalAddr(this.fd) {
-            Ok(sa) => sa.port,
-            Err(_) => -1,
-        };
-    }
 
     /// Sends a UDP datagram to `(a, b, c, d):port`.
     pub fn sendTo(str data, u8 a, u8 b, u8 c, u8 d, int port) => int {
@@ -2652,34 +2378,4 @@ pub fn tcpConnectV6Timeout(Ipv6Addr ip, int port, int timeoutMs) => Result<int, 
         Err(e) => { netClose(sock); return Result::Err(e); },
     }
     return Result::Ok(sock);
-}
-
-/// Connects a TCP socket to a `SocketAddr` (IPv4 or IPv6) and returns an owned `*TcpStream`.
-pub fn tcpConnectSocketAddr(SocketAddr sa, int timeoutMs = 10000) => Result<*TcpStream, IoError> {
-    Result<int, IoError> fdRes = match sa.ip {
-        V4(v4) => tcpConnectTimeout(v4.a, v4.b, v4.c, v4.d, sa.port, timeoutMs),
-        V6(v6) => tcpConnectV6Timeout(v6, sa.port, timeoutMs),
-    };
-    return match fdRes {
-        Ok(fd) => {
-            *TcpStream s = new TcpStream(fd);
-            if s == null {
-                netClose(fd);
-                Result::Err(IoError::Other("out of memory"))
-            } else {
-                Result::Ok(s)
-            }
-        },
-        Err(e) => Result::Err(e),
-    };
-}
-
-/// Connects a TCP socket to a literal endpoint string (`"127.0.0.1:8080"` or `"[::1]:8080"`).
-/// Returns an owned `*TcpStream` (release with `delete`).
-pub fn tcpConnectAddr(str addrStr, int timeoutMs = 10000) => Result<*TcpStream, IoError> {
-    SocketAddr sa = match parseSocketAddr(addrStr) {
-        Ok(v) => v,
-        Err(e) => { return Result::Err(e); },
-    };
-    return tcpConnectSocketAddr(sa, timeoutMs: timeoutMs);
 }

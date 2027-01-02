@@ -1771,7 +1771,7 @@ fn main() => int {
             str_free(root); str_free(std_dir); str_free(zynxc);
             return run_verify_binfmt_cli(i + 1, argc);
         } else if arg == "-h" || arg == "--help" {
-            println("zxtest 0.7.1 - Pure Zynx native test runner");
+            println("zxtest 0.7.2 - Pure Zynx native test runner");
             println("");
             println("Usage:");
             println("  zxtest [--root <dir>] [--std-dir <dir>] [--zynxc <path>] [--opt] [--binfmt-verify] [--fixed-point]");
