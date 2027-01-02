@@ -2146,6 +2146,94 @@ fn imp_emit_w0108_once(*ImpStrSet seen_w, int from_node, str raw_spec, str legac
     }
 }
 
+// Marks transitive dependencies of implicit prelude roots (`core/{mem,option,result}`)
+// as `is_prelude` whenever they are not directly reachable from `entry_nid`, matching
+// `mod_load_prelude_one`'s library-mode pruning contract (prevents E0402 in `--emit=obj`
+// and `--lib=static|dynamic` builds).
+fn imp_mark_transitive_prelude(*ImpPlan plan, int entry_nid, int pm_mem, int pm_opt, int pm_res) => void {
+    if pm_mem < 0 && pm_opt < 0 && pm_res < 0 { return; }
+    int n = plan.nodes_len;
+    int m = plan.edges_len;
+    if n <= 0 || m <= 0 { return; }
+    *int head = alloc(n * 8) as *int;
+    *int nxt = alloc(m * 8) as *int;
+    *int entry_reach = alloc(n * 8) as *int;
+    *int pre_reach = alloc(n * 8) as *int;
+    *int q = alloc(n * 8) as *int;
+    int i = 0;
+    while i < n {
+        head[i] = -1;
+        entry_reach[i] = 0;
+        pre_reach[i] = 0;
+        i += 1;
+    }
+    int ei = 0;
+    while ei < m {
+        ImpEdge e = plan.edges[ei];
+        if !e.pruned && e.from_node >= 0 && e.from_node < n && e.to_node >= 0 && e.to_node < n {
+            nxt[ei] = head[e.from_node];
+            head[e.from_node] = ei;
+        } else {
+            nxt[ei] = -1;
+        }
+        ei += 1;
+    }
+    // BFS from entry node over surviving edges.
+    int qh = 0;
+    int qt = 0;
+    if entry_nid >= 0 && entry_nid < n {
+        entry_reach[entry_nid] = 1;
+        q[qt] = entry_nid;
+        qt += 1;
+    }
+    while qh < qt {
+        int u = q[qh];
+        qh += 1;
+        int cur = head[u];
+        while cur >= 0 {
+            int v = plan.edges[cur].to_node;
+            if entry_reach[v] == 0 {
+                entry_reach[v] = 1;
+                q[qt] = v;
+                qt += 1;
+            }
+            cur = nxt[cur];
+        }
+    }
+    // BFS from implicit prelude roots over surviving edges.
+    qh = 0;
+    qt = 0;
+    if pm_mem >= 0 && pm_mem < n && pre_reach[pm_mem] == 0 { pre_reach[pm_mem] = 1; q[qt] = pm_mem; qt += 1; }
+    if pm_opt >= 0 && pm_opt < n && pre_reach[pm_opt] == 0 { pre_reach[pm_opt] = 1; q[qt] = pm_opt; qt += 1; }
+    if pm_res >= 0 && pm_res < n && pre_reach[pm_res] == 0 { pre_reach[pm_res] = 1; q[qt] = pm_res; qt += 1; }
+    while qh < qt {
+        int u = q[qh];
+        qh += 1;
+        int cur = head[u];
+        while cur >= 0 {
+            int v = plan.edges[cur].to_node;
+            if pre_reach[v] == 0 {
+                pre_reach[v] = 1;
+                q[qt] = v;
+                qt += 1;
+            }
+            cur = nxt[cur];
+        }
+    }
+    i = 0;
+    while i < n {
+        if pre_reach[i] != 0 && entry_reach[i] == 0 {
+            plan.nodes[i].is_prelude = true;
+        }
+        i += 1;
+    }
+    free(head as *u8);
+    free(nxt as *u8);
+    free(entry_reach as *u8);
+    free(pre_reach as *u8);
+    free(q as *u8);
+}
+
 // 3-stage non-recursive driver:
 //   1. Scan headers/ZXD1 with an explicit worklist queue (O(V+E), cached I/O).
 //   2. Deduplicate, fold prelude, fail fast on cycles/conflicts, conservatively prune std umbrellas,
@@ -2399,6 +2487,7 @@ fn imp_plan_run(str entry_path) => bool {
         return false;
     }
     g_imp_stat_opt_ns = clock_monotonic_ns() - t_opt0;
+    imp_mark_transitive_prelude(&plan, entry_nid, pm_nid_mem, pm_nid_opt, pm_nid_res);
     if g_cli_import_plan {
         imp_plan_print(&plan);
     }
@@ -2456,6 +2545,7 @@ fn imp_plan_run(str entry_path) => bool {
                 this_mod = mod_register(nd.canon_key, mod_default_alias(nd.canon_key));
                 mod_zm_mark_entryless(this_mod);
             }
+            if nd.is_prelude { mod_mark_prelude(this_mod); }
             if nd.is_std { mod_mark_std(this_mod); }
             plan.nodes[u].mod_id = this_mod;
             mod_zm_record(nd.canon_key, this_mod);
