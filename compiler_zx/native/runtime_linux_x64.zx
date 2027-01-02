@@ -840,6 +840,7 @@ xin_mov_rm64(XRAX, XRBP, -24);
     xin_cmp_ri32(XRAX, 0);
     xin_jcc(XCC_NE, rn_bad);
     xin_mov_ri64(XRAX, 1);
+    xin_jmp(rn_out);
     xin_bind_label(rn_bad);
     xin_mov_ri64(XRAX, 0);
     xin_bind_label(rn_out);
